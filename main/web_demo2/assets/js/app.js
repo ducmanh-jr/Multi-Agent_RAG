@@ -50,8 +50,10 @@ document.addEventListener("DOMContentLoaded", () => {
     gemini: "Gemini API",
     cpu_min: "CPU Min",
     cpu_max: "CPU Max",
-    kaggle_fn: "Kaggle FN",
-    kaggle_max: "Kaggle Max",
+    gpu_ft: "GPU FT",
+    gpu_max: "GPU Max",
+    kaggle_fn: "GPU FT",
+    kaggle_max: "GPU Max",
     hybrid: "Hybrid",
   };
   const agentModelSelects = document.querySelectorAll(".agent-model-select");
@@ -336,9 +338,52 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  const historyMoreBtn = document.getElementById("historyMoreBtn");
+  const historyDropdownMenu = document.getElementById("historyDropdownMenu");
+  const docMoreBtn = document.getElementById("docMoreBtn");
+  const docDropdownMenu = document.getElementById("docDropdownMenu");
+
+  function closeAllSectionDropdowns() {
+    if (historyDropdownMenu) historyDropdownMenu.classList.remove("open");
+    if (docDropdownMenu) docDropdownMenu.classList.remove("open");
+    if (historyMoreBtn) historyMoreBtn.classList.remove("active");
+    if (docMoreBtn) docMoreBtn.classList.remove("active");
+  }
+
+  if (historyMoreBtn && historyDropdownMenu) {
+    historyMoreBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const isOpen = historyDropdownMenu.classList.contains("open");
+      closeAllSectionDropdowns();
+      if (!isOpen) {
+        historyDropdownMenu.classList.add("open");
+        historyMoreBtn.classList.add("active");
+      }
+    });
+  }
+
+  if (docMoreBtn && docDropdownMenu) {
+    docMoreBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const isOpen = docDropdownMenu.classList.contains("open");
+      closeAllSectionDropdowns();
+      if (!isOpen) {
+        docDropdownMenu.classList.add("open");
+        docMoreBtn.classList.add("active");
+      }
+    });
+  }
+
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".dropdown-anchor")) {
+      closeAllSectionDropdowns();
+    }
+  });
+
   if (clearAllHistoryBtn) {
     clearAllHistoryBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      closeAllSectionDropdowns();
       clearAllHistory();
     });
   }
@@ -381,15 +426,28 @@ document.addEventListener("DOMContentLoaded", () => {
           state.activeRunId = run.id;
           activeMessageCard = messageCard;
           setButtonState("running");
-          updateThinkingTraces(messageCard, run);
           const startTime = performance.now();
+          messageCard._startTime = startTime;
+          messageCard._currentStepStartTime = startTime;
+          messageCard._activeStepIdx = 0;
+          messageCard._stepDurations = {};
+          updateThinkingTraces(messageCard, run, startTime);
           clearActiveTimer();
           activeTimerInterval = setInterval(() => {
-            const elapsed = ((performance.now() - startTime) / 1000).toFixed(1);
+            const now = performance.now();
+            const elapsed = ((now - startTime) / 1000).toFixed(1);
             const timerEls = messageCard.querySelectorAll(".live-timer, .live-body-timer");
             timerEls.forEach(el => {
-              el.textContent = `(${elapsed}s)`;
+              el.textContent = `${elapsed}s`;
             });
+
+            // Live update for the currently active step in timeline
+            const activeStepTimeEl = messageCard.querySelector(".thinking-node.active .node-time");
+            if (activeStepTimeEl) {
+              const stepStart = messageCard._currentStepStartTime || startTime;
+              const stepElapsed = Math.max(0.1, (now - stepStart) / 1000).toFixed(1);
+              activeStepTimeEl.textContent = `${stepElapsed}s`;
+            }
           }, 100);
           pollRunStatus(run.id, messageCard, run.question, startTime, activeTimerInterval);
         } else {
@@ -503,6 +561,14 @@ document.addEventListener("DOMContentLoaded", () => {
         delDocsCountBadge.style.display = "none";
       }
     }
+    const dot = document.getElementById("docMoreDot");
+    if (dot) {
+      dot.style.display = count > 0 ? "block" : "none";
+    }
+    const label = document.getElementById("deleteDocsBtnLabel");
+    if (label) {
+      label.textContent = count > 0 ? `Xóa (${count}) tài liệu đã chọn` : "Xóa tài liệu đã chọn";
+    }
     if (deleteDocsBtn) {
       deleteDocsBtn.classList.toggle("has-selection", count > 0 || state.docSelectMode);
       deleteDocsBtn.title = count > 0
@@ -543,6 +609,33 @@ document.addEventListener("DOMContentLoaded", () => {
         <div class="doc-item ${isSelected ? 'selected' : ''}" data-id="${doc.id}">
           <input type="checkbox" ${isChecked ? 'checked' : ''} title="Tích chọn tài liệu">
           <span class="doc-name" title="${escapeHtml(doc.name)}">${escapeHtml(doc.name)}</span>
+          <div class="more-dots-wrap doc-more-dots-wrap">
+            <button class="more-dots-btn doc-more-dots-btn" data-id="${doc.id}" title="Tùy chọn tài liệu" aria-label="Tùy chọn">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                <circle cx="12" cy="5" r="2.2"></circle>
+                <circle cx="12" cy="12" r="2.2"></circle>
+                <circle cx="12" cy="19" r="2.2"></circle>
+              </svg>
+            </button>
+            <div class="more-dots-menu doc-dots-menu">
+              <button class="more-dots-menu-item doc-view-action" data-id="${doc.id}" title="Mở hiển thị tài liệu này">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+                <span>Xem tài liệu</span>
+              </button>
+              <button class="more-dots-menu-item doc-delete-action" data-id="${doc.id}" title="Xóa tài liệu khỏi kho" style="color: #ef4444;">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="3 6 5 6 21 6"></polyline>
+                  <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                  <line x1="10" y1="11" x2="10" y2="17"></line>
+                  <line x1="14" y1="11" x2="14" y2="17"></line>
+                </svg>
+                <span>Xóa</span>
+              </button>
+            </div>
+          </div>
         </div>
       `;
     }).join("");
@@ -555,7 +648,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const docId = item.dataset.id;
       const chk = item.querySelector("input[type='checkbox']");
 
-      // Clicking the checkbox toggles multi-select (can tick 1 or many documents)
+      // Clicking the checkbox toggles multi-select
       if (chk) {
         chk.addEventListener("click", (e) => {
           e.stopPropagation();
@@ -563,13 +656,62 @@ document.addEventListener("DOMContentLoaded", () => {
         });
       }
 
-      // Clicking the row toggles selection for that document and opens PDF in right tab
-      item.addEventListener("click", () => {
-        const nextChecked = !state.checkedDocIds.has(docId);
-        toggleDocCheckbox(docId, nextChecked);
-        if (nextChecked) {
-          viewDocumentInSidecar(docId);
+      // Clicking the row: immediately select & display the file (nhấn phát là hiện file luôn)
+      item.addEventListener("click", (e) => {
+        if (e.target.closest(".doc-more-dots-wrap") || e.target.closest("input[type='checkbox']")) {
+          return;
         }
+        toggleDocCheckbox(docId, true, false);
+        viewDocumentInSidecar(docId);
+      });
+    });
+
+    // Toggle 3-dots menu on document item
+    docList.querySelectorAll(".doc-more-dots-btn").forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const menu = btn.parentElement.querySelector(".doc-dots-menu");
+        const isOpen = menu && menu.classList.contains("open");
+        document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
+        document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+        if (!isOpen && menu) {
+          menu.classList.add("open");
+          btn.classList.add("open");
+
+          // Smart positioning to avoid clipping at the bottom of document list
+          const rect = menu.getBoundingClientRect();
+          const listRect = docList.getBoundingClientRect();
+          if (rect.bottom > listRect.bottom + 15 && rect.top - rect.height > listRect.top) {
+            menu.style.top = "auto";
+            menu.style.bottom = "calc(100% + 2px)";
+          } else {
+            menu.style.top = "calc(100% + 2px)";
+            menu.style.bottom = "auto";
+          }
+        }
+      });
+    });
+
+    // Action: Xem tài liệu
+    docList.querySelectorAll(".doc-view-action").forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
+        document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+        const docId = btn.dataset.id;
+        toggleDocCheckbox(docId, true, false);
+        viewDocumentInSidecar(docId);
+      });
+    });
+
+    // Action: Xóa tài liệu
+    docList.querySelectorAll(".doc-delete-action").forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
+        document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+        const docId = btn.dataset.id;
+        deleteSingleDocument(docId);
       });
     });
 
@@ -650,6 +792,44 @@ document.addEventListener("DOMContentLoaded", () => {
     updateDocDeleteUI();
   }
 
+  async function deleteSingleDocument(docId) {
+    const doc = state.documents.find(d => d.id === docId);
+    const docName = doc ? (doc.name || doc.title || docId) : docId;
+    if (!confirm(`Bạn có chắc chắn muốn xóa tài liệu "${docName}" khỏi Kho Tài Liệu?`)) {
+      return;
+    }
+
+    try {
+      const res = await fetch(`/api/documents/${encodeURIComponent(docId)}`, { method: "DELETE" });
+      if (!res.ok) {
+        await fetch("/api/documents/batch-delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ doc_ids: [docId] }),
+        });
+      }
+      state.checkedDocIds.delete(docId);
+      if (state.selectedDocId === docId) {
+        state.selectedDocId = null;
+        if (activeDocName && !state.autoScout) {
+          activeDocName.textContent = "Chưa chọn tài liệu";
+        }
+        if (pdfFrame) {
+          pdfFrame.src = "about:blank";
+        }
+        const sidecarDocTitle = document.getElementById("sidecarDocTitle");
+        if (sidecarDocTitle) {
+          sidecarDocTitle.textContent = "Chưa có tài liệu được chọn";
+        }
+      }
+      await loadDocuments();
+      updateDocDeleteUI();
+    } catch (err) {
+      console.error("Failed to delete document:", err);
+      alert("Không thể xóa tài liệu. Vui lòng thử lại!");
+    }
+  }
+
   async function deleteCheckedDocuments() {
     const idsToDelete = Array.from(state.checkedDocIds);
     if (!idsToDelete.length) {
@@ -686,9 +866,21 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  const toggleDocSelectModeBtn = document.getElementById("toggleDocSelectModeBtn");
+  if (toggleDocSelectModeBtn) {
+    toggleDocSelectModeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeAllSectionDropdowns();
+      state.docSelectMode = !state.docSelectMode;
+      updateDocDeleteUI();
+      renderDocuments(state.documents);
+    });
+  }
+
   if (deleteDocsBtn) {
     deleteDocsBtn.addEventListener("click", (e) => {
       e.stopPropagation();
+      closeAllSectionDropdowns();
       deleteCheckedDocuments();
     });
   }
@@ -816,7 +1008,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (optText.includes("Chưa kết nối") || (selectedOpt && selectedOpt.dataset.connected === "false")) {
         return true;
       }
-      if (val.startsWith("kaggle") && !state.isKaggleOnline) {
+      if ((val.startsWith("kaggle") || val.startsWith("gpu")) && !state.isKaggleOnline) {
         return true;
       }
       if (val === "gemini" && !state.isGeminiOnline) {
@@ -880,13 +1072,26 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // Live Stopwatch Timer
     const startTime = performance.now();
+    messageCard._startTime = startTime;
+    messageCard._currentStepStartTime = startTime;
+    messageCard._activeStepIdx = 0;
+    messageCard._stepDurations = {};
     clearActiveTimer();
     const timerInterval = setInterval(() => {
-      const elapsed = ((performance.now() - startTime) / 1000).toFixed(1);
+      const now = performance.now();
+      const elapsed = ((now - startTime) / 1000).toFixed(1);
       const timerEls = messageCard.querySelectorAll(".live-timer, .live-body-timer");
       timerEls.forEach(el => {
-        el.textContent = `(${elapsed}s)`;
+        el.textContent = `${elapsed}s`;
       });
+
+      // Live update for the currently active step in timeline
+      const activeStepTimeEl = messageCard.querySelector(".thinking-node.active .node-time");
+      if (activeStepTimeEl) {
+        const stepStart = messageCard._currentStepStartTime || startTime;
+        const stepElapsed = Math.max(0.1, (now - stepStart) / 1000).toFixed(1);
+        activeStepTimeEl.textContent = `${stepElapsed}s`;
+      }
     }, 100);
     activeTimerInterval = timerInterval;
 
@@ -984,7 +1189,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
 
-        updateThinkingTraces(messageCard, data);
+        updateThinkingTraces(messageCard, data, startTime);
 
         if (data.status === "completed") {
           if (timerInterval) clearInterval(timerInterval);
@@ -992,6 +1197,7 @@ document.addEventListener("DOMContentLoaded", () => {
           clearActivePolling();
           activeMessageCard = null;
           const finalElapsed = startTime ? ((performance.now() - startTime) / 1000).toFixed(1) : null;
+          updateThinkingTraces(messageCard, data, startTime, true, finalElapsed);
           renderFinalAnswer(messageCard, data, query, finalElapsed);
           await loadChatHistory();
           updateGeminiUsageBadge(); // Refresh quota
@@ -1001,6 +1207,7 @@ document.addEventListener("DOMContentLoaded", () => {
           clearActiveTimer();
           clearActivePolling();
           activeMessageCard = null;
+          updateThinkingTraces(messageCard, data, startTime, true);
           const errMsg = data.status === "cancelled"
             ? "Đã dừng quá trình thực thi theo yêu cầu người dùng."
             : (data.error || "Quá trình nghiên cứu và đối soát tài liệu thất bại.");
@@ -1014,6 +1221,7 @@ document.addEventListener("DOMContentLoaded", () => {
           clearActivePolling();
           activeMessageCard = null;
           const finalElapsed = startTime ? ((performance.now() - startTime) / 1000).toFixed(1) : null;
+          updateThinkingTraces(messageCard, data, startTime, true, finalElapsed);
           renderFinalAnswer(messageCard, data, query, finalElapsed);
           await loadChatHistory();
           updateGeminiUsageBadge();
@@ -1028,7 +1236,7 @@ document.addEventListener("DOMContentLoaded", () => {
       } catch (e) {
         console.error("Polling error:", e);
       }
-    }, 1000);
+    }, 350);
   }
 
   function appendUserMessage(text) {
@@ -1050,25 +1258,42 @@ document.addEventListener("DOMContentLoaded", () => {
         <div class="thinking-accordion open">
           <div class="thinking-header">
             <div class="thinking-title">
-              <span class="thinking-dot pulsing"></span>
-              <span class="thinking-label">Thinking</span>
+              <span class="thinking-sparkle">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/>
+                </svg>
+              </span>
+              <span class="thinking-label thinking-shimmer">Thinking</span>
               <span class="thinking-dots-anim"><span>.</span><span>.</span><span>.</span></span>
-              <span class="thinking-timer live-timer">(0.0s)</span>
+              <span class="thinking-timer live-timer">0.0s</span>
               <span class="thinking-task-sep">•</span>
               <span class="thinking-task-text live-task-text">${escapeHtml(initialTask)}</span>
             </div>
-            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="6 9 12 15 18 9"></polyline></svg>
-          </div>
-          <div class="thinking-body" id="liveTraces">
-            <div class="thinking-live-row">
-              <span class="thinking-line-bullet">•</span>
-              <span class="thinking-label">Thinking</span>
-              <span class="thinking-dots-anim"><span>.</span><span>.</span><span>.</span></span>
-              <span class="thinking-timer live-body-timer">(0.0s)</span>
+            <div class="thinking-chevron-wrap">
+              <svg class="thinking-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
             </div>
-            <div class="thinking-traces-content" id="tracesContent">
-              • Đang phân rã câu hỏi theo các góc nhìn nghiên cứu...<br>
-              • Đang trích xuất cấu trúc văn bản và khối ngữ cảnh...
+          </div>
+          <div class="thinking-collapsible-wrapper">
+            <div class="thinking-body" id="liveTraces">
+              <div class="thinking-timeline" id="tracesContent">
+                <div class="thinking-node active">
+                  <div class="node-rail">
+                    <span class="node-status-icon active" title="Đang thực thi">
+                      <svg class="node-spinner" width="13" height="13" viewBox="0 0 24 24" fill="none">
+                        <circle cx="12" cy="12" r="9" stroke="#e4e4e7" stroke-width="2.5"></circle>
+                        <path d="M12 3a9 9 0 0 1 9 9" stroke="#18181b" stroke-width="2.5" stroke-linecap="round"></path>
+                      </svg>
+                    </span>
+                  </div>
+                  <div class="node-content">
+                    <span class="node-badge">SUPERVISOR</span>
+                    <span class="node-text">Đang phân rã câu hỏi theo các góc nhìn nghiên cứu...</span>
+                  </div>
+                  <div class="node-time live-step-timer">0.1s</div>
+                </div>
+              </div>
             </div>
           </div>
         </div>
@@ -1081,36 +1306,208 @@ document.addEventListener("DOMContentLoaded", () => {
     return div;
   }
 
-  function updateThinkingTraces(messageCard, data) {
+  function formatAgentBadge(rawBadge) {
+    if (!rawBadge) return "SYSTEM";
+    const s = String(rawBadge).toLowerCase().trim();
+    if (s.includes("supervisor") || s.includes("plan")) return "SUPERVISOR";
+    if (s.includes("scout")) return "SCOUT";
+    if (s.includes("retrieval") || s.includes("retriever")) return "RETRIEVAL";
+    if (s.includes("reader")) return "READER";
+    if (s.includes("summarizer")) return "SUMMARIZER";
+    if (s.includes("fact") || s.includes("check") || s.includes("nli")) return "FACT-CHECK";
+    if (s.includes("writer")) return "WRITER";
+    if (s.includes("critic")) return "CRITIC";
+    return rawBadge.replace(/^(cpu_min_|cpumin_|cpu_max_|cpumax_|hybrid_|gemini_|gpu_ft_|gpu_max_|gpuft_|gpumax_|kaggle_fn_|kaggle_max_)/i, "").replace(/agent$/i, "").toUpperCase();
+  }
+
+  function formatActionText(rawAction) {
+    if (!rawAction) return "Đang xử lý...";
+    const text = String(rawAction).trim();
+    const actionMap = {
+      "bypass_discovery": "Bỏ qua trinh sát (tài liệu đã có sẵn trong kho)",
+      "gpu_ft_retrieval_completed": "Truy hồi tài liệu khoa học hoàn tất",
+      "gpu_ft_reading_completed": "Đọc hiểu cấu trúc văn bản & BBox hoàn tất",
+      "gpu_ft_page_summary_completed": "Tổng hợp trích đoạn & luận điểm hoàn tất",
+      "gpu_ft_summarization_completed": "Tổng hợp trích đoạn & luận điểm hoàn tất",
+      "gpu_ft_fact_check_completed": "Thẩm định đối soát luận điểm hoàn tất",
+      "gpu_ft_report_written": "Biên soạn báo cáo học thuật hoàn tất",
+      "gpu_max_retrieval_completed": "Truy hồi đa tầng FTS5 + BM25 hoàn tất",
+      "gpu_max_reading_completed": "Bóc tách layout PDF & bảng biểu hoàn tất",
+      "gpu_max_page_summary_completed": "Tổng hợp trích dẫn sâu hoàn tất",
+      "gpu_max_summarization_completed": "Tổng hợp trích dẫn sâu hoàn tất",
+      "gpu_max_fact_check_completed": "Kiểm chứng MiniCheck NLI hoàn tất",
+      "gpu_max_report_written": "Biên tập báo cáo chuẩn học thuật hoàn tất",
+      "kaggle_fn_retrieval_completed": "Truy hồi tài liệu khoa học hoàn tất",
+      "kaggle_fn_reading_completed": "Đọc hiểu cấu trúc văn bản & BBox hoàn tất",
+      "kaggle_fn_summarization_completed": "Tổng hợp trích đoạn & luận điểm hoàn tất",
+      "kaggle_fn_fact_check_completed": "Thẩm định đối soát luận điểm hoàn tất",
+      "kaggle_fn_report_written": "Biên soạn báo cáo học thuật hoàn tất",
+      "kaggle_max_retrieval_completed": "Truy hồi đa tầng FTS5 + BM25 hoàn tất",
+      "kaggle_max_reading_completed": "Bóc tách layout PDF & bảng biểu hoàn tất",
+      "kaggle_max_summarization_completed": "Tổng hợp trích dẫn sâu hoàn tất",
+      "kaggle_max_fact_check_completed": "Kiểm chứng MiniCheck NLI hoàn tất",
+      "kaggle_max_report_written": "Biên tập báo cáo chuẩn học thuật hoàn tất",
+      "cpu_min_agentic_retrieval_completed": "Truy hồi tài liệu khoa học hoàn tất",
+      "cpu_min_reading_completed": "Đọc hiểu cấu trúc văn bản & BBox hoàn tất",
+      "cpu_min_page_summary_completed": "Tổng hợp trích đoạn & luận điểm hoàn tất",
+      "cpu_min_fact_check_completed": "Thẩm định đối soát luận điểm hoàn tất",
+      "cpu_min_report_written": "Biên soạn báo cáo học thuật hoàn tất",
+      "cpu_max_agentic_retrieval_completed": "Truy hồi đa tầng FTS5 + BM25 hoàn tất",
+      "cpu_max_reading_completed": "Bóc tách layout PDF & bảng biểu hoàn tất",
+      "cpu_max_page_summary_completed": "Tổng hợp trích dẫn sâu hoàn tất",
+      "cpu_max_fact_check_completed": "Kiểm chứng MiniCheck NLI hoàn tất",
+      "cpu_max_report_written": "Biên tập báo cáo chuẩn học thuật hoàn tất",
+      "gemini_retrieval_completed": "Truy hồi tài liệu khoa học hoàn tất",
+      "gemini_reading_completed": "Đọc hiểu cấu trúc văn bản PDF hoàn tất",
+      "gemini_summarization_completed": "Tổng hợp luận điểm khoa học & trích dẫn sâu hoàn tất",
+      "gemini_fact_check_completed": "Thẩm định đối soát luận điểm & chống ảo giác hoàn tất",
+      "gemini_report_written": "Biên soạn báo cáo khoa học hoàn tất",
+      "hybrid_retrieval_completed": "Truy hồi tài liệu đa tầng hoàn tất",
+      "hybrid_reading_completed": "Đọc hiểu cấu trúc văn bản hoàn tất",
+      "hybrid_summarization_completed": "Tổng hợp trích dẫn sâu hoàn tất",
+      "hybrid_fact_check_completed": "Kiểm chứng đối kháng NLI hoàn tất",
+      "hybrid_report_written": "Biên soạn báo cáo học thuật hoàn tất"
+    };
+    const cleanKey = text.toLowerCase().replace(/\s+/g, "_");
+    if (actionMap[cleanKey]) return actionMap[cleanKey];
+    if (actionMap[text]) return actionMap[text];
+    return text.replace(/_/g, " ");
+  }
+
+  function getNextActiveAgent(lastTrace) {
+    if (!lastTrace) {
+      return { badge: "SUPERVISOR", text: "Đang phân tích mục tiêu & phân rã câu hỏi nghiên cứu..." };
+    }
+    const action = (lastTrace.action || "").toLowerCase();
+    const agent = (lastTrace.agent || lastTrace.node || "").toLowerCase();
+    const s = `${action} ${agent}`;
+
+    if (s.includes("supervisor") || s.includes("phân tích mục tiêu") || s.includes("router")) {
+      return { badge: "RETRIEVAL", text: "Đang truy hồi tài liệu khoa học đa tầng (FTS5 + BM25)..." };
+    }
+    if (s.includes("scout") || s.includes("trinh sát")) {
+      return { badge: "RETRIEVAL", text: "Đang truy hồi tài liệu khoa học đa tầng (FTS5 + BM25)..." };
+    }
+    if (s.includes("retrieval") || s.includes("truy hồi")) {
+      return { badge: "READER", text: "Đang đọc hiểu cấu trúc văn bản PDF, bảng biểu & BBox..." };
+    }
+    if (s.includes("reading") || s.includes("reader") || s.includes("đọc hiểu")) {
+      return { badge: "SUMMARIZER", text: "Đang tổng hợp luận điểm khoa học & trích dẫn sâu..." };
+    }
+    if (s.includes("summariz") || s.includes("tổng hợp")) {
+      return { badge: "FACT-CHECK", text: "Đang thẩm định đối soát luận điểm & kiểm chứng NLI..." };
+    }
+    if (s.includes("fact") || s.includes("check") || s.includes("thẩm định")) {
+      return { badge: "WRITER", text: "Đang biên tập báo cáo khoa học theo chuẩn học thuật..." };
+    }
+    return null;
+  }
+
+  function updateThinkingTraces(messageCard, data, startTime = null, isCompleted = false, finalElapsed = null) {
     const traceBox = messageCard.querySelector("#tracesContent");
     if (!traceBox) return;
 
-    const traces = data.reasoning_trace || [];
-    if (traces.length > 0) {
-      traceBox.innerHTML = traces.map(t => {
-        const action = t.action || "Đang xử lý...";
-        if (action.includes("Phân tích") || action.includes("mục tiêu") || t.stage === "Thought") {
-          return `🧠 <b>[Phân tích Mục tiêu]</b> ${escapeHtml(action)}`;
-        } else if (action.includes("Truy hồi") || action.includes("FTS5") || action.includes("STORM") || t.stage === "Action") {
-          return `⚙️ <b>[Điều phối Công cụ]</b> ${escapeHtml(action)}`;
-        } else if (action.includes("PyMuPDF") || action.includes("BBox") || t.stage === "Observation") {
-          return `📄 <b>[Thu thập Bằng chứng]</b> ${escapeHtml(action)}`;
-        } else if (action.includes("vòng tự sửa sai") || action.includes("bù khuyết") || action.includes("Critic") || t.stage === "Reflection") {
-          return `🔄 <b>[Tự Phản Biện & Sửa Sai]</b> ${escapeHtml(action)}`;
-        } else if (action.includes("Đối soát") || action.includes("Adversarial") || action.includes("NLI")) {
-          return `⚔️ <b>[Kiểm Chứng Đối Kháng]</b> ${escapeHtml(action)}`;
-        } else if (action.includes("Ký duyệt") || action.includes("báo cáo") || t.stage === "Decision") {
-          return `🏆 <b>[Phán Quyết Hoàn Tất]</b> ${escapeHtml(action)}`;
-        }
-        return `• ${escapeHtml(action)}`;
-      }).join("<br>");
+    const traces = (data && data.reasoning_trace) ? data.reasoning_trace : [];
+    const runIsDone = isCompleted || (data && (data.status === "completed" || data.status === "failed"));
+    const now = performance.now();
+    const baseStart = startTime || messageCard._startTime || now;
+    if (!messageCard._startTime && startTime) {
+      messageCard._startTime = startTime;
+    }
 
-      const lastTrace = traces[traces.length - 1];
-      const taskText = messageCard.querySelector(".live-task-text");
-      if (taskText && lastTrace && lastTrace.action) {
-        taskText.textContent = lastTrace.action;
+    if (messageCard._prevTraceCount === undefined) {
+      messageCard._prevTraceCount = 0;
+      messageCard._currentStepStartTime = baseStart;
+    }
+
+    if (traces.length > messageCard._prevTraceCount) {
+      messageCard._prevTraceCount = traces.length;
+      messageCard._currentStepStartTime = now;
+    }
+
+    let html = "";
+
+    // 1. Render all COMPLETED steps from traces (with checkmark and real duration)
+    traces.forEach((t, idx) => {
+      const rawAction = t.action || "Đang xử lý...";
+      const action = formatActionText(rawAction);
+      let badge = "SUPERVISOR";
+
+      if (rawAction.includes("Phân tích") || rawAction.includes("mục tiêu") || t.stage === "Thought") {
+        badge = "SUPERVISOR";
+      } else if (rawAction.includes("Truy hồi") || rawAction.includes("FTS5") || rawAction.includes("STORM") || t.stage === "Action") {
+        badge = "RETRIEVAL";
+      } else if (rawAction.includes("PyMuPDF") || rawAction.includes("BBox") || t.stage === "Observation") {
+        badge = "READER";
+      } else if (rawAction.includes("vòng tự sửa sai") || rawAction.includes("bù khuyết") || rawAction.includes("Critic") || t.stage === "Reflection") {
+        badge = "INNER CRITIC";
+      } else if (rawAction.includes("Đối soát") || rawAction.includes("Adversarial") || rawAction.includes("NLI")) {
+        badge = "CROSS-NLI";
+      } else if (rawAction.includes("Ký duyệt") || rawAction.includes("báo cáo") || t.stage === "Decision") {
+        badge = "WRITER";
+      } else if (t.agent) {
+        badge = formatAgentBadge(t.agent);
+      }
+
+      let durationStr = t.duration || "0.1s";
+      if (!t.duration && t.timestamp && idx > 0 && traces[idx - 1].timestamp) {
+        const diff = Math.max(0.1, t.timestamp - traces[idx - 1].timestamp);
+        durationStr = `${diff.toFixed(1)}s`;
+      }
+
+      html += `
+        <div class="thinking-node completed">
+          <div class="node-rail">
+            <span class="node-status-icon completed" title="Hoàn tất">
+              <svg class="node-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#18181b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </span>
+          </div>
+          <div class="node-content">
+            <span class="node-badge">${escapeHtml(badge)}</span>
+            <span class="node-text">${escapeHtml(action)}</span>
+          </div>
+          <div class="node-time">${durationStr}</div>
+        </div>
+      `;
+    });
+
+    // 2. If the run is STILL PROCESSING, append the NEXT CURRENTLY RUNNING agent!
+    if (!runIsDone) {
+      const lastTrace = traces.length > 0 ? traces[traces.length - 1] : null;
+      const nextActive = getNextActiveAgent(lastTrace);
+
+      if (nextActive) {
+        const stepStart = messageCard._currentStepStartTime || baseStart;
+        const activeElapsed = Math.max(0.1, (now - stepStart) / 1000).toFixed(1);
+
+        html += `
+          <div class="thinking-node active">
+            <div class="node-rail">
+              <span class="node-status-icon active" title="Đang thực thi">
+                <svg class="node-spinner" width="13" height="13" viewBox="0 0 24 24" fill="none">
+                  <circle cx="12" cy="12" r="9" stroke="#e4e4e7" stroke-width="2.5"></circle>
+                  <path d="M12 3a9 9 0 0 1 9 9" stroke="#18181b" stroke-width="2.5" stroke-linecap="round"></path>
+                </svg>
+              </span>
+            </div>
+            <div class="node-content">
+              <span class="node-badge">${escapeHtml(nextActive.badge)}</span>
+              <span class="node-text">${escapeHtml(nextActive.text)}</span>
+            </div>
+            <div class="node-time">${activeElapsed}s</div>
+          </div>
+        `;
+
+        const taskText = messageCard.querySelector(".live-task-text");
+        if (taskText) {
+          taskText.textContent = nextActive.text;
+        }
       }
     }
+
+    traceBox.innerHTML = html;
   }
 
   function updateAgentSkeletonError(messageCard, errorMsg) {
@@ -1129,13 +1526,21 @@ document.addEventListener("DOMContentLoaded", () => {
     const acc = messageCard.querySelector(".thinking-accordion");
     if (acc) {
       acc.classList.remove("open");
+      try { updateThinkingTraces(messageCard, data, null, true, finalElapsed); } catch (e) {}
       const titleDiv = acc.querySelector(".thinking-title");
       if (titleDiv) {
         const papersCount = data.total_discovered || (data.papers && data.papers.length) || 0;
-        const timeStr = finalElapsed ? `trong ${finalElapsed}s` : "";
+        const timeStr = finalElapsed ? `${finalElapsed}s` : "";
         titleDiv.innerHTML = `
-          <span class="thinking-dot"></span>
-          <span>Agent 0 hoàn thành trinh sát ${timeStr} (${papersCount} bài báo tìm thấy)</span>
+          <span class="thinking-sparkle completed">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+          </span>
+          <span class="thinking-label-completed">Trinh sát hoàn tất</span>
+          ${timeStr ? `<span class="thinking-timer">${timeStr}</span>` : ""}
+          <span class="thinking-task-sep">•</span>
+          <span class="thinking-task-text">${papersCount} tài liệu khoa học được định vị</span>
         `;
       }
     }
@@ -1350,12 +1755,20 @@ document.addEventListener("DOMContentLoaded", () => {
       const acc = messageCard.querySelector(".thinking-accordion");
       if (acc) {
         acc.classList.remove("open");
+        try { updateThinkingTraces(messageCard, data, null, true, finalElapsed); } catch (e) {}
         const titleDiv = acc.querySelector(".thinking-title");
         if (titleDiv) {
-          const timeStr = finalElapsed ? `trong ${finalElapsed}s` : "";
+          const timeStr = finalElapsed ? `${finalElapsed}s` : "";
           titleDiv.innerHTML = `
-            <span class="thinking-dot"></span>
-            <span>Đã đối soát trích dẫn (5 bước suy luận ${timeStr})</span>
+            <span class="thinking-sparkle completed">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </span>
+            <span class="thinking-label-completed">Thought for</span>
+            ${timeStr ? `<span class="thinking-timer">${timeStr}</span>` : ""}
+            <span class="thinking-task-sep">•</span>
+            <span class="thinking-task-text">5 bước suy luận & đối soát hoàn tất</span>
           `;
         }
       }
@@ -1727,16 +2140,9 @@ document.addEventListener("DOMContentLoaded", () => {
       card.addEventListener("click", () => {
         const idx = card.dataset.idx;
         const ev = evidence[idx];
-        const pageNum = ev.page || ev.page_no || 1;
-        const doc = state.documents.find(d => d.id === state.selectedDocId) || state.documents[0];
-        if (doc && pdfFrame) {
-          pdfFrame.src = `/api/documents/${encodeURIComponent(doc.id)}/file#page=${encodeURIComponent(pageNum)}`;
-          sidecarTabs.forEach(t => t.classList.toggle("active", t.dataset.tab === "pdfViewerTab"));
-          const evTab = document.getElementById("evidenceTab");
-          const pdfTab = document.getElementById("pdfViewerTab");
-          if (evTab) evTab.classList.remove("active");
-          if (pdfTab) pdfTab.classList.add("active");
-        }
+        const pageNum = ev ? (ev.page || ev.page_no || 1) : 1;
+        const docId = ev ? (ev.doc_id || ev.document_id || state.selectedDocId) : state.selectedDocId;
+        jumpToPdfPage(pageNum, docId);
       });
     });
   }
@@ -1749,6 +2155,74 @@ document.addEventListener("DOMContentLoaded", () => {
       const el = document.getElementById(id);
       if (el) el.classList.toggle("active", id === targetTab);
     });
+  }
+
+  // ==================== JUMP TO EXACT PDF PAGE ====================
+  function jumpToPdfPage(pageNo = 1, docId = null) {
+    openSidecar();
+    switchSidecarTab("pdfViewerTab");
+
+    let targetDoc = null;
+    if (docId) {
+      targetDoc = (state.documents && state.documents.find(d => 
+        d.id === docId || 
+        d.doc_id === docId || 
+        d.name === docId || 
+        (d.path && d.path.includes(docId))
+      )) || null;
+    }
+    if (!targetDoc) {
+      targetDoc = (state.documents && state.documents.find(d => d.id === state.selectedDocId)) || (state.documents && state.documents[0]);
+    }
+    if (!targetDoc || !pdfFrame) return;
+
+    state.selectedDocId = targetDoc.id;
+    const p = Math.max(1, parseInt(pageNo, 10) || 1);
+
+    // Update sidecar title and pop-out URL
+    const sidecarDocTitle = document.getElementById("sidecarDocTitle");
+    if (sidecarDocTitle) {
+      const displayTitle = targetDoc.title || targetDoc.name || "Tài liệu học thuật";
+      sidecarDocTitle.textContent = `${displayTitle} • Trang ${p}`;
+      sidecarDocTitle.title = `${displayTitle} (Đang xem trang ${p})`;
+    }
+
+    const docFileUrl = `/api/documents/${encodeURIComponent(targetDoc.id)}/file`;
+    const openExtBtn = document.getElementById("openExternalPdfBtn");
+    if (openExtBtn) {
+      openExtBtn.href = `${targetDoc.source_url || docFileUrl}#page=${p}`;
+      openExtBtn.title = `Mở tài liệu tại Trang ${p} trong tab mới`;
+      openExtBtn.style.display = "inline-flex";
+    }
+
+    const downloadBtn = document.getElementById("downloadDocBtn");
+    if (downloadBtn) {
+      downloadBtn.href = docFileUrl;
+      downloadBtn.download = targetDoc.name || "academic_paper.pdf";
+      downloadBtn.style.display = "inline-flex";
+    }
+
+    const pdfWrapper = document.getElementById("pdfFrameWrapper");
+    const mdViewer = document.getElementById("docMdViewer");
+    if (pdfWrapper) pdfWrapper.style.display = "block";
+    if (mdViewer) mdViewer.style.display = "none";
+
+    const targetUrl = `${docFileUrl}#page=${p}&zoom=page-fit`;
+
+    // Force iframe reload if already on the same document to ensure Chromium jumps to new page
+    try {
+      const currentSrc = pdfFrame.src || "";
+      if (currentSrc.includes(`/api/documents/${encodeURIComponent(targetDoc.id)}/file`)) {
+        pdfFrame.src = "about:blank";
+        setTimeout(() => {
+          pdfFrame.src = targetUrl;
+        }, 40);
+      } else {
+        pdfFrame.src = targetUrl;
+      }
+    } catch (e) {
+      pdfFrame.src = targetUrl;
+    }
   }
 
   async function viewDocumentInSidecar(docId) {
@@ -1892,7 +2366,20 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function toggleSidebar() {
-    if (sidebar) sidebar.classList.toggle("collapsed");
+    if (sidebar) {
+      const isNowCollapsed = sidebar.classList.toggle("collapsed");
+      if (toggleSidebarBtn) {
+        toggleSidebarBtn.classList.toggle("active", !isNowCollapsed);
+      }
+    }
+  }
+
+  // Initial sync for panel buttons
+  if (sidebar && toggleSidebarBtn) {
+    toggleSidebarBtn.classList.toggle("active", !sidebar.classList.contains("collapsed"));
+  }
+  if (sidecar && toggleSidecarBtn) {
+    toggleSidecarBtn.classList.toggle("active", !sidecar.classList.contains("collapsed"));
   }
 
   if (toggleSidebarBtn) toggleSidebarBtn.addEventListener("click", toggleSidebar);
@@ -2029,7 +2516,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
       for (let i = 0; i < options.length; i++) {
         const opt = options[i];
-        if (opt.value.startsWith("kaggle")) {
+        if (opt.value.startsWith("kaggle") || opt.value.startsWith("gpu")) {
           opt.disabled = false;
           if (!isKaggleOnline) {
             opt.dataset.connected = "false";
@@ -2269,7 +2756,7 @@ document.addEventListener("DOMContentLoaded", () => {
             kaggleStatusBadge.textContent = "Online";
             kaggleStatusBadge.className = "kaggle-status-badge online";
           }
-          await setAllAgentsMode("kaggle_max");
+          await setAllAgentsMode("gpu_max");
           alert("Kết nối thành công!\n\nCụm Kaggle Dual Tesla T4 đã Online.\nChi tiết: " + (data.details || "2x GPU sẵn sàng."));
         } else {
           if (kaggleStatusBadge) {
@@ -2343,7 +2830,8 @@ document.addEventListener("DOMContentLoaded", () => {
             const agentKey = select.dataset.agent;
             let targetMode = data.agent_modes[agentKey];
             if (targetMode === "cpu") targetMode = "cpu_min";
-            if (targetMode === "model" || targetMode === "kaggle") targetMode = "kaggle_max";
+            if (targetMode === "model" || targetMode === "kaggle" || targetMode === "kaggle_max") targetMode = "gpu_max";
+            if (targetMode === "kaggle_fn" || targetMode === "fn") targetMode = "gpu_ft";
             if (targetMode === "api") targetMode = "gemini";
             if (targetMode) {
               const opt = Array.from(select.options).find(o => o.value === targetMode);
@@ -2482,53 +2970,94 @@ document.addEventListener("DOMContentLoaded", () => {
       const ev = (evidence && evidence[evIdx]) ? evidence[evIdx] : null;
       const docName = (ev && (ev.filename || ev.document_id || ev.doc_id)) || "Tài liệu";
       const shortName = docName.length > 20 ? docName.slice(0, 18) + "..." : docName;
-      const pageInfo = (ev && ev.page) ? ` • Trang ${ev.page}` : "";
-      return `<button class="inline-citation-badge" data-ev="${evIdx}" title="Xem trích dẫn đối soát [${num}] trong tài liệu">${escapeHtml(shortName)}${pageInfo}</button>`;
+      const pageNum = (ev && (ev.page || ev.page_no)) ? (ev.page || ev.page_no) : "";
+      const pageInfo = pageNum ? ` • Trang ${pageNum}` : "";
+      const docAttr = (ev && (ev.document_id || ev.doc_id)) ? ` data-doc="${escapeHtml(ev.document_id || ev.doc_id)}"` : "";
+      const pageAttr = pageNum ? ` data-page="${pageNum}"` : "";
+      return `<button class="inline-citation-badge" data-ev="${evIdx}"${pageAttr}${docAttr} title="Nhấn để mở và nhảy đến Trang ${pageNum || 1} của tài liệu">[${num}] ${escapeHtml(shortName)}${pageInfo}</button>`;
     });
 
-    // 7. Structured List Parsing
+    // 6b. Direct Page References: (Trang 4), *(Trang 4)*, (trang 4), (Trang 4, 5)
+    html = html.replace(/(?:\*|_)?\(([Tt]rang|\bpage)\s+(\d+(?:[,\s]+\d+)*)\)(?:\*|_)?/gi, (match, prefix, numList) => {
+      const pageNums = numList.match(/\d+/g) || [];
+      if (!pageNums.length) return match;
+      return " " + pageNums.map(p => 
+        `<button class="inline-page-badge" data-page="${p}" title="Nhấn để mở tài liệu và nhảy đến Trang ${p}">📄 Trang ${p}</button>`
+      ).join(" ") + " ";
+    });
+
+    // 7. Structured List Parsing with Lookahead & Tag Symmetry
     const lines = html.split(/\r?\n/);
     const processedLines = [];
-    let inList = false;
+    let currentListType = null; // null | 'ul' | 'ol'
+
+    function closeCurrentList() {
+      if (currentListType === 'ul') {
+        processedLines.push('</ul>');
+      } else if (currentListType === 'ol') {
+        processedLines.push('</ol>');
+      }
+      currentListType = null;
+    }
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      const trimmed = line.trim();
+
+      // Blank line handling: Check lookahead to prevent breaking loose lists
+      if (trimmed.length === 0) {
+        let nextListType = null;
+        for (let j = i + 1; j < lines.length; j++) {
+          const nextTrimmed = lines[j].trim();
+          if (nextTrimmed.length === 0) continue;
+          if (nextTrimmed.match(/^(\s*)[-\*•]\s+/)) {
+            nextListType = 'ul';
+          } else if (nextTrimmed.match(/^(\s*)\d+\.\s+/)) {
+            nextListType = 'ol';
+          }
+          break;
+        }
+
+        if (currentListType && nextListType === currentListType) {
+          // Keep current list open across blank line between items
+          continue;
+        } else {
+          closeCurrentList();
+          continue;
+        }
+      }
+
       const ulMatch = line.match(/^(\s*)[-\*•]\s+(.*)$/);
       const olMatch = line.match(/^(\s*)(\d+)\.\s+(.*)$/);
 
       if (ulMatch) {
-        if (!inList) {
+        if (currentListType !== 'ul') {
+          closeCurrentList();
           processedLines.push('<ul class="chat-bullet-list">');
-          inList = true;
+          currentListType = 'ul';
         }
         const isSub = ulMatch[1].length >= 2;
         const subClass = isSub ? ' class="chat-sub-bullet"' : '';
         processedLines.push(`<li${subClass}>${ulMatch[2]}</li>`);
       } else if (olMatch) {
-        if (!inList) {
+        if (currentListType !== 'ol') {
+          closeCurrentList();
           processedLines.push('<ol class="chat-number-list">');
-          inList = true;
+          currentListType = 'ol';
         }
         processedLines.push(`<li>${olMatch[3]}</li>`);
       } else {
-        if (inList) {
-          processedLines.push('</ul>');
-          inList = false;
-        }
-        if (line.trim().length > 0) {
-          if (line.startsWith('&gt; ')) {
-            processedLines.push(`<blockquote class="chat-blockquote">${line.slice(5)}</blockquote>`);
-          } else if (!line.startsWith('<h1') && !line.startsWith('<h2') && !line.startsWith('<h3') && !line.startsWith('<pre')) {
-            processedLines.push(`<p class="chat-paragraph">${line}</p>`);
-          } else {
-            processedLines.push(line);
-          }
+        closeCurrentList();
+        if (line.startsWith('&gt; ')) {
+          processedLines.push(`<blockquote class="chat-blockquote">${line.slice(5)}</blockquote>`);
+        } else if (!line.startsWith('<h1') && !line.startsWith('<h2') && !line.startsWith('<h3') && !line.startsWith('<pre') && !line.startsWith('<div')) {
+          processedLines.push(`<p class="chat-paragraph">${line}</p>`);
+        } else {
+          processedLines.push(line);
         }
       }
     }
-    if (inList) {
-      processedLines.push('</ul>');
-    }
+    closeCurrentList();
 
     return processedLines.join("\n");
   }
@@ -2549,6 +3078,32 @@ document.addEventListener("DOMContentLoaded", () => {
   });
 
   // ==================== 11. INITIALIZATION & SESSION RESTORE ====================
+  
+  // Global Click Delegation on messageFeed for all citation & page badges
+  if (messageFeed) {
+    messageFeed.addEventListener("click", (e) => {
+      const citeBtn = e.target.closest(".inline-citation-badge");
+      if (citeBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        const pNum = citeBtn.dataset.page || 1;
+        const dId = citeBtn.dataset.doc || state.selectedDocId;
+        jumpToPdfPage(pNum, dId);
+        return;
+      }
+
+      const pageBtn = e.target.closest(".inline-page-badge");
+      if (pageBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        const pNum = pageBtn.dataset.page || 1;
+        const dId = pageBtn.dataset.doc || state.selectedDocId;
+        jumpToPdfPage(pNum, dId);
+        return;
+      }
+    });
+  }
+
   async function init() {
     try {
       await loadDocuments();
@@ -2724,10 +3279,6 @@ function initSlashCommandsAutosuggest({ textarea, container, onAction }) {
     currentMatches = matches;
     if (matches.length === 0) {
       popup.innerHTML = `
-        <div class="slash-command-header">
-          <span class="slash-title"><span class="slash-mono-symbol">/</span> Lệnh nhanh (Slash Commands)</span>
-          <span>Không tìm thấy</span>
-        </div>
         <div class="slash-empty-state">Không có lệnh nào khớp với từ khóa</div>
       `;
       popup.style.display = "flex";
@@ -2739,23 +3290,13 @@ function initSlashCommandsAutosuggest({ textarea, container, onAction }) {
 
     const listHtml = matches.map((m, idx) => `
       <li class="slash-command-item ${idx === activeIndex ? "active" : ""}" data-index="${idx}">
-        <div class="slash-cmd-icon-box">${m.icon}</div>
-        <div class="slash-cmd-body">
-          <div class="slash-cmd-title-row">
-            <span class="slash-cmd-name">${m.cmd}</span>
-            <span class="slash-cmd-label">${m.label}</span>
-            <span class="slash-cmd-badge ${getBadgeClass(m.category)}">${m.category}</span>
-          </div>
-          <div class="slash-cmd-desc">${m.desc}</div>
-        </div>
+        <span class="slash-cmd-icon">${m.icon}</span>
+        <span class="slash-cmd-name">${m.cmd.replace(/^\//, "")}</span>
+        <span class="slash-cmd-desc">${m.desc}</span>
       </li>
     `).join("");
 
     popup.innerHTML = `
-      <div class="slash-command-header">
-        <span class="slash-title"><span class="slash-mono-symbol">/</span> Lệnh nhanh (Slash Commands)</span>
-        <span>${matches.length} gợi ý</span>
-      </div>
       <ul class="slash-command-list">${listHtml}</ul>
       <div class="slash-command-footer">
         <div class="slash-hints">
@@ -2763,7 +3304,6 @@ function initSlashCommandsAutosuggest({ textarea, container, onAction }) {
           <span><kbd>↵</kbd> hoặc <kbd>Tab</kbd> Chọn</span>
           <span><kbd>Esc</kbd> Đóng</span>
         </div>
-        <span>Antigravity RAG</span>
       </div>
     `;
 
