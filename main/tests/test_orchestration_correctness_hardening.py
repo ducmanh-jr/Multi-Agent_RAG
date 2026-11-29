@@ -2252,5 +2252,1489 @@ def test_wave6_p2_terminal_status_blocked_and_dependency_mode_matrix(monkeypatch
     assert by_id["t_term_unknown"]["blocked_by"] == ["ext_unknown_999"]
 
 
+# ===================== 12. WAVE 7 HARDENING =====================
+
+def test_wave7_step1_parallel_dispatch_resume_parity_and_no_redundant_replanning(monkeypatch, tmp_path):
+    """
+    Wave 7 Step 1 acceptance test:
+      - `resolve_next_node_after_checkpoint("parallel_dispatch_node", ..., supervisor_mode="hub")`
+        MUST return `"supervisor_node"` (never `"orchestrator_router"`).
+      - Interrupting a 2-PDF parallel Hub run immediately AFTER `parallel_dispatch_node` checkpoints
+        and resuming via `ResearchRunService.resume()` MUST match a continuous run:
+          * Planner runs once total (zero redundant re-planning).
+          * Each PDF Retrieval branch runs once total (zero redundant re-retrieval).
+          * Final retrieved/evidence set matches continuous run.
+          * Every dispatched child task has `task_id != parent_task_id`.
+    """
+    import fitz
+    from api.research_runs import ResearchRequest, ResearchRunService
+    from core.config import RunConfig
+    from core.graph import resolve_next_node_after_checkpoint
+
+    assert resolve_next_node_after_checkpoint(
+        "parallel_dispatch_node",
+        {"supervisor_mode": "hub"},
+        supervisor_mode="hub",
+    ) == "supervisor_node"
+
+    db_path = tmp_path / "wave7_step1_resume.db"
+    monkeypatch.setattr(db, "DB_PATH", str(db_path))
+    db.init_db()
+
+    pdf_a = tmp_path / "doc_alpha.pdf"
+    pdf_b = tmp_path / "doc_beta.pdf"
+    for p, txt in (
+        (pdf_a, "Model Alpha achieved 83.2% accuracy with 12.4 ms latency."),
+        (pdf_b, "Model Beta achieved 91.5% accuracy with 18.7 ms latency."),
+    ):
+        d = fitz.open()
+        pg = d.new_page()
+        pg.insert_text((72, 72), txt)
+        d.save(str(p))
+        d.close()
+
+    doc_a_rec = db.save_document("doc_alpha", pdf_a.name, str(pdf_a), pdf_a.stat().st_size)
+    doc_b_rec = db.save_document("doc_beta", pdf_b.name, str(pdf_b), pdf_b.stat().st_size)
+    assert doc_a_rec and doc_b_rec
+
+    graph_mod = importlib.import_module("core.graph")
+    orig_router = graph_mod.orchestrator_router_node
+    orig_hub_step = graph_mod.supervisor_hub_step
+    orig_get_runners = graph_mod.get_agent_runners
+
+    def _run_scenario(*, crash_after_parallel: bool) -> dict[str, Any]:
+        counts = {"planner": 0, "retrieval_by_pdf": {}}
+        crash_armed = {"flag": crash_after_parallel}
+        lineage_pairs: list[tuple[str, str | None]] = []
+
+        def _counting_router(state, **kwargs):
+            counts["planner"] += 1
+            return orig_router(state, **kwargs)
+
+        def _hub_spy(state, **kwargs):
+            lr = state.get("last_result") if isinstance(state.get("last_result"), dict) else {}
+            if crash_armed["flag"] and lr.get("batch_id"):
+                crash_armed["flag"] = False
+                raise RuntimeError("simulated_crash_right_after_parallel_dispatch_checkpoint")
+            out = orig_hub_step(state, **kwargs)
+            for t in out.get("pending_tasks") or []:
+                if isinstance(t, dict) and t.get("task_id"):
+                    lineage_pairs.append((str(t["task_id"]), t.get("parent_task_id")))
+            return out
+
+        def _wrapped_runners(mode: str):
+            base = dict(orig_get_runners(mode))
+            orig_ret = base["retrieval"]
+
+            def _ret_spy(state, *args, **kwargs):
+                p_name = Path(str(state.get("pdf_path") or "unknown")).name
+                counts["retrieval_by_pdf"][p_name] = counts["retrieval_by_pdf"].get(p_name, 0) + 1
+                return orig_ret(state, *args, **kwargs)
+
+            base["retrieval"] = _ret_spy
+            return base
+
+        monkeypatch.setattr(graph_mod, "orchestrator_router_node", _counting_router)
+        monkeypatch.setattr(graph_mod, "supervisor_hub_step", _hub_spy)
+        monkeypatch.setattr(graph_mod, "get_agent_runners", _wrapped_runners)
+
+        service = ResearchRunService()
+        cfg = RunConfig.capture().with_overrides(EXECUTION_MODE="cpu_min", SUPERVISOR_MODE="hub")
+        req = ResearchRequest(
+            query="What is the accuracy of Model Alpha?",
+            config=cfg,
+            mode="cpu_min",
+            document_ids=("doc_alpha", "doc_beta"),
+            auto_scout=False,
+            parallel_retrieval=True,
+            comparison_plan=False,
+            supervisor_mode="hub",
+            max_reflection_loops=0,
+        )
+
+        async def _go():
+            h1 = await service.start(req)
+            r1 = await h1.result()
+            if not crash_after_parallel:
+                assert r1.record["status"] == "completed"
+                ckpt = db.get_latest_run_checkpoint(r1.record["id"])
+                return {
+                    "counts": counts,
+                    "lineage": lineage_pairs,
+                    "doc_ids": sorted({d.get("doc_id") for d in (ckpt["state"].get("retrieved_docs") or []) if isinstance(d, dict)}),
+                    "resumed_node": None,
+                }
+            assert r1.record["status"] == "failed"
+            ckpt_crash = db.get_latest_run_checkpoint(r1.record["id"])
+            assert ckpt_crash is not None
+            assert ckpt_crash["node_name"] == "parallel_dispatch_node"
+            next_after = resolve_next_node_after_checkpoint(
+                ckpt_crash["node_name"], ckpt_crash["state"], supervisor_mode="hub"
+            )
+            assert next_after == "supervisor_node"
+
+            h2 = await service.resume(r1.record["id"], config=cfg, mode="cpu_min")
+            r2 = await h2.result()
+            assert r2.record["status"] == "completed"
+            ckpt_final = db.get_latest_run_checkpoint(r2.record["id"])
+            return {
+                "counts": counts,
+                "lineage": lineage_pairs,
+                "doc_ids": sorted({d.get("doc_id") for d in (ckpt_final["state"].get("retrieved_docs") or []) if isinstance(d, dict)}),
+                "resumed_node": ckpt_crash["node_name"],
+            }
+
+        return asyncio.run(asyncio.wait_for(_go(), timeout=30.0))
+
+    continuous = _run_scenario(crash_after_parallel=False)
+    resumed = _run_scenario(crash_after_parallel=True)
+
+    assert resumed["resumed_node"] == "parallel_dispatch_node"
+    assert continuous["counts"]["planner"] == 1
+    assert resumed["counts"]["planner"] == 1, "Resumed run must NOT re-run orchestrator_router!"
+    assert continuous["counts"]["retrieval_by_pdf"] == {"doc_alpha.pdf": 1, "doc_beta.pdf": 1}
+    assert resumed["counts"]["retrieval_by_pdf"] == continuous["counts"]["retrieval_by_pdf"]
+    assert resumed["doc_ids"] == continuous["doc_ids"]
+    for tid, ptid in continuous["lineage"] + resumed["lineage"]:
+        assert tid != ptid, f"Self-loop task lineage detected: task_id == parent_task_id == {tid!r}"
+
+
+def test_wave7_step1_hub_handoff_child_task_id_always_differs_from_parent_task_id():
+    """
+    Wave 7 Step 1 acceptance test:
+    When `Reader -> Retrieval`, `Retrieval -> Scout`, or `Retrieval -> Retrieval` emits an
+    `AgentDecision` carrying the sender's own `task_id`, `supervisor_hub_step()` MUST mint
+    a fresh child `task_id != parent_task_id` while setting `parent_task_id` to the sender's
+    task and preserving shared `correlation_id`.
+    """
+    # Case 1: Reader -> Retrieval handoff (decision carries Reader's task_id)
+    reader_tid = "task_reader_aaa111"
+    corr_id = "run_lineage_corr_1"
+    reader_state = {
+        "query": "What is the p99 latency of Hybrid-X in Table 4?",
+        "retry_count": 0,
+        "max_reflection_loops": 2,
+        "run_id": corr_id,
+        "last_result": {
+            "role": "reader",
+            "task_id": reader_tid,
+            "correlation_id": corr_id,
+            "status": "partial",
+            "decision": AgentDecision(
+                source_agent="reader",
+                action="request_more_evidence",
+                target_agent="retrieval",
+                reason="missing_referenced_table_4",
+                parameters={"focus": ["Table 4 Hybrid-X p99 latency"]},
+                round_index=0,
+                status="partial",
+                task_id=reader_tid,
+            ).to_dict(),
+        },
+        "reasoning_trace": [],
+    }
+    res_rr = supervisor_hub_step(reader_state)
+    assert len(res_rr["pending_tasks"]) == 1
+    child_rr = res_rr["pending_tasks"][0]
+    assert child_rr["role"] == "retrieval"
+    assert child_rr["task_id"] != reader_tid, "Child Retrieval task must NEVER reuse parent Reader task_id!"
+    assert child_rr["parent_task_id"] == reader_tid
+    assert child_rr["dependencies"] == [reader_tid]
+    assert child_rr["correlation_id"] == corr_id
+    assert child_rr["metadata"]["origin_task_id"] == reader_tid
+
+    # Case 2: Retrieval -> Scout handoff (decision carries Retrieval's task_id)
+    ret_tid = "task_retrieval_bbb222"
+    ret_to_scout_state = {
+        "query": "Find recent papers on Hybrid-X",
+        "retry_count": 0,
+        "max_reflection_loops": 2,
+        "run_id": corr_id,
+        "last_result": {
+            "role": "retrieval",
+            "task_id": ret_tid,
+            "correlation_id": corr_id,
+            "status": "insufficient_evidence",
+            "decision": AgentDecision(
+                source_agent="retrieval",
+                action="discover_additional_literature",
+                target_agent="scout",
+                reason="corpus_exhausted_need_literature",
+                parameters={"focus": ["Hybrid-X benchmark"]},
+                round_index=0,
+                status="insufficient_evidence",
+                task_id=ret_tid,
+            ).to_dict(),
+        },
+        "reasoning_trace": [],
+    }
+    res_rs = supervisor_hub_step(ret_to_scout_state, allow_scout_handoff=True)
+    assert len(res_rs["pending_tasks"]) == 1
+    child_rs = res_rs["pending_tasks"][0]
+    assert child_rs["role"] == "scout"
+    assert child_rs["task_id"] != ret_tid, "Child Scout task must NEVER reuse parent Retrieval task_id!"
+    assert child_rs["parent_task_id"] == ret_tid
+    assert child_rs["dependencies"] == [ret_tid]
+    assert child_rs["correlation_id"] == corr_id
+    assert child_rs["metadata"]["origin_task_id"] == ret_tid
+
+    # Case 3: Retrieval -> Retrieval strategy-switch self-role handoff
+    ret_self_state = {
+        "query": "What is the p99 latency of Hybrid-X?",
+        "retry_count": 0,
+        "max_reflection_loops": 2,
+        "run_id": corr_id,
+        "last_result": {
+            "role": "retrieval",
+            "task_id": ret_tid,
+            "correlation_id": corr_id,
+            "status": "partial",
+            "decision": AgentDecision(
+                source_agent="retrieval",
+                action="request_more_evidence",
+                target_agent="retrieval",
+                reason="low_entity_coverage_switch_strategy",
+                parameters={"focus": ["Hybrid-X"], "strategy_hint": "broad_lexical_bilingual", "strategy_switched": True},
+                round_index=0,
+                status="partial",
+                task_id=ret_tid,
+            ).to_dict(),
+        },
+        "reasoning_trace": [],
+    }
+    res_self = supervisor_hub_step(ret_self_state)
+    assert len(res_self["pending_tasks"]) == 1
+    child_self = res_self["pending_tasks"][0]
+    assert child_self["role"] == "retrieval"
+    assert child_self["task_id"] != ret_tid
+    assert child_self["parent_task_id"] == ret_tid
+    assert child_self["dependencies"] == [ret_tid]
+    assert child_self["correlation_id"] == corr_id
+
+
+def test_wave7_step2_http_api_runs_wires_enable_retrieval_strategy_switch_and_behavior(
+    monkeypatch,
+    tmp_path,
+):
+    """
+    Wave 7 Step 2 real HTTP acceptance test (`POST /api/runs` + `POST /api/research`):
+      - Proves `enable_retrieval_strategy_switch` flows from HTTP JSON request ->
+        `CreateRunRequest`/`DirectResearchRequest` -> `ResearchRequest` -> `AgentState` -> SQLite checkpoint.
+      - Covers:
+        (a) Flag OFF: 0 required entities matched on pass 1 -> NO self-handoff, retrieval called once.
+        (b) Flag ON + 0 required entities on pass 1 -> switches strategy (`broad_lexical_bilingual`)
+            EXACTLY ONCE, emits `retrieval_strategy_switch_outcome` with `reason`, `strategy_hint`,
+            `missing_entities`, `new_evidence_count`, and recovers target evidence.
+        (c) Flag ON + required entity already present on pass 1 -> proceeds straight to Reader (0 switches).
+    """
+    import fitz
+    from fastapi.testclient import TestClient
+    from api import app as api_module, auth
+    from core.tools import clear_pdf_cache
+
+    clear_pdf_cache()
+    db_path = tmp_path / "wave7_step2_http.db"
+    monkeypatch.setattr(db, "DB_PATH", str(db_path))
+    db.init_db()
+    monkeypatch.setattr(auth, "AUTH_SECRET_PASSWORD", "wave7-step2-secret")
+    monkeypatch.setattr(auth, "AUTH_DEV_MODE", False)
+    monkeypatch.setattr(auth, "_sessions", {})
+    monkeypatch.setattr(api_module.settings, "UPLOAD_DIR", str(tmp_path / "uploads"))
+    monkeypatch.setattr(api_module.settings, "CORPUS_PATH", str(tmp_path / "empty.jsonl"))
+    monkeypatch.setattr(api_module, "_legacy_mode_override", "cpu_min")
+
+    pdf_file = tmp_path / "hybrid_x_metrics.pdf"
+    doc = fitz.open()
+    pg = doc.new_page()
+    pg.insert_text(
+        (72, 72),
+        "Table 4 Empirical Latency Breakdown: Hybrid-X achieved 14.6 ms p99 latency and 8.2 ms p50 latency under production load across multi-tenant clusters.",
+    )
+    doc.save(str(pdf_file))
+    doc.close()
+    db.save_document("doc_step2_http", pdf_file.name, str(pdf_file), pdf_file.stat().st_size)
+
+    graph_mod = importlib.import_module("core.graph")
+    orig_get_runners = graph_mod.get_agent_runners
+    scenario = {"entity_on_first_pass": False}
+    call_log: list[dict[str, Any]] = []
+
+    def _wrapped_get_runners(mode: str):
+        base = dict(orig_get_runners(mode))
+
+        def _controlled_retrieval(state: dict[str, Any], *args, **kwargs) -> dict[str, Any]:
+            strategy = state.get("retrieval_strategy") or (state.get("critic_feedback") or {}).get("strategy_hint")
+            call_log.append({
+                "strategy": strategy,
+                "enable_flag": state.get("enable_retrieval_strategy_switch"),
+                "sub_queries": list(state.get("sub_queries") or []),
+            })
+            if scenario["entity_on_first_pass"] or strategy == "broad_lexical_bilingual":
+                return {
+                    "retrieved_docs": [
+                        {
+                            "id": "chunk_target_hx",
+                            "doc_id": "doc_step2_http",
+                            "page_no": 1,
+                            "text": (
+                                "Table 4 Empirical Latency Breakdown: Hybrid-X achieved 14.6 ms p99 latency "
+                                "and 8.2 ms p50 latency under production load across multi-tenant clusters."
+                            ),
+                            "score": 0.95,
+                        }
+                    ],
+                }
+            # Round 0 miss: does not contain required entity "Hybrid-X"
+            return {
+                "retrieved_docs": [
+                    {
+                        "id": "chunk_unrelated_1",
+                        "doc_id": "doc_step2_http",
+                        "page_no": 1,
+                        "text": "Section 1 discusses cluster deployment tooling and logging configuration.",
+                        "score": 0.41,
+                    }
+                ],
+            }
+
+        base["retrieval"] = _controlled_retrieval
+        return base
+
+    monkeypatch.setattr(graph_mod, "get_agent_runners", _wrapped_get_runners)
+    monkeypatch.setattr(graph_mod, "add_figure_evidence", lambda inputs, update, mode: update)
+
+    def _poll(client: TestClient, run_id: str, timeout: float = 20.0) -> dict[str, Any]:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            r = client.get(f"/api/runs/{run_id}")
+            assert r.status_code == 200
+            data = r.json()
+            if data["status"] != "processing":
+                return data
+            time.sleep(0.03)
+        pytest.fail(f"Run {run_id} did not finish within {timeout}s")
+
+    try:
+        with TestClient(api_module.app, base_url="https://workspace.test") as client:
+            assert client.post("/api/auth/login", json={"password": "wave7-step2-secret"}).status_code == 200
+
+            # (a) Flag OFF + 0 required entities matched on pass 1 -> NO strategy switch
+            call_log.clear()
+            scenario["entity_on_first_pass"] = False
+            r_off = client.post(
+                "/api/runs",
+                json={
+                    "question": "What is the p99 latency of Hybrid-X?",
+                    "document_ids": ["doc_step2_http"],
+                    "mode": "cpu_min",
+                    "max_iterations": 2,
+                    "auto_scout": False,
+                    "parallel_retrieval": False,
+                    "enable_retrieval_strategy_switch": False,
+                },
+            )
+            assert r_off.status_code == 200
+            run_off = _poll(client, r_off.json()["id"])
+            assert run_off["status"] == "completed"
+            ckpt_off = db.get_latest_run_checkpoint(run_off["id"])
+            assert ckpt_off is not None
+            assert ckpt_off["state"].get("enable_retrieval_strategy_switch") is False
+            self_handoffs_off = [
+                e for e in (run_off.get("reasoning_trace") or [])
+                if e.get("action") == "agent_handoff" and e.get("sender") == "retrieval" and e.get("recipient") == "retrieval"
+            ]
+            assert self_handoffs_off == []
+            assert not any(c["strategy"] == "broad_lexical_bilingual" for c in call_log)
+
+            # (b) Flag ON + 0 required entities on pass 1 -> switches strategy EXACTLY ONCE & logs structured outcome
+            call_log.clear()
+            scenario["entity_on_first_pass"] = False
+            r_on = client.post(
+                "/api/runs",
+                json={
+                    "question": "What is the p99 latency of Hybrid-X?",
+                    "document_ids": ["doc_step2_http"],
+                    "mode": "cpu_min",
+                    "max_iterations": 2,
+                    "auto_scout": False,
+                    "parallel_retrieval": False,
+                    "enable_retrieval_strategy_switch": True,
+                },
+            )
+            assert r_on.status_code == 200
+            run_on = _poll(client, r_on.json()["id"])
+            assert run_on["status"] == "completed"
+            ckpt_on = db.get_latest_run_checkpoint(run_on["id"])
+            assert ckpt_on is not None
+            assert ckpt_on["state"].get("enable_retrieval_strategy_switch") is True
+            assert len(call_log) == 2, f"Expected initial pass + 1 strategy-switch pass, got {call_log}"
+            assert call_log[0]["enable_flag"] is True
+            assert call_log[1]["strategy"] == "broad_lexical_bilingual"
+
+            trace_on = run_on.get("reasoning_trace") or []
+            self_handoffs_on = [
+                e for e in trace_on
+                if e.get("action") == "agent_handoff" and e.get("sender") == "retrieval" and e.get("recipient") == "retrieval"
+            ]
+            assert len(self_handoffs_on) == 1
+            outcomes = [e for e in trace_on if e.get("action") == "retrieval_strategy_switch_outcome"]
+            assert len(outcomes) == 1
+            outcome = outcomes[0]
+            assert outcome["reason"] == "low_entity_coverage_switch_strategy"
+            assert outcome["strategy_hint"] == "broad_lexical_bilingual"
+            assert outcome["missing_entities"], f"Expected non-empty missing_entities in trace: {outcome}"
+            assert outcome["new_evidence_count"] == 1
+            assert "chunk_target_hx" in outcome["new_evidence_ids"]
+            assert "14.6" in (run_on.get("final_report") or "")
+
+            # (c) Flag ON + required entity already present on pass 1 -> proceeds straight to Reader (0 switches)
+            call_log.clear()
+            scenario["entity_on_first_pass"] = True
+            r_hit = client.post(
+                "/api/runs",
+                json={
+                    "question": "What is the p99 latency of Hybrid-X?",
+                    "document_ids": ["doc_step2_http"],
+                    "mode": "cpu_min",
+                    "max_iterations": 2,
+                    "auto_scout": False,
+                    "parallel_retrieval": False,
+                    "enable_retrieval_strategy_switch": True,
+                },
+            )
+            assert r_hit.status_code == 200
+            run_hit = _poll(client, r_hit.json()["id"])
+            assert run_hit["status"] == "completed"
+            trace_hit = run_hit.get("reasoning_trace") or []
+            self_handoffs_hit = [
+                e for e in trace_hit
+                if e.get("action") == "agent_handoff" and e.get("sender") == "retrieval" and e.get("recipient") == "retrieval"
+            ]
+            assert self_handoffs_hit == []
+            assert not any(c["strategy"] == "broad_lexical_bilingual" for c in call_log)
+            assert not any(
+                e.get("action") == "retrieval_strategy_switch_outcome"
+                for e in trace_hit
+            )
+            dispatches_hit = [
+                e.get("next_role")
+                for e in trace_hit
+                if e.get("action") == "supervisor_hub_dispatched"
+            ]
+            assert "retrieval" in dispatches_hit
+            first_ret_idx = dispatches_hit.index("retrieval")
+            assert dispatches_hit[first_ret_idx + 1] == "reader", (
+                f"Expected Retrieval to proceed straight to Reader when entity is present, got {dispatches_hit}"
+            )
+
+            # (d) DirectResearchRequest (`/api/research`) also wires `enable_retrieval_strategy_switch=True`
+            call_log.clear()
+            scenario["entity_on_first_pass"] = False
+            r_direct = client.post(
+                "/api/research",
+                json={
+                    "query": "What is the p99 latency of Hybrid-X?",
+                    "document_ids": ["doc_step2_http"],
+                    "auto_scout": False,
+                    "parallel_retrieval": False,
+                    "enable_retrieval_strategy_switch": True,
+                },
+            )
+            assert r_direct.status_code == 200
+            direct_body = r_direct.json()
+            ckpt_direct = db.get_latest_run_checkpoint(direct_body["run_id"])
+            assert ckpt_direct is not None
+            assert ckpt_direct["state"].get("enable_retrieval_strategy_switch") is True
+            assert sum(1 for c in call_log if c["strategy"] == "broad_lexical_bilingual") == 1
+            direct_trace = direct_body.get("reasoning_trace") or []
+            assert sum(
+                1 for e in direct_trace
+                if e.get("action") == "agent_handoff" and e.get("sender") == "retrieval" and e.get("recipient") == "retrieval"
+            ) == 1
+            assert sum(
+                1 for e in direct_trace if e.get("action") == "retrieval_strategy_switch_outcome"
+            ) == 1
+    finally:
+        clear_pdf_cache()
+
+
+def test_wave7_step2_strategy_switch_persists_across_resume_and_exhausted_corpus(
+    monkeypatch,
+    tmp_path,
+):
+    """
+    Wave 7 Step 2 checkpoint/resume + exhausted-corpus safety test:
+      - Interrupting a run with `enable_retrieval_strategy_switch=True` before Retrieval completes
+        and resuming via `ResearchRunService.resume()` preserves the flag in checkpoint & live
+        AgentState so strategy switching still triggers after resume.
+      - When corpus is exhausted (`retrieved_docs=[]`, `no_new_evidence=True`), Retrieval does NOT
+        strategy-switch loop: stops cleanly if `auto_scout=False`, or proposes Scout if `auto_scout=True`.
+    """
+    import fitz
+    from api.research_runs import ResearchRequest, ResearchRunService
+    from core.agent_decisions import decide_retrieval
+    from core.config import RunConfig
+
+    # 1. Exhausted-corpus decision guard (flag ON)
+    base_exhausted = {
+        "query": "What is the p99 latency of Hybrid-X?",
+        "pdf_path": "doc.pdf",
+        "pdf_paths": ["doc.pdf"],
+        "required_entities": ["Hybrid-X"],
+        "enable_retrieval_strategy_switch": True,
+        "retry_count": 0,
+    }
+    dec_no_scout = decide_retrieval(
+        {**base_exhausted, "allow_scout_handoff": False},
+        {"retrieved_docs": [], "no_new_evidence": True},
+    )
+    assert dec_no_scout.action == "proceed" and dec_no_scout.target_agent == "reader"
+
+    dec_with_scout = decide_retrieval(
+        {**base_exhausted, "allow_scout_handoff": True},
+        {"retrieved_docs": [], "no_new_evidence": True},
+    )
+    assert dec_with_scout.action == "discover_additional_literature"
+    assert dec_with_scout.target_agent == "scout"
+
+    # 2. Checkpoint & resume persistence via ResearchRunService
+    db_path = tmp_path / "wave7_step2_resume.db"
+    monkeypatch.setattr(db, "DB_PATH", str(db_path))
+    db.init_db()
+
+    pdf_file = tmp_path / "resume_switch.pdf"
+    doc = fitz.open()
+    pg = doc.new_page()
+    pg.insert_text((72, 72), "Hybrid-X achieved 14.6 ms p99 latency.")
+    doc.save(str(pdf_file))
+    doc.close()
+    db.save_document("doc_resume_sw", pdf_file.name, str(pdf_file), pdf_file.stat().st_size)
+
+    graph_mod = importlib.import_module("core.graph")
+    orig_get_runners = graph_mod.get_agent_runners
+    crash_once = {"flag": True}
+    seen_flags_and_strategies: list[tuple[bool, str | None]] = []
+
+    def _wrapped_get_runners(mode: str):
+        base = dict(orig_get_runners(mode))
+
+        def _spy_retrieval(state: dict[str, Any], *args, **kwargs) -> dict[str, Any]:
+            if crash_once["flag"]:
+                crash_once["flag"] = False
+                raise RuntimeError("simulated_crash_before_first_retrieval")
+            strategy = state.get("retrieval_strategy") or (state.get("critic_feedback") or {}).get("strategy_hint")
+            seen_flags_and_strategies.append((bool(state.get("enable_retrieval_strategy_switch")), strategy))
+            if strategy == "broad_lexical_bilingual":
+                return {
+                    "retrieved_docs": [{
+                        "id": "c_hx_resume",
+                        "doc_id": "doc_resume_sw",
+                        "page_no": 1,
+                        "text": "Hybrid-X achieved 14.6 ms p99 latency.",
+                        "score": 0.96,
+                    }]
+                }
+            return {
+                "retrieved_docs": [{
+                    "id": "c_miss_resume",
+                    "doc_id": "doc_resume_sw",
+                    "page_no": 1,
+                    "text": "General infrastructure overview without benchmark entities.",
+                    "score": 0.35,
+                }]
+            }
+
+        base["retrieval"] = _spy_retrieval
+        return base
+
+    monkeypatch.setattr(graph_mod, "get_agent_runners", _wrapped_get_runners)
+    monkeypatch.setattr(graph_mod, "add_figure_evidence", lambda inputs, update, mode: update)
+
+    service = ResearchRunService()
+    cfg = RunConfig.capture().with_overrides(EXECUTION_MODE="cpu_min", SUPERVISOR_MODE="hub")
+
+    async def _run_and_resume():
+        h1 = await service.start(ResearchRequest(
+            query="What is the p99 latency of Hybrid-X?",
+            config=cfg,
+            mode="cpu_min",
+            document_ids=("doc_resume_sw",),
+            auto_scout=False,
+            parallel_retrieval=False,
+            supervisor_mode="hub",
+            max_reflection_loops=2,
+            enable_retrieval_strategy_switch=True,
+        ))
+        r1 = await h1.result()
+        assert r1.record["status"] == "failed"
+        ckpt1 = db.get_latest_run_checkpoint(r1.record["id"])
+        assert ckpt1 is not None
+        assert ckpt1["state"].get("enable_retrieval_strategy_switch") is True
+
+        h2 = await service.resume(r1.record["id"], config=cfg, mode="cpu_min")
+        r2 = await h2.result()
+        assert r2.record["status"] == "completed"
+        ckpt2 = db.get_latest_run_checkpoint(r2.record["id"])
+        assert ckpt2 is not None
+        assert ckpt2["state"].get("enable_retrieval_strategy_switch") is True
+        assert seen_flags_and_strategies == [(True, None), (True, "broad_lexical_bilingual")]
+        assert any(
+            e.get("action") == "retrieval_strategy_switch_outcome" and e.get("new_evidence_count") == 1
+            for e in (r2.record.get("reasoning_trace") or [])
+        )
+
+    asyncio.run(asyncio.wait_for(_run_and_resume(), timeout=30.0))
+
+
+def test_wave7_step5_strict_metrics_entity_binding_arxiv_numeric_boundary_and_references():
+    """
+    Wave 7 Step 5 comprehensive scorer & verifier hardening acceptance test:
+      1. 2-source swap (`Alpha=83%` in [1], `Beta=92%` in [2]): `"Alpha đạt 92% [1]."` -> 0.0.
+      2. Single-passage / same-page wrong-sentence swap (`Model Alpha achieved 83% accuracy.
+         Model Beta achieved 92% accuracy.`) AND single Markdown 2-row table swap:
+         `"Alpha đạt 83% [1]."` -> 1.0, `"Alpha đạt 92% [1]."` -> 0.0.
+      3. arXiv ID preservation (`2301.11111` != `2301.22222`, strips only known doc extensions).
+      4. Numeric boundary `14.6` vs `114.6` across `compute_retrieval_ranking_metrics`,
+         `compute_strict_citation_f1`, and `compute_strict_groundedness`, plus empty-label guard
+         (`retrieved_docs=[]`, `gold_keywords=[]` -> 0.0, NEVER 1.0) and `gold_sources` page scoring.
+      5. Writer `references` `[k]` scoping: trailing uncited chunks in `evidence_list` CANNOT be
+         cited as `[2]` when Writer only emitted `references=[ref_1]`.
+    """
+    from core.verifier import check_entity_value_binding
+    from eval.strict_metrics import (
+        _normalize_doc_key,
+        compute_strict_citation_f1,
+        compute_strict_groundedness,
+        keyword_matches_text,
+    )
+
+    # 1. 2-source swap
+    two_sources = [
+        {"id": "u1", "doc_id": "doc_a", "page_no": 1, "text": "Model Alpha achieved 83% accuracy."},
+        {"id": "u2", "doc_id": "doc_b", "page_no": 1, "text": "Model Beta achieved 92% accuracy."},
+    ]
+    assert compute_strict_groundedness("Alpha đạt 83% [1].", two_sources) == 1.0
+    assert compute_strict_groundedness("Beta đạt 92% [2].", two_sources) == 1.0
+    assert compute_strict_groundedness("Alpha đạt 92% [1].", two_sources) == 0.0
+    assert compute_strict_groundedness("Alpha đạt 92%.", two_sources) == 0.0
+    assert compute_strict_groundedness("Alpha đạt 83% [9].", two_sources) == 0.0
+
+    # 2a. Single passage ("đúng trang, sai câu")
+    same_passage = [
+        {
+            "id": "u_same_p1",
+            "doc_id": "doc_same",
+            "page_no": 1,
+            "text": "Model Alpha achieved 83% accuracy. Model Beta achieved 92% accuracy.",
+        }
+    ]
+    assert check_entity_value_binding("Alpha đạt 83% [1].", same_passage[0]["text"])[0] is True
+    assert check_entity_value_binding("Alpha đạt 92% [1].", same_passage[0]["text"])[0] is False
+    assert compute_strict_groundedness("Alpha đạt 83% [1].", same_passage) == 1.0
+    assert compute_strict_groundedness("Alpha đạt 92% [1].", same_passage) == 0.0
+
+    # Contrastive single-sentence passage
+    contrastive = [
+        {
+            "id": "u_contrast",
+            "doc_id": "doc_c",
+            "page_no": 1,
+            "text": "Model Alpha achieved 83% accuracy, while Model Beta achieved 92% accuracy.",
+        }
+    ]
+    assert compute_strict_groundedness("Model Alpha achieved 83% accuracy [1].", contrastive) == 1.0
+    assert compute_strict_groundedness("Model Alpha achieved 92% accuracy [1].", contrastive) == 0.0
+    assert compute_strict_groundedness(
+        "Model Alpha achieved 83% accuracy, while Model Beta achieved 92% accuracy [1].",
+        contrastive,
+    ) == 1.0
+    assert compute_strict_groundedness(
+        "Model Alpha achieved 92% accuracy, while Model Beta achieved 83% accuracy [1].",
+        contrastive,
+    ) == 0.0
+
+    # 2b. Single Markdown 2-row table ("đúng trang, sai hàng")
+    same_table = [
+        {
+            "id": "u_tbl",
+            "doc_id": "doc_tbl",
+            "page_no": 2,
+            "text": "| Model | Accuracy |\n| --- | --- |\n| Alpha | 83% |\n| Beta | 92% |",
+        }
+    ]
+    assert compute_strict_groundedness("Alpha đạt 83% [1].", same_table) == 1.0
+    assert compute_strict_groundedness("Alpha đạt 92% [1].", same_table) == 0.0
+
+    # Benign pronoun anaphora across 2 sentences must still pass
+    anaphora_ev = [{"id": "u_ana", "doc_id": "d", "page_no": 1, "text": "Model Alpha was evaluated on WMT14. It achieved 28.4 BLEU."}]
+    assert check_entity_value_binding("Model Alpha achieved 28.4 BLEU.", anaphora_ev[0]["text"])[0] is True
+
+    # 3. arXiv ID preservation
+    assert _normalize_doc_key("2301.11111") == "2301.11111"
+    assert _normalize_doc_key("2301.22222") == "2301.22222"
+    assert _normalize_doc_key("2301.11111") != _normalize_doc_key("2301.22222")
+    assert _normalize_doc_key("/papers/2301.11111.pdf") == "2301.11111"
+    assert compute_strict_citation_f1(
+        "Model Alpha achieved 83% [1].",
+        [{"doc_id": "2301.22222", "page_no": 1, "text": "Model Alpha achieved 83%."}],
+        [],
+        gold_sources=[("2301.11111", 1)],
+    ) == (0.0, 0.0, 0.0)
+    assert compute_strict_citation_f1(
+        "Model Alpha achieved 83% [1].",
+        [{"doc_id": "2301.11111.pdf", "page_no": 1, "text": "Model Alpha achieved 83%."}],
+        [],
+        gold_sources=[("2301.11111", 1)],
+    ) == (1.0, 1.0, 1.0)
+
+    # 4. Numeric boundary `14.6` vs `114.6` + empty inputs + `gold_sources` page ranking
+    assert keyword_matches_text("14.6", "Observed latency is 114.6 ms.") is False
+    assert keyword_matches_text("14.6", "Observed latency is 14.65 ms.") is False
+    assert keyword_matches_text("14.6", "Observed latency is 146 ms.") is False
+    assert keyword_matches_text("14", "Observed latency is 14.6 ms.") is False
+    assert keyword_matches_text("14.6", "Observed latency is 14.6 ms.") is True
+    assert keyword_matches_text("14.6", "Độ trễ là 14,6 ms.") is True
+
+    false_num_ev = [{"id": "u_114", "doc_id": "doc_lat", "page_no": 1, "text": "Hybrid-X observed latency is 114.6 ms."}]
+    assert compute_retrieval_ranking_metrics(false_num_ev, ["14.6"], k=1) == {
+        "recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0,
+    }
+    assert compute_strict_citation_f1("Hybrid-X latency is 14.6 ms [1].", false_num_ev, ["14.6"]) == (0.0, 0.0, 0.0)
+    assert compute_strict_groundedness("Hybrid-X latency is 14.6 ms [1].", false_num_ev) == 0.0
+
+    # Empty retrieved_docs / empty gold_keywords must NEVER return 1.0
+    assert compute_retrieval_ranking_metrics([], [], k=10) == {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
+    assert compute_retrieval_ranking_metrics(false_num_ev, [], k=10) == {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
+
+    # Page-level `gold_sources` delegation via `score_ranked_pages`
+    assert compute_retrieval_ranking_metrics(
+        [{"doc_id": "2301.22222", "page_no": 7, "text": "wrong paper"}],
+        [],
+        k=1,
+        gold_sources=[("2301.11111", 7)],
+    ) == {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
+    assert compute_retrieval_ranking_metrics(
+        [
+            {"doc_id": "2301.22222", "page_no": 1, "text": "distractor"},
+            {"doc_id": "2301.11111.pdf", "page_no": 7, "text": "target table"},
+        ],
+        [],
+        k=5,
+        gold_sources=[("2301.11111", 7)],
+    ) == {"recall_at_k": 1.0, "mrr": 0.5, "ndcg_at_k": 0.6309}
+
+    # 5. Writer `references` `[k]` scoping prevents trailing uncited chunks from resolving as `[2]`
+    writer_refs = [
+        {"ref_id": 1, "doc_id": "doc_a", "page_no": 1, "unit_id": "u1", "preview": "Model Alpha achieved 83%"},
+    ]
+    assert compute_strict_groundedness("Alpha đạt 83% [1].", two_sources, references=writer_refs) == 1.0
+    assert compute_strict_groundedness("Beta đạt 92% [2].", two_sources, references=writer_refs) == 0.0
+    p_ref, r_ref, f1_ref = compute_strict_citation_f1(
+        "Beta đạt 92% [2].",
+        two_sources,
+        ["92%"],
+        references=writer_refs,
+    )
+    assert (p_ref, r_ref, f1_ref) == (0.0, 0.0, 0.0)
+
+
+def test_wave7_step6_blind_ablation_serialization_and_gemini_pdf_direct_baseline(
+    monkeypatch,
+    tmp_path,
+):
+    """
+    Wave 7 Step 6 acceptance test:
+      1. Checked-in `M5_HOLDOUT_REPORT.md` carries transparent simulation banner and factual disjoint wording (no `Zero Leakage`).
+      2. Blind evaluation in `extended_ablation_suite` (`run_retrieval_and_orchestration_diagnostics` and
+         `run_pipeline_vs_hub_ablation`) NEVER passes `gold_answer`, `gold_keywords`, or `gold_sources` into `app.invoke()`,
+         and persists full `answer`, `[k] -> doc/page/unit/text` `references`, `retrieved_docs`, and gold labels per question.
+      3. `run_gemini_pdf_direct_baseline()` feeds ACTUAL extracted PDF content + question (never gold labels,
+         never filename-only) into the model callable and scores/persists full outputs.
+    """
+    import fitz
+    import json
+    from eval import ablation_study as ab_mod
+    from eval import extended_ablation_suite as ext_mod
+
+    # 1. Checked-in M5_HOLDOUT_REPORT.md transparency audit
+    m5_report_path = Path("main/eval/M5_HOLDOUT_REPORT.md")
+    m5_md = m5_report_path.read_text(encoding="utf-8")
+    assert "simulated_offline_integration_harness" in m5_md
+    assert "uses_oracle_gold_in_simulated_worker=True" in m5_md
+    assert "Zero Leakage" not in m5_md
+    assert "không trùng họ tài liệu" in m5_md
+
+    # Build a real PDF with a unique metric string so we can verify actual PDF text extraction
+    pdf_path = tmp_path / "blind_eval_paper.pdf"
+    doc = fitz.open()
+    pg = doc.new_page()
+    pg.insert_text(
+        (72, 72),
+        "Model Alpha achieved 83.4% accuracy on Benchmark-Z while Model Beta achieved 91.2% accuracy.",
+    )
+    doc.save(str(pdf_path))
+    doc.close()
+
+    questions = [
+        {
+            "id": "q_blind_1",
+            "category": "single_hop",
+            "question": "What accuracy did Model Alpha achieve on Benchmark-Z?",
+            "pdf_paths": [str(pdf_path)],
+            "gold_answer": "SECRET_ORACLE_ANSWER_DO_NOT_LEAK",
+            "gold_keywords": ["83.4%", "Model Alpha"],
+            "gold_sources": [("blind_eval_paper", 1)],
+            "is_unanswerable": False,
+        }
+    ]
+
+    # 2. Spy on `app.invoke()` inside `extended_ablation_suite` & `ablation_study` to prove 100% blind inference
+    seen_invoke_payloads: list[dict[str, Any]] = []
+    long_answer = (
+        "Model Alpha achieved 83.4% accuracy on Benchmark-Z [1]. "
+        + "Additional grounded commentary verifying full answer retention without truncation past 220 characters. " * 3
+    )
+
+    class _SpyGraph:
+        def invoke(self, state: dict[str, Any]) -> dict[str, Any]:
+            seen_invoke_payloads.append(dict(state))
+            return {
+                "answer": long_answer,
+                "final_report": long_answer,
+                "written_report_data": {
+                    "answer": long_answer,
+                    "references": [
+                        {
+                            "ref_id": 1,
+                            "doc_id": "blind_eval_paper",
+                            "page_no": 1,
+                            "unit_id": "u_blind_1",
+                            "preview": "Model Alpha achieved 83.4% accuracy",
+                        }
+                    ],
+                },
+                "source_units": [
+                    {
+                        "id": "u_blind_1",
+                        "doc_id": "blind_eval_paper",
+                        "page_no": 1,
+                        "text": "Model Alpha achieved 83.4% accuracy on Benchmark-Z while Model Beta achieved 91.2% accuracy.",
+                    }
+                ],
+                "retrieved_docs": [
+                    {
+                        "id": "u_blind_1",
+                        "doc_id": "blind_eval_paper",
+                        "page_no": 1,
+                        "text": "Model Alpha achieved 83.4% accuracy on Benchmark-Z while Model Beta achieved 91.2% accuracy.",
+                        "score": 0.94,
+                    }
+                ],
+                "reasoning_trace": [],
+            }
+
+    monkeypatch.setattr(ext_mod, "build_research_rag_graph", lambda *a, **kw: _SpyGraph())
+    import core.graph as core_graph_mod
+    monkeypatch.setattr(core_graph_mod, "build_research_rag_graph", lambda *a, **kw: _SpyGraph())
+
+    diag = ext_mod.run_retrieval_and_orchestration_diagnostics(questions, mode="cpu_min", max_reflection_loops=1)
+    pvh = ab_mod.run_pipeline_vs_hub_ablation(questions, mode="cpu_min", max_reflection_loops=1, repeats=1)
+
+    assert seen_invoke_payloads, "Expected graph.invoke to be called"
+    for payload in seen_invoke_payloads:
+        for forbidden in ("gold_answer", "gold_keywords", "gold_sources", "gold_numbers"):
+            assert forbidden not in payload, f"Gold label leaked into inference state: {forbidden}"
+        assert "SECRET_ORACLE_ANSWER_DO_NOT_LEAK" not in json.dumps(payload)
+
+    # Verify full untruncated `answer`, `[k]` `references`, `retrieved_docs`, and gold labels are saved
+    assert diag["hub_serial"]["blind_inference"] is True
+    pq_diag = diag["hub_serial"]["per_question"][0]
+    assert pq_diag["answer"] == long_answer and len(pq_diag["answer"]) > 260
+    assert pq_diag["references"] and pq_diag["references"][0]["ref_id"] == 1
+    assert pq_diag["references"][0]["doc_id"] == "blind_eval_paper"
+    assert pq_diag["references"][0]["page_no"] == 1
+    assert "83.4%" in pq_diag["references"][0]["text"]
+    assert pq_diag["retrieved_docs"] and pq_diag["gold_keywords"] == ["83.4%", "Model Alpha"]
+    assert pq_diag["gold_sources"] == [["blind_eval_paper", 1]]
+
+    assert pvh["blind_inference"] is True
+    pq_pvh = pvh["per_question"][0]
+    assert pq_pvh["on"]["answer"] == long_answer
+    assert pq_pvh["on"]["references"][0]["doc_id"] == "blind_eval_paper"
+    assert pq_pvh["gold_keywords"] == ["83.4%", "Model Alpha"]
+
+    # 3. `run_gemini_pdf_direct_baseline()` receives ACTUAL extracted PDF text (never gold labels)
+    captured_prompts: list[str] = []
+
+    def _fake_gemini(prompt_text: str) -> str:
+        captured_prompts.append(prompt_text)
+        return "Model Alpha achieved 83.4% accuracy on Benchmark-Z [1]."
+
+    gem = ext_mod.run_gemini_pdf_direct_baseline(questions, llm_fn=_fake_gemini)
+    assert gem["blind_inference"] is True
+    assert gem["uses_actual_pdf_content"] is True
+    assert len(captured_prompts) == 1
+    assert "Model Alpha achieved 83.4% accuracy on Benchmark-Z" in captured_prompts[0]
+    assert "SECRET_ORACLE_ANSWER_DO_NOT_LEAK" not in captured_prompts[0]
+    assert gem["end_to_end"]["citation_f1"] == 1.0
+    assert gem["end_to_end"]["groundedness"] == 1.0
+    assert gem["per_question"][0]["answer"] == "Model Alpha achieved 83.4% accuracy on Benchmark-Z [1]."
+    assert gem["per_question"][0]["references"][0]["doc_id"] == "blind_eval_paper"
+
+
+def test_wave7_step3_cancellable_lockfree_capability_probe_single_flight(monkeypatch):
+    """
+    Wave 7 Step 3 real loopback TCP acceptance test:
+      (a) Hung Kaggle `/health` probe (5s stall) inside a `0.2s` TaskScheduler deadline aborts in
+          `< 1.0s` via `cancellable_get()` (re-raising `TaskCancelledError`).
+      (b) Empty cache with 2 concurrent same-key callers executes ONLY 1 leader network probe
+          (single-flight) while a waiter with its own `0.2s` deadline aborts promptly instead of
+          hanging behind a slow leader.
+      (c) A cancelled refresh (`TaskCancelledError`) NEVER overwrites a valid cached `online=True`
+          snapshot with `online=False`, and cleans up `_PROBE_IN_FLIGHT`.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    from core.config import RunConfig, use_run_config
+    from core.task_scheduler import TaskCancelledError
+    from utils import local_vulkan_setup as lvs
+
+    health_hits = {"count": 0}
+    hits_lock = threading.Lock()
+    mode_cfg = {"behavior": "fast_ok", "delay": 0.12}
+    stall_release = threading.Event()
+    leader_entered = threading.Event()
+
+    class _ProbeHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/health":
+                with hits_lock:
+                    health_hits["count"] += 1
+                leader_entered.set()
+                beh = mode_cfg["behavior"]
+                if beh == "stall":
+                    stall_release.wait(timeout=5.0)
+                elif mode_cfg["delay"] > 0:
+                    time.sleep(mode_cfg["delay"])
+                body = json.dumps({
+                    "status": "ok",
+                    "model": "Qwen/Qwen2.5-7B-Instruct",
+                    "adapters": ["router", "generator", "critic", "writer"],
+                    "pipeline": "gpu_finetune_7_models",
+                }).encode("utf-8")
+                try:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _ProbeHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    monkeypatch.setattr(lvs, "_PROBE_CACHE", None)
+    monkeypatch.setattr(lvs, "_PROBE_IN_FLIGHT", {})
+    # Keep Ollama probe instant so all network timing tests Kaggle loopback `/health` cleanly
+    monkeypatch.setattr(
+        lvs,
+        "probe_ollama_models",
+        lambda *a, **kw: {"online": False, "url": "http://127.0.0.1:1", "models": [], "cpu_min_model": "qwen2.5:1.5b", "cpu_max_model": "qwen2.5:7b"},
+    )
+
+    cfg = RunConfig.capture().with_overrides(
+        LOCAL_CPU_URL="http://127.0.0.1:1",
+        REMOTE_INFERENCE_URL=f"http://127.0.0.1:{port}",
+        GEMINI_API_KEY="",
+    )
+
+    try:
+        with use_run_config(cfg):
+            # (a) Hung Kaggle probe aborted in < 1.0s on 0.2s deadline with TaskCancelledError
+            mode_cfg["behavior"] = "stall"
+            stall_release.clear()
+            leader_entered.clear()
+            caught_cancelled: list[bool] = []
+
+            async def _run_hung_probe():
+                t = ResearchTask("probe_hung")
+                sched = TaskScheduler(
+                    [t],
+                    max_concurrency=2,
+                    task_policies={"probe_hung": TaskPolicy(timeout_seconds=0.2, max_retries=0)},
+                    run_timeout_seconds=1.5,
+                )
+
+                def _probe_sync():
+                    try:
+                        return lvs.probe_all_capabilities(True)
+                    except TaskCancelledError:
+                        caught_cancelled.append(True)
+                        raise
+
+                async def _exec(_task, _deps):
+                    return await run_in_thread_cancellable(_probe_sync)
+
+                return await sched.run(_exec)
+
+            t0 = time.monotonic()
+            outcomes_a = asyncio.run(_run_hung_probe())
+            elapsed_a = time.monotonic() - t0
+            assert elapsed_a < 1.0, f"Hung capability probe took {elapsed_a:.2f}s (expected < 1.0s)"
+            assert outcomes_a["probe_hung"].status in {TaskStatus.FAILED, TaskStatus.CANCELLED}
+            # Allow worker thread a brief beat to finish unwinding after socket abort
+            deadline_chk = time.monotonic() + 0.5
+            while not caught_cancelled and time.monotonic() < deadline_chk:
+                time.sleep(0.01)
+            assert caught_cancelled == [True], "Expected probe to re-raise TaskCancelledError"
+            assert lvs._PROBE_IN_FLIGHT == {}
+            stall_release.set()
+
+            # (b1) Empty cache + 2 concurrent same-key callers -> ONLY 1 leader HTTP hit!
+            lvs._PROBE_CACHE = None
+            health_hits["count"] = 0
+            mode_cfg["behavior"] = "fast_ok"
+            mode_cfg["delay"] = 0.15
+            results_b1: list[dict[str, Any]] = []
+            errors_b1: list[BaseException] = []
+            start_barrier = threading.Barrier(2)
+
+            def _worker_b1():
+                try:
+                    with use_run_config(cfg):
+                        start_barrier.wait(timeout=2.0)
+                        results_b1.append(lvs.probe_all_capabilities())
+                except BaseException as exc:
+                    errors_b1.append(exc)
+
+            th1 = threading.Thread(target=_worker_b1)
+            th2 = threading.Thread(target=_worker_b1)
+            th1.start()
+            th2.start()
+            th1.join(timeout=5.0)
+            th2.join(timeout=5.0)
+            assert not errors_b1, f"Unexpected errors in single-flight probe: {errors_b1}"
+            assert len(results_b1) == 2
+            assert all(r["kaggle_max"]["online"] is True for r in results_b1)
+            assert health_hits["count"] == 1, f"Expected single-flight 1 HTTP hit, got {health_hits['count']}"
+
+            # (b2) Empty cache + slow leader + short-deadline waiter -> waiter honors its own 0.2s deadline!
+            lvs._PROBE_CACHE = None
+            health_hits["count"] = 0
+            mode_cfg["behavior"] = "stall"
+            stall_release.clear()
+            leader_entered.clear()
+            leader_done = threading.Event()
+
+            def _slow_leader():
+                try:
+                    with use_run_config(cfg):
+                        lvs.probe_all_capabilities()
+                finally:
+                    leader_done.set()
+
+            leader_th = threading.Thread(target=_slow_leader, daemon=True)
+            leader_th.start()
+            assert leader_entered.wait(timeout=2.0), "Leader did not enter /health"
+
+            waiter_cancelled: list[bool] = []
+
+            async def _run_waiter():
+                t = ResearchTask("probe_waiter")
+                sched = TaskScheduler(
+                    [t],
+                    max_concurrency=1,
+                    task_policies={"probe_waiter": TaskPolicy(timeout_seconds=0.2, max_retries=0)},
+                    run_timeout_seconds=1.5,
+                )
+
+                def _wait_sync():
+                    try:
+                        return lvs.probe_all_capabilities()
+                    except TaskCancelledError:
+                        waiter_cancelled.append(True)
+                        raise
+
+                async def _exec(_task, _deps):
+                    return await run_in_thread_cancellable(_wait_sync)
+
+                return await sched.run(_exec)
+
+            tw0 = time.monotonic()
+            outcomes_w = asyncio.run(_run_waiter())
+            waiter_elapsed = time.monotonic() - tw0
+            assert waiter_elapsed < 0.9, f"Waiter blocked {waiter_elapsed:.2f}s behind slow leader"
+            assert outcomes_w["probe_waiter"].status in {TaskStatus.FAILED, TaskStatus.CANCELLED}
+            deadline_w = time.monotonic() + 0.5
+            while not waiter_cancelled and time.monotonic() < deadline_w:
+                time.sleep(0.01)
+            assert waiter_cancelled == [True]
+            assert health_hits["count"] == 1, f"Waiter must not trigger a second HTTP probe, got {health_hits['count']}"
+            stall_release.set()
+            assert leader_done.wait(timeout=2.0)
+
+            # (c) Cancelled refresh MUST NOT overwrite a valid cached `online=True` snapshot with `online=False`
+            assert lvs._PROBE_CACHE is not None and lvs._PROBE_CACHE[2]["kaggle_max"]["online"] is True
+            good_key, _, good_status = lvs._PROBE_CACHE
+            # Expire TTL (> 45s) so next call attempts refresh
+            lvs._PROBE_CACHE = (good_key, time.monotonic() - 60.0, good_status)
+
+            mode_cfg["behavior"] = "stall"
+            stall_release.clear()
+            outcomes_c = asyncio.run(_run_hung_probe())
+            assert outcomes_c["probe_hung"].status in {TaskStatus.FAILED, TaskStatus.CANCELLED}
+            assert lvs._PROBE_CACHE is not None
+            assert lvs._PROBE_CACHE[2]["kaggle_max"]["online"] is True, (
+                "Cancelled probe overwrote valid online=True snapshot!"
+            )
+            assert lvs._PROBE_CACHE[2]["gpu_finetune"]["online"] is True
+            assert lvs._PROBE_IN_FLIGHT == {}
+    finally:
+        stall_release.set()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=1.0)
+
+
+def test_wave7_step4a_run_id_on_agent_result_and_agent_message_across_crash_resume(
+    monkeypatch,
+    tmp_path,
+):
+    """
+    Wave 7 Step 4A acceptance test:
+      - `AgentResult` (`to_dict`/`from_dict`, backwards-compatible) and `make_agent_message()`
+        carry `run_id`.
+      - Across a `ResearchRunService` mid-run crash and `resume()`:
+          * Pre-crash `AgentMessage`s retain `run_id == run1_id`.
+          * Post-resume `AgentTask`, `AgentResult`, and newly emitted `AgentMessage`s all carry
+            `run_id == run2_id` alongside `source_run_id == run1_id`.
+    """
+    import fitz
+    from api.research_runs import ResearchRequest, ResearchRunService
+    from core.agent_protocol import AgentResult, make_agent_message
+    from core.config import RunConfig
+
+    # 1. Backwards-compatible serialization check
+    legacy_res = AgentResult.from_dict({"role": "reader", "status": "completed", "decision": {"action": "proceed"}})
+    assert legacy_res.run_id is None
+    assert "run_id" not in legacy_res.to_dict()
+
+    stamped_res = AgentResult(
+        role="reader",
+        status="completed",
+        decision={"action": "proceed"},
+        task_id="t_r1",
+        run_id="run_abc123",
+    )
+    assert stamped_res.to_dict()["run_id"] == "run_abc123"
+    assert AgentResult.from_dict(stamped_res.to_dict()).run_id == "run_abc123"
+
+    msg_no_run = make_agent_message(sender="supervisor", recipient="reader", kind="task_assigned", action="execute_task")
+    assert "run_id" not in msg_no_run
+    msg_with_run = make_agent_message(
+        sender="supervisor", recipient="reader", kind="task_assigned", action="execute_task", run_id="run_abc123",
+    )
+    assert msg_with_run["run_id"] == "run_abc123"
+
+    # 2. End-to-end crash + resume lineage verification via ResearchRunService
+    db_path = tmp_path / "wave7_step4a_lineage.db"
+    monkeypatch.setattr(db, "DB_PATH", str(db_path))
+    db.init_db()
+
+    pdf_file = tmp_path / "step4a_doc.pdf"
+    doc = fitz.open()
+    pg = doc.new_page()
+    pg.insert_text((72, 72), "Transformer (big) achieves 28.4 BLEU on WMT 2014 English-to-German.")
+    doc.save(str(pdf_file))
+    doc.close()
+
+    graph_mod = importlib.import_module("core.graph")
+    orig_get_runners = graph_mod.get_agent_runners
+    crash_reader_once = {"flag": True}
+
+    def _wrapped_get_runners(mode: str):
+        base = dict(orig_get_runners(mode))
+        orig_reader = base["reader"]
+
+        def _spy_reader(state, *args, **kwargs):
+            if crash_reader_once["flag"]:
+                crash_reader_once["flag"] = False
+                raise RuntimeError("simulated_midrun_crash_at_reader")
+            return orig_reader(state, *args, **kwargs)
+
+        base["reader"] = _spy_reader
+        return base
+
+    monkeypatch.setattr(graph_mod, "get_agent_runners", _wrapped_get_runners)
+
+    service = ResearchRunService()
+    cfg = RunConfig.capture().with_overrides(EXECUTION_MODE="cpu_min", SUPERVISOR_MODE="hub")
+
+    async def _run_crash_and_resume():
+        h1 = await service.start(ResearchRequest(
+            query="What BLEU score does Transformer (big) achieve?",
+            config=cfg,
+            mode="cpu_min",
+            pdf_path=str(pdf_file),
+            auto_scout=False,
+            parallel_retrieval=False,
+            supervisor_mode="hub",
+            max_reflection_loops=1,
+        ))
+        r1 = await h1.result()
+        run1_id = r1.record["id"]
+        assert r1.record["status"] == "failed"
+
+        ckpt1 = db.get_latest_run_checkpoint(run1_id)
+        assert ckpt1 is not None
+        pre_msgs = list(ckpt1["state"].get("agent_messages") or [])
+        assert len(pre_msgs) >= 3, f"Expected pre-crash AgentMessages, got {pre_msgs}"
+        assert all(m.get("run_id") == run1_id for m in pre_msgs), f"Pre-crash messages missing run1_id: {pre_msgs}"
+        pre_last_res = ckpt1["state"].get("last_result")
+        assert isinstance(pre_last_res, dict) and pre_last_res.get("run_id") == run1_id
+        pre_msg_ids = {m["message_id"] for m in pre_msgs}
+
+        # Resume under Run 2
+        h2 = await service.resume(run1_id, config=cfg, mode="cpu_min")
+        r2 = await h2.result()
+        run2_id = r2.record["id"]
+        assert run2_id != run1_id
+        assert r2.record["status"] == "completed"
+
+        ckpt2 = db.get_latest_run_checkpoint(run2_id)
+        assert ckpt2 is not None
+        assert ckpt2["state"].get("run_id") == run2_id
+        assert ckpt2["state"].get("source_run_id") == run1_id
+
+        # Latest AgentResult after resume MUST carry run2_id
+        post_last_res = ckpt2["state"].get("last_result")
+        assert isinstance(post_last_res, dict) and post_last_res.get("run_id") == run2_id
+
+        # All checkpoints created after resume must have last_result.run_id == run2_id once a specialist runs
+        ckpts_2 = db.list_run_checkpoints(run2_id)
+        post_specialist_ckpts = [
+            c for c in ckpts_2
+            if c["node_name"] in {"reader_node", "summarizer_node", "fact_checker_node", "writer_node"}
+        ]
+        assert post_specialist_ckpts, "Expected post-resume specialist checkpoints"
+        for sc in post_specialist_ckpts:
+            lr = sc["state"].get("last_result")
+            assert isinstance(lr, dict) and lr.get("run_id") == run2_id, (
+                f"Expected post-resume {sc['node_name']} AgentResult run_id={run2_id}, got {lr}"
+            )
+
+        # AgentMessage lineage split: pre-crash messages KEEP run1_id; post-resume messages CARRY run2_id!
+        all_msgs = list(ckpt2["state"].get("agent_messages") or [])
+        retained_pre = [m for m in all_msgs if m.get("message_id") in pre_msg_ids]
+        newly_emitted = [m for m in all_msgs if m.get("message_id") not in pre_msg_ids]
+        assert len(retained_pre) == len(pre_msg_ids)
+        assert all(m.get("run_id") == run1_id for m in retained_pre), (
+            f"Pre-crash messages must retain run1_id={run1_id}, got {retained_pre}"
+        )
+        assert len(newly_emitted) >= 4, f"Expected post-resume AgentMessages, got {newly_emitted}"
+        assert all(m.get("run_id") == run2_id for m in newly_emitted), (
+            f"Post-resume messages must carry run2_id={run2_id}, got {newly_emitted}"
+        )
+
+    asyncio.run(asyncio.wait_for(_run_crash_and_resume(), timeout=30.0))
+
+
+def test_wave7_step4b_http_client_config_and_concurrent_task_client_isolation():
+    """
+    Wave 7 Step 4B acceptance test:
+      1. `HttpClientConfig` preserves `headers`, `params`, `cookies`, `trust_env`, `follow_redirects`,
+         and `limits` on per-attempt pooled clients created via `_AttemptControl.get_or_create_http_client()`.
+      2. Two concurrent tasks sharing ONE `UnifiedLLMClient` instance: cancelling Task A (stalled on
+         `/stall` with a 0.2s deadline) aborts Task A in `< 1.0s` while Task B continues and completes
+         multiple HTTP POSTs cleanly on its own isolated per-attempt client, and the shared
+         `UnifiedLLMClient.http_client` stays open.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import httpx
+    import json
+    from urllib.parse import parse_qs, urlparse
+    from core.task_scheduler import HttpClientConfig, TaskCancelledError, _AttemptControl
+    from utils.llm_client import UnifiedLLMClient
+
+    stall_entered = threading.Event()
+    stall_release = threading.Event()
+    observed_ok_requests: list[dict[str, Any]] = []
+    obs_lock = threading.Lock()
+
+    class _IsolationHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, fmt, *args):
+            return
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            if length > 0:
+                self.rfile.read(length)
+            parsed = urlparse(self.path)
+            if parsed.path == "/stall":
+                stall_entered.set()
+                stall_release.wait(timeout=5.0)
+                return
+            if parsed.path == "/ok":
+                rec = {
+                    "tenant": self.headers.get("X-Tenant"),
+                    "cookie": self.headers.get("Cookie"),
+                    "query": parse_qs(parsed.query),
+                }
+                with obs_lock:
+                    observed_ok_requests.append(rec)
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _IsolationHandler)
+    port = server.server_address[1]
+    base_url = f"http://127.0.0.1:{port}"
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    cfg = HttpClientConfig(
+        timeout=15.0,
+        headers={"X-Tenant": "thesis-lab"},
+        params={"api_ver": "v2"},
+        cookies={"session_tag": "pool-ok"},
+        trust_env=False,
+        follow_redirects=True,
+        limits=httpx.Limits(max_connections=7, max_keepalive_connections=3, keepalive_expiry=12.0),
+    )
+    llm = UnifiedLLMClient(http_client_config=cfg)
+
+    try:
+        # 1. Direct config preservation check on per-attempt client
+        ctrl = _AttemptControl()
+        try:
+            pooled = ctrl.get_or_create_http_client(llm.http_client)
+            assert pooled is not llm.http_client
+            assert pooled.headers.get("X-Tenant") == "thesis-lab"
+            assert dict(pooled.params).get("api_ver") == "v2"
+            assert dict(pooled.cookies).get("session_tag") == "pool-ok"
+            assert pooled._trust_env is False
+            assert pooled.follow_redirects is True
+            pool = pooled._transport._pool
+            assert pool._max_connections == 7
+            assert pool._max_keepalive_connections == 3
+            assert pool._keepalive_expiry == 12.0
+        finally:
+            ctrl.close()
+
+        # 2. Concurrent Task A (cancelled stall) vs Task B (healthy multi-POST) sharing ONE `llm`
+        task_a_cancelled: list[bool] = []
+        task_a_done = threading.Event()
+
+        def _task_a_sync():
+            try:
+                llm._post_with_deadline(
+                    f"{base_url}/stall",
+                    provider="kaggle",
+                    operation="stall_probe",
+                    protocol="test",
+                    timeout=10.0,
+                    json={"task": "A"},
+                )
+            except TaskCancelledError:
+                task_a_cancelled.append(True)
+                raise
+            finally:
+                task_a_done.set()
+
+        def _task_b_sync():
+            # Wait until Task A is actively blocked on `/stall`
+            assert stall_entered.wait(timeout=2.0), "Task A did not reach /stall"
+            codes: list[int] = []
+            # Request 1 while Task A is stalled
+            r1 = llm._post_with_deadline(
+                f"{base_url}/ok",
+                provider="kaggle",
+                operation="ok_1",
+                protocol="test",
+                timeout=5.0,
+                json={"seq": 1},
+            )
+            codes.append(r1.status_code)
+            # Wait for Task A's attempt cancellation to complete, then continue sending on Task B!
+            assert task_a_done.wait(timeout=2.0), "Task A did not unwind promptly on cancel"
+            for seq in (2, 3):
+                r = llm._post_with_deadline(
+                    f"{base_url}/ok",
+                    provider="kaggle",
+                    operation=f"ok_{seq}",
+                    protocol="test",
+                    timeout=5.0,
+                    json={"seq": seq},
+                )
+                codes.append(r.status_code)
+            return codes
+
+        async def _run_concurrent():
+            t_a = ResearchTask("task_a_cancel")
+            t_b = ResearchTask("task_b_healthy")
+            sched = TaskScheduler(
+                [t_a, t_b],
+                max_concurrency=2,
+                task_policies={
+                    "task_a_cancel": TaskPolicy(timeout_seconds=0.2, max_retries=0),
+                    "task_b_healthy": TaskPolicy(timeout_seconds=5.0, max_retries=0),
+                },
+                run_timeout_seconds=8.0,
+            )
+
+            async def _exec(task, _deps):
+                if task.id == "task_a_cancel":
+                    return await run_in_thread_cancellable(_task_a_sync)
+                return await run_in_thread_cancellable(_task_b_sync)
+
+            return await sched.run(_exec)
+
+        t0 = time.monotonic()
+        outcomes = asyncio.run(_run_concurrent())
+        elapsed = time.monotonic() - t0
+
+        assert elapsed < 3.0, f"Concurrent isolation test took too long ({elapsed:.2f}s)"
+        assert outcomes["task_a_cancel"].status in {TaskStatus.FAILED, TaskStatus.CANCELLED}
+        assert task_a_cancelled == [True]
+        assert outcomes["task_b_healthy"].status == TaskStatus.COMPLETED
+        assert outcomes["task_b_healthy"].output == [200, 200, 200]
+        assert len(observed_ok_requests) == 3
+        for req_obs in observed_ok_requests:
+            assert req_obs["tenant"] == "thesis-lab"
+            assert req_obs["query"].get("api_ver") == ["v2"]
+            assert "session_tag=pool-ok" in (req_obs["cookie"] or "")
+        assert not llm.http_client.is_closed
+    finally:
+        stall_release.set()
+        llm.http_client.close()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=1.0)
+
+
+
+
+
+
+
+
+
 
 

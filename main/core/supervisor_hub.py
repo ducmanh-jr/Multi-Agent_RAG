@@ -353,6 +353,7 @@ def supervisor_hub_step(
             task_id=esc_task.task_id,
             parent_task_id=esc_task.parent_task_id,
             correlation_id=esc_task.correlation_id,
+            run_id=run_id,
             round_index=round_idx,
         ))
         return {
@@ -389,6 +390,7 @@ def supervisor_hub_step(
                     task_id=audit_event.get("task_id") or parent_task_id,
                     parent_task_id=parent_task_id,
                     correlation_id=correlation_id,
+                    run_id=run_id,
                     focus=raw_decision.get("parameters", {}).get("focus") if isinstance(raw_decision.get("parameters"), Mapping) else (),
                     summary={"approved": evaluated_terminal, "terminal": True},
                     round_index=round_idx,
@@ -414,6 +416,7 @@ def supervisor_hub_step(
                     task_id=proceed_audit.get("task_id") or parent_task_id,
                     parent_task_id=parent_task_id,
                     correlation_id=correlation_id,
+                    run_id=run_id,
                     summary={"approved": False, "target_agent": proceed_audit.get("target_agent")},
                     round_index=round_idx,
                 ))
@@ -440,6 +443,7 @@ def supervisor_hub_step(
                     task_id=audit_event.get("task_id") or parent_task_id,
                     parent_task_id=parent_task_id,
                     correlation_id=correlation_id,
+                    run_id=run_id,
                     focus=raw_decision.get("parameters", {}).get("focus") if isinstance(raw_decision.get("parameters"), Mapping) else (),
                     summary={"approved": bool(audit_event.get("approved")), "budget_category": audit_event.get("budget_category")},
                     round_index=round_idx,
@@ -456,16 +460,27 @@ def supervisor_hub_step(
             fallback_total=round_idx,
         )
         raw_params = raw_decision.get("parameters") if isinstance(raw_decision, Mapping) else {}
+        origin_task_id = str(approved_handoff.task_id or parent_task_id or "").strip() or None
         task_meta: dict[str, Any] = {
             "signature": approved_handoff.as_trace()["signature"],
             "decision_id": (audit_event or {}).get("decision_id"),
         }
+        if origin_task_id:
+            task_meta["origin_task_id"] = origin_task_id
+        decision_reason = str(raw_decision.get("reason") or "").strip() if isinstance(raw_decision, Mapping) else ""
+        if decision_reason:
+            task_meta["decision_reason"] = decision_reason
         if isinstance(raw_params, Mapping):
             if raw_params.get("strategy_hint"):
                 task_meta["strategy_hint"] = str(raw_params["strategy_hint"])
             if raw_params.get("strategy_switched"):
                 task_meta["strategy_switched"] = True
+            if raw_params.get("missing_entities"):
+                task_meta["missing_entities"] = [
+                    str(e).strip() for e in raw_params["missing_entities"] if str(e).strip()
+                ][:8]
 
+        # Always mint a fresh child `task_id` distinct from `parent_task_id` (never reuse the sender's task_id).
         next_task = AgentTask(
             role=next_role,
             objective=f"[{last_role} -> {next_role}] {approved_handoff.reason}",
@@ -475,7 +490,7 @@ def supervisor_hub_step(
             source_ids=approved_handoff.source_ids,
             budget_category=budget_cat,
             round_index=attempt,
-            task_id=approved_handoff.task_id or "",
+            task_id="",
             metadata=task_meta,
             parent_task_id=parent_task_id,
             correlation_id=correlation_id,
@@ -483,6 +498,24 @@ def supervisor_hub_step(
             dependencies=(parent_task_id,) if parent_task_id else (),
             priority=1,
         )
+        if parent_task_id and next_task.task_id == parent_task_id:
+            next_task = AgentTask(
+                role=next_role,
+                objective=next_task.objective,
+                sender=last_role,
+                reason=approved_handoff.reason,
+                focus=approved_handoff.focus,
+                source_ids=approved_handoff.source_ids,
+                budget_category=budget_cat,
+                round_index=attempt,
+                task_id=f"{next_task.task_id}_c{attempt}",
+                metadata=task_meta,
+                parent_task_id=parent_task_id,
+                correlation_id=correlation_id,
+                run_id=run_id,
+                dependencies=(parent_task_id,),
+                priority=1,
+            )
 
         # Replan Research DAG if Fact-Checker requested new evidence for gaps
         if last_role == "fact_checker" and next_role in {"retrieval", "scout", "reader"}:
@@ -508,7 +541,10 @@ def supervisor_hub_step(
             "retry_count": attempt,
             "budget_category": budget_cat,
             "task_id": next_task.task_id,
+            "parent_task_id": next_task.parent_task_id,
         }
+        if origin_task_id:
+            handoff_trace["origin_task_id"] = origin_task_id
         if audit_event and audit_event.get("decision_id"):
             handoff_trace["decision_id"] = audit_event["decision_id"]
         trace.append(handoff_trace)
@@ -533,6 +569,7 @@ def supervisor_hub_step(
             task_id=next_task.task_id,
             parent_task_id=next_task.parent_task_id,
             correlation_id=next_task.correlation_id,
+            run_id=run_id,
             focus=approved_handoff.focus,
             summary={"retry_count": attempt, "budget_category": budget_cat},
             round_index=attempt,
@@ -592,6 +629,7 @@ def supervisor_hub_step(
             task_id=esc_task.task_id,
             parent_task_id=esc_task.parent_task_id,
             correlation_id=esc_task.correlation_id,
+            run_id=run_id,
             round_index=round_idx,
         ))
         return {
@@ -653,6 +691,9 @@ def supervisor_hub_step(
                     kind="arbitration",
                     action="arbitrate_conflict",
                     reason=rationale or "resolved_ambiguous_conflict",
+                    parent_task_id=parent_task_id,
+                    correlation_id=correlation_id,
+                    run_id=run_id,
                     round_index=round_idx,
                 ))
 
@@ -664,6 +705,9 @@ def supervisor_hub_step(
                 kind="workflow_terminated",
                 action="incomplete_comparison",
                 reason="insufficient_evidence",
+                parent_task_id=parent_task_id,
+                correlation_id=correlation_id,
+                run_id=run_id,
                 round_index=round_idx,
             ))
             return {
@@ -811,6 +855,7 @@ def supervisor_hub_step(
                     task_id=ptask.task_id,
                     parent_task_id=ptask.parent_task_id,
                     correlation_id=ptask.correlation_id,
+                    run_id=ptask.run_id or run_id,
                     focus=ptask.focus,
                     summary={
                         "parallel_batch": True,
@@ -862,6 +907,7 @@ def supervisor_hub_step(
         task_id=next_task.task_id,
         parent_task_id=next_task.parent_task_id,
         correlation_id=next_task.correlation_id,
+        run_id=run_id,
         focus=handoff_focus,
         round_index=round_idx,
     ))

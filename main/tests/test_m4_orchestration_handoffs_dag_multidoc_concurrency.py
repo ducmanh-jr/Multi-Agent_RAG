@@ -231,9 +231,13 @@ def test_m4_retrieval_to_scout_handoff_wired_in_graph_and_api_with_comparison_on
         handoffs = [e for e in trace if e.get("action") == "agent_handoff" and e.get("sender") == "retrieval"]
         receipts = [e for e in trace if e.get("action") == "agent_handoff_received" and e.get("recipient") == "scout"]
         outcomes = [e for e in trace if e.get("action") == "handoff_outcome_recorded" and e.get("recipient") == "scout"]
-        assert len(handoffs) == 1 and handoffs[0]["recipient"] == "scout" and handoffs[0]["task_id"] == "investigate_1"
+        assert len(handoffs) == 1 and handoffs[0]["recipient"] == "scout"
+        assert handoffs[0]["origin_task_id"] == "investigate_1"
+        assert handoffs[0]["task_id"] and handoffs[0]["task_id"] != handoffs[0].get("parent_task_id")
         assert len(receipts) == 1 and receipts[0]["signature"] == handoffs[0]["signature"]
+        assert receipts[0]["task_id"] == handoffs[0]["task_id"]
         assert len(outcomes) == 1 and outcomes[0]["outcome_status"] == "discovered_new_documents"
+        assert outcomes[0]["task_id"] == handoffs[0]["task_id"]
     else:
         assert eval_events[0]["approved"] is False
         assert eval_events[0]["rejection_reason"] == "scout_handoff_disabled"

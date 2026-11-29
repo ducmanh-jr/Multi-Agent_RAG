@@ -206,6 +206,10 @@ class AgentTask:
             payload["decision_id"] = self.metadata["decision_id"]
         if self.metadata.get("strategy_hint"):
             payload["strategy_hint"] = self.metadata["strategy_hint"]
+        if self.metadata.get("missing_entities"):
+            payload["missing_entities"] = list(self.metadata["missing_entities"])
+        if self.metadata.get("decision_reason"):
+            payload["decision_reason"] = self.metadata["decision_reason"]
         return payload
 
     @classmethod
@@ -244,6 +248,7 @@ class AgentResult:
     round_index: int = 0
     parent_task_id: str | None = None
     correlation_id: str | None = None
+    run_id: str | None = None
     result_ref: str | None = None
     batch_id: str | None = None
     child_task_ids: tuple[str, ...] = ()
@@ -257,6 +262,7 @@ class AgentResult:
         object.__setattr__(self, "parent_task_id", str(self.parent_task_id or "").strip() or None)
         corr = str(self.correlation_id or "").strip() or (str(self.task_id or "").strip() or None)
         object.__setattr__(self, "correlation_id", corr)
+        object.__setattr__(self, "run_id", str(self.run_id or "").strip() or None)
         object.__setattr__(self, "result_ref", str(self.result_ref or "").strip() or None)
         object.__setattr__(self, "batch_id", str(self.batch_id or "").strip() or None)
         object.__setattr__(self, "child_task_ids", _clean_ids(self.child_task_ids))
@@ -273,6 +279,8 @@ class AgentResult:
             "parent_task_id": self.parent_task_id,
             "correlation_id": self.correlation_id,
         }
+        if self.run_id:
+            payload["run_id"] = self.run_id
         if self.result_ref:
             payload["result_ref"] = self.result_ref
         if self.batch_id:
@@ -293,6 +301,7 @@ class AgentResult:
             round_index=int(raw.get("round_index") or 0),
             parent_task_id=raw.get("parent_task_id"),
             correlation_id=raw.get("correlation_id"),
+            run_id=raw.get("run_id"),
             result_ref=raw.get("result_ref"),
             batch_id=raw.get("batch_id"),
             child_task_ids=tuple(raw.get("child_task_ids") or ()),
@@ -335,6 +344,7 @@ def make_agent_message(
     task_id: str | None = None,
     parent_task_id: str | None = None,
     correlation_id: str | None = None,
+    run_id: str | None = None,
     message_type: str | None = None,
     focus: Iterable[str] | None = None,
     summary: Mapping[str, Any] | None = None,
@@ -345,9 +355,10 @@ def make_agent_message(
     cleaned_focus = list(_clean_focus(focus))
     resolved_corr = str(correlation_id or "").strip() or (str(task_id or "").strip() or None)
     resolved_parent = str(parent_task_id or "").strip() or None
+    resolved_run_id = str(run_id or "").strip() or None
     resolved_type = str(message_type or "").strip() or _resolve_message_type(kind, action)
-    basis = f"{sender}:{recipient}:{kind}:{action}:{task_id or ''}:{resolved_corr or ''}:{round_index}:{ts}"
-    return {
+    basis = f"{sender}:{recipient}:{kind}:{action}:{task_id or ''}:{resolved_corr or ''}:{resolved_run_id or ''}:{round_index}:{ts}"
+    payload: dict[str, Any] = {
         "message_id": f"msg_{sha256(basis.encode('utf-8')).hexdigest()[:10]}",
         "sender": str(sender),
         "recipient": str(recipient),
@@ -363,6 +374,9 @@ def make_agent_message(
         "round_index": max(0, int(round_index or 0)),
         "timestamp": ts,
     }
+    if resolved_run_id:
+        payload["run_id"] = resolved_run_id
+    return payload
 
 
 def compact_result_summary(

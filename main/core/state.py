@@ -343,6 +343,7 @@ class AgentState(TypedDict, total=False):
     retry_count: int
     max_reflection_loops: int
     enable_reader_handoff: bool
+    enable_retrieval_strategy_switch: bool
     allow_scout_handoff: bool
     disabled_agent_handoffs: list[str]
     handoff_budgets: dict[str, int]

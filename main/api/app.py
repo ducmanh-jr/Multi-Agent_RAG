@@ -2126,6 +2126,7 @@ async def create_run(req: CreateRunRequest):
         session_id=req.session_id,
         answer_language=req.answer_language,
         supervisor_mode=req.supervisor_mode,
+        enable_retrieval_strategy_switch=req.enable_retrieval_strategy_switch,
     ))
     return {
         **run.record,
@@ -2334,6 +2335,7 @@ def _legacy_research_request(req: DirectResearchRequest) -> ResearchRequest:
         token_budget=req.token_budget,
         answer_language=req.answer_language,
         supervisor_mode=req.supervisor_mode,
+        enable_retrieval_strategy_switch=req.enable_retrieval_strategy_switch,
     )
 
 

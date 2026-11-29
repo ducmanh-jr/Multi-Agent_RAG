@@ -221,7 +221,19 @@ def test_m5_holdout_three_cache_regimes_multi_system_and_operational_gates(tmp_p
     )
 
     assert result["gate_passed"] is True, f"M5 gate failed: {result['gate_checks']}"
+    assert result["evaluation_mode"] == "simulated_offline_integration_harness"
+    assert result["uses_oracle_gold_in_simulated_worker"] is True
     assert report_md.is_file() and report_json.is_file()
+
+    md_text = report_md.read_text(encoding="utf-8")
+    assert "simulated_offline_integration_harness" in md_text
+    assert "uses_oracle_gold_in_simulated_worker=True" in md_text
+    assert "Zero Leakage" not in md_text
+    assert "không trùng họ tài liệu" in md_text
+
+    saved_json = json.loads(report_json.read_text(encoding="utf-8"))
+    assert saved_json["evaluation_mode"] == "simulated_offline_integration_harness"
+    assert saved_json["uses_oracle_gold_in_simulated_worker"] is True
 
     # Check all 3 cache regimes ran independently
     for reg in ("cold", "warm_no_cache", "warm_cached"):
