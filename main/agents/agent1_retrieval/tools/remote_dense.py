@@ -11,7 +11,7 @@ import httpx
 import numpy as np
 
 from core.config import get_run_settings
-from core.task_scheduler import raise_if_task_cancelled
+from core.task_scheduler import effective_http_timeout, make_cancellable_post, raise_if_task_cancelled
 from core.token_usage import metered_post
 
 
@@ -52,18 +52,21 @@ class RemoteDenseRetriever:
         remaining = deadline - now
         if remaining <= 0:
             raise DenseRetrievalError("embedding_timeout")
+        req_timeout = effective_http_timeout(remaining)
         token = (getattr(get_run_settings(), "REMOTE_INFERENCE_TOKEN", "") or "").strip()
-        req_kwargs: dict[str, Any] = {"json": {"texts": texts}, "timeout": remaining}
+        req_kwargs: dict[str, Any] = {"json": {"texts": texts}, "timeout": req_timeout}
         if token:
             req_kwargs["headers"] = {"Authorization": f"Bearer {token}"}
         try:
             response = metered_post(
-                client.post, f"{url}/api/embed", provider="kaggle", operation="api/embed",
+                make_cancellable_post(client), f"{url}/api/embed", provider="kaggle", operation="api/embed",
                 protocol="worker", **req_kwargs,
             )
         except httpx.TimeoutException as exc:
+            raise_if_task_cancelled("remote_dense_timeout")
             raise DenseRetrievalError("embedding_timeout") from exc
         except httpx.RequestError as exc:
+            raise_if_task_cancelled("remote_dense_request_error")
             self._unreachable_until[url] = time.monotonic() + 15.0
             raise DenseRetrievalError("embedding_worker_unreachable") from exc
         if time.monotonic() >= deadline:
@@ -102,7 +105,7 @@ class RemoteDenseRetriever:
         if not any(raw_texts) or not query.strip():
             raise DenseRetrievalError("missing_embedding_input")
 
-        deadline = time.monotonic() + timeout
+        deadline = time.monotonic() + effective_http_timeout(timeout)
         url = url.rstrip("/")
         raise_if_task_cancelled("remote_dense_query_embed")
         worker_model, revision, query_vectors = self._embed(client, url, model, [query.strip()[:self.MAX_TEXT_LENGTH]], deadline)

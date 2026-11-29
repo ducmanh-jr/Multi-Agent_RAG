@@ -20,6 +20,12 @@ import httpx
 from core.config import get_role_max_tokens, get_run_settings
 from core.db import get_cached_llm, log_api_usage, set_cached_llm
 from core.schemas import canonical_adapter_name
+from core.task_scheduler import (
+    TaskCancelledError,
+    effective_http_timeout,
+    make_cancellable_post,
+    raise_if_task_cancelled,
+)
 from core.token_usage import TokenBudgetStop, metered_post
 from core.worker_observations import record_provider_observation, record_worker_observation
 from utils.local_vulkan_setup import probe_ollama_models
@@ -95,7 +101,7 @@ class UnifiedLLMClient:
                     agent=agent,
                     model_tier=model_tier,
                 )
-            except TokenBudgetStop:
+            except (TokenBudgetStop, TaskCancelledError):
                 raise
             except Exception as e:
                 used_degraded_fallback = True
@@ -137,7 +143,7 @@ class UnifiedLLMClient:
                         "mode": target_mode,
                     },
                 )
-            except TokenBudgetStop:
+            except (TokenBudgetStop, TaskCancelledError):
                 raise
             except Exception as e:
                 logger.warning(f"Kaggle remote for agent '{agent}' failed ({e}). Cascading to Cloud Foundation Model for high-fidelity generative synthesis...")
@@ -155,7 +161,7 @@ class UnifiedLLMClient:
                 response_text = self._call_gemini(
                     prompt, system_instruction, temperature, max_tokens, json_mode
                 )
-            except TokenBudgetStop:
+            except (TokenBudgetStop, TaskCancelledError):
                 raise
             except Exception as e:
                 cloud_failure_reason = f"gemini_error:{type(e).__name__}"
@@ -177,7 +183,7 @@ class UnifiedLLMClient:
                 response_text = self._call_openai_compatible(
                     prompt, system_instruction, temperature, max_tokens, json_mode
                 )
-            except TokenBudgetStop:
+            except (TokenBudgetStop, TaskCancelledError):
                 raise
             except Exception as e:
                 cloud_failure_reason = f"{cloud_failure_reason};openai_error:{type(e).__name__}".lstrip(";")
@@ -234,15 +240,19 @@ class UnifiedLLMClient:
         self, base_url: str, endpoint: str, payload: dict[str, Any], timeout: float, adapter: str | None,
     ) -> httpx.Response:
         headers = self._worker_headers()
-        kwargs: dict[str, Any] = {"json": payload, "timeout": timeout}
+        req_timeout = effective_http_timeout(timeout)
+        kwargs: dict[str, Any] = {"json": payload, "timeout": req_timeout}
         if headers:
             kwargs["headers"] = headers
         try:
             response = metered_post(
-                self.http_client.post, f"{base_url}/{endpoint}", provider="kaggle", operation=endpoint,
+                make_cancellable_post(self.http_client), f"{base_url}/{endpoint}", provider="kaggle", operation=endpoint,
                 protocol="openai" if endpoint == "v1/chat/completions" else "worker", **kwargs,
             )
+        except TaskCancelledError:
+            raise
         except httpx.RequestError:
+            raise_if_task_cancelled(f"worker_request_error:{endpoint}")
             record_worker_observation(endpoint, adapter)
             raise
         record_worker_observation(endpoint, adapter, response)
@@ -322,7 +332,7 @@ class UnifiedLLMClient:
                     return {}
                 retry_msg = f", Retry-After={retry_hdr}s" if retry_hdr is not None else ""
                 raise RuntimeError(f"Kaggle endpoint /{clean_ep} busy (HTTP 503{retry_msg}).")
-        except TokenBudgetStop:
+        except (TokenBudgetStop, TaskCancelledError):
             raise
         except Exception as exc:
             if isinstance(exc, (httpx.TimeoutException, httpx.ConnectError)):
@@ -491,11 +501,12 @@ class UnifiedLLMClient:
                     payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
                 try:
+                    req_timeout = effective_http_timeout(35.0)
                     resp = metered_post(
-                        self.http_client.post, url, provider="gemini", operation="generateContent", protocol="gemini",
+                        make_cancellable_post(self.http_client), url, provider="gemini", operation="generateContent", protocol="gemini",
                         json=payload,
                         headers=headers,
-                        timeout=35.0,
+                        timeout=req_timeout,
                     )
                     if resp.status_code == 200:
                         log_api_usage("gemini", model, "generateContent")
@@ -603,7 +614,7 @@ class UnifiedLLMClient:
                     else:
                         cascade_reasons.append(f"{model}:http_{resp.status_code}")
                         resp.raise_for_status()
-                except TokenBudgetStop:
+                except (TokenBudgetStop, TaskCancelledError):
                     raise
                 except Exception as e:
                     last_error = e
@@ -823,7 +834,7 @@ class UnifiedLLMClient:
             except (httpx.TimeoutException, httpx.ConnectError) as exc:
                 self._circuit_breaker_until[base_url] = time.time() + 10.0
                 raise RuntimeError(f"Không thể kết nối tới Kaggle GPU Worker tại {base_url}.") from exc
-            except TokenBudgetStop:
+            except (TokenBudgetStop, TaskCancelledError):
                 raise
             except Exception:
                 pass
@@ -837,7 +848,7 @@ class UnifiedLLMClient:
             except (httpx.TimeoutException, httpx.ConnectError) as exc:
                 self._circuit_breaker_until[base_url] = time.time() + 10.0
                 raise RuntimeError(f"Không thể kết nối tới Kaggle GPU Worker tại {base_url}.") from exc
-            except TokenBudgetStop:
+            except (TokenBudgetStop, TaskCancelledError):
                 raise
             except Exception:
                 pass
@@ -866,7 +877,7 @@ class UnifiedLLMClient:
         except (httpx.TimeoutException, httpx.ConnectError) as exc:
             self._circuit_breaker_until[base_url] = time.time() + 10.0
             raise RuntimeError(f"Không thể kết nối tới Kaggle GPU Worker tại {base_url}.") from exc
-        except TokenBudgetStop:
+        except (TokenBudgetStop, TaskCancelledError):
             raise
         except Exception:
             pass

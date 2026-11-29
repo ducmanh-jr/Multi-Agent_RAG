@@ -30,7 +30,12 @@ from agents.agent1_retrieval.tools.remote_dense import (
 from agents.agent1_retrieval.tools.remote_rerank import MAX_CANDIDATES, RerankError, rerank_passages
 from core.config import get_run_settings
 from core.pdf_figures import extract_pdf_figures
-from core.task_scheduler import TaskCancelledError, raise_if_task_cancelled
+from core.task_scheduler import (
+    TaskCancelledError,
+    effective_http_timeout,
+    make_cancellable_post,
+    raise_if_task_cancelled,
+)
 from core.token_usage import metered_post
 from utils.bilingual import expand_bilingual_tokens
 from utils.logger import logger
@@ -509,15 +514,16 @@ def _embed_gemini_batch(
         {"model": clean_model, "content": {"parts": [{"text": (t or " ")[:2000]}]}}
         for t in texts
     ]
+    req_timeout = effective_http_timeout(timeout)
     response = metered_post(
-        client.post,
+        make_cancellable_post(client),
         url,
         provider="gemini",
         operation="embedding",
         protocol="gemini",
         headers={"x-goog-api-key": api_key},
         json={"requests": requests_payload},
-        timeout=timeout,
+        timeout=req_timeout,
     )
     if response.status_code in {404, 429, 503}:
         _GEMINI_EMBED_COOLDOWN_UNTIL = time.monotonic() + (3600.0 if response.status_code == 404 else 300.0)
