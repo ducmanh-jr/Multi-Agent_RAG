@@ -74,7 +74,7 @@ def is_strict_abstention(answer: str) -> bool:
 def extract_numbers_and_years_strict(text: str) -> List[str]:
     """Extract normalized numbers, comma-thousands integers, percentages, decimals, and 4-digit years."""
     cleaned = normalize_pdf_ligatures(text or "")
-    cleaned = re.sub(r"\[\d{1,3}\]", " ", cleaned)
+    cleaned = re.sub(r"\[\d+\]", " ", cleaned)
     cleaned = re.sub(r"(?i)\b(?:trang|page|mục|section|hình|figure|table|bảng)\s*\d+\b", " ", cleaned)
     cleaned = re.sub(r"\b\d{4}\.\d{4,5}(?:v\d+)?\b", " ", cleaned)
     raw_nums = re.findall(r"\b(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)%?\b", cleaned)
@@ -442,16 +442,20 @@ def compute_strict_groundedness(
         return 0.0
 
     # Sentence-level claim verification WITHOUT dropping short factual sentences (<= 25 chars).
-    # Keep trailing citation brackets placed after sentence punctuation (e.g. `28.4. [1]`) attached
-    # to their sentence so `[1]` scopes that sentence instead of being split off and discarded.
+    # Keep trailing citation brackets placed after sentence punctuation (e.g. `28.4. [1] [2]`)
+    # attached to their sentence so every `[k]` scopes that sentence instead of being split off.
     clean_ans = normalize_pdf_ligatures(re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL))
-    clean_ans = re.sub(r"([.!?])\s+(\[\d{1,3}\](?:\s*\[\d{1,3}\])*)", r"\1\2", clean_ans)
+    clean_ans = re.sub(
+        r"([.!?])\s+(\[\d+\](?:\s*\[\d+\])*)",
+        lambda m: m.group(1) + re.sub(r"\s+", "", m.group(2)),
+        clean_ans,
+    )
     raw_sents = []
-    for seg in re.split(r"(?<=[.!?])(?:\[\d{1,3}\])*\s+|\n+", clean_ans):
+    for seg in re.split(r"(?<=[.!?])(?:\[\d+\])*\s+|\n+", clean_ans):
         s_clean = seg.strip()
         if not s_clean or s_clean.startswith("#") or set(s_clean) <= {"-", "=", "*"}:
             continue
-        s_no_cite = re.sub(r"\[\d{1,3}\]", "", s_clean).strip()
+        s_no_cite = re.sub(r"\[\d+\]", "", s_clean).strip()
         if len(s_no_cite) >= 2:
             raw_sents.append(s_clean)
     if not raw_sents:
@@ -488,7 +492,11 @@ def compute_strict_groundedness(
 
     verified_count = 0
     for s in raw_sents:
-        cited_in_s = list(dict.fromkeys(int(m) for m in re.findall(r"\[(\d{1,3})\]", s)))
+        cited_in_s = list(dict.fromkeys(int(m) for m in re.findall(r"\[(\d+)\]", s)))
+        if cited_in_s and any(cid not in slot_map for cid in cited_in_s):
+            # Strict out-of-range citation guard: any fabricated/invalid `[k]` (even paired with
+            # a valid `[1]`, e.g. `[1] [999]` or `[1][10000]`) fails groundedness for this sentence.
+            continue
         scope_key: Optional[Tuple[int, ...]] = tuple(cited_in_s) if cited_in_s else None
         (
             scoped_context,
@@ -557,7 +565,7 @@ def compute_strict_groundedness(
             continue
 
         # 5. Cross-lingual token support (supports faithful EN<->VI translations as well as monolingual)
-        s_norm = normalize_word_numbers(re.sub(r"\[\d{1,3}\]", " ", s)).lower()
+        s_norm = normalize_word_numbers(re.sub(r"\[\d+\]", " ", s)).lower()
         s_tokens = {
             w for w in re.findall(r"[a-z0-9à-ỹ]+", s_norm)
             if w not in _STOPWORDS and (len(w) > 1 or w.isdigit())

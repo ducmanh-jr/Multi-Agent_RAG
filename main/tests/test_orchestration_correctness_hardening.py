@@ -3729,6 +3729,357 @@ def test_wave7_step4b_http_client_config_and_concurrent_task_client_isolation():
         srv_thread.join(timeout=1.0)
 
 
+# ===================== 13. POST-WAVE 7 P2 FIXES =====================
+
+def test_wave8_item1_capability_probe_strict_single_flight_past_2s(monkeypatch):
+    """
+    Regression test for strict single-flight capability probing when the leader runs > 2s:
+      - 1 leader held on `/health` for ~2.6s (exceeding the old 2.0s cap) while 2 healthy,
+        uncancelled waiters concurrently request `probe_all_capabilities()` for the exact same key.
+      - Server MUST receive EXACTLY 1 `/health` HTTP request total (never 3 duplicate probes),
+        and all 3 callers MUST return the leader's `online=True` snapshot.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import json
+    from core.config import RunConfig, use_run_config
+    from utils import local_vulkan_setup as lvs
+
+    health_hits = {"count": 0}
+    hits_lock = threading.Lock()
+    leader_entered = threading.Event()
+    release_leader = threading.Event()
+
+    class _SlowOnceHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            return
+
+        def do_GET(self):
+            if self.path == "/health":
+                with hits_lock:
+                    health_hits["count"] += 1
+                leader_entered.set()
+                release_leader.wait(timeout=5.0)
+                body = json.dumps({
+                    "status": "ok",
+                    "model": "Qwen/Qwen2.5-7B-Instruct",
+                    "adapters": ["router", "generator", "critic", "writer"],
+                    "pipeline": "gpu_finetune_7_models",
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), _SlowOnceHandler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    monkeypatch.setattr(lvs, "_PROBE_CACHE", None)
+    monkeypatch.setattr(lvs, "_PROBE_IN_FLIGHT", {})
+    monkeypatch.setattr(
+        lvs,
+        "probe_ollama_models",
+        lambda *a, **kw: {"online": False, "url": "http://127.0.0.1:1", "models": [], "cpu_min_model": "qwen2.5:1.5b", "cpu_max_model": "qwen2.5:7b"},
+    )
+    # Increase default kaggle probe timeout in this test so the 2.6s held response completes with 200
+    orig_probe_kaggle = lvs.probe_kaggle_worker
+    monkeypatch.setattr(
+        lvs,
+        "probe_kaggle_worker",
+        lambda remote_url=None, timeout=5.0: orig_probe_kaggle(remote_url=remote_url, timeout=5.0),
+    )
+
+    cfg = RunConfig.capture().with_overrides(
+        LOCAL_CPU_URL="http://127.0.0.1:1",
+        REMOTE_INFERENCE_URL=f"http://127.0.0.1:{port}",
+        GEMINI_API_KEY="",
+    )
+
+    results: list[dict[str, Any]] = []
+    res_lock = threading.Lock()
+    errors: list[BaseException] = []
+
+    def _caller():
+        try:
+            with use_run_config(cfg):
+                r = lvs.probe_all_capabilities()
+            with res_lock:
+                results.append(r)
+        except BaseException as exc:
+            errors.append(exc)
+
+    try:
+        t_leader = threading.Thread(target=_caller)
+        t_leader.start()
+        assert leader_entered.wait(timeout=2.0), "Leader did not reach /health"
+
+        # Spawn 2 healthy waiters while leader is held for 2.6s (> old 2.0s timeout cap!)
+        t_w1 = threading.Thread(target=_caller)
+        t_w2 = threading.Thread(target=_caller)
+        t_w1.start()
+        t_w2.start()
+
+        time.sleep(2.6)
+        assert health_hits["count"] == 1, (
+            f"Single-flight violated after 2.6s wait: server received {health_hits['count']} hits!"
+        )
+        release_leader.set()
+
+        for th in (t_leader, t_w1, t_w2):
+            th.join(timeout=5.0)
+            assert not th.is_alive()
+
+        assert not errors, f"Unexpected errors: {errors}"
+        assert len(results) == 3
+        assert all(r["kaggle_max"]["online"] is True for r in results)
+        assert health_hits["count"] == 1, f"Expected exactly 1 HTTP request across 3 callers, got {health_hits['count']}"
+        assert lvs._PROBE_IN_FLIGHT == {}
+    finally:
+        release_leader.set()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=1.0)
+
+
+def test_wave8_item2_groundedness_rejects_mixed_valid_and_invalid_citations():
+    """
+    Regression test for mixed valid + invalid citations in `compute_strict_groundedness()`:
+      - `"Alpha đạt 83% [1] [999]."` (valid [1] mixed with fabricated [999]) MUST score `0.0`.
+      - Post-period variant `"Alpha đạt 83%. [1] [999]"` MUST score `0.0`.
+      - 4+ digit out-of-range markers (`[1000]`, `[1][10000]`) MUST be recognized consistently
+        with `compute_strict_citation_f1()` (`\\d+`) and score `0.0`.
+      - Valid single/multi citations (`[1]`, `[1][2]`) continue scoring `1.0`.
+    """
+    from eval.strict_metrics import compute_strict_groundedness
+
+    two_sources = [
+        {"id": "u1", "doc_id": "doc_a", "page_no": 1, "text": "Model Alpha achieved 83% accuracy."},
+        {"id": "u2", "doc_id": "doc_b", "page_no": 1, "text": "Model Beta achieved 92% accuracy."},
+    ]
+    assert compute_strict_groundedness("Alpha đạt 83% [1].", two_sources) == 1.0
+    assert compute_strict_groundedness("Alpha đạt 83% [1] [999].", two_sources) == 0.0
+    assert compute_strict_groundedness("Alpha đạt 83%. [1] [999]", two_sources) == 0.0
+    assert compute_strict_groundedness("Alpha đạt 83% [1][0].", two_sources) == 0.0
+    assert compute_strict_groundedness("Alpha đạt 83% [1][10000].", two_sources) == 0.0
+    assert compute_strict_groundedness("Alpha đạt 83% [1000].", two_sources) == 0.0
+
+    # Mixed valid + out-of-range against explicit Writer `references` (only [1] declared)
+    writer_refs = [{"ref_id": 1, "doc_id": "doc_a", "page_no": 1, "unit_id": "u1", "preview": "Model Alpha achieved 83%"}]
+    assert compute_strict_groundedness("Alpha đạt 83% [1][2].", two_sources, references=writer_refs) == 0.0
+    assert compute_strict_groundedness("Alpha đạt 83% [1].", two_sources, references=writer_refs) == 1.0
+
+
+def test_wave8_item3_http_client_config_mounts_lifecycle_and_external_from_client():
+    """
+    Regression test for `HttpClientConfig` transport/mounts lifecycle and external `httpx.Client` cloning:
+      1. `mounts_factory` creates fresh independent transport instances for base client, Attempt A,
+         and Attempt B; closing Attempt A closes ONLY Attempt A's transport while Attempt B and base stay open.
+      2. Standard `httpx.HTTPTransport` mounts are cloned per attempt (distinct instances, settings preserved).
+      3. Non-standard custom transport passed in `mounts` WITHOUT `mounts_factory` is refused for
+         attempt cloning (never shared and prematurely closed when Attempt A ends).
+      4. External `httpx.Client(verify=False, proxy=..., mounts=...)` without `_http_client_config`
+         preserves TLS `verify`, `proxy`, and standard `mounts` cleanly in `from_client()`.
+    """
+    import httpx
+    import pytest
+    import ssl
+    from core.task_scheduler import (
+        HttpClientConfig,
+        _AttemptControl,
+        build_http_client,
+        make_cancellable_post,
+    )
+
+    class _TrackedTransport(httpx.BaseTransport):
+        def __init__(self):
+            self.closed = False
+            self.calls = 0
+
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            if self.closed:
+                raise RuntimeError("transport_already_closed")
+            self.calls += 1
+            return httpx.Response(200, json={"ok": True, "calls": self.calls})
+
+        def close(self) -> None:
+            self.closed = True
+
+    # 1. `mounts_factory` gives independent transports to base, Attempt A, and Attempt B
+    created_transports: list[_TrackedTransport] = []
+
+    def _make_mounts():
+        tr = _TrackedTransport()
+        created_transports.append(tr)
+        return {"https://mounted.test": tr}
+
+    cfg_factory = HttpClientConfig(timeout=10.0, mounts_factory=_make_mounts)
+    base_f = build_http_client(cfg_factory)
+    ctrl_a = _AttemptControl()
+    ctrl_b = _AttemptControl()
+    try:
+        client_a = ctrl_a.get_or_create_http_client(base_f)
+        client_b = ctrl_b.get_or_create_http_client(base_f)
+        assert len(created_transports) == 3
+        tr_base, tr_a, tr_b = created_transports
+        assert len({id(tr_base), id(tr_a), id(tr_b)}) == 3
+
+        assert client_a.post("https://mounted.test/a").status_code == 200
+        ctrl_a.close()
+        assert tr_a.closed is True
+        assert tr_b.closed is False, "Closing Attempt A must NEVER close Attempt B's mounted transport!"
+        assert tr_base.closed is False, "Closing Attempt A must NEVER close base client's mounted transport!"
+        assert client_b.post("https://mounted.test/b").status_code == 200
+        assert base_f.post("https://mounted.test/base").status_code == 200
+    finally:
+        ctrl_a.close()
+        ctrl_b.close()
+        base_f.close()
+
+    # 2. Standard `httpx.HTTPTransport` in `mounts` is cloned independently per attempt
+    std_mount = httpx.HTTPTransport(retries=3)
+    cfg_std = HttpClientConfig(timeout=10.0, mounts={"https://std.test": std_mount})
+    base_std = build_http_client(cfg_std)
+    ctrl_s1 = _AttemptControl()
+    ctrl_s2 = _AttemptControl()
+    try:
+        c_s1 = ctrl_s1.get_or_create_http_client(base_std)
+        c_s2 = ctrl_s2.get_or_create_http_client(base_std)
+        m_base = next(iter(base_std._mounts.values()))
+        m_s1 = next(iter(c_s1._mounts.values()))
+        m_s2 = next(iter(c_s2._mounts.values()))
+        assert len({id(std_mount), id(m_base), id(m_s1), id(m_s2)}) == 4
+        assert m_s1._pool._retries == 3 and m_s2._pool._retries == 3
+        ctrl_s1.close()
+        assert not c_s2.is_closed and not base_std.is_closed
+    finally:
+        ctrl_s1.close()
+        ctrl_s2.close()
+        base_std.close()
+        std_mount.close()
+
+    # 3. Custom live transport WITHOUT `mounts_factory`: refused by `for_attempt=True`, safe in `make_cancellable_post`
+    shared_custom = _TrackedTransport()
+    cfg_unsafe = HttpClientConfig(mounts={"https://custom.test": shared_custom})
+    with pytest.raises(TypeError, match="mounts_factory"):
+        cfg_unsafe.to_client_kwargs(for_attempt=True)
+
+    ext_custom = httpx.Client(mounts={"https://custom.test": shared_custom})
+    try:
+        async def _run_two_custom_tasks():
+            sched = TaskScheduler(
+                [ResearchTask("custom_a"), ResearchTask("custom_b")],
+                max_concurrency=2,
+                task_policies={
+                    "custom_a": TaskPolicy(timeout_seconds=5.0, max_retries=0),
+                    "custom_b": TaskPolicy(timeout_seconds=5.0, max_retries=0),
+                },
+            )
+
+            async def _exec(t, _deps):
+                post_fn = make_cancellable_post(ext_custom)
+                resp = await run_in_thread_cancellable(post_fn, f"https://custom.test/{t.id}")
+                return resp.status_code
+
+            return await sched.run(_exec)
+
+        out_custom = asyncio.run(_run_two_custom_tasks())
+        assert out_custom["custom_a"].output == 200
+        assert out_custom["custom_b"].output == 200
+        assert shared_custom.closed is False, "Shared custom mounted transport must stay open after attempts finish!"
+        assert ext_custom.post("https://custom.test/after").status_code == 200
+    finally:
+        ext_custom.close()
+
+    # 4. External `httpx.Client` without `_http_client_config`: preserves `verify=False`, `proxy`, and standard `mounts`
+    ext_tls_proxy = httpx.Client(
+        verify=False,
+        proxy="http://127.0.0.1:8080",
+        mounts={"https://api.example.test": httpx.HTTPTransport(retries=4, verify=False)},
+    )
+    ctrl_ext_a = _AttemptControl()
+    ctrl_ext_b = _AttemptControl()
+    try:
+        cloned_a = ctrl_ext_a.get_or_create_http_client(ext_tls_proxy)
+        cloned_b = ctrl_ext_b.get_or_create_http_client(ext_tls_proxy)
+        assert cloned_a._transport._pool._ssl_context.verify_mode == ssl.CERT_NONE
+        by_pat_a = {pat.pattern: tr for pat, tr in cloned_a._mounts.items()}
+        by_pat_ext = {pat.pattern: tr for pat, tr in ext_tls_proxy._mounts.items()}
+        assert "all://" in by_pat_a and "https://api.example.test" in by_pat_a
+        assert by_pat_a["all://"] is not by_pat_ext["all://"]
+        assert by_pat_a["all://"]._pool._proxy_url.port == 8080
+        assert by_pat_a["https://api.example.test"] is not by_pat_ext["https://api.example.test"]
+        assert by_pat_a["https://api.example.test"]._pool._retries == 4
+        assert by_pat_a["https://api.example.test"]._pool._ssl_context.verify_mode == ssl.CERT_NONE
+
+        ctrl_ext_a.close()
+        assert not cloned_b.is_closed and not ext_tls_proxy.is_closed
+    finally:
+        ctrl_ext_a.close()
+        ctrl_ext_b.close()
+        ext_tls_proxy.close()
+
+
+def test_wave8_item4_ndcg_at_k_uses_exact_cutoff_for_ideal_dcg():
+    """
+    Regression test for general `NDCG@K` when `K < 10` (and `K > 10`):
+      - With 2 relevant pages and `K = 1`, returning an ideal relevant page at rank 1 MUST yield
+        `ndcg_at_k == 1.0` (NOT `1 / 1.6309 ≈ 0.6131` from an `ideal[:10]` denominator!).
+      - With graded relevance `{p1: 2, p2: 1}` at `K = 1`: returning `p1` yields `1.0`; returning
+        `p2` yields `1/3 ≈ 0.3333`.
+      - Default `score_ranked_pages(ranked, relevant)` remains 100% backwards-compatible (`K = 10`).
+    """
+    import math
+    from eval.retrieval_metrics import score_ranked_pages
+
+    two_gold = [("2301.11111", 2), ("2301.11111", 7)]
+    # K = 1 with ideal top-1 hit among 2 relevant gold pages
+    res_k1 = compute_retrieval_ranking_metrics(
+        [{"doc_id": "2301.11111", "page_no": 2, "text": "target page 2"}],
+        [],
+        k=1,
+        gold_sources=two_gold,
+    )
+    assert res_k1 == {"recall_at_k": 0.5, "mrr": 1.0, "ndcg_at_k": 1.0}
+
+    # Direct `score_ranked_pages` with graded relevance at K = 1
+    graded_rel = {("doc_a", 1): 2, ("doc_a", 2): 1}
+    s_best = score_ranked_pages([("doc_a", 1), ("doc_a", 2)], graded_rel, k=1)
+    assert s_best["ndcg_at_k"] == 1.0 and s_best["mrr_at_k"] == 1.0 and s_best["recall_at_k"] == 0.5
+    s_sub = score_ranked_pages([("doc_a", 2), ("doc_a", 1)], graded_rel, k=1)
+    assert round(float(s_sub["ndcg_at_k"]), 4) == 0.3333
+
+    # K = 5 with 6 relevant pages and 5 ideal hits -> ndcg_at_k MUST be 1.0 (not truncated to 10)
+    six_gold = [("doc_b", p) for p in range(1, 7)]
+    five_hits = [{"doc_id": "doc_b", "page_no": p, "text": f"p{p}"} for p in range(1, 6)]
+    res_k5 = compute_retrieval_ranking_metrics(five_hits, [], k=5, gold_sources=six_gold)
+    assert res_k5["ndcg_at_k"] == 1.0
+    assert res_k5["mrr"] == 1.0
+    assert res_k5["recall_at_k"] == round(5 / 6, 4)
+
+    # K = 12 (> 10) with relevant hit at rank 12
+    twelve_docs = [{"doc_id": "distractor", "page_no": p, "text": "x"} for p in range(1, 12)] + [
+        {"doc_id": "2301.11111", "page_no": 7, "text": "target"}
+    ]
+    res_k12 = compute_retrieval_ranking_metrics(twelve_docs, [], k=12, gold_sources=[("2301.11111", 7)])
+    assert res_k12["recall_at_k"] == 1.0
+    assert res_k12["mrr"] == round(1 / 12, 4)
+    assert res_k12["ndcg_at_k"] == round(1.0 / math.log2(13), 4)
+
+    # Default K=10 call preserves exact 4 legacy keys
+    legacy = score_ranked_pages([("doc_a", 1)], {("doc_a", 1): 1})
+    assert set(legacy.keys()) == {"recall_at_5", "recall_at_10", "mrr_at_10", "ndcg_at_10"}
+    assert legacy["ndcg_at_10"] == 1.0
+
+
+
+
+
+
 
 
 

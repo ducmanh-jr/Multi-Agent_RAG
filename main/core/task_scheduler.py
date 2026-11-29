@@ -14,11 +14,146 @@ from typing import Any
 from core.research_tasks import DependencyStatus, ResearchPlan, ResearchTask, TaskStatus
 
 
+def _extract_httpcore_limits(pool: Any) -> Any:
+    """Extract `httpx.Limits` from an httpcore pool if present."""
+    if pool is None:
+        return None
+    try:
+        import httpx
+
+        max_conn = getattr(pool, "_max_connections", None)
+        max_ka = getattr(pool, "_max_keepalive_connections", None)
+        ka_exp = getattr(pool, "_keepalive_expiry", None)
+        if max_conn is not None or max_ka is not None or ka_exp is not None:
+            return httpx.Limits(
+                max_connections=max_conn,
+                max_keepalive_connections=max_ka,
+                keepalive_expiry=ka_exp,
+            )
+    except Exception:
+        return None
+    return None
+
+
+def _clone_standard_http_transport(transport: Any) -> Any:
+    """
+    Create a brand-new, independent `httpx.HTTPTransport` mirroring `transport`'s TLS (`SSLContext`),
+    proxy, limits, retries, and HTTP version settings so closing one attempt's client NEVER closes
+    another attempt's or the base client's transport.
+    Returns `None` if `transport` is a non-standard custom `BaseTransport` that cannot be safely cloned.
+    """
+    if transport is None:
+        return None
+    import httpx
+
+    if type(transport) is not httpx.HTTPTransport:
+        return None
+    pool = getattr(transport, "_pool", None)
+    if pool is None:
+        return httpx.HTTPTransport()
+
+    kwargs: dict[str, Any] = {}
+    ssl_ctx = getattr(pool, "_ssl_context", None)
+    if ssl_ctx is not None:
+        kwargs["verify"] = ssl_ctx
+    limits = _extract_httpcore_limits(pool)
+    if limits is not None:
+        kwargs["limits"] = limits
+    retries = getattr(pool, "_retries", 0)
+    if isinstance(retries, int) and retries > 0:
+        kwargs["retries"] = retries
+    if hasattr(pool, "_http1"):
+        kwargs["http1"] = bool(pool._http1)
+    if hasattr(pool, "_http2"):
+        kwargs["http2"] = bool(pool._http2)
+    local_addr = getattr(pool, "_local_address", None)
+    if local_addr is not None:
+        kwargs["local_address"] = local_addr
+    uds = getattr(pool, "_uds", None)
+    if uds is not None:
+        kwargs["uds"] = uds
+    sock_opts = getattr(pool, "_socket_options", None)
+    if sock_opts is not None:
+        kwargs["socket_options"] = sock_opts
+
+    proxy_url = getattr(pool, "_proxy_url", None)
+    if proxy_url is not None:
+        scheme = proxy_url.scheme.decode("ascii") if isinstance(proxy_url.scheme, bytes) else str(proxy_url.scheme)
+        host = proxy_url.host.decode("ascii") if isinstance(proxy_url.host, bytes) else str(proxy_url.host)
+        target = proxy_url.target.decode("ascii") if isinstance(proxy_url.target, bytes) else str(proxy_url.target)
+        port_part = f":{proxy_url.port}" if getattr(proxy_url, "port", None) is not None else ""
+        url_str = f"{scheme}://{host}{port_part}{target}"
+        proxy_headers: dict[str, str] = {}
+        for hk, hv in getattr(pool, "_proxy_headers", ()) or ():
+            k_str = hk.decode("latin-1") if isinstance(hk, bytes) else str(hk)
+            v_str = hv.decode("latin-1") if isinstance(hv, bytes) else str(hv)
+            proxy_headers[k_str] = v_str
+        proxy_ssl = getattr(pool, "_proxy_ssl_context", None)
+        kwargs["proxy"] = httpx.Proxy(
+            url=url_str,
+            headers=proxy_headers or None,
+            ssl_context=proxy_ssl,
+        )
+
+    return httpx.HTTPTransport(**kwargs)
+
+
+def _mounts_are_clone_safe(mounts: Mapping[Any, Any] | None) -> bool:
+    if not mounts:
+        return True
+    try:
+        import httpx
+
+        return all(v is None or type(v) is httpx.HTTPTransport for v in mounts.values())
+    except Exception:
+        return False
+
+
+def _can_clone_client_for_attempt(
+    client: Any,
+    method_name: str,
+    client_config: "HttpClientConfig | None" = None,
+) -> bool:
+    """
+    Return True only when a per-attempt `httpx.Client` can be constructed with 100% isolated
+    transports (no shared custom `BaseTransport` / `MockTransport` instances that `close()`
+    would tear down for sibling attempts or the base client).
+    """
+    try:
+        import httpx
+
+        if not isinstance(client, httpx.Client):
+            return False
+        if method_name in getattr(client, "__dict__", {}):
+            return False
+        if type(getattr(client, "_transport", None)) is not httpx.HTTPTransport:
+            return False
+
+        cfg = client_config if isinstance(client_config, HttpClientConfig) else getattr(client, "_http_client_config", None)
+        if isinstance(cfg, HttpClientConfig):
+            if cfg.mounts_factory is not None:
+                return True
+            if cfg.mounts is not None:
+                return _mounts_are_clone_safe(cfg.mounts)
+
+        raw_mounts = getattr(client, "_mounts", None)
+        if isinstance(raw_mounts, Mapping) and raw_mounts:
+            return _mounts_are_clone_safe(raw_mounts)
+        return True
+    except Exception:
+        return False
+
+
 @dataclass(frozen=True)
 class HttpClientConfig:
     """
     Canonical HTTP client configuration shared between `UnifiedLLMClient` and per-attempt
     pooled `httpx.Client` instances created inside `_AttemptControl.get_or_create_http_client()`.
+
+    Use `mounts_factory` (preferred for custom transports) so every client/attempt receives fresh,
+    independent transport instances. Standard `httpx.HTTPTransport` values in `mounts` are cloned
+    into fresh instances per client; live non-standard `BaseTransport` instances are never shared
+    across attempts.
     """
 
     timeout: Any = 120.0
@@ -35,8 +170,9 @@ class HttpClientConfig:
     proxy: Any = None
     limits: Any = None
     mounts: Mapping[str, Any] | None = None
+    mounts_factory: Callable[[], Mapping[str, Any]] | None = None
 
-    def to_client_kwargs(self) -> dict[str, Any]:
+    def to_client_kwargs(self, *, for_attempt: bool = False) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "timeout": self.timeout,
             "follow_redirects": bool(self.follow_redirects),
@@ -61,13 +197,37 @@ class HttpClientConfig:
             kwargs["proxy"] = self.proxy
         if self.limits is not None:
             kwargs["limits"] = self.limits
-        if isinstance(self.mounts, Mapping) and self.mounts:
-            kwargs["mounts"] = dict(self.mounts)
+        if self.mounts_factory is not None:
+            built_mounts = dict(self.mounts_factory())
+            if built_mounts:
+                kwargs["mounts"] = built_mounts
+        elif isinstance(self.mounts, Mapping) and self.mounts:
+            resolved_mounts: dict[str, Any] = {}
+            for pattern, tr in self.mounts.items():
+                if tr is None:
+                    resolved_mounts[str(pattern)] = None
+                else:
+                    cloned = _clone_standard_http_transport(tr)
+                    if cloned is not None:
+                        resolved_mounts[str(pattern)] = cloned
+                    elif for_attempt:
+                        raise TypeError(
+                            f"Mount {pattern!r} uses a custom transport ({type(tr).__name__}) without "
+                            "a `mounts_factory`; refusing to share a live transport instance across attempts."
+                        )
+                    else:
+                        resolved_mounts[str(pattern)] = tr
+            kwargs["mounts"] = resolved_mounts
         return kwargs
 
     @classmethod
     def from_client(cls, base_client: Any) -> "HttpClientConfig":
-        """Build an `HttpClientConfig` from an attached config or by inspecting an existing `httpx.Client`."""
+        """
+        Build an `HttpClientConfig` from an attached config or by inspecting an existing `httpx.Client`
+        (preserving `headers`, `cookies`, `params`, `timeout`, `follow_redirects`, `auth`, `base_url`,
+        `event_hooks`, `trust_env`, `limits`, TLS `verify`/`cert` via `SSLContext`, `proxy`, and
+        freshly cloned `HTTPTransport` mounts).
+        """
         attached = getattr(base_client, "_http_client_config", None)
         if isinstance(attached, cls):
             return attached
@@ -86,23 +246,28 @@ class HttpClientConfig:
         params = dict(raw_params) if raw_params else None
         trust_env = bool(getattr(base_client, "_trust_env", True))
 
-        limits = None
-        try:
-            import httpx
+        transport = getattr(base_client, "_transport", None)
+        pool = getattr(transport, "_pool", None)
+        limits = _extract_httpcore_limits(pool)
+        ssl_ctx = getattr(pool, "_ssl_context", None)
+        verify: Any = ssl_ctx if ssl_ctx is not None else True
 
-            pool = getattr(getattr(base_client, "_transport", None), "_pool", None)
-            if pool is not None:
-                max_conn = getattr(pool, "_max_connections", None)
-                max_ka = getattr(pool, "_max_keepalive_connections", None)
-                ka_exp = getattr(pool, "_keepalive_expiry", None)
-                if max_conn is not None or max_ka is not None or ka_exp is not None:
-                    limits = httpx.Limits(
-                        max_connections=max_conn,
-                        max_keepalive_connections=max_ka,
-                        keepalive_expiry=ka_exp,
-                    )
-        except Exception:
-            limits = None
+        mounts_factory: Callable[[], Mapping[str, Any]] | None = None
+        raw_mounts = getattr(base_client, "_mounts", None)
+        if isinstance(raw_mounts, Mapping) and raw_mounts:
+            if _mounts_are_clone_safe(raw_mounts):
+                mount_specs = [
+                    (getattr(pat, "pattern", str(pat)), tr)
+                    for pat, tr in raw_mounts.items()
+                ]
+
+                def _clone_mounts_factory() -> dict[str, Any]:
+                    return {
+                        pat_str: (_clone_standard_http_transport(tr) if tr is not None else None)
+                        for pat_str, tr in mount_specs
+                    }
+
+                mounts_factory = _clone_mounts_factory
 
         return cls(
             timeout=getattr(base_client, "timeout", 120.0),
@@ -114,15 +279,17 @@ class HttpClientConfig:
             cookies=cookies,
             params=params,
             trust_env=trust_env,
+            verify=verify,
             limits=limits,
+            mounts_factory=mounts_factory,
         )
 
 
-def build_http_client(config: HttpClientConfig) -> Any:
+def build_http_client(config: HttpClientConfig, *, for_attempt: bool = False) -> Any:
     """Create an `httpx.Client` from `HttpClientConfig` and attach the canonical config for per-attempt cloning."""
     import httpx
 
-    client = httpx.Client(**config.to_client_kwargs())
+    client = httpx.Client(**config.to_client_kwargs(for_attempt=for_attempt))
     client._http_client_config = config  # type: ignore[attr-defined]
     return client
 
@@ -201,7 +368,7 @@ class _AttemptControl:
             if existing is not None and not getattr(existing, "is_closed", False):
                 return existing
             resolved_cfg = config if isinstance(config, HttpClientConfig) else HttpClientConfig.from_client(base_client)
-            pooled = build_http_client(resolved_cfg)
+            pooled = build_http_client(resolved_cfg, for_attempt=True)
             self._pooled_clients[key] = pooled
             return pooled
 
@@ -344,24 +511,48 @@ def effective_http_timeout(default_timeout: float, *, min_timeout: float = 0.01)
 
 
 def _abort_httpx_client_sockets(client: Any) -> None:
-    """Best-effort immediate socket shutdown + close for an in-flight scoped `httpx.Client`."""
+    """Best-effort immediate socket shutdown + close for an in-flight scoped `httpx.Client` (main & mounted transports)."""
     try:
-        pool = getattr(getattr(client, "_transport", None), "_pool", None)
-        for conn in list(getattr(pool, "_connections", ()) or ()):
-            for holder in (conn, getattr(conn, "_connection", None)):
-                ns = getattr(holder, "_network_stream", None)
-                sock = getattr(ns, "_sock", None)
-                if sock is not None:
-                    try:
-                        sock.shutdown(socket.SHUT_RDWR)
-                    except OSError:
-                        pass
+        transports = [getattr(client, "_transport", None)]
+        mounts = getattr(client, "_mounts", None)
+        if isinstance(mounts, Mapping):
+            transports.extend(mounts.values())
+        for tr in transports:
+            pool = getattr(tr, "_pool", None)
+            for conn in list(getattr(pool, "_connections", ()) or ()):
+                for holder in (conn, getattr(conn, "_connection", None)):
+                    ns = getattr(holder, "_network_stream", None)
+                    sock = getattr(ns, "_sock", None)
+                    if sock is not None:
+                        try:
+                            sock.shutdown(socket.SHUT_RDWR)
+                        except OSError:
+                            pass
     except Exception:
         pass
     try:
         client.close()
     except Exception:
         pass
+
+
+def _raise_if_deadline_timeout(exc: BaseException, stage: str, *, deadline_clamped: bool = False) -> None:
+    """
+    Re-raise as `TaskCancelledError` if the active task was cooperatively cancelled OR if an
+    HTTP timeout fired right at the clamped task deadline (eliminating the sub-millisecond race
+    where OS socket `ReadTimeout` fires right before `asyncio.timeout` sets `cancel_event`).
+    """
+    raise_if_task_cancelled(stage)
+    try:
+        import httpx
+
+        is_timeout_exc = isinstance(exc, (TimeoutError, httpx.TimeoutException))
+    except Exception:
+        is_timeout_exc = isinstance(exc, TimeoutError)
+    if is_timeout_exc:
+        rem = get_remaining_task_timeout()
+        if rem is not None and (rem <= 0.005 or (deadline_clamped and rem <= 0.05)):
+            raise TaskCancelledError(f"Scheduled task deadline exhausted at stage '{stage}'.") from exc
 
 
 def make_cancellable_post(
@@ -384,31 +575,26 @@ def make_cancellable_post(
         raise_if_task_cancelled("http_pre_request")
         req_kwargs = dict(kwargs)
         raw_timeout = req_kwargs.get("timeout")
+        deadline_clamped = False
         if isinstance(raw_timeout, (int, float)):
-            req_kwargs["timeout"] = effective_http_timeout(float(raw_timeout))
+            eff = effective_http_timeout(float(raw_timeout))
+            deadline_clamped = eff < float(raw_timeout)
+            req_kwargs["timeout"] = eff
         elif raw_timeout is None:
             rem = get_remaining_task_timeout()
             if rem is not None:
                 if rem <= 0:
                     raise TaskCancelledError("Scheduled task deadline exhausted before HTTP request.")
+                deadline_clamped = True
                 req_kwargs["timeout"] = max(0.01, rem)
 
-        use_attempt_pool = False
-        try:
-            import httpx
-            use_attempt_pool = (
-                isinstance(client, httpx.Client)
-                and type(getattr(client, "_transport", None)) is httpx.HTTPTransport
-                and "post" not in getattr(client, "__dict__", {})
-            )
-        except Exception:
-            use_attempt_pool = False
+        use_attempt_pool = _can_clone_client_for_attempt(client, "post", client_config)
 
         if not use_attempt_pool:
             try:
                 resp = client.post(url, **req_kwargs)
-            except Exception:
-                raise_if_task_cancelled("http_post_error")
+            except Exception as exc:
+                _raise_if_deadline_timeout(exc, "http_post_error", deadline_clamped=deadline_clamped)
                 raise
             raise_if_task_cancelled("http_post_response")
             return resp
@@ -417,8 +603,8 @@ def make_cancellable_post(
         try:
             raise_if_task_cancelled("http_pre_send")
             resp = pooled.post(url, **req_kwargs)
-        except Exception:
-            raise_if_task_cancelled("http_aborted_in_flight")
+        except Exception as exc:
+            _raise_if_deadline_timeout(exc, "http_aborted_in_flight", deadline_clamped=deadline_clamped)
             raise
         raise_if_task_cancelled("http_post_response")
         return resp
@@ -455,28 +641,27 @@ def cancellable_get(
         return httpx.get(url, timeout=timeout, **req_kwargs)
 
     raise_if_task_cancelled("http_get_pre_request")
+    deadline_clamped = False
     if isinstance(timeout, (int, float)):
         req_timeout: Any = effective_http_timeout(float(timeout))
+        deadline_clamped = float(req_timeout) < float(timeout)
     else:
         rem = get_remaining_task_timeout()
         if rem is not None:
             if rem <= 0:
                 raise TaskCancelledError("Scheduled task deadline exhausted before HTTP GET request.")
+            deadline_clamped = True
             req_timeout = max(0.01, rem)
         else:
             req_timeout = timeout
 
     if client is not None:
-        use_attempt_pool = (
-            isinstance(client, httpx.Client)
-            and type(getattr(client, "_transport", None)) is httpx.HTTPTransport
-            and "get" not in getattr(client, "__dict__", {})
-        )
+        use_attempt_pool = _can_clone_client_for_attempt(client, "get")
         if not use_attempt_pool:
             try:
                 resp = client.get(url, timeout=req_timeout, **req_kwargs)
-            except Exception:
-                raise_if_task_cancelled("http_get_error")
+            except Exception as exc:
+                _raise_if_deadline_timeout(exc, "http_get_error", deadline_clamped=deadline_clamped)
                 raise
             raise_if_task_cancelled("http_get_response")
             return resp
@@ -484,8 +669,8 @@ def cancellable_get(
         try:
             raise_if_task_cancelled("http_get_pre_send")
             resp = pooled.get(url, timeout=req_timeout, **req_kwargs)
-        except Exception:
-            raise_if_task_cancelled("http_get_aborted_in_flight")
+        except Exception as exc:
+            _raise_if_deadline_timeout(exc, "http_get_aborted_in_flight", deadline_clamped=deadline_clamped)
             raise
         raise_if_task_cancelled("http_get_response")
         return resp
@@ -495,8 +680,8 @@ def cancellable_get(
     try:
         raise_if_task_cancelled("http_get_pre_send")
         resp = scoped.get(url, timeout=req_timeout, **req_kwargs)
-    except Exception:
-        raise_if_task_cancelled("http_get_aborted_in_flight")
+    except Exception as exc:
+        _raise_if_deadline_timeout(exc, "http_get_aborted_in_flight", deadline_clamped=deadline_clamped)
         raise
     finally:
         unregister()

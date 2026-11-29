@@ -52,32 +52,55 @@ def bbox_containment(pred_box: Sequence[float] | None, gold_box: Sequence[float]
     return ((ix1 - ix0) * (iy1 - iy0)) / gold_area if gold_area > 0 else 0.0
 
 
-def score_ranked_pages(ranked: Sequence[Page], relevant: Mapping[Page, int]) -> dict[str, float | None]:
-    """A page gains credit once. Duplicate passages keep their original rank slots."""
+def score_ranked_pages(
+    ranked: Sequence[Page],
+    relevant: Mapping[Page, int],
+    *,
+    k: int = CANDIDATE_LIMIT,
+) -> dict[str, float | None]:
+    """
+    A page gains credit once. Duplicate passages keep their original rank slots.
+    Applies the same cutoff `k` (default `CANDIDATE_LIMIT=10`) to both DCG@K and
+    ideal DCG@K so `nDCG@K` is exact for every `K` (e.g. `K=1`, `K=5`, `K=10`, `K=20`).
+    """
+    cutoff = max(1, int(k))
     if not relevant:
-        return dict.fromkeys(METRICS)
+        empty = dict.fromkeys(METRICS)
+        if cutoff != CANDIDATE_LIMIT:
+            empty.update({"recall_at_k": None, "mrr_at_k": None, "ndcg_at_k": None})
+        return empty
 
     credited = set()
     gains = []
-    for location in ranked[:CANDIDATE_LIMIT]:
+    for location in ranked[:cutoff]:
         grade = relevant.get(location, 0)
         gains.append(grade if location not in credited else 0)
         credited.add(location)
 
-    def recall(cutoff: int) -> float:
-        return sum(grade > 0 for grade in gains[:cutoff]) / len(relevant)
+    def recall(limit: int) -> float:
+        return sum(grade > 0 for grade in gains[:limit]) / len(relevant)
 
     def dcg(grades: Sequence[int]) -> float:
         return sum((2**grade - 1) / math.log2(rank + 1) for rank, grade in enumerate(grades, start=1))
 
-    ideal = sorted(relevant.values(), reverse=True)[:CANDIDATE_LIMIT]
+    ideal = sorted(relevant.values(), reverse=True)[:cutoff]
+    idcg = dcg(ideal)
     first_hit = next((rank for rank, grade in enumerate(gains, start=1) if grade), None)
-    return {
-        "recall_at_5": recall(5),
-        "recall_at_10": recall(CANDIDATE_LIMIT),
-        "mrr_at_10": 1 / first_hit if first_hit else 0.0,
-        "ndcg_at_10": dcg(gains) / dcg(ideal),
+    recall_k = recall(cutoff)
+    mrr_k = 1 / first_hit if first_hit else 0.0
+    ndcg_k = (dcg(gains) / idcg) if idcg > 0 else 0.0
+
+    out: dict[str, float | None] = {
+        "recall_at_5": recall(min(5, cutoff)),
+        "recall_at_10": recall_k,
+        "mrr_at_10": mrr_k,
+        "ndcg_at_10": ndcg_k,
     }
+    if cutoff != CANDIDATE_LIMIT:
+        out["recall_at_k"] = recall_k
+        out["mrr_at_k"] = mrr_k
+        out["ndcg_at_k"] = ndcg_k
+    return out
 
 
 def _chunk_matches_gold_region(

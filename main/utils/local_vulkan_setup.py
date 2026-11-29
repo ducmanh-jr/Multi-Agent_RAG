@@ -406,28 +406,25 @@ def probe_all_capabilities(force_refresh: bool = False, *, live_gemini_probe: bo
 
         if not is_leader:
             assert wait_event is not None
-            _wait_for_in_flight_probe(wait_event, max_wait=2.0)
+            # Strict single-flight: NEVER launch a duplicate probe while an active leader is still
+            # probing the same key. Wait in short cancellable slices that honor this caller's own
+            # task deadline / cancellation event until the leader finishes or hands off leadership.
+            while not wait_event.is_set():
+                _wait_for_in_flight_probe(wait_event, max_wait=0.5)
+                raise_if_task_cancelled("probe_all_capabilities_post_wait")
+                with _PROBE_LOCK:
+                    if not force_refresh and _PROBE_CACHE is not None and _PROBE_CACHE[0] == key:
+                        return _PROBE_CACHE[2]
+                    if _PROBE_IN_FLIGHT.get(key) is not wait_event:
+                        break
             raise_if_task_cancelled("probe_all_capabilities_post_wait")
             with _PROBE_LOCK:
                 cached = _PROBE_CACHE
                 if cached is not None and cached[0] == key:
                     return cached[2]
-                # Leader finished without populating cache (e.g. leader was cancelled) OR wait cap hit:
-                # loop once so a healthy waiter can claim leadership if no leader remains.
-                if key not in _PROBE_IN_FLIGHT:
-                    continue
-            # Leader is still running past the 2.0s cap and waiter is NOT cancelled: run direct probe cleanly
-            status = _execute_capability_probe(
-                settings,
-                gemini_ready=gemini_ready,
-                default_model=default_model,
-                do_live_probe=do_live_probe,
-                force_refresh=force_refresh,
-            )
-            raise_if_task_cancelled("probe_all_capabilities_before_cache_write")
-            with _PROBE_LOCK:
-                _PROBE_CACHE = (key, time.monotonic(), status)
-            return status
+            # Leader exited without populating cache (e.g., leader was cancelled): re-enter the
+            # outer loop so at most ONE healthy waiter atomically claims leadership under _PROBE_LOCK.
+            continue
 
         assert leader_event is not None
         try:

@@ -41,7 +41,7 @@ from eval.ablation_study import (  # noqa: E402
     run_per_agent_autonomy_ablation,
     run_pipeline_vs_hub_ablation,
 )
-from eval.retrieval_metrics import CANDIDATE_LIMIT as _RM_CANDIDATE_LIMIT, score_ranked_pages  # noqa: E402
+from eval.retrieval_metrics import score_ranked_pages  # noqa: E402
 from eval.strict_metrics import (  # noqa: E402
     _normalize_doc_key,
     _resolve_citation_slots,
@@ -391,30 +391,11 @@ def compute_retrieval_ranking_metrics(
                 page_int = 1
             ranked.append((doc_key, page_int))
 
-        if cutoff <= _RM_CANDIDATE_LIMIT:
-            page_scores = score_ranked_pages(ranked[:cutoff], relevant)
-            return {
-                "recall_at_k": round(float(page_scores["recall_at_10"] or 0.0), 4),
-                "mrr": round(float(page_scores["mrr_at_10"] or 0.0), 4),
-                "ndcg_at_k": round(float(page_scores["ndcg_at_10"] or 0.0), 4),
-            }
-        # Exact general-K extension matching `score_ranked_pages` semantics when k > 10
-        credited: set[tuple[str, int]] = set()
-        gains: list[int] = []
-        for loc in ranked[:cutoff]:
-            grade = relevant.get(loc, 0)
-            gains.append(grade if loc not in credited else 0)
-            credited.add(loc)
-        recall_val = sum(g > 0 for g in gains) / len(relevant)
-        first_hit = next((rank for rank, g in enumerate(gains, start=1) if g > 0), None)
-        mrr_val = (1.0 / first_hit) if first_hit is not None else 0.0
-        dcg = sum(((2 ** g) - 1) / math.log2(rank + 1) for rank, g in enumerate(gains, start=1))
-        ideal = sorted(relevant.values(), reverse=True)[:cutoff]
-        idcg = sum(((2 ** g) - 1) / math.log2(rank + 1) for rank, g in enumerate(ideal, start=1))
+        page_scores = score_ranked_pages(ranked, relevant, k=cutoff)
         return {
-            "recall_at_k": round(recall_val, 4),
-            "mrr": round(mrr_val, 4),
-            "ndcg_at_k": round((dcg / idcg) if idcg > 0 else 0.0, 4),
+            "recall_at_k": round(float(page_scores.get("recall_at_k", page_scores["recall_at_10"]) or 0.0), 4),
+            "mrr": round(float(page_scores.get("mrr_at_k", page_scores["mrr_at_10"]) or 0.0), 4),
+            "ndcg_at_k": round(float(page_scores.get("ndcg_at_k", page_scores["ndcg_at_10"]) or 0.0), 4),
         }
 
     keywords = [str(kw).strip() for kw in (gold_keywords or []) if str(kw).strip()]
