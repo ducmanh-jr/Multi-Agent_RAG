@@ -1363,3 +1363,419 @@ def test_p2_real_retrieval_workers_abort_promptly_on_cooperative_cancellation(mo
     assert bm25_calls["count"] == 0, f"BM25 should not run after FTS cancellation, saw {bm25_calls['count']}"
 
 
+# ===================== 10. WAVE 5 HARDENING (REAL HTTP ABORT, EXT DEPS, STALE TRACE) =====================
+
+def test_wave5_p1_real_loopback_http_requests_abort_promptly_on_task_timeout_and_schedule_cancel():
+    """
+    Proves REAL in-flight blocking HTTP requests over a live loopback TCP server (`127.0.0.1:0`)
+    are genuinely aborted in < 1s (NOT blocked for the configured 45.0s HTTP timeout):
+      A. `RemoteDenseRetriever.rank(..., timeout=45.0)` inside `TaskScheduler(timeout_seconds=0.2)`
+         clamps timeout + closes scoped socket -> raises `TaskCancelledError`, leaves shared
+         `httpx.Client` open, and does NOT poison `_unreachable_until`.
+      B. `rerank_passages(..., timeout=45.0)` with a long per-task timeout (`30.0s`) is aborted
+         immediately when the outer schedule times out early (`run_timeout_seconds=0.18`).
+    """
+    import socket
+    import httpx
+    import pytest
+    from agents.agent1_retrieval.tools.remote_dense import RemoteDenseRetriever
+    from agents.agent1_retrieval.tools.remote_rerank import rerank_passages
+    from core.task_scheduler import ScheduleTimeoutError, TaskCancelledError
+
+    stop_server = threading.Event()
+    accepted_conns: list[socket.socket] = []
+
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(4)
+    srv.settimeout(0.2)
+
+    def _stall_server():
+        while not stop_server.is_set():
+            try:
+                conn, _ = srv.accept()
+                accepted_conns.append(conn)
+                # Hold socket open without replying so client blocks in recv()!
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    server_thread = threading.Thread(target=_stall_server, daemon=True)
+    server_thread.start()
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        passages = [
+            {"id": "p1", "text": "Transformer achieves 28.4 BLEU on WMT14."},
+            {"id": "p2", "text": "RAG-Sequence achieves 44.5 on Natural Questions."},
+        ]
+
+        # ---- Case A: Real RemoteDenseRetriever.rank (HTTP timeout 45s vs task timeout 0.2s) ----
+        retriever = RemoteDenseRetriever()
+        dense_done = threading.Event()
+        dense_obs = {"exc": None, "elapsed": 99.0}
+
+        with httpx.Client(timeout=45.0) as shared_client:
+            def _run_real_dense():
+                t0 = time.perf_counter()
+                try:
+                    return retriever.rank(
+                        "BLEU score",
+                        passages,
+                        top_k=2,
+                        client=shared_client,
+                        url=base_url,
+                        model="BAAI/bge-m3",
+                        timeout=45.0,
+                    )
+                except BaseException as exc:
+                    dense_obs["exc"] = type(exc).__name__
+                    raise
+                finally:
+                    dense_obs["elapsed"] = time.perf_counter() - t0
+                    dense_done.set()
+
+            async def _sched_dense():
+                sched = TaskScheduler(
+                    [ResearchTask("real_dense_http")],
+                    max_concurrency=1,
+                    task_policies={"real_dense_http": TaskPolicy(timeout_seconds=0.2, max_retries=0)},
+                )
+                return await sched.run(lambda t, d: run_in_thread_cancellable(_run_real_dense))
+
+            outcomes = asyncio.run(asyncio.wait_for(_sched_dense(), timeout=5.0))
+            assert outcomes["real_dense_http"].status == TaskStatus.FAILED
+            assert isinstance(outcomes["real_dense_http"].error, TaskTimeoutError)
+            assert dense_done.wait(timeout=1.5), "Real HTTP dense worker thread stayed blocked!"
+            assert dense_obs["elapsed"] < 1.2, f"Expected <1.2s abort, took {dense_obs['elapsed']:.2f}s"
+            assert dense_obs["exc"] == TaskCancelledError.__name__
+            assert retriever._unreachable_until == {}, "Cancelled request must NOT poison circuit breaker!"
+            assert not shared_client.is_closed, "Shared httpx.Client must remain open for sibling branches!"
+
+            # ---- Case B: Real rerank_passages aborted early by ScheduleTimeoutError (0.18s vs 30s task) ----
+            rerank_done = threading.Event()
+            rerank_obs = {"exc": None, "elapsed": 99.0}
+
+            def _run_real_rerank():
+                t0 = time.perf_counter()
+                try:
+                    return rerank_passages(
+                        "BLEU score",
+                        passages,
+                        client=shared_client,
+                        url=base_url,
+                        model="BAAI/bge-reranker-v2-m3",
+                        timeout=45.0,
+                    )
+                except BaseException as exc:
+                    rerank_obs["exc"] = type(exc).__name__
+                    raise
+                finally:
+                    rerank_obs["elapsed"] = time.perf_counter() - t0
+                    rerank_done.set()
+
+            async def _sched_rerank_early_cancel():
+                sched = TaskScheduler(
+                    [ResearchTask("real_rerank_http")],
+                    max_concurrency=1,
+                    task_policies={"real_rerank_http": TaskPolicy(timeout_seconds=30.0, max_retries=0)},
+                    run_timeout_seconds=0.18,
+                )
+                return await sched.run(lambda t, d: run_in_thread_cancellable(_run_real_rerank))
+
+            with pytest.raises(ScheduleTimeoutError):
+                asyncio.run(asyncio.wait_for(_sched_rerank_early_cancel(), timeout=5.0))
+            assert rerank_done.wait(timeout=1.5), "Real HTTP rerank worker stayed blocked after schedule timeout!"
+            assert rerank_obs["elapsed"] < 1.2, f"Expected <1.2s early abort, took {rerank_obs['elapsed']:.2f}s"
+            assert rerank_obs["exc"] == TaskCancelledError.__name__
+            assert not shared_client.is_closed
+    finally:
+        stop_server.set()
+        for c in accepted_conns:
+            try:
+                c.close()
+            except OSError:
+                pass
+        try:
+            srv.close()
+        except OSError:
+            pass
+        server_thread.join(timeout=1.0)
+
+
+def test_wave5_p1_scheduler_refuses_overlapping_retry_when_previous_worker_still_active():
+    """
+    Verifies TaskScheduler NEVER starts an overlapping retry attempt while a worker thread
+    from the previous attempt is still executing, while still allowing retries when the
+    previous attempt exits cleanly on cooperative cancel.
+    """
+    # Case A: Stuck un-cancellable worker -> overlapping retry MUST be refused!
+    release_stuck = threading.Event()
+    stuck_calls = {"count": 0}
+
+    def stuck_worker():
+        stuck_calls["count"] += 1
+        release_stuck.wait(timeout=3.0)
+        return "late"
+
+    async def _run_stuck():
+        sched = TaskScheduler(
+            [ResearchTask("stuck_task")],
+            max_concurrency=1,
+            task_policies={"stuck_task": TaskPolicy(timeout_seconds=0.08, max_retries=1, retry_delay_seconds=0.0)},
+        )
+        return await sched.run(lambda t, d: run_in_thread_cancellable(stuck_worker))
+
+    try:
+        res_stuck = asyncio.run(asyncio.wait_for(_run_stuck(), timeout=5.0))["stuck_task"]
+        assert res_stuck.status == TaskStatus.FAILED
+        assert isinstance(res_stuck.error, TaskTimeoutError)
+        assert "overlapping retry" in str(res_stuck.error).lower()
+        assert res_stuck.attempts == 1
+        assert stuck_calls["count"] == 1
+    finally:
+        release_stuck.set()
+
+    # Case B: Cooperatively cancellable worker exits promptly -> retry attempt #2 succeeds with 0 overlap!
+    active_lock = threading.Lock()
+    state_tracker = {"active": 0, "peak": 0, "calls": 0}
+
+    def cooperative_retry_worker():
+        with active_lock:
+            state_tracker["active"] += 1
+            state_tracker["peak"] = max(state_tracker["peak"], state_tracker["active"])
+            call_num = state_tracker["calls"] + 1
+            state_tracker["calls"] = call_num
+        try:
+            if call_num == 1:
+                ev = get_current_cancel_event()
+                assert ev is not None
+                ev.wait(timeout=3.0)
+                return "cancelled_attempt_1"
+            return "recovered_on_attempt_2"
+        finally:
+            with active_lock:
+                state_tracker["active"] -= 1
+
+    async def _run_coop():
+        sched = TaskScheduler(
+            [ResearchTask("coop_task")],
+            max_concurrency=1,
+            task_policies={"coop_task": TaskPolicy(timeout_seconds=0.08, max_retries=1, retry_delay_seconds=0.0)},
+        )
+        return await sched.run(lambda t, d: run_in_thread_cancellable(cooperative_retry_worker))
+
+    res_coop = asyncio.run(asyncio.wait_for(_run_coop(), timeout=5.0))["coop_task"]
+    assert res_coop.status == TaskStatus.COMPLETED
+    assert res_coop.output == "recovered_on_attempt_2"
+    assert res_coop.attempts == 2
+    assert state_tracker["calls"] == 2
+    assert state_tracker["peak"] == 1
+
+
+def test_wave5_p2_parallel_dispatch_enforces_out_of_batch_and_self_dependencies(monkeypatch):
+    """
+    Verifies `_parallel_dispatch_node()` enforces the run-wide `AgentTask.dependencies` contract:
+      1. Unsatisfied out-of-batch dependency (`verification_1`) -> task is SKIPPED with
+         `blocked_by=["verification_1"]` and cascades SKIPPED to downstream batch dependents.
+      2. Satisfied out-of-batch dependency (`scout_done`) recorded in Blackboard -> task executes.
+      3. Self-dependency (`t_self` depends on `t_self`) -> explicitly marked FAILED
+         (`InvalidTaskDependencyError`), never silently stripped; healthy siblings still complete.
+    """
+    graph_mod = importlib.import_module("core.graph")
+    executed_queries: list[str] = []
+
+    def tracking_retrieval(state: dict[str, Any]) -> dict[str, Any]:
+        q = str(state.get("query") or "")
+        executed_queries.append(q)
+        return {"retrieved_docs": [{"id": f"c_{q}", "doc_id": "d1", "page_no": 1, "text": f"Hit {q} 55."}]}
+
+    runners = {
+        "retrieval": tracking_retrieval,
+        "reader": lambda s: {"source_units": list(s.get("retrieved_docs") or [])},
+        "summarizer": lambda s: {"answer": "Hit 55 [1].", "claims": [{"id": "cl1", "text": "Hit 55.", "evidence_ids": ["c_healthy"]}]},
+        "fact_checker": lambda s: {
+            "fact_check_label": "support",
+            "verified_claims": [{"id": "cl1", "claim_text": "Hit 55.", "status": "SUPPORT", "evidence_ids": ["c_healthy"]}],
+            "rejected_claims": [],
+        },
+        "writer": lambda s: {"final_report": "Hit 55 [1]."},
+    }
+    monkeypatch.setattr(graph_mod, "get_agent_runners", lambda mode: runners)
+    monkeypatch.setattr(graph_mod.ScoutAgent, "run", lambda self, s: {"pdf_path": "d1.pdf", "pdf_paths": ["d1.pdf"]})
+    monkeypatch.setattr(graph_mod, "add_figure_evidence", lambda inputs, update, mode: update)
+
+    app = build_research_rag_graph(
+        "cpu_min",
+        auto_scout=False,
+        supervisor_mode="hub",
+        parallel_retrieval=True,
+        start_at_node="parallel_dispatch_node",
+    )
+
+    # ---- Case 1 & 2: Unmet external dep vs satisfied external dep ----
+    t_unmet = AgentTask(
+        role="retrieval", objective="blocked by unmet ext", task_id="investigate_unmet",
+        dependencies=("verification_1",),
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "unmet"},
+    )
+    t_cascade = AgentTask(
+        role="retrieval", objective="blocked by cascade", task_id="investigate_cascade",
+        dependencies=("investigate_unmet",),
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "cascade"},
+    )
+    t_satisfied = AgentTask(
+        role="retrieval", objective="allowed by satisfied ext", task_id="investigate_satisfied",
+        dependencies=("scout_task_done",),
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "healthy"},
+    )
+    out_ext = app.invoke({
+        "query": "external dep check",
+        "pdf_path": "d1.pdf",
+        "pdf_paths": ["d1.pdf"],
+        "max_reflection_loops": 0,
+        "agent_messages": [
+            make_agent_message(
+                sender="scout",
+                recipient="supervisor",
+                kind="result_reported",
+                action="proceed",
+                reason="pdf_ready",
+                task_id="scout_task_done",
+                round_index=0,
+            )
+        ],
+        "pending_tasks": [t_unmet.to_dict(), t_cascade.to_dict(), t_satisfied.to_dict()],
+    })
+    assert executed_queries == ["healthy"]
+    dag_ext = [e for e in out_ext["reasoning_trace"] if e.get("action") == "research_dag_executed"][-1]
+    tasks_ext = {t["id"]: t for t in dag_ext["tasks"]}
+    assert set(tasks_ext) == {"investigate_unmet", "investigate_cascade", "investigate_satisfied"}
+    assert "verification_1" not in tasks_ext and "scout_task_done" not in tasks_ext
+    assert tasks_ext["investigate_satisfied"]["status"] == "COMPLETED"
+    assert tasks_ext["investigate_unmet"]["status"] == "SKIPPED"
+    assert tasks_ext["investigate_unmet"]["blocked_by"] == ["verification_1"]
+    assert tasks_ext["investigate_cascade"]["status"] == "SKIPPED"
+    assert tasks_ext["investigate_cascade"]["blocked_by"] == ["investigate_unmet"]
+
+    # ---- Case 3: Self-dependency rejected explicitly while healthy sibling completes ----
+    executed_queries.clear()
+    t_self = AgentTask(
+        role="retrieval", objective="self dep", task_id="investigate_self",
+        dependencies=("investigate_self",),
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "self"},
+    )
+    t_after_self = AgentTask(
+        role="retrieval", objective="after self", task_id="investigate_after_self",
+        dependencies=("investigate_self",),
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "after_self"},
+    )
+    t_ok = AgentTask(
+        role="retrieval", objective="ok sibling", task_id="investigate_ok",
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "healthy"},
+    )
+    out_self = app.invoke({
+        "query": "self dep check",
+        "pdf_path": "d1.pdf",
+        "pdf_paths": ["d1.pdf"],
+        "max_reflection_loops": 0,
+        "pending_tasks": [t_self.to_dict(), t_after_self.to_dict(), t_ok.to_dict()],
+    })
+    assert executed_queries == ["healthy"]
+    dag_self = [e for e in out_self["reasoning_trace"] if e.get("action") == "research_dag_executed"][-1]
+    tasks_self = {t["id"]: t for t in dag_self["tasks"]}
+    assert tasks_self["investigate_self"]["status"] == "FAILED"
+    assert tasks_self["investigate_self"]["error"] == "InvalidTaskDependencyError"
+    assert tasks_self["investigate_self"]["attempts"] == 0
+    assert tasks_self["investigate_after_self"]["status"] == "SKIPPED"
+    assert tasks_self["investigate_after_self"]["blocked_by"] == ["investigate_self"]
+    assert tasks_self["investigate_ok"]["status"] == "COMPLETED"
+
+
+def test_wave5_p2_legacy_scout_fallback_rejects_stale_or_mismatched_traces():
+    """
+    Verifies the legacy no-decision Scout fallback rejects stale traces from a different
+    `task_id`, `round_index`, `run_id`, `correlation_id`, or completed Scout turn, while
+    still terminating when a fresh matching legacy trace is present.
+    """
+    # 1. Mismatched task_id -> MUST NOT terminate
+    stale_task = {
+        "query": "q",
+        "retry_count": 0,
+        "last_result": {"role": "scout", "task_id": "task_scout_new", "status": "blocked"},
+        "reasoning_trace": [{"agent": "ScoutAgent", "action": "discovery_rejected", "task_id": "task_scout_old"}],
+    }
+    res_1 = supervisor_hub_step(stale_task)
+    assert len(res_1["pending_tasks"]) == 1 and res_1["pending_tasks"][0]["role"] == "retrieval"
+
+    # 2. Mismatched round_index (trace round 0 on retry round 1) -> MUST NOT terminate
+    stale_round = {
+        "query": "q",
+        "retry_count": 1,
+        "last_result": {"role": "scout", "task_id": "task_scout_r1", "status": "blocked"},
+        "reasoning_trace": [{"agent": "ScoutAgent", "action": "discovery_rejected", "round_index": 0}],
+    }
+    res_2 = supervisor_hub_step(stale_round)
+    assert len(res_2["pending_tasks"]) == 1 and res_2["pending_tasks"][0]["role"] == "retrieval"
+
+    # 3. Unscoped legacy trace leaked into retry round (>0) -> MUST NOT terminate
+    unscoped_retry = {
+        "query": "q",
+        "retry_count": 1,
+        "last_result": {"role": "scout", "task_id": "task_scout_r1", "status": "blocked"},
+        "reasoning_trace": [{"agent": "ScoutAgent", "action": "discovery_rejected"}],
+    }
+    res_3 = supervisor_hub_step(unscoped_retry)
+    assert len(res_3["pending_tasks"]) == 1 and res_3["pending_tasks"][0]["role"] == "retrieval"
+
+    # 4. Mismatched run_id -> MUST NOT terminate
+    stale_run = {
+        "query": "q",
+        "run_id": "run_new_2",
+        "retry_count": 0,
+        "last_result": {"role": "scout", "task_id": "task_scout_2", "status": "blocked"},
+        "reasoning_trace": [{"agent": "ScoutAgent", "action": "discovery_rejected", "run_id": "run_old_1"}],
+    }
+    res_4 = supervisor_hub_step(stale_run)
+    assert len(res_4["pending_tasks"]) == 1 and res_4["pending_tasks"][0]["role"] == "retrieval"
+
+    # 5. Completed Scout status with leftover discovery_rejected trace -> MUST NOT terminate
+    completed_scout = {
+        "query": "q",
+        "retry_count": 0,
+        "last_result": {"role": "scout", "task_id": "task_scout_ok", "status": "completed"},
+        "reasoning_trace": [{"agent": "ScoutAgent", "action": "discovery_rejected"}],
+    }
+    res_5 = supervisor_hub_step(completed_scout)
+    assert len(res_5["pending_tasks"]) == 1 and res_5["pending_tasks"][0]["role"] == "retrieval"
+
+    # 6. Fresh matching legacy trace on round 1 -> STILL terminates cleanly
+    fresh_r1 = {
+        "query": "q",
+        "run_id": "run_active",
+        "retry_count": 1,
+        "last_result": {
+            "role": "scout",
+            "task_id": "task_scout_r1",
+            "correlation_id": "corr_r1",
+            "status": "blocked",
+        },
+        "reasoning_trace": [{
+            "agent": "ScoutAgent",
+            "action": "discovery_rejected",
+            "task_id": "task_scout_r1",
+            "correlation_id": "corr_r1",
+            "run_id": "run_active",
+            "round_index": 1,
+        }],
+    }
+    res_6 = supervisor_hub_step(fresh_r1)
+    assert res_6["pending_tasks"] == []
+    dispatches_6 = [e for e in res_6["reasoning_trace"] if e.get("action") == "supervisor_hub_dispatched"]
+    assert dispatches_6[-1]["next_role"] == END
+
+
+

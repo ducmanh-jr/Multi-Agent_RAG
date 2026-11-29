@@ -7,7 +7,7 @@ from typing import Any
 import httpx
 
 from core.config import get_run_settings
-from core.task_scheduler import raise_if_task_cancelled
+from core.task_scheduler import effective_http_timeout, make_cancellable_post, raise_if_task_cancelled
 from core.token_usage import metered_post
 
 
@@ -36,18 +36,21 @@ def rerank_passages(
     if not clean_query or not all(texts):
         raise RerankError("missing_rerank_input")
     token = (getattr(get_run_settings(), "REMOTE_INFERENCE_TOKEN", "") or "").strip()
-    req_kwargs: dict[str, Any] = {"json": {"query": clean_query, "candidates": texts}, "timeout": timeout}
+    req_timeout = effective_http_timeout(timeout)
+    req_kwargs: dict[str, Any] = {"json": {"query": clean_query, "candidates": texts}, "timeout": req_timeout}
     if token:
         req_kwargs["headers"] = {"Authorization": f"Bearer {token}"}
     raise_if_task_cancelled("remote_rerank_pre_request")
     try:
         response = metered_post(
-            client.post, f"{url.rstrip('/')}/api/rerank", provider="kaggle", operation="api/rerank", protocol="worker",
+            make_cancellable_post(client), f"{url.rstrip('/')}/api/rerank", provider="kaggle", operation="api/rerank", protocol="worker",
             **req_kwargs,
         )
     except httpx.TimeoutException as exc:
+        raise_if_task_cancelled("remote_rerank_timeout")
         raise RerankError("reranker_timeout") from exc
     except httpx.RequestError as exc:
+        raise_if_task_cancelled("remote_rerank_request_error")
         raise RerankError("reranker_unreachable") from exc
     raise_if_task_cancelled("remote_rerank_post_request")
     if response.status_code != 200:

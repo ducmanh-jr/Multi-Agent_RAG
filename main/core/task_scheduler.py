@@ -3,6 +3,8 @@
 import asyncio
 import contextvars
 import math
+import socket
+import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from threading import Event, Lock
@@ -12,15 +14,147 @@ from typing import Any
 from core.research_tasks import DependencyStatus, ResearchPlan, ResearchTask, TaskStatus
 
 
+class _AttemptControl:
+    """Thread-safe cancellation signal, monotonic deadline, cancel hooks, and worker-thread trackers."""
+
+    def __init__(
+        self,
+        *,
+        deadline_monotonic: float | None = None,
+        parent: "_AttemptControl | None" = None,
+    ) -> None:
+        self.cancel_event = Event()
+        self.deadline_monotonic = deadline_monotonic
+        self._lock = Lock()
+        self._hooks: dict[int, Callable[[], None]] = {}
+        self._next_hook_id = 0
+        self._worker_done_events: list[Event] = []
+        self._parent_unregister: Callable[[], None] | None = None
+
+        if parent is not None:
+            if parent.deadline_monotonic is not None:
+                if self.deadline_monotonic is None or parent.deadline_monotonic < self.deadline_monotonic:
+                    self.deadline_monotonic = parent.deadline_monotonic
+            if parent.cancel_event.is_set():
+                self.cancel_event.set()
+            else:
+                self._parent_unregister = parent.register_hook(self.cancel)
+
+    def cancel(self) -> None:
+        with self._lock:
+            self.cancel_event.set()
+            hooks = list(self._hooks.values())
+            self._hooks.clear()
+        for callback in hooks:
+            try:
+                callback()
+            except Exception:
+                pass
+
+    def detach_parent(self) -> None:
+        unreg = self._parent_unregister
+        self._parent_unregister = None
+        if unreg is not None:
+            try:
+                unreg()
+            except Exception:
+                pass
+
+    def register_hook(self, callback: Callable[[], None]) -> Callable[[], None]:
+        fire_now = False
+        hook_id = -1
+        with self._lock:
+            if self.cancel_event.is_set():
+                fire_now = True
+            else:
+                self._next_hook_id += 1
+                hook_id = self._next_hook_id
+                self._hooks[hook_id] = callback
+        if fire_now:
+            try:
+                callback()
+            except Exception:
+                pass
+            return lambda: None
+
+        def _unregister() -> None:
+            with self._lock:
+                self._hooks.pop(hook_id, None)
+
+        return _unregister
+
+    def track_worker(self) -> Event:
+        done = Event()
+        with self._lock:
+            self._worker_done_events.append(done)
+        return done
+
+    def has_active_workers(self) -> bool:
+        with self._lock:
+            return any(not ev.is_set() for ev in self._worker_done_events)
+
+    def wait_for_workers(self, timeout_seconds: float) -> bool:
+        with self._lock:
+            events = list(self._worker_done_events)
+        if not events:
+            return True
+        end_at = time.monotonic() + max(0.0, float(timeout_seconds))
+        for ev in events:
+            rem = end_at - time.monotonic()
+            if rem <= 0:
+                return all(e.is_set() for e in events)
+            if not ev.wait(timeout=rem):
+                return False
+        return True
+
+
 _CURRENT_CANCEL_EVENT: contextvars.ContextVar[Event | None] = contextvars.ContextVar(
     "task_scheduler_cancel_event",
+    default=None,
+)
+_CURRENT_ATTEMPT_CONTROL: contextvars.ContextVar[_AttemptControl | None] = contextvars.ContextVar(
+    "task_scheduler_attempt_control",
     default=None,
 )
 
 
 def get_current_cancel_event() -> Event | None:
     """Return the cooperative cancellation `threading.Event` for the active scheduled attempt, if any."""
+    control = _CURRENT_ATTEMPT_CONTROL.get()
+    if control is not None:
+        return control.cancel_event
     return _CURRENT_CANCEL_EVENT.get()
+
+
+def get_current_task_deadline() -> float | None:
+    """Return the monotonic deadline timestamp for the active scheduled attempt (bounded by run timeout), if any."""
+    control = _CURRENT_ATTEMPT_CONTROL.get()
+    return control.deadline_monotonic if control is not None else None
+
+
+def get_remaining_task_timeout() -> float | None:
+    """Return remaining seconds before the active scheduled task deadline, or None if unscheduled."""
+    deadline = get_current_task_deadline()
+    if deadline is None:
+        return None
+    return deadline - time.monotonic()
+
+
+def register_cancel_hook(callback: Callable[[], None]) -> Callable[[], None]:
+    """
+    Register a thread-safe callback fired immediately if/when the active scheduled attempt is cancelled.
+    Returns an idempotent unregister callable.
+    """
+    control = _CURRENT_ATTEMPT_CONTROL.get()
+    if control is None:
+        ev = _CURRENT_CANCEL_EVENT.get()
+        if ev is not None and ev.is_set():
+            try:
+                callback()
+            except Exception:
+                pass
+        return lambda: None
+    return control.register_hook(callback)
 
 
 class TaskCancelledError(RuntimeError):
@@ -29,7 +163,7 @@ class TaskCancelledError(RuntimeError):
 
 def is_task_cancelled() -> bool:
     """Return True when the active scheduled attempt has timed out or been cancelled."""
-    ev = _CURRENT_CANCEL_EVENT.get()
+    ev = get_current_cancel_event()
     return bool(ev is not None and ev.is_set())
 
 
@@ -40,19 +174,133 @@ def raise_if_task_cancelled(stage: str = "") -> None:
         raise TaskCancelledError(f"Scheduled task cooperatively cancelled{suffix}.")
 
 
+def effective_http_timeout(default_timeout: float, *, min_timeout: float = 0.01) -> float:
+    """
+    Clamp an outbound HTTP timeout to the remaining `TaskScheduler` deadline so blocking requests
+    never outlive the active attempt or schedule timeout.
+    """
+    raise_if_task_cancelled("http_timeout_check")
+    base = max(float(min_timeout), float(default_timeout))
+    remaining = get_remaining_task_timeout()
+    if remaining is None:
+        return base
+    if remaining <= 0:
+        raise TaskCancelledError("Scheduled task deadline exhausted before HTTP request.")
+    return max(float(min_timeout), min(base, remaining))
+
+
+def _abort_httpx_client_sockets(client: Any) -> None:
+    """Best-effort immediate socket shutdown + close for an in-flight scoped `httpx.Client`."""
+    try:
+        pool = getattr(getattr(client, "_transport", None), "_pool", None)
+        for conn in list(getattr(pool, "_connections", ()) or ()):
+            for holder in (conn, getattr(conn, "_connection", None)):
+                ns = getattr(holder, "_network_stream", None)
+                sock = getattr(ns, "_sock", None)
+                if sock is not None:
+                    try:
+                        sock.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+    try:
+        client.close()
+    except Exception:
+        pass
+
+
+def make_cancellable_post(client: Any) -> Callable[..., Any]:
+    """
+    Wrap `client.post` so requests running inside a `TaskScheduler` attempt:
+      1. Clamp `timeout` to the remaining task/schedule deadline (`effective_http_timeout`).
+      2. Abort real in-flight TCP sockets immediately upon cooperative cancellation via a
+         per-request scoped `httpx.Client` hooked into the attempt's cancel callbacks
+         (without ever closing a shared singleton `client`).
+      3. Preserve custom `httpx.MockTransport` and monkeypatched `client.post` callables.
+    """
+    def _post(url: str, **kwargs: Any) -> Any:
+        control = _CURRENT_ATTEMPT_CONTROL.get()
+        if control is None:
+            return client.post(url, **kwargs)
+        raise_if_task_cancelled("http_pre_request")
+        req_kwargs = dict(kwargs)
+        raw_timeout = req_kwargs.get("timeout")
+        if isinstance(raw_timeout, (int, float)):
+            req_kwargs["timeout"] = effective_http_timeout(float(raw_timeout))
+        elif raw_timeout is None:
+            rem = get_remaining_task_timeout()
+            if rem is not None:
+                if rem <= 0:
+                    raise TaskCancelledError("Scheduled task deadline exhausted before HTTP request.")
+                req_kwargs["timeout"] = max(0.01, rem)
+
+        use_scoped_client = False
+        try:
+            import httpx
+            use_scoped_client = (
+                isinstance(client, httpx.Client)
+                and type(getattr(client, "_transport", None)) is httpx.HTTPTransport
+                and "post" not in getattr(client, "__dict__", {})
+            )
+        except Exception:
+            use_scoped_client = False
+
+        if not use_scoped_client:
+            try:
+                resp = client.post(url, **req_kwargs)
+            except Exception:
+                raise_if_task_cancelled("http_post_error")
+                raise
+            raise_if_task_cancelled("http_post_response")
+            return resp
+
+        import httpx
+        scoped_timeout = req_kwargs.get("timeout", client.timeout)
+        scoped = httpx.Client(
+            timeout=scoped_timeout,
+            headers=dict(client.headers),
+            follow_redirects=bool(getattr(client, "follow_redirects", False)),
+        )
+        unregister = control.register_hook(lambda: _abort_httpx_client_sockets(scoped))
+        try:
+            raise_if_task_cancelled("http_pre_send")
+            resp = scoped.post(url, **req_kwargs)
+        except Exception:
+            raise_if_task_cancelled("http_aborted_in_flight")
+            raise
+        finally:
+            unregister()
+            try:
+                scoped.close()
+            except Exception:
+                pass
+        raise_if_task_cancelled("http_post_response")
+        return resp
+
+    return _post
+
+
 async def run_in_thread_cancellable(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
     """
     Execute a synchronous callable inside a worker thread while propagating the active
-    `TaskScheduler` cooperative cancellation `Event` and short-circuiting if already cancelled.
+    `TaskScheduler` cooperative cancellation control/deadline, tracking worker completion
+    to prevent overlapping retries, and short-circuiting if already cancelled.
     """
-    cancel_event = _CURRENT_CANCEL_EVENT.get()
+    control = _CURRENT_ATTEMPT_CONTROL.get()
+    cancel_event = control.cancel_event if control is not None else _CURRENT_CANCEL_EVENT.get()
     if cancel_event is not None and cancel_event.is_set():
         raise asyncio.CancelledError("Task cancelled before worker thread dispatch.")
+    done_event = control.track_worker() if control is not None else None
 
     def _invoke() -> Any:
-        if cancel_event is not None and cancel_event.is_set():
-            raise asyncio.CancelledError("Task cancelled before worker execution.")
-        return func(*args, **kwargs)
+        try:
+            if cancel_event is not None and cancel_event.is_set():
+                raise asyncio.CancelledError("Task cancelled before worker execution.")
+            return func(*args, **kwargs)
+        finally:
+            if done_event is not None:
+                done_event.set()
 
     return await asyncio.to_thread(_invoke)
 
@@ -115,6 +363,9 @@ TaskExecutor = Callable[[ResearchTask, Mapping[str, TaskOutcome]], Awaitable[Any
 async def _execute(
     executor: TaskExecutor, task: ResearchTask, dependencies: Mapping[str, TaskOutcome],
     policy: TaskPolicy, attempt_counts: dict[str, int],
+    *,
+    run_deadline_monotonic: float | None = None,
+    schedule_control: _AttemptControl | None = None,
 ) -> TaskOutcome:
     execution = asyncio.current_task()
     clock = asyncio.get_running_loop().time
@@ -123,8 +374,16 @@ async def _execute(
         attempt += 1
         attempt_counts[task.id] = attempt
         deadline = asyncio.timeout(policy.timeout_seconds)
-        attempt_cancel = Event()
-        cancel_token = _CURRENT_CANCEL_EVENT.set(attempt_cancel)
+        now_mono = time.monotonic()
+        attempt_dl = (now_mono + policy.timeout_seconds) if policy.timeout_seconds is not None else None
+        if attempt_dl is not None and run_deadline_monotonic is not None:
+            effective_dl: float | None = min(attempt_dl, run_deadline_monotonic)
+        else:
+            effective_dl = attempt_dl if attempt_dl is not None else run_deadline_monotonic
+
+        control = _AttemptControl(deadline_monotonic=effective_dl, parent=schedule_control)
+        control_token = _CURRENT_ATTEMPT_CONTROL.set(control)
+        cancel_token = _CURRENT_CANCEL_EVENT.set(control.cancel_event)
         error = None
         output = None
         try:
@@ -132,17 +391,19 @@ async def _execute(
                 async with deadline:
                     output = await executor(task, dependencies)
             except Exception as exc:
-                attempt_cancel.set()
+                control.cancel()
                 error = exc
             except BaseException:
-                attempt_cancel.set()
+                control.cancel()
                 raise
             finally:
                 expires_at = deadline.when()
                 if deadline.expired() or (expires_at is not None and clock() >= expires_at):
-                    attempt_cancel.set()
+                    control.cancel()
         finally:
+            control.detach_parent()
             _CURRENT_CANCEL_EVENT.reset(cancel_token)
+            _CURRENT_ATTEMPT_CONTROL.reset(control_token)
         if execution is not None and execution.cancelling():
             raise asyncio.CancelledError
         expires_at = deadline.when()
@@ -152,7 +413,32 @@ async def _execute(
             return TaskOutcome(TaskStatus.COMPLETED, output=output, attempts=attempt)
         if attempt > policy.max_retries or not isinstance(error, policy.retry_on):
             return TaskOutcome(TaskStatus.FAILED, error=error, attempts=attempt)
-        await asyncio.sleep(policy.retry_delay_seconds)
+
+        # Never start an overlapping retry while a worker thread from the previous attempt is still active.
+        drain_elapsed = 0.0
+        if control.has_active_workers():
+            drain_budget = min(max(policy.retry_delay_seconds, 0.25), 1.5)
+            if run_deadline_monotonic is not None:
+                rem_run = run_deadline_monotonic - time.monotonic()
+                if rem_run <= 0:
+                    return TaskOutcome(TaskStatus.FAILED, error=error, attempts=attempt)
+                drain_budget = min(drain_budget, max(0.05, rem_run))
+            drain_t0 = time.monotonic()
+            drained = await asyncio.to_thread(control.wait_for_workers, drain_budget)
+            drain_elapsed = time.monotonic() - drain_t0
+            if not drained:
+                return TaskOutcome(
+                    TaskStatus.FAILED,
+                    error=TaskTimeoutError(
+                        f"Task {task.id!r} attempt {attempt} timed out and previous worker thread is still active; "
+                        "refusing overlapping retry."
+                    ),
+                    attempts=attempt,
+                )
+
+        remaining_delay = policy.retry_delay_seconds - drain_elapsed
+        if remaining_delay > 0:
+            await asyncio.sleep(remaining_delay)
 
 
 class TaskScheduler:
@@ -200,6 +486,11 @@ class TaskScheduler:
             raise RuntimeError("The scheduler is already running.")
         attempt_counts: dict[str, int] = {}
         deadline = asyncio.timeout(self._run_timeout)
+        run_deadline_mono = (time.monotonic() + self._run_timeout) if self._run_timeout is not None else None
+        schedule_control = _AttemptControl(
+            deadline_monotonic=run_deadline_mono,
+            parent=_CURRENT_ATTEMPT_CONTROL.get(),
+        )
         try:
             pending = {task.id: task for task in self.tasks.values() if task.status == TaskStatus.PENDING}
             active: dict[asyncio.Task[TaskOutcome], str] = {}
@@ -216,7 +507,17 @@ class TaskScheduler:
                             dependencies = MappingProxyType({key: self._outcomes[key] for key in task.dependencies})
                             running = self._plan.transition(task_id, TaskStatus.RUNNING)
                             policy = self._task_policies.get(task_id, self._default_policy)
-                            future = group.create_task(_execute(executor, running, dependencies, policy, attempt_counts))
+                            future = group.create_task(
+                                _execute(
+                                    executor,
+                                    running,
+                                    dependencies,
+                                    policy,
+                                    attempt_counts,
+                                    run_deadline_monotonic=run_deadline_mono,
+                                    schedule_control=schedule_control,
+                                )
+                            )
                             active[future] = task_id
                             del pending[task_id]
 
@@ -237,11 +538,19 @@ class TaskScheduler:
                         self._record(task_id, outcome)
             return {task_id: self._outcomes[task_id] for task_id in self.tasks}
         except TimeoutError as exc:
+            schedule_control.cancel()
             if deadline.expired():
                 raise ScheduleTimeoutError("Research schedule timed out.") from exc
             raise
+        except BaseException:
+            schedule_control.cancel()
+            raise
         finally:
-            # TaskGroup waits for active executors to finish cancellation before we publish it.
+            # TaskGroup awaits coroutine cancellation, while Python worker threads launched via
+            # asyncio.to_thread cannot be forcibly killed and exit cooperatively via schedule_control
+            # (cancel_event + deadline-clamped socket timeouts + registered socket-abort hooks).
+            schedule_control.cancel()
+            schedule_control.detach_parent()
             try:
                 for task in self.tasks.values():
                     if not task.status.is_terminal:

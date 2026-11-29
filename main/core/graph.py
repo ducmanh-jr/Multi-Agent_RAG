@@ -49,6 +49,7 @@ from core.research_dag import (
 )
 from core.research_tasks import ResearchTask, TaskStatus
 from core.task_scheduler import (
+    TaskOutcome,
     TaskPolicy,
     TaskScheduler,
     is_task_cancelled,
@@ -62,6 +63,89 @@ from core.supervisor_hub import route_from_supervisor_hub, supervisor_hub_step
 from modes.registry import get_active_agents, get_agent_runners, normalize_mode, resolve_agent_modes
 from utils.language import detect_corpus_language, localized_status_message, resolve_language_bundle
 from utils.logger import logger
+
+
+class InvalidTaskDependencyError(ValueError):
+    """Raised/recorded when a scheduled AgentTask declares an invalid dependency (e.g. self-dependency)."""
+
+
+_TERMINAL_TASK_STATUS_MAP: dict[str, TaskStatus] = {
+    "COMPLETED": TaskStatus.COMPLETED,
+    "FAILED": TaskStatus.FAILED,
+    "SKIPPED": TaskStatus.SKIPPED,
+    "CANCELLED": TaskStatus.CANCELLED,
+}
+
+
+def _collect_run_task_statuses(state: AgentState) -> dict[str, TaskStatus]:
+    """
+    Reconstruct known terminal task statuses across the current research run from Blackboard state
+    (`research_dag`, `reasoning_trace`, `agent_messages`, `last_result`) so out-of-batch
+    `AgentTask.dependencies` are verified against real execution history rather than silently dropped.
+    """
+    statuses: dict[str, TaskStatus] = {}
+
+    schema = state.get("document_schema")
+    if isinstance(schema, dict):
+        dag = schema.get("research_dag")
+        if isinstance(dag, dict):
+            for node in dag.get("nodes") or []:
+                if not isinstance(node, dict):
+                    continue
+                nid = str(node.get("id") or "").strip()
+                st = _TERMINAL_TASK_STATUS_MAP.get(str(node.get("status") or "").strip().upper())
+                if nid and st is not None:
+                    statuses[nid] = st
+
+    for ev in state.get("reasoning_trace") or []:
+        if not isinstance(ev, dict):
+            continue
+        for t in ev.get("tasks") or []:
+            if not isinstance(t, dict):
+                continue
+            tid = str(t.get("id") or "").strip()
+            st = _TERMINAL_TASK_STATUS_MAP.get(str(t.get("status") or "").strip().upper())
+            if tid and st is not None:
+                statuses[tid] = st
+        if ev.get("action") == "supervisor_parallel_batch_completed" and ev.get("batch_id"):
+            bid = str(ev["batch_id"]).strip()
+            if bid:
+                statuses[bid] = TaskStatus.COMPLETED if int(ev.get("completed_tasks") or 0) > 0 else TaskStatus.FAILED
+
+    for msg in state.get("agent_messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        tid = str(msg.get("task_id") or "").strip()
+        if not tid:
+            continue
+        kind = str(msg.get("kind") or "").strip().lower()
+        mtype = str(msg.get("message_type") or "").strip().lower()
+        if kind in {"result_reported", "parallel_task_completed"} or mtype == "task_completed":
+            statuses[tid] = TaskStatus.COMPLETED
+        elif kind == "parallel_task_skipped" or mtype == "task_skipped":
+            statuses[tid] = TaskStatus.SKIPPED
+        elif kind == "parallel_task_failed" or mtype == "task_failed":
+            statuses[tid] = TaskStatus.FAILED
+
+    last_res = state.get("last_result")
+    if isinstance(last_res, dict):
+        lr_status = str(last_res.get("status") or "").strip().lower()
+        mapped: TaskStatus | None = None
+        if lr_status == "completed":
+            mapped = TaskStatus.COMPLETED
+        elif lr_status in {"failed", "error"}:
+            mapped = TaskStatus.FAILED
+        elif lr_status == "skipped":
+            mapped = TaskStatus.SKIPPED
+        elif lr_status == "cancelled":
+            mapped = TaskStatus.CANCELLED
+        if mapped is not None:
+            for key in ("task_id", "batch_id"):
+                tid = str(last_res.get(key) or "").strip()
+                if tid:
+                    statuses[tid] = mapped
+
+    return statuses
 
 
 # ===================== NODE FUNCTIONS =====================
@@ -694,6 +778,23 @@ def build_research_rag_graph(
             "last_result": result_obj.to_dict(),
             "agent_messages": existing_msgs,
         }
+        if role == "scout" and isinstance(wrapped.get("reasoning_trace"), list):
+            state_run_id = str(state.get("run_id") or "").strip() or None
+            stamped_trace: list[Any] = []
+            for ev in wrapped["reasoning_trace"]:
+                if isinstance(ev, dict):
+                    ev_copy = dict(ev)
+                    ev_copy.setdefault("round_index", round_idx)
+                    if task and task.task_id:
+                        ev_copy.setdefault("task_id", task.task_id)
+                    if corr_id:
+                        ev_copy.setdefault("correlation_id", corr_id)
+                    if state_run_id:
+                        ev_copy.setdefault("run_id", state_run_id)
+                    stamped_trace.append(ev_copy)
+                else:
+                    stamped_trace.append(ev)
+            wrapped["reasoning_trace"] = stamped_trace
         if hub_mode:
             wrapped["pending_tasks"] = []
         return wrapped
@@ -1370,22 +1471,18 @@ def build_research_rag_graph(
                     return run_agents["retrieval"](branch_state, parallel_search=True)
                 return run_agents["retrieval"](branch_state)
 
+        run_task_statuses = _collect_run_task_statuses(state)
+        invalid_dep_errors: dict[str, Exception] = {}
+
         async def _execute_batch() -> dict[str, Any]:
             plan_tasks: list[ResearchTask] = []
+            external_sentinels: dict[str, ResearchTask] = {}
             by_id: dict[str, AgentTask] = {}
             policies: dict[str, TaskPolicy] = {}
+
             for t in ordered_tasks:
                 by_id[t.task_id] = t
                 meta = t.metadata or {}
-                intra_deps = tuple(
-                    dep for dep in t.dependencies
-                    if dep in child_task_id_set and dep != t.task_id
-                )
-                dep_mode = str(meta.get("dependency_mode") or "success").strip().lower()
-                if dep_mode == "terminal":
-                    plan_tasks.append(ResearchTask(id=t.task_id, depends_on_terminal=intra_deps))
-                else:
-                    plan_tasks.append(ResearchTask(id=t.task_id, depends_on_success=intra_deps))
                 timeout_s = (
                     float(t.deadline_seconds)
                     if (t.deadline_seconds is not None and float(t.deadline_seconds) > 0)
@@ -1396,6 +1493,49 @@ def build_research_rag_graph(
                 except (TypeError, ValueError):
                     task_retries = 0
                 policies[t.task_id] = TaskPolicy(timeout_seconds=timeout_s, max_retries=task_retries)
+
+                # Contract check 1: Reject explicit self-dependency instead of silently dropping it.
+                if t.task_id in t.dependencies:
+                    invalid_dep_errors[t.task_id] = InvalidTaskDependencyError(
+                        f"Task {t.task_id!r} cannot depend on itself."
+                    )
+                    plan_tasks.append(ResearchTask(id=t.task_id, status=TaskStatus.FAILED))
+                    continue
+
+                dep_mode = str(meta.get("dependency_mode") or "success").strip().lower()
+                intra_deps = [dep for dep in t.dependencies if dep in child_task_id_set]
+                ext_deps = [dep for dep in t.dependencies if dep not in child_task_id_set]
+
+                success_deps: list[str] = list(intra_deps) if dep_mode != "terminal" else []
+                terminal_deps: list[str] = list(intra_deps) if dep_mode == "terminal" else []
+
+                # Contract check 2: Verify out-of-batch dependencies against Blackboard run history.
+                for ext_dep in ext_deps:
+                    ext_status = run_task_statuses.get(ext_dep)
+                    if dep_mode == "terminal":
+                        if ext_status is not None and ext_status.is_terminal:
+                            external_sentinels.setdefault(ext_dep, ResearchTask(id=ext_dep, status=ext_status))
+                            terminal_deps.append(ext_dep)
+                        else:
+                            # Unknown / non-terminal external dependency blocks execution via `depends_on_success`.
+                            external_sentinels.setdefault(ext_dep, ResearchTask(id=ext_dep, status=TaskStatus.FAILED))
+                            success_deps.append(ext_dep)
+                    else:
+                        resolved_status = (
+                            ext_status
+                            if (ext_status is not None and ext_status.is_terminal)
+                            else TaskStatus.FAILED
+                        )
+                        external_sentinels.setdefault(ext_dep, ResearchTask(id=ext_dep, status=resolved_status))
+                        success_deps.append(ext_dep)
+
+                plan_tasks.append(
+                    ResearchTask(
+                        id=t.task_id,
+                        depends_on_success=tuple(dict.fromkeys(success_deps)),
+                        depends_on_terminal=tuple(dict.fromkeys(terminal_deps)),
+                    )
+                )
 
             requested_conc = next(
                 (
@@ -1423,8 +1563,9 @@ def build_research_rag_graph(
             else:
                 run_timeout_s = max(150.0, max_timeout + 5.0)
 
+            all_plan_tasks = [*external_sentinels.values(), *plan_tasks]
             scheduler = TaskScheduler(
-                plan_tasks,
+                all_plan_tasks,
                 max_concurrency=max_conc,
                 task_policies=policies,
                 run_timeout_seconds=run_timeout_s,
@@ -1433,7 +1574,14 @@ def build_research_rag_graph(
             async def _exec(rtask: ResearchTask, _deps: Any) -> dict[str, Any]:
                 return await run_in_thread_cancellable(_run_one_task, by_id[rtask.id])
 
-            return await scheduler.run(_exec)
+            raw_outcomes = await scheduler.run(_exec)
+            filtered: dict[str, Any] = {}
+            for tid in child_task_ids:
+                if tid in invalid_dep_errors:
+                    filtered[tid] = TaskOutcome(TaskStatus.FAILED, error=invalid_dep_errors[tid], attempts=0)
+                else:
+                    filtered[tid] = raw_outcomes[tid]
+            return filtered
 
         outcomes = run_coro_sync(_execute_batch())
 

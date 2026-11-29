@@ -155,12 +155,82 @@ def _arbitrate_with_llm(
     return None, ""
 
 
+_SCOUT_TERMINAL_TRACE_ACTIONS = frozenset({
+    "discovery_clarify",
+    "discovery_rejected",
+    "discovery_failed",
+    "download_failed",
+    "waiting_for_document",
+})
+
+
+def _is_fresh_scout_terminal_trace(
+    state: Mapping[str, Any],
+    *,
+    last_result: Mapping[str, Any] | None = None,
+    round_idx: int | None = None,
+) -> bool:
+    """
+    Validate that a legacy Scout trace terminal signal belongs to the active Scout turn
+    (checking status, task_id, run_id, correlation_id, and round_index) so stale traces
+    from earlier turns/rounds cannot terminate the workflow.
+    """
+    trace = state.get("reasoning_trace") or []
+    if not trace or not isinstance(trace[-1], Mapping):
+        return False
+    last_ev = trace[-1]
+    if str(last_ev.get("action") or "").strip() not in _SCOUT_TERMINAL_TRACE_ACTIONS:
+        return False
+
+    lr = last_result if isinstance(last_result, Mapping) else (
+        state.get("last_result") if isinstance(state.get("last_result"), Mapping) else {}
+    )
+    active_round = int(round_idx) if round_idx is not None else int(state.get("retry_count") or 0)
+
+    # A completed Scout turn must never be terminated by a leftover trace event.
+    lr_status = str(lr.get("status") or "").strip().lower()
+    if lr_status == "completed":
+        return False
+
+    lr_task_id = str(lr.get("task_id") or "").strip()
+    ev_task_id = str(last_ev.get("task_id") or "").strip()
+    if ev_task_id and lr_task_id and ev_task_id != lr_task_id:
+        return False
+
+    state_run_id = str(state.get("run_id") or "").strip()
+    ev_run_id = str(last_ev.get("run_id") or "").strip()
+    if ev_run_id and state_run_id and ev_run_id != state_run_id:
+        return False
+
+    lr_corr_id = str(lr.get("correlation_id") or "").strip()
+    ev_corr_id = str(last_ev.get("correlation_id") or "").strip()
+    if ev_corr_id and lr_corr_id and ev_corr_id != lr_corr_id:
+        return False
+
+    ev_round_raw = last_ev.get("round_index")
+    if ev_round_raw is None:
+        ev_round_raw = last_ev.get("retry_count")
+    if ev_round_raw is not None:
+        try:
+            if int(ev_round_raw) != active_round:
+                return False
+        except (TypeError, ValueError):
+            return False
+    elif active_round > 0 and not (ev_task_id and lr_task_id and ev_task_id == lr_task_id):
+        # Refuse unscoped legacy traces during retry rounds (> 0) so round-0 traces cannot leak.
+        return False
+
+    return True
+
+
 def _next_default_role(
     last_role: str,
     state: Mapping[str, Any],
     *,
     comparison_plan: bool = False,
     allow_scout_trace_terminal: bool = True,
+    last_result: Mapping[str, Any] | None = None,
+    round_idx: int | None = None,
 ) -> str:
     """Fast-path deterministic transition when the specialist proceeded or a corrective handoff was rejected."""
     if not last_role or last_role == "supervisor":
@@ -175,12 +245,12 @@ def _next_default_role(
         return "scout"
 
     if last_role == "scout":
-        if allow_scout_trace_terminal:
-            trace = state.get("reasoning_trace") or []
-            if trace and isinstance(trace[-1], dict) and trace[-1].get("action") in {
-                "discovery_clarify", "discovery_rejected", "discovery_failed", "download_failed", "waiting_for_document",
-            }:
-                return END
+        if allow_scout_trace_terminal and _is_fresh_scout_terminal_trace(
+            state,
+            last_result=last_result,
+            round_idx=round_idx,
+        ):
+            return END
         return "retrieval"
 
     if last_role == "retrieval":
@@ -537,6 +607,8 @@ def supervisor_hub_step(
         state,
         comparison_plan=comparison_plan,
         allow_scout_trace_terminal=allow_scout_trace_terminal,
+        last_result=last_result,
+        round_idx=round_idx,
     )
     active_comparison_override = bool(
         comparison_plan
