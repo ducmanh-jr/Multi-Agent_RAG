@@ -431,10 +431,22 @@ class UnifiedLLMClient:
         if cooldowns is None:
             cooldowns = {}
             self._quota_cooldown_until = cooldowns
+        strikes = getattr(self, "_quota_429_strikes", None)
+        if strikes is None:
+            strikes = {}
+            self._quota_429_strikes = strikes
         now_mono = time.monotonic()
         active_models = [m for m in candidate_models if cooldowns.get(m, 0.0) <= now_mono]
         if active_models:
             candidate_models = active_models
+        elif candidate_models:
+            soonest = min(candidate_models, key=lambda m: cooldowns.get(m, 0.0))
+            remaining = cooldowns.get(soonest, 0.0) - now_mono
+            if remaining > 30.0:
+                raise RuntimeError(
+                    f"All Gemini models in quota cooldown (soonest={soonest} in {remaining:.0f}s)"
+                )
+            candidate_models = [soonest]
         requested_model = candidate_models[0] if candidate_models else (self.settings.DEFAULT_LLM_MODEL or "")
         attempted_models: list[str] = []
         cascade_reasons: list[str] = []
@@ -530,6 +542,8 @@ class UnifiedLLMClient:
                                 logger.warning("Gemini model %s stopped at finishReason=MAX_TOKENS.", model)
 
                             if text_out is not None:
+                                strikes.pop(model, None)
+                                cooldowns.pop(model, None)
                                 cascaded = model != requested_model or bool(cascade_reasons)
                                 record_provider_observation(
                                     provider="gemini",
@@ -563,8 +577,16 @@ class UnifiedLLMClient:
                     elif resp.status_code in (429, 503):
                         last_error = RuntimeError(f"Gemini HTTP {resp.status_code} on {model}")
                         if resp.status_code == 429:
-                            is_daily = "exceeded your current quota" in (resp.text or "").lower()
-                            cooldowns[model] = time.monotonic() + (180.0 if is_daily else 20.0)
+                            strike = strikes.get(model, 0) + 1
+                            strikes[model] = strike
+                            body_low = (resp.text or "").lower()
+                            is_daily = "exceeded your current quota" in body_low or "daily" in body_low
+                            cooldown_s = (
+                                min(600.0, 180.0 * strike)
+                                if is_daily
+                                else min(600.0, 60.0 * (2 ** min(strike - 1, 3)))
+                            )
+                            cooldowns[model] = time.monotonic() + cooldown_s
                         elif resp.status_code == 503:
                             cooldowns[model] = time.monotonic() + 60.0
                         retry_after = 0.0
