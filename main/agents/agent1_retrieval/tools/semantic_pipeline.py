@@ -30,6 +30,7 @@ from agents.agent1_retrieval.tools.remote_dense import (
 from agents.agent1_retrieval.tools.remote_rerank import MAX_CANDIDATES, RerankError, rerank_passages
 from core.config import get_run_settings
 from core.pdf_figures import extract_pdf_figures
+from core.task_scheduler import TaskCancelledError, raise_if_task_cancelled
 from core.token_usage import metered_post
 from utils.bilingual import expand_bilingual_tokens
 from utils.logger import logger
@@ -129,6 +130,7 @@ def build_cached_pdf_lexical_pool(
     per_doc_lists: list[list[dict[str, Any]]] = []
     sig_parts: list[Any] = [id(effective_loader)]
     for p in valid_paths:
+        raise_if_task_cancelled("semantic_pdf_parse")
         chunks = effective_loader(p)
         if chunks:
             per_doc_lists.append(chunks)
@@ -142,6 +144,7 @@ def build_cached_pdf_lexical_pool(
             _LEXICAL_INDEX_CACHE.move_to_end(cache_key)
             return _LEXICAL_INDEX_CACHE[cache_key]
 
+    raise_if_task_cancelled("semantic_index_build")
     pdf_chunks: list[dict[str, Any]] = []
     for c_list in per_doc_lists:
         pdf_chunks.extend(c_list)
@@ -151,6 +154,7 @@ def build_cached_pdf_lexical_pool(
     if not pdf_chunks:
         return None
 
+    raise_if_task_cancelled("semantic_lexical_fit")
     active_fts = SQLiteFTS5Searcher()
     active_bm25 = SimpleBM25()
     active_fts.fit(pdf_chunks)
@@ -552,6 +556,8 @@ def enhance_with_dense_and_rerank(
     fused = list(sparse_docs)
     dense_trace: dict[str, Any] = {"status": "disabled"}
 
+    raise_if_task_cancelled("semantic_pre_dense")
+
     # 1. Primary Dense: Kaggle Remote BGE-M3 / Qwen3-Embedding Worker (/api/embed)
     if enable_kaggle_dense and active_pool:
         retriever = dense_retriever or _SHARED_DENSE_RETRIEVER
@@ -568,6 +574,7 @@ def enhance_with_dense_and_rerank(
                 model=settings.EMBEDDING_MODEL,
                 timeout=float(settings.REMOTE_TIMEOUT_SECONDS),
             )
+            raise_if_task_cancelled("semantic_post_kaggle_dense")
             fusion_limit = 2 * candidate_limit if page_diverse else top_k
             fused = reciprocal_rank_fusion(
                 [fused, dense_docs] if fused else [dense_docs],
@@ -587,6 +594,7 @@ def enhance_with_dense_and_rerank(
 
     # 2. Secondary Dense: Gemini Embedding API (when Kaggle dense wasn't used & Gemini dense is enabled)
     if dense_trace.get("status") != "used" and enable_gemini_dense and active_pool and settings.GEMINI_API_KEY:
+        raise_if_task_cancelled("semantic_pre_gemini_dense")
         try:
             # Cap pool size per request to keep latency & API quota bounded
             bounded_pool = active_pool[:64]
@@ -598,6 +606,7 @@ def enhance_with_dense_and_rerank(
                 client=http_client,
                 timeout=min(float(settings.REMOTE_TIMEOUT_SECONDS), 25.0),
             )
+            raise_if_task_cancelled("semantic_post_gemini_dense")
             q_vec, doc_vecs = vectors[0], vectors[1:]
             scored = sorted(
                 zip(bounded_pool, (_cosine(q_vec, v) for v in doc_vecs)),
@@ -617,6 +626,8 @@ def enhance_with_dense_and_rerank(
                 "backend": "gemini_embedding",
                 "model": settings.GEMINI_EMBEDDING_MODEL,
             }
+        except TaskCancelledError:
+            raise
         except Exception as exc:
             dense_trace = {"status": "fallback", "backend": "gemini_embedding", "reason": type(exc).__name__}
             logger.warning("[SemanticPipeline] Gemini dense fallback to sparse: %s", exc)
@@ -628,6 +639,8 @@ def enhance_with_dense_and_rerank(
         fused = prefer_distinct_pages(fused)
 
     final_docs = fused[:top_k]
+
+    raise_if_task_cancelled("semantic_pre_rerank")
 
     # 3. Guarded Cross-Encoder Reranking (Kaggle /api/rerank, protecting top-k prefix)
     rerank_trace: dict[str, Any] = {"status": "disabled"}
@@ -649,6 +662,7 @@ def enhance_with_dense_and_rerank(
                     keep_prefix=safe_prefix,
                     max_text_length=1600,
                 )
+                raise_if_task_cancelled("semantic_post_rerank")
                 rerank_trace = {
                     "status": "used",
                     "model": settings.RERANKER_MODEL,

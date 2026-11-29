@@ -48,7 +48,13 @@ from core.research_dag import (
     sync_dag_manifest_from_retrieval,
 )
 from core.research_tasks import ResearchTask, TaskStatus
-from core.task_scheduler import TaskPolicy, TaskScheduler, is_task_cancelled, run_in_thread_cancellable
+from core.task_scheduler import (
+    TaskPolicy,
+    TaskScheduler,
+    is_task_cancelled,
+    raise_if_task_cancelled,
+    run_in_thread_cancellable,
+)
 from core.schemas import RouterPlanOutput
 from core.state import AgentState
 from core.supervisor import supervisor_planner
@@ -625,6 +631,9 @@ def build_research_rag_graph(
         task: AgentTask | None,
         *,
         explicit_decision: Any = None,
+        batch_id: str | None = None,
+        child_task_ids: tuple[str, ...] = (),
+        summary_extra: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Wrap specialist update with mandatory `AgentDecision`, compact `AgentResult`, and blackboard message."""
         merged_for_decide = {
@@ -645,6 +654,8 @@ def build_research_rag_graph(
             task_id=task.task_id if task else None,
         )
         summary = compact_result_summary(role, state, update)
+        if summary_extra:
+            summary = {**summary, **summary_extra}
         raw_tools = update.get("tools_used")
         tools_used = tuple(str(t) for t in raw_tools if isinstance(t, str) and t.strip()) if isinstance(raw_tools, (list, tuple)) else ()
         parent_tid = task.parent_task_id if task else None
@@ -656,6 +667,8 @@ def build_research_rag_graph(
             task_id=task.task_id if task else None,
             parent_task_id=parent_tid,
             correlation_id=corr_id,
+            batch_id=batch_id,
+            child_task_ids=child_task_ids,
             summary=summary,
             tools_used=tools_used,
             round_index=round_idx,
@@ -819,7 +832,7 @@ def build_research_rag_graph(
             update = check_visual_answer(inputs)
         elif comparison is not None:
             update = run_comparison_step(role, inputs, comparison, previous)
-        elif pilot_enabled and role == "retrieval":
+        elif pilot_enabled and role == "retrieval" and _accepts_kwarg(run_agents[role], "parallel_search"):
             update = run_agents[role](inputs, parallel_search=True)
         elif (parallel_retrieval or bool(gap_queries)) and role == "retrieval":
             sub_queries = list(dict.fromkeys(
@@ -1301,18 +1314,49 @@ def build_research_rag_graph(
         return dispatch_next_node("reader_node", state, comparison_plan=comparison_enabled)
 
     def _parallel_dispatch_node(state: AgentState) -> dict[str, Any]:
-        """Execute a Supervisor-dispatched batch of independent retrieval `AgentTask`s via `TaskScheduler`."""
+        """Execute a Supervisor-dispatched batch of retrieval `AgentTask`s via `TaskScheduler`,
+        enforcing per-task `priority`, intra-batch `dependencies`, and `deadline_seconds`."""
         pending_raw = [dict(t) for t in (state.get("pending_tasks") or []) if isinstance(t, dict)]
         if not pending_raw:
             return {"pending_tasks": []}
-        tasks = [AgentTask.from_dict(item) for item in pending_raw]
-        batch_kind = str((tasks[0].metadata or {}).get("batch_kind") or "sub_query")
+        raw_tasks = [AgentTask.from_dict(item) for item in pending_raw]
+        # Stable priority ordering: higher `AgentTask.priority` enters TaskScheduler ready queue first.
+        ordered_tasks = [
+            task for _, task in sorted(
+                enumerate(raw_tasks),
+                key=lambda pair: (-int(pair[1].priority or 0), pair[0]),
+            )
+        ]
+        batch_kind = str((ordered_tasks[0].metadata or {}).get("batch_kind") or "sub_query")
         top_k = max(4, int(state.get("top_k") or 10))
         round_idx = int(state.get("retry_count") or 0)
+        child_task_ids = [t.task_id for t in ordered_tasks]
+        child_task_id_set = set(child_task_ids)
+
+        existing_batch_id = next(
+            (
+                str((t.metadata or {}).get("batch_id") or "").strip()
+                for t in ordered_tasks
+                if (t.metadata or {}).get("batch_id")
+            ),
+            "",
+        )
+        if existing_batch_id and existing_batch_id not in child_task_id_set:
+            batch_id = existing_batch_id
+        else:
+            batch_sig = hashlib.sha256(
+                f"{batch_kind}|{round_idx}|{'|'.join(child_task_ids)}".encode("utf-8")
+            ).hexdigest()[:8]
+            batch_id = f"batch_{batch_kind}_r{round_idx}_{batch_sig}"
+
+        batch_parent_id = next((t.parent_task_id for t in ordered_tasks if t.parent_task_id), None)
+        batch_corr = next((t.correlation_id for t in ordered_tasks if t.correlation_id), None) or batch_id
+        batch_run_id = next((t.run_id for t in ordered_tasks if t.run_id), None) or (
+            str(state.get("run_id") or "").strip() or None
+        )
 
         def _run_one_task(t: AgentTask) -> dict[str, Any]:
-            if is_task_cancelled():
-                raise TimeoutError(f"Parallel retrieval task {t.task_id!r} cancelled before start.")
+            raise_if_task_cancelled(f"parallel_dispatch:{t.task_id}")
             meta = t.metadata or {}
             branch_state: dict[str, Any] = {**state, "pending_tasks": [t.to_dict()]}
             if meta.get("target_pdf"):
@@ -1327,14 +1371,63 @@ def build_research_rag_graph(
                 return run_agents["retrieval"](branch_state)
 
         async def _execute_batch() -> dict[str, Any]:
-            plan_tasks = [ResearchTask(id=t.task_id) for t in tasks]
-            by_id = {t.task_id: t for t in tasks}
-            policies = {t.task_id: TaskPolicy(timeout_seconds=75.0, max_retries=0) for t in tasks}
+            plan_tasks: list[ResearchTask] = []
+            by_id: dict[str, AgentTask] = {}
+            policies: dict[str, TaskPolicy] = {}
+            for t in ordered_tasks:
+                by_id[t.task_id] = t
+                meta = t.metadata or {}
+                intra_deps = tuple(
+                    dep for dep in t.dependencies
+                    if dep in child_task_id_set and dep != t.task_id
+                )
+                dep_mode = str(meta.get("dependency_mode") or "success").strip().lower()
+                if dep_mode == "terminal":
+                    plan_tasks.append(ResearchTask(id=t.task_id, depends_on_terminal=intra_deps))
+                else:
+                    plan_tasks.append(ResearchTask(id=t.task_id, depends_on_success=intra_deps))
+                timeout_s = (
+                    float(t.deadline_seconds)
+                    if (t.deadline_seconds is not None and float(t.deadline_seconds) > 0)
+                    else 75.0
+                )
+                try:
+                    task_retries = max(0, int(meta.get("max_retries") or 0))
+                except (TypeError, ValueError):
+                    task_retries = 0
+                policies[t.task_id] = TaskPolicy(timeout_seconds=timeout_s, max_retries=task_retries)
+
+            requested_conc = next(
+                (
+                    (t.metadata or {}).get("max_concurrency")
+                    for t in ordered_tasks
+                    if (t.metadata or {}).get("max_concurrency") is not None
+                ),
+                None,
+            )
+            if requested_conc is not None:
+                try:
+                    max_conc = max(1, min(int(requested_conc), len(ordered_tasks), 4))
+                except (TypeError, ValueError):
+                    max_conc = min(2, len(ordered_tasks))
+            else:
+                max_conc = min(2, len(ordered_tasks))
+
+            all_explicit_deadlines = all(
+                t.deadline_seconds is not None and float(t.deadline_seconds) > 0 for t in ordered_tasks
+            )
+            total_timeouts = sum(float(p.timeout_seconds or 75.0) for p in policies.values())
+            max_timeout = max(float(p.timeout_seconds or 75.0) for p in policies.values())
+            if all_explicit_deadlines:
+                run_timeout_s = max(1.0, min(150.0, total_timeouts + 5.0))
+            else:
+                run_timeout_s = max(150.0, max_timeout + 5.0)
+
             scheduler = TaskScheduler(
                 plan_tasks,
-                max_concurrency=min(2, len(tasks)),
+                max_concurrency=max_conc,
                 task_policies=policies,
-                run_timeout_seconds=150.0,
+                run_timeout_seconds=run_timeout_s,
             )
 
             async def _exec(rtask: ResearchTask, _deps: Any) -> dict[str, Any]:
@@ -1347,6 +1440,8 @@ def build_research_rag_graph(
         # Unified RRF merge + multi-branch provenance + pre-truncation seen_chunks & no_new_evidence
         completed_ids: list[str] = []
         failed_ids: list[str] = []
+        skipped_ids: list[str] = []
+        cancelled_ids: list[str] = []
         branch_outputs: list[tuple[str, dict[str, Any]]] = []
         doc_path_by_branch: dict[str, str | None] = {}
         query_by_task: dict[str, str] = {}
@@ -1356,7 +1451,7 @@ def build_research_rag_graph(
         branch_tools_used: list[str] = ["task_scheduler_parallel_batch"]
         branch_summaries: list[dict[str, Any]] = []
 
-        for t in tasks:
+        for t in ordered_tasks:
             meta = t.metadata or {}
             t_pdf = str(meta.get("target_pdf") or "").strip() or None
             t_query = str(meta.get("target_query") or "").strip()
@@ -1385,6 +1480,9 @@ def build_research_rag_graph(
                     "hits": len(branch_docs),
                     "retrieved_count": len(branch_docs),
                     "error": None,
+                    "priority": t.priority,
+                    "deadline_seconds": t.deadline_seconds,
+                    "dependencies": list(t.dependencies),
                     "target_pdf": meta.get("target_pdf"),
                     "target_query": meta.get("target_query"),
                 })
@@ -1395,15 +1493,62 @@ def build_research_rag_graph(
                     action="parallel_branch_done",
                     reason=t.reason,
                     task_id=t.task_id,
-                    parent_task_id=t.parent_task_id,
-                    correlation_id=t.correlation_id or t.task_id,
+                    parent_task_id=t.parent_task_id or batch_id,
+                    correlation_id=t.correlation_id or batch_corr,
                     focus=t.focus,
-                    summary={"retrieved_count": len(branch_docs), "batch_kind": batch_kind},
+                    summary={
+                        "retrieved_count": len(branch_docs),
+                        "batch_kind": batch_kind,
+                        "batch_id": batch_id,
+                    },
+                    round_index=round_idx,
+                ))
+            elif outcome and outcome.status == TaskStatus.SKIPPED:
+                skipped_ids.append(t.task_id)
+                blocked_by = list(getattr(outcome, "blocked_by", ()) or ())
+                branch_summaries.append({
+                    "id": t.task_id,
+                    "task_id": t.task_id,
+                    "status": str(TaskStatus.SKIPPED),
+                    "attempts": int(getattr(outcome, "attempts", 0) or 0),
+                    "hits": 0,
+                    "retrieved_count": 0,
+                    "error": "DependencyBlocked",
+                    "blocked_by": blocked_by,
+                    "priority": t.priority,
+                    "deadline_seconds": t.deadline_seconds,
+                    "dependencies": list(t.dependencies),
+                    "target_pdf": meta.get("target_pdf"),
+                    "target_query": meta.get("target_query"),
+                })
+                branch_messages.append(make_agent_message(
+                    sender=t.role,
+                    recipient="supervisor",
+                    kind="parallel_task_skipped",
+                    action="parallel_branch_skipped",
+                    reason=f"blocked_by:{','.join(blocked_by)}" if blocked_by else "dependency_blocked",
+                    task_id=t.task_id,
+                    parent_task_id=t.parent_task_id or batch_id,
+                    correlation_id=t.correlation_id or batch_corr,
+                    focus=t.focus,
+                    summary={
+                        "batch_kind": batch_kind,
+                        "batch_id": batch_id,
+                        "blocked_by": blocked_by,
+                    },
                     round_index=round_idx,
                 ))
             else:
-                failed_ids.append(t.task_id)
-                err_name = type(outcome.error).__name__ if (outcome and outcome.error) else "TaskFailed"
+                is_cancelled_out = bool(outcome is not None and outcome.status == TaskStatus.CANCELLED)
+                if is_cancelled_out:
+                    cancelled_ids.append(t.task_id)
+                else:
+                    failed_ids.append(t.task_id)
+                err_name = (
+                    type(outcome.error).__name__
+                    if (outcome and outcome.error)
+                    else ("TaskCancelled" if is_cancelled_out else "TaskFailed")
+                )
                 st_str = str(outcome.status) if outcome is not None else str(TaskStatus.FAILED)
                 branch_summaries.append({
                     "id": t.task_id,
@@ -1413,6 +1558,9 @@ def build_research_rag_graph(
                     "hits": 0,
                     "retrieved_count": 0,
                     "error": err_name,
+                    "priority": t.priority,
+                    "deadline_seconds": t.deadline_seconds,
+                    "dependencies": list(t.dependencies),
                     "target_pdf": meta.get("target_pdf"),
                     "target_query": meta.get("target_query"),
                 })
@@ -1420,17 +1568,17 @@ def build_research_rag_graph(
                     sender=t.role,
                     recipient="supervisor",
                     kind="parallel_task_failed",
-                    action="parallel_branch_failed",
-                    reason=str(getattr(outcome, "error", "failed"))[:180],
+                    action="parallel_branch_cancelled" if is_cancelled_out else "parallel_branch_failed",
+                    reason=str(getattr(outcome, "error", "cancelled" if is_cancelled_out else "failed"))[:180],
                     task_id=t.task_id,
-                    parent_task_id=t.parent_task_id,
-                    correlation_id=t.correlation_id or t.task_id,
+                    parent_task_id=t.parent_task_id or batch_id,
+                    correlation_id=t.correlation_id or batch_corr,
                     focus=t.focus,
-                    summary={"batch_kind": batch_kind, "error": err_name},
+                    summary={"batch_kind": batch_kind, "batch_id": batch_id, "error": err_name},
                     round_index=round_idx,
                 ))
 
-        effective_limit = max(top_k, len(tasks) * 2)
+        effective_limit = max(top_k, len(ordered_tasks) * 2)
         prev_seen_list = list(state.get("seen_chunks") or [])
         merged_docs, merged_seen, no_new_ev = merge_parallel_branch_results(
             branch_outputs,
@@ -1449,11 +1597,15 @@ def build_research_rag_graph(
         batch_trace = {
             "agent": "task_scheduler",
             "action": "supervisor_parallel_batch_completed",
+            "batch_id": batch_id,
             "batch_kind": batch_kind,
-            "total_tasks": len(tasks),
+            "total_tasks": len(ordered_tasks),
             "completed_tasks": len(completed_ids),
             "failed_tasks": len(failed_ids),
-            "task_ids": [t.task_id for t in tasks],
+            "skipped_tasks": len(skipped_ids),
+            "cancelled_tasks": len(cancelled_ids),
+            "task_ids": child_task_ids,
+            "child_task_ids": child_task_ids,
             "merged_docs_count": len(merged_docs),
             "round_index": round_idx,
         }
@@ -1461,11 +1613,14 @@ def build_research_rag_graph(
             {
                 "agent": "task_scheduler",
                 "action": "document_fanout_dag_executed",
+                "batch_id": batch_id,
+                "child_task_ids": child_task_ids,
                 "status": "completed" if completed_ids else "failed",
                 "round_index": round_idx,
-                "document_count": len(tasks),
+                "document_count": len(ordered_tasks),
                 "completed_documents": len(completed_ids),
                 "failed_documents": len(failed_ids),
+                "skipped_documents": len(skipped_ids),
                 "merged_chunks": len(merged_docs),
                 "tasks": canonical_tasks,
                 "task_outcomes": {b["task_id"]: b["status"] for b in branch_summaries},
@@ -1475,11 +1630,14 @@ def build_research_rag_graph(
             else {
                 "agent": "task_scheduler",
                 "action": "research_dag_executed",
+                "batch_id": batch_id,
+                "child_task_ids": child_task_ids,
                 "status": "completed" if completed_ids else "failed",
                 "round_index": round_idx,
-                "branch_count": len(tasks),
+                "branch_count": len(ordered_tasks),
                 "completed_branches": len(completed_ids),
                 "failed_branches": len(failed_ids),
+                "skipped_branches": len(skipped_ids),
                 "merged_chunks": len(merged_docs),
                 "tasks": canonical_tasks,
                 "task_outcomes": {b["task_id"]: b["status"] for b in branch_summaries},
@@ -1507,7 +1665,45 @@ def build_research_rag_graph(
             batch_update["document_schema"] = existing_schema
         elif batch_kind == "document":
             batch_update["document_schema"] = existing_schema
-        return _attach_protocol_envelope("retrieval", state, batch_update, tasks[0])
+
+        batch_task = AgentTask(
+            role="retrieval",
+            objective=f"Aggregate parallel {batch_kind} retrieval batch ({len(ordered_tasks)} branches)",
+            sender="supervisor",
+            reason=f"parallel_{batch_kind}_batch",
+            round_index=round_idx,
+            task_id=batch_id,
+            parent_task_id=batch_parent_id,
+            correlation_id=batch_corr,
+            run_id=batch_run_id,
+            dependencies=tuple(child_task_ids),
+            status="completed" if completed_ids else "failed",
+            metadata={
+                "parallel_batch": True,
+                "is_aggregate_batch": True,
+                "batch_id": batch_id,
+                "batch_kind": batch_kind,
+                "child_task_ids": child_task_ids,
+            },
+        )
+        return _attach_protocol_envelope(
+            "retrieval",
+            state,
+            batch_update,
+            batch_task,
+            batch_id=batch_id,
+            child_task_ids=tuple(child_task_ids),
+            summary_extra={
+                "parallel_batch": True,
+                "batch_id": batch_id,
+                "batch_kind": batch_kind,
+                "child_task_count": len(child_task_ids),
+                "completed_tasks": len(completed_ids),
+                "failed_tasks": len(failed_ids),
+                "skipped_tasks": len(skipped_ids),
+                "cancelled_tasks": len(cancelled_ids),
+            },
+        )
 
     def _make_graph_node(
         fn: Callable[[AgentState], dict[str, Any]],

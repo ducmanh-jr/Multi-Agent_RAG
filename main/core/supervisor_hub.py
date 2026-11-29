@@ -14,6 +14,7 @@ an `AgentResult` + mandatory `AgentDecision` to `supervisor_hub_node`. The Super
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any, Callable, Mapping, Optional
 
@@ -159,6 +160,7 @@ def _next_default_role(
     state: Mapping[str, Any],
     *,
     comparison_plan: bool = False,
+    allow_scout_trace_terminal: bool = True,
 ) -> str:
     """Fast-path deterministic transition when the specialist proceeded or a corrective handoff was rejected."""
     if not last_role or last_role == "supervisor":
@@ -173,11 +175,12 @@ def _next_default_role(
         return "scout"
 
     if last_role == "scout":
-        trace = state.get("reasoning_trace") or []
-        if trace and isinstance(trace[-1], dict) and trace[-1].get("action") in {
-            "discovery_clarify", "discovery_rejected", "discovery_failed", "download_failed", "waiting_for_document",
-        }:
-            return END
+        if allow_scout_trace_terminal:
+            trace = state.get("reasoning_trace") or []
+            if trace and isinstance(trace[-1], dict) and trace[-1].get("action") in {
+                "discovery_clarify", "discovery_rejected", "discovery_failed", "download_failed", "waiting_for_document",
+            }:
+                return END
         return "retrieval"
 
     if last_role == "retrieval":
@@ -293,6 +296,8 @@ def supervisor_hub_step(
     approved_proceed_target: str | None = None
     audit_event: dict[str, Any] | None = None
     evaluated_terminal = False
+    terminal_decision_rejected = False
+    decision_rejected = False
 
     if last_role and raw_decision:
         action = str(raw_decision.get("action") or "proceed").strip()
@@ -318,6 +323,9 @@ def supervisor_hub_step(
                     summary={"approved": evaluated_terminal, "terminal": True},
                     round_index=round_idx,
                 ))
+            if not evaluated_terminal:
+                terminal_decision_rejected = True
+                decision_rejected = True
         elif action == "proceed":
             approved_proceed_target, proceed_audit = supervisor_evaluate_proceed(
                 raw_decision,
@@ -325,6 +333,7 @@ def supervisor_hub_step(
                 expected_sender=last_role,
             )
             if proceed_audit is not None and not proceed_audit.get("approved"):
+                decision_rejected = True
                 trace.append(proceed_audit)
                 messages.append(make_agent_message(
                     sender="supervisor",
@@ -349,6 +358,8 @@ def supervisor_hub_step(
                 expected_sender=last_role,  # type: ignore[arg-type]
             )
             if audit_event is not None:
+                if not audit_event.get("approved"):
+                    decision_rejected = True
                 trace.append(audit_event)
                 messages.append(make_agent_message(
                     sender="supervisor",
@@ -520,7 +531,13 @@ def supervisor_hub_step(
         }
 
     # Case 4: Policy-checked agent `proceed` target OR deterministic fast-path (+ selective LLM arbitration)
-    default_next_role = _next_default_role(last_role, state, comparison_plan=comparison_plan)
+    allow_scout_trace_terminal = not (terminal_decision_rejected or decision_rejected)
+    default_next_role = _next_default_role(
+        last_role,
+        state,
+        comparison_plan=comparison_plan,
+        allow_scout_trace_terminal=allow_scout_trace_terminal,
+    )
     active_comparison_override = bool(
         comparison_plan
         and last_role in {"retrieval", "reader"}
@@ -635,10 +652,16 @@ def supervisor_hub_step(
         ))
         parallel_tasks: list[AgentTask] = []
         batch_kind = ""
+        batch_id = ""
         if len(sub_queries) >= 2:
             batch_kind = "sub_query"
-            batch_corr = correlation_id or f"batch_sub_query_r{round_idx}"
-            for idx_q, sub_q in enumerate(sub_queries[:3], start=1):
+            selected_subs = sub_queries[:3]
+            batch_hash = hashlib.sha256(
+                json.dumps([batch_kind, round_idx, parent_task_id, selected_subs], ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:8]
+            batch_id = f"batch_{batch_kind}_r{round_idx}_{batch_hash}"
+            batch_corr = correlation_id or batch_id
+            for idx_q, sub_q in enumerate(selected_subs, start=1):
                 parallel_tasks.append(AgentTask(
                     role="retrieval",
                     objective=f"Parallel sub-query retrieval #{idx_q}: {sub_q[:160]}",
@@ -647,7 +670,13 @@ def supervisor_hub_step(
                     focus=(sub_q,),
                     round_index=round_idx,
                     task_id=f"investigate_{idx_q}",
-                    metadata={"parallel_batch": True, "batch_kind": "sub_query", "branch_index": idx_q, "target_query": sub_q},
+                    metadata={
+                        "parallel_batch": True,
+                        "batch_id": batch_id,
+                        "batch_kind": "sub_query",
+                        "branch_index": idx_q,
+                        "target_query": sub_q,
+                    },
                     parent_task_id=parent_task_id,
                     correlation_id=batch_corr,
                     run_id=run_id,
@@ -655,8 +684,13 @@ def supervisor_hub_step(
                 ))
         elif len(selected_pdfs) >= 2:
             batch_kind = "document"
-            batch_corr = correlation_id or f"batch_document_r{round_idx}"
-            for idx_d, pdf_p in enumerate(selected_pdfs[:6], start=1):
+            selected_docs = selected_pdfs[:6]
+            batch_hash = hashlib.sha256(
+                json.dumps([batch_kind, round_idx, parent_task_id, selected_docs], ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:8]
+            batch_id = f"batch_{batch_kind}_r{round_idx}_{batch_hash}"
+            batch_corr = correlation_id or batch_id
+            for idx_d, pdf_p in enumerate(selected_docs, start=1):
                 parallel_tasks.append(AgentTask(
                     role="retrieval",
                     objective=f"Parallel document retrieval #{idx_d}: {pdf_p[-80:]}",
@@ -666,7 +700,13 @@ def supervisor_hub_step(
                     source_ids=(pdf_p,),
                     round_index=round_idx,
                     task_id=f"doc_fanout_{idx_d}",
-                    metadata={"parallel_batch": True, "batch_kind": "document", "branch_index": idx_d, "target_pdf": pdf_p},
+                    metadata={
+                        "parallel_batch": True,
+                        "batch_id": batch_id,
+                        "batch_kind": "document",
+                        "branch_index": idx_d,
+                        "target_pdf": pdf_p,
+                    },
                     parent_task_id=parent_task_id,
                     correlation_id=batch_corr,
                     run_id=run_id,
@@ -682,6 +722,7 @@ def supervisor_hub_step(
                 "next_node": "parallel_dispatch_node",
                 "reason": f"parallel_{batch_kind}_batch",
                 "policy_source": "parallel_hub_scheduler",
+                "batch_id": batch_id,
                 "batch_size": len(parallel_tasks),
                 "task_ids": task_ids,
                 "parent_task_id": parent_task_id,
@@ -699,7 +740,12 @@ def supervisor_hub_step(
                     parent_task_id=ptask.parent_task_id,
                     correlation_id=ptask.correlation_id,
                     focus=ptask.focus,
-                    summary={"parallel_batch": True, "batch_kind": batch_kind, "batch_size": len(parallel_tasks)},
+                    summary={
+                        "parallel_batch": True,
+                        "batch_id": batch_id,
+                        "batch_kind": batch_kind,
+                        "batch_size": len(parallel_tasks),
+                    },
                     round_index=round_idx,
                 ))
             return {

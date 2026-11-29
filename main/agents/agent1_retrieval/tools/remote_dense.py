@@ -11,6 +11,7 @@ import httpx
 import numpy as np
 
 from core.config import get_run_settings
+from core.task_scheduler import raise_if_task_cancelled
 from core.token_usage import metered_post
 
 
@@ -103,7 +104,9 @@ class RemoteDenseRetriever:
 
         deadline = time.monotonic() + timeout
         url = url.rstrip("/")
+        raise_if_task_cancelled("remote_dense_query_embed")
         worker_model, revision, query_vectors = self._embed(client, url, model, [query.strip()[:self.MAX_TEXT_LENGTH]], deadline)
+        raise_if_task_cancelled("remote_dense_post_query_embed")
         identity = (url, worker_model, revision)
 
         # Qwen3-Embedding-8B/4B on T4 scales linearly with passage token length; keeping passages compact (~300 tokens)
@@ -127,8 +130,10 @@ class RemoteDenseRetriever:
             vectors = {text: self._cache[text] for text in unique_texts if text in self._cache}
             missing_texts = [text for text in unique_texts if text not in vectors]
             for start in range(0, len(missing_texts), self.BATCH_SIZE):
+                raise_if_task_cancelled("remote_dense_batch_embed")
                 batch = missing_texts[start:start + self.BATCH_SIZE]
                 batch_model, batch_revision, batch_vectors = self._embed(client, url, model, batch, deadline)
+                raise_if_task_cancelled("remote_dense_post_batch_embed")
                 if batch_revision != revision or batch_model != worker_model:
                     raise DenseRetrievalError("embedding_revision_changed")
                 vectors.update(zip(batch, batch_vectors, strict=True))

@@ -7,6 +7,7 @@ from typing import Any
 import httpx
 
 from core.config import get_run_settings
+from core.task_scheduler import raise_if_task_cancelled
 from core.token_usage import metered_post
 
 
@@ -38,6 +39,7 @@ def rerank_passages(
     req_kwargs: dict[str, Any] = {"json": {"query": clean_query, "candidates": texts}, "timeout": timeout}
     if token:
         req_kwargs["headers"] = {"Authorization": f"Bearer {token}"}
+    raise_if_task_cancelled("remote_rerank_pre_request")
     try:
         response = metered_post(
             client.post, f"{url.rstrip('/')}/api/rerank", provider="kaggle", operation="api/rerank", protocol="worker",
@@ -47,6 +49,7 @@ def rerank_passages(
         raise RerankError("reranker_timeout") from exc
     except httpx.RequestError as exc:
         raise RerankError("reranker_unreachable") from exc
+    raise_if_task_cancelled("remote_rerank_post_request")
     if response.status_code != 200:
         raise RerankError(f"reranker_http_{response.status_code}")
     try:

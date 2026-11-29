@@ -654,6 +654,9 @@ def build_dag_task_summaries(
             "hits": hits,
             "error": type(out.error).__name__ if (out is not None and out.error) else None,
         }
+        blocked = list(getattr(out, "blocked_by", ()) or ()) if out is not None else []
+        if blocked:
+            entry["blocked_by"] = blocked
         if query_by_task is not None and tid in query_by_task:
             entry["query"] = query_by_task.get(tid, "")
         if path_by_task is not None and tid in path_by_task:

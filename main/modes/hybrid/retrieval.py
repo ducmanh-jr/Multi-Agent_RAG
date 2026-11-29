@@ -33,6 +33,7 @@ from core.handoff_inputs import is_focused_retrieval
 from core.schemas import RouterPlanOutput
 from core.state import AgentState
 from core.supervisor import supervisor_planner
+from core.task_scheduler import TaskCancelledError, raise_if_task_cancelled
 from core.tools import load_or_parse_selected_pdf
 from utils.llm_client import llm_client
 from utils.local_vulkan_setup import probe_all_capabilities
@@ -127,6 +128,7 @@ class HybridRetrievalAgent(BaseAgent):
         # Execute planner backends strictly in ProviderRouter policy order ONLY when Supervisor/DAG hasn't pre-planned sub_queries
         if retry_count == 0 and not caller_supplied_subqueries:
             for backend in planner_chain:
+                raise_if_task_cancelled("hybrid_planner")
                 if backend == "gemini" and caps.get("gemini", {}).get("online"):
                     try:
                         raw = llm_client.generate_json(
@@ -139,6 +141,8 @@ class HybridRetrievalAgent(BaseAgent):
                         alpha = expansion.alpha
                         planning_backend = "cloud_router"
                         break
+                    except TaskCancelledError:
+                        raise
                     except Exception as e:
                         self.logger.warning(f"[Hybrid Retrieval] Gemini planning failed ({e}), cascading...")
                 elif backend == "gpu_finetune" and is_gpu_online:
@@ -155,6 +159,8 @@ class HybridRetrievalAgent(BaseAgent):
                         alpha = lora_plan.alpha
                         planning_backend = "gpu_finetune_router_lora"
                         break
+                    except TaskCancelledError:
+                        raise
                     except Exception:
                         pass
                 elif backend == "local":
@@ -173,6 +179,7 @@ class HybridRetrievalAgent(BaseAgent):
         # =====================================================================
         # Scope strictly to user-selected PDF(s) if provided (with shared index cache)
         # =====================================================================
+        raise_if_task_cancelled("hybrid_pdf_pool")
         if pdf_paths:
             cached_lexical = build_cached_pdf_lexical_pool(pdf_paths, loader=load_or_parse_selected_pdf)
             if cached_lexical is not None:
@@ -203,6 +210,7 @@ class HybridRetrievalAgent(BaseAgent):
 
         expansion_count = sum(q != query for q in search_queries)
         for q in search_queries:
+            raise_if_task_cancelled("hybrid_lexical_search")
             weight = lexical_weight if q == query else expansion_weight / max(1, expansion_count)
             res_fts = active_fts.search(q, top_k=candidate_limit)
             res_bm25 = active_bm25.search(q, top_k=candidate_limit)
@@ -218,6 +226,7 @@ class HybridRetrievalAgent(BaseAgent):
             sparse_fused = active_pool[: min(candidate_limit, len(active_pool))]
 
         # Adaptive Dense (Kaggle BGE-M3 primary, optional Gemini embedding secondary) + Guarded MiniLM Rerank
+        raise_if_task_cancelled("hybrid_dense_rerank")
         use_kaggle_dense = bool(self.enable_dense and is_gpu_online and self.settings.REMOTE_INFERENCE_URL)
         use_gemini_dense = bool(
             self.enable_dense
@@ -240,6 +249,7 @@ class HybridRetrievalAgent(BaseAgent):
             keep_prefix=self.rerank_keep_prefix,
             page_diverse=True,
         )
+        raise_if_task_cancelled("hybrid_post_semantic")
 
         # Priority reranking via required entities & intact tables (honor focused Reader handoff queries)
         focused = is_focused_retrieval(state)

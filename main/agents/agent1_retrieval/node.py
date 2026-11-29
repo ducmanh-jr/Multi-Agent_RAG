@@ -15,6 +15,7 @@ from typing import Any
 
 from core.base_agent import BaseAgent
 from core.state import AgentState
+from core.task_scheduler import TaskCancelledError, raise_if_task_cancelled
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
 from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
@@ -95,6 +96,7 @@ class RetrievalAgent(BaseAgent):
         # 3. Execute retrieval per sub-query using native C FTS5 with BM25 fallback
         ranked_runs = []
         for q in sub_queries:
+            raise_if_task_cancelled("retrieval_subquery_search")
             matches = self.fts5_searcher.search(q, top_k=self.settings.MAX_RETRIEVED_CHUNKS)
             if not matches:
                 matches = self.bm25_fallback.search(q, top_k=self.settings.MAX_RETRIEVED_CHUNKS)
@@ -103,12 +105,15 @@ class RetrievalAgent(BaseAgent):
 
         # 4. Fallback to ArXiv Internet Search if local corpus has no matches
         if not ranked_runs:
+            raise_if_task_cancelled("retrieval_arxiv_search")
             try:
                 from agents.agent1_retrieval.tools.arxiv_search import search_arxiv
                 arxiv_docs = search_arxiv(query, max_results=self.settings.TOP_K_RERANK)
                 if arxiv_docs:
                     ranked_runs.append(arxiv_docs)
                     self.fts5_searcher.add_documents(arxiv_docs)
+            except TaskCancelledError:
+                raise
             except Exception as e:
                 self.logger.warning(f"ArXiv live search error: {e}")
 

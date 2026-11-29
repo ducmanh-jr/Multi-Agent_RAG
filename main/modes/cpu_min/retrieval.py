@@ -33,7 +33,13 @@ from core.handoff_inputs import is_focused_retrieval
 from core.research_tasks import ResearchTask, TaskStatus
 from core.state import AgentState
 from core.supervisor import supervisor_planner
-from core.task_scheduler import TaskScheduler
+from core.task_scheduler import (
+    TaskCancelledError,
+    TaskScheduler,
+    get_current_cancel_event,
+    raise_if_task_cancelled,
+    run_in_thread_cancellable,
+)
 from core.tools import load_or_parse_selected_pdf
 
 
@@ -77,7 +83,9 @@ class CPUMinRetrievalAgent(BaseAgent):
     ) -> list[dict[str, Any]]:
         candidate_lists: list[list[dict[str, Any]]] = []
         for q in queries:
+            raise_if_task_cancelled("cpu_min_search_query")
             res_fts = fts.search(q, top_k=top_k)
+            raise_if_task_cancelled("cpu_min_search_bm25")
             res_bm25 = bm25.search(q, top_k=top_k)
             if res_fts:
                 candidate_lists.append(res_fts)
@@ -85,11 +93,15 @@ class CPUMinRetrievalAgent(BaseAgent):
                 candidate_lists.append(res_bm25)
         if not candidate_lists:
             return []
+        raise_if_task_cancelled("cpu_min_search_fuse")
         return reciprocal_rank_fusion(candidate_lists, top_n=top_k)
 
     async def _scheduled_search(
         self, queries: list[str], fts: SQLiteFTS5Searcher, bm25: SimpleBM25, top_k: int,
     ) -> tuple[list[dict[str, Any]] | None, dict[str, Any]]:
+        outer_cancel = get_current_cancel_event()
+        if outer_cancel is not None and outer_cancel.is_set():
+            raise TaskCancelledError("Scheduled task cooperatively cancelled at stage 'cpu_min_scheduled_search_start'.")
         engines = {"fts5": fts, "bm25": bm25}
         tasks = [
             ResearchTask("fts5"),
@@ -99,16 +111,27 @@ class CPUMinRetrievalAgent(BaseAgent):
         scheduler = TaskScheduler(tasks, max_concurrency=2)
 
         def search_all(engine):
-            return [engine.search(query, top_k=top_k) for query in queries]
+            rankings = []
+            for query in queries:
+                if outer_cancel is not None and outer_cancel.is_set():
+                    raise TaskCancelledError("Scheduled task cooperatively cancelled at stage 'cpu_min_scheduled_search'.")
+                raise_if_task_cancelled("cpu_min_scheduled_search")
+                rankings.append(engine.search(query, top_k=top_k))
+            return rankings
 
         async def execute(task, inputs):
+            if outer_cancel is not None and outer_cancel.is_set():
+                raise TaskCancelledError("Scheduled task cooperatively cancelled at stage 'cpu_min_scheduled_execute'.")
             if task.id in engines:
-                return await asyncio.to_thread(search_all, engines[task.id])
+                return await run_in_thread_cancellable(search_all, engines[task.id])
             pairs = zip(inputs["fts5"].output, inputs["bm25"].output, strict=True)
             candidates = [ranking for pair in pairs for ranking in pair if ranking]
             return reciprocal_rank_fusion(candidates, top_n=top_k) if candidates else []
 
         outcomes = await scheduler.run(execute)
+        if outer_cancel is not None and outer_cancel.is_set():
+            raise TaskCancelledError("Scheduled task cooperatively cancelled at stage 'cpu_min_scheduled_search_post'.")
+        raise_if_task_cancelled("cpu_min_scheduled_search_post")
         merged = outcomes["fuse"]
         event = self.log_action("retrieval_task_schedule", {
             "status": "completed" if merged.status == TaskStatus.COMPLETED else "fallback",
@@ -210,10 +233,12 @@ class CPUMinRetrievalAgent(BaseAgent):
         # 1. Scope strictly to user-selected PDF(s) if provided, else global corpus
         pdf_chunks: list[dict[str, Any]] = []
         for p in pdf_paths:
+            raise_if_task_cancelled("cpu_min_pdf_parse")
             if p and os.path.exists(p):
                 chunks = load_or_parse_selected_pdf(p)
                 if chunks:
                     pdf_chunks.extend(chunks)
+        raise_if_task_cancelled("cpu_min_figure_chunks")
         figure_chunks = extract_searchable_figure_chunks(pdf_paths)
         if figure_chunks:
             existing_cids = {c.get("id") for c in pdf_chunks if isinstance(c, dict)}
@@ -232,6 +257,7 @@ class CPUMinRetrievalAgent(BaseAgent):
             if cached_entry is not None:
                 active_fts, active_bm25, active_pool = cached_entry
             else:
+                raise_if_task_cancelled("cpu_min_index_fit")
                 built_fts = SQLiteFTS5Searcher()
                 built_bm25 = SimpleBM25()
                 built_fts.fit(pdf_chunks)
@@ -299,6 +325,7 @@ class CPUMinRetrievalAgent(BaseAgent):
             return len(tool_ctx["results"])
 
         def _tool_fts5_bm25_search() -> int:
+            raise_if_task_cancelled("cpu_min_tool_fts5_bm25")
             focused = tool_ctx["focused"]
             effective_q = tool_ctx["effective_q"]
             boost_q = (
@@ -317,6 +344,7 @@ class CPUMinRetrievalAgent(BaseAgent):
             return len(found)
 
         def _tool_referenced_table_lookup() -> int:
+            raise_if_task_cancelled("cpu_min_tool_table_lookup")
             seen_id_set = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
             targeted_tables = find_referenced_table_chunks(active_pool, tool_ctx["primary_queries"], seen_id_set)
             if targeted_tables:
@@ -328,6 +356,7 @@ class CPUMinRetrievalAgent(BaseAgent):
             return len(targeted_tables)
 
         def _tool_bilingual_coverage_expansion() -> int:
+            raise_if_task_cancelled("cpu_min_tool_bilingual_expansion")
             expanded_queries = list(sub_queries)
             try:
                 from utils.bilingual import expand_bilingual_tokens

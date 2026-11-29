@@ -817,3 +817,549 @@ def test_strip_report_appendices_preserves_inline_citations_and_removes_gap_rada
     assert "128-layer" not in cleaned
     assert "References" not in cleaned
 
+
+# ===================== 9. WAVE 4 HARDENING (P0 / P1 / P2) =====================
+
+def test_p0_scout_rejected_terminal_decision_never_bypasses_gatekeeper_via_trace():
+    """
+    Reproduces the Scout fallback Gatekeeper bypass:
+    Even when `state["reasoning_trace"][-1]["action"]` is a terminal Scout action
+    (`discovery_rejected`, `discovery_clarify`, `waiting_for_document`), a REJECTED
+    `escalate_or_finalize` decision MUST NOT bypass Gatekeeper via `_next_default_role()`
+    and terminate to `END`.
+    """
+    # Case A: Forged sender + reasoning_trace ending with discovery_rejected -> MUST NOT terminate
+    forged_with_trace = {
+        "query": "What is the BLEU score?",
+        "retry_count": 0,
+        "last_result": {
+            "role": "scout",
+            "task_id": "task_scout_p0_a",
+            "status": "blocked",
+            "decision": {
+                "source_agent": "writer",
+                "action": "escalate_or_finalize",
+                "status": "blocked",
+                "round_index": 0,
+                "reason": "spoofed_discovery_rejected",
+            },
+        },
+        "reasoning_trace": [{"agent": "ScoutAgent", "action": "discovery_rejected"}],
+    }
+    res_a = supervisor_hub_step(forged_with_trace)
+    audits_a = [e for e in res_a["reasoning_trace"] if e.get("action") == "supervisor_decision_evaluated"]
+    assert len(audits_a) == 1 and audits_a[0]["approved"] is False
+    assert str(audits_a[0]["rejection_reason"]).startswith("source_agent_mismatch")
+    assert len(res_a["pending_tasks"]) == 1
+    assert res_a["pending_tasks"][0]["role"] == "retrieval"
+    dispatches_a = [e for e in res_a["reasoning_trace"] if e.get("action") == "supervisor_hub_dispatched"]
+    assert dispatches_a[-1]["next_role"] == "retrieval"
+
+    # Case B: Stale round_index + discovery_clarify trace -> MUST NOT terminate
+    stale_with_trace = {
+        "query": "Clarify query",
+        "retry_count": 1,
+        "last_result": {
+            "role": "scout",
+            "task_id": "task_scout_p0_b",
+            "status": "blocked",
+            "decision": {
+                "source_agent": "scout",
+                "action": "escalate_or_finalize",
+                "status": "blocked",
+                "round_index": 0,
+                "reason": "stale_clarify",
+            },
+        },
+        "reasoning_trace": [{"agent": "ScoutAgent", "action": "discovery_clarify"}],
+    }
+    res_b = supervisor_hub_step(stale_with_trace)
+    audits_b = [e for e in res_b["reasoning_trace"] if e.get("action") == "supervisor_decision_evaluated"]
+    assert len(audits_b) == 1 and audits_b[0]["approved"] is False
+    assert audits_b[0]["rejection_reason"] == "round_index_mismatch:0!=1"
+    assert len(res_b["pending_tasks"]) == 1
+    assert res_b["pending_tasks"][0]["role"] == "retrieval"
+
+    # Case C: Invalid status + waiting_for_document trace -> MUST NOT terminate
+    bad_status_with_trace = {
+        "query": "Waiting doc",
+        "retry_count": 0,
+        "last_result": {
+            "role": "scout",
+            "task_id": "task_scout_p0_c",
+            "status": "blocked",
+            "decision": {
+                "source_agent": "scout",
+                "action": "escalate_or_finalize",
+                "status": "bogus_status",
+                "round_index": 0,
+                "reason": "corrupted_wait",
+            },
+        },
+        "reasoning_trace": [{"agent": "ScoutAgent", "action": "waiting_for_document"}],
+    }
+    res_c = supervisor_hub_step(bad_status_with_trace)
+    assert len(res_c["pending_tasks"]) == 1
+    assert res_c["pending_tasks"][0]["role"] == "retrieval"
+
+    # Case D: Legitimate Scout terminal decision + discovery_rejected trace STILL terminates cleanly
+    valid_with_trace = {
+        "query": "Off-topic prompt",
+        "retry_count": 0,
+        "last_result": {
+            "role": "scout",
+            "task_id": "task_scout_p0_d",
+            "status": "blocked",
+            "decision": {
+                "source_agent": "scout",
+                "action": "escalate_or_finalize",
+                "status": "blocked",
+                "round_index": 0,
+                "reason": "discovery_rejected",
+            },
+        },
+        "reasoning_trace": [{"agent": "ScoutAgent", "action": "discovery_rejected"}],
+    }
+    res_d = supervisor_hub_step(valid_with_trace)
+    assert res_d["pending_tasks"] == []
+    dispatches_d = [e for e in res_d["reasoning_trace"] if e.get("action") == "supervisor_hub_dispatched"]
+    assert dispatches_d[-1]["next_role"] == END
+    assert dispatches_d[-1]["policy_source"] == "agent_terminal"
+
+    # Case E: Legacy caller without explicit decision still honors trace-based Scout termination
+    legacy_no_decision = {
+        "query": "Off-topic prompt",
+        "retry_count": 0,
+        "last_result": {"role": "scout", "task_id": "task_scout_p0_e", "status": "blocked"},
+        "reasoning_trace": [{"agent": "ScoutAgent", "action": "discovery_rejected"}],
+    }
+    res_e = supervisor_hub_step(legacy_no_decision)
+    assert res_e["pending_tasks"] == []
+    dispatches_e = [e for e in res_e["reasoning_trace"] if e.get("action") == "supervisor_hub_dispatched"]
+    assert dispatches_e[-1]["next_role"] == END
+
+
+def test_p1_parallel_dispatch_enforces_dependencies_priority_and_deadlines(monkeypatch):
+    """
+    Verifies `_parallel_dispatch_node()` enforces the full `AgentTask` execution contract:
+      1. `priority`: higher-priority tasks enter `TaskScheduler` ready queue first.
+      2. `dependencies`: intra-batch dependencies execute strictly in topological order and
+         auto-SKIP downstream dependents (`blocked_by`) when an upstream task fails.
+      3. `deadline_seconds`: per-task deadlines are enforced by `TaskPolicy(timeout_seconds=...)`
+         rather than ignored in favor of a hardcoded 75.0s constant.
+    """
+    graph_mod = importlib.import_module("core.graph")
+
+    # ---- Sub-check 1: Priority ordering (with max_concurrency=1) ----
+    start_order: list[str] = []
+
+    def priority_retrieval(state: dict[str, Any]) -> dict[str, Any]:
+        q = str(state.get("query") or "")
+        start_order.append(q)
+        return {"retrieved_docs": [{"id": f"c_{q}", "doc_id": "d1", "page_no": 1, "text": f"Hit for {q} 42."}]}
+
+    def _build_parallel_app(retrieval_fn):
+        runners = {
+            "retrieval": retrieval_fn,
+            "reader": lambda s: {"source_units": list(s.get("retrieved_docs") or [])},
+            "summarizer": lambda s: {"answer": "Hit 42 [1].", "claims": [{"id": "cl1", "text": "Hit 42.", "evidence_ids": ["c_high"]}]},
+            "fact_checker": lambda s: {
+                "fact_check_label": "support",
+                "verified_claims": [{"id": "cl1", "claim_text": "Hit 42.", "status": "SUPPORT", "evidence_ids": ["c_high"]}],
+                "rejected_claims": [],
+            },
+            "writer": lambda s: {"final_report": "Hit 42 [1]."},
+        }
+        monkeypatch.setattr(graph_mod, "get_agent_runners", lambda mode: runners)
+        monkeypatch.setattr(graph_mod.ScoutAgent, "run", lambda self, s: {"pdf_path": "d1.pdf", "pdf_paths": ["d1.pdf"]})
+        monkeypatch.setattr(graph_mod, "add_figure_evidence", lambda inputs, update, mode: update)
+        return build_research_rag_graph(
+            "cpu_min",
+            auto_scout=False,
+            supervisor_mode="hub",
+            parallel_retrieval=True,
+            start_at_node="parallel_dispatch_node",
+        )
+
+    app_prio = _build_parallel_app(priority_retrieval)
+    t_low = AgentTask(
+        role="retrieval", objective="low", task_id="investigate_low", priority=1,
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "low", "max_concurrency": 1},
+    )
+    t_high = AgentTask(
+        role="retrieval", objective="high", task_id="investigate_high", priority=10,
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "high", "max_concurrency": 1},
+    )
+    t_mid = AgentTask(
+        role="retrieval", objective="mid", task_id="investigate_mid", priority=5,
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "mid", "max_concurrency": 1},
+    )
+    app_prio.invoke({
+        "query": "priority test",
+        "pdf_path": "d1.pdf",
+        "pdf_paths": ["d1.pdf"],
+        "pending_tasks": [t_low.to_dict(), t_high.to_dict(), t_mid.to_dict()],
+    })
+    assert start_order == ["high", "mid", "low"]
+
+    # ---- Sub-check 2: Intra-batch dependencies + failure -> SKIPPED downstream ----
+    dep_events: list[str] = []
+    should_fail_parent = {"value": False}
+
+    def dep_retrieval(state: dict[str, Any]) -> dict[str, Any]:
+        q = str(state.get("query") or "")
+        dep_events.append(f"start:{q}")
+        if q == "parent" and should_fail_parent["value"]:
+            raise RuntimeError("parent_failed")
+        time.sleep(0.03)
+        dep_events.append(f"end:{q}")
+        return {"retrieved_docs": [{"id": f"c_{q}", "doc_id": "d1", "page_no": 1, "text": f"Evidence {q} 99."}]}
+
+    app_dep = _build_parallel_app(dep_retrieval)
+    # Put dependent child FIRST in input list with HIGHER priority to prove dependencies still gate execution!
+    t_child = AgentTask(
+        role="retrieval", objective="child", task_id="investigate_child",
+        dependencies=("investigate_parent",), priority=10,
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "child"},
+    )
+    t_parent = AgentTask(
+        role="retrieval", objective="parent", task_id="investigate_parent", priority=1,
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "parent"},
+    )
+    out_dep_ok = app_dep.invoke({
+        "query": "dep ok",
+        "pdf_path": "d1.pdf",
+        "pdf_paths": ["d1.pdf"],
+        "pending_tasks": [t_child.to_dict(), t_parent.to_dict()],
+    })
+    assert dep_events == ["start:parent", "end:parent", "start:child", "end:child"]
+    dag_ok = [e for e in out_dep_ok["reasoning_trace"] if e.get("action") == "research_dag_executed"][-1]
+    assert {t["id"]: t["status"] for t in dag_ok["tasks"]} == {
+        "investigate_parent": "COMPLETED",
+        "investigate_child": "COMPLETED",
+    }
+
+    dep_events.clear()
+    should_fail_parent["value"] = True
+    out_dep_fail = app_dep.invoke({
+        "query": "dep fail",
+        "pdf_path": "d1.pdf",
+        "pdf_paths": ["d1.pdf"],
+        "max_reflection_loops": 0,
+        "pending_tasks": [t_child.to_dict(), t_parent.to_dict()],
+    })
+    assert dep_events == ["start:parent"]  # child NEVER ran!
+    dag_fail = [e for e in out_dep_fail["reasoning_trace"] if e.get("action") == "research_dag_executed"][-1]
+    tasks_fail = {t["id"]: t for t in dag_fail["tasks"]}
+    assert tasks_fail["investigate_parent"]["status"] == "FAILED"
+    assert tasks_fail["investigate_child"]["status"] == "SKIPPED"
+    assert tasks_fail["investigate_child"]["blocked_by"] == ["investigate_parent"]
+    batch_fail = [e for e in out_dep_fail["reasoning_trace"] if e.get("action") == "supervisor_parallel_batch_completed"][-1]
+    assert batch_fail["failed_tasks"] == 1
+    assert batch_fail["skipped_tasks"] == 1
+    skip_msgs = [m for m in out_dep_fail["agent_messages"] if m.get("kind") == "parallel_task_skipped"]
+    assert len(skip_msgs) == 1 and skip_msgs[0]["message_type"] == "task_skipped"
+
+    # ---- Sub-check 3: Per-task deadline_seconds enforced ----
+    slow_exited = threading.Event()
+
+    def deadline_retrieval(state: dict[str, Any]) -> dict[str, Any]:
+        q = str(state.get("query") or "")
+        if q == "slow_deadline":
+            ev = get_current_cancel_event()
+            assert ev is not None
+            ev.wait(timeout=3.0)
+            slow_exited.set()
+            return {"retrieved_docs": []}
+        return {"retrieved_docs": [{"id": "c_fast", "doc_id": "d1", "page_no": 1, "text": "Fast result 88."}]}
+
+    app_dl = _build_parallel_app(deadline_retrieval)
+    t_fast = AgentTask(
+        role="retrieval", objective="fast", task_id="investigate_fast", deadline_seconds=5.0,
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "fast_deadline"},
+    )
+    t_slow = AgentTask(
+        role="retrieval", objective="slow", task_id="investigate_slow", deadline_seconds=0.12,
+        metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "slow_deadline"},
+    )
+    t0 = time.perf_counter()
+    out_dl = app_dl.invoke({
+        "query": "deadline test",
+        "pdf_path": "d1.pdf",
+        "pdf_paths": ["d1.pdf"],
+        "pending_tasks": [t_fast.to_dict(), t_slow.to_dict()],
+    })
+    elapsed = time.perf_counter() - t0
+    assert elapsed < 2.0, f"Expected per-task 0.12s deadline to abort fast, took {elapsed:.2f}s"
+    assert slow_exited.wait(timeout=1.0)
+    dag_dl = [e for e in out_dl["reasoning_trace"] if e.get("action") == "research_dag_executed"][-1]
+    tasks_dl = {t["id"]: t for t in dag_dl["tasks"]}
+    assert tasks_dl["investigate_fast"]["status"] == "COMPLETED"
+    assert tasks_dl["investigate_slow"]["status"] == "FAILED"
+    assert tasks_dl["investigate_slow"]["error"] == "TaskTimeoutError"
+
+
+def test_p1_parallel_dispatch_emits_dedicated_aggregate_batch_envelope_and_lineage(monkeypatch):
+    """
+    Verifies `_parallel_dispatch_node()` emits an independent aggregate batch result
+    (`task_id == batch_id`, `batch_id` distinct from all `child_task_ids`) instead of
+    borrowing `tasks[0]` (`investigate_1`), and that the next Supervisor-dispatched `reader`
+    task links `parent_task_id == batch_id`.
+    """
+    graph_mod = importlib.import_module("core.graph")
+    captured_reader_tasks: list[dict[str, Any]] = []
+
+    def fake_retrieval(state: dict[str, Any]) -> dict[str, Any]:
+        q = str(state.get("query") or "")
+        return {"retrieved_docs": [{"id": f"c_{q[:8]}", "doc_id": "d1", "page_no": 1, "text": f"Metric {q} = 91.5%."}]}
+
+    def capturing_reader(state: dict[str, Any]) -> dict[str, Any]:
+        for t in state.get("pending_tasks") or []:
+            if isinstance(t, dict) and t.get("role") == "reader":
+                captured_reader_tasks.append(dict(t))
+        return {"source_units": list(state.get("retrieved_docs") or [])}
+
+    runners = {
+        "retrieval": fake_retrieval,
+        "reader": capturing_reader,
+        "summarizer": lambda s: {"answer": "91.5% [1].", "claims": [{"id": "cl1", "text": "91.5%", "evidence_ids": ["c_Alpha ac"]}]},
+        "fact_checker": lambda s: {
+            "fact_check_label": "support",
+            "verified_claims": [{"id": "cl1", "claim_text": "91.5%", "status": "SUPPORT", "evidence_ids": ["c_Alpha ac"]}],
+            "rejected_claims": [],
+        },
+        "writer": lambda s: {"final_report": "91.5% [1]."},
+    }
+    monkeypatch.setattr(graph_mod, "get_agent_runners", lambda mode: runners)
+    monkeypatch.setattr(graph_mod.ScoutAgent, "run", lambda self, s: {"pdf_path": "d1.pdf", "pdf_paths": ["d1.pdf"]})
+    monkeypatch.setattr(graph_mod, "add_figure_evidence", lambda inputs, update, mode: update)
+    monkeypatch.setattr(
+        graph_mod.supervisor_planner,
+        "plan_query",
+        lambda query, evidence_gaps=None, retry_count=0: type(
+            "FakePlan",
+            (),
+            {
+                "intent": "COMPARISON",
+                "complexity": "HIGH",
+                "required_entities": ["Alpha", "Beta"],
+                "is_numeric_query": True,
+                "is_comparative_query": True,
+                "sub_queries": ["Alpha accuracy", "Beta latency"],
+                "perspectives": ["general"],
+                "retrieval_strategy": "hybrid",
+                "alpha": 0.5,
+                "top_k": 6,
+            },
+        )(),
+    )
+
+    app = build_research_rag_graph(
+        "cpu_min",
+        auto_scout=False,
+        supervisor_mode="hub",
+        parallel_retrieval=True,
+    )
+    out = app.invoke({
+        "query": "Compare Alpha accuracy and Beta latency",
+        "pdf_path": "d1.pdf",
+        "pdf_paths": ["d1.pdf"],
+        "max_reflection_loops": 1,
+    })
+
+    hub_parallel_dispatch = [
+        e for e in out["reasoning_trace"]
+        if e.get("action") == "supervisor_hub_dispatched" and e.get("next_node") == "parallel_dispatch_node"
+    ]
+    batch_done = [e for e in out["reasoning_trace"] if e.get("action") == "supervisor_parallel_batch_completed"]
+    dag_exec = [e for e in out["reasoning_trace"] if e.get("action") == "research_dag_executed"]
+
+    assert len(hub_parallel_dispatch) == 1
+    assert len(batch_done) == 1
+    assert len(dag_exec) == 1
+
+    batch_id = hub_parallel_dispatch[0]["batch_id"]
+    assert isinstance(batch_id, str) and batch_id.startswith("batch_sub_query_r0_")
+    assert batch_id not in {"investigate_1", "investigate_2"}
+    assert batch_done[0]["batch_id"] == batch_id
+    assert batch_done[0]["child_task_ids"] == ["investigate_1", "investigate_2"]
+    assert dag_exec[0]["batch_id"] == batch_id
+    assert dag_exec[0]["child_task_ids"] == ["investigate_1", "investigate_2"]
+
+    # Result reported by retrieval batch must carry `task_id == batch_id` (NEVER `investigate_1`)
+    ret_reported = [
+        m for m in out["agent_messages"]
+        if m.get("sender") == "retrieval" and m.get("kind") == "result_reported"
+    ]
+    assert len(ret_reported) == 1
+    assert ret_reported[0]["task_id"] == batch_id
+    assert ret_reported[0]["summary"]["batch_id"] == batch_id
+    assert ret_reported[0]["summary"]["child_task_count"] == 2
+
+    # Next dispatched `reader` task inherits `parent_task_id == batch_id` and `dependencies == [batch_id]`
+    assert len(captured_reader_tasks) >= 1
+    assert captured_reader_tasks[0]["parent_task_id"] == batch_id
+    assert captured_reader_tasks[0].get("dependencies") == [batch_id]
+
+    # Verify AgentResult round-trip serialization preserves `batch_id` & `child_task_ids`
+    res_obj = AgentResult(
+        role="retrieval",
+        status="completed",
+        decision={"source_agent": "retrieval", "action": "proceed", "status": "completed"},
+        task_id=batch_id,
+        batch_id=batch_id,
+        child_task_ids=("investigate_1", "investigate_2"),
+    )
+    restored = AgentResult.from_dict(res_obj.to_dict())
+    assert restored.task_id == batch_id
+    assert restored.batch_id == batch_id
+    assert restored.child_task_ids == ("investigate_1", "investigate_2")
+
+
+def test_p2_real_retrieval_workers_abort_promptly_on_cooperative_cancellation(monkeypatch):
+    """
+    Tests cooperative cancellation on REAL retrieval workers (not dummy stubs):
+      1. `HybridRetrievalAgent` running real `enhance_with_dense_and_rerank`: when Dense
+         crosses the scheduler timeout, cooperative cancellation raises `TaskCancelledError`
+         and guarantees `rerank_passages` is NEVER invoked afterwards.
+      2. `CPUMinRetrievalAgent` running its real multi-query FTS5/BM25 loop: when query #1
+         crosses the scheduler timeout, cooperative cancellation aborts before subsequent
+         sub-queries or BM25/coverage-expansion steps run.
+    """
+    from agents.agent1_retrieval.tools import semantic_pipeline
+    from core.config import settings
+    from core.task_scheduler import TaskCancelledError
+    from modes.cpu_min.retrieval import CPUMinRetrievalAgent
+    from modes.hybrid import retrieval as hybrid_mod
+    from modes.hybrid.retrieval import HybridRetrievalAgent
+
+    corpus = [
+        {"id": f"doc_c{i}", "doc_id": "d1", "page_no": i, "context_hash": f"h{i}",
+         "text": f"Passage {i}: Transformer achieves 28.{i} BLEU on WMT14 EN-DE."}
+        for i in range(1, 7)
+    ]
+
+    # ---- Real Worker A: HybridRetrievalAgent (Dense -> cancelled before Rerank) ----
+    hybrid_agent = HybridRetrievalAgent(enable_dense=True, enable_rerank=True, rerank_keep_prefix=1)
+    hybrid_agent.corpus_docs = list(corpus)
+    hybrid_agent.fts5_searcher.fit(corpus)
+    hybrid_agent.bm25_fallback.fit(corpus)
+
+    monkeypatch.setattr(
+        hybrid_mod,
+        "probe_all_capabilities",
+        lambda: {"gpu_finetune": {"online": True}, "gemini": {"online": False}},
+    )
+    monkeypatch.setattr(settings, "REMOTE_INFERENCE_URL", "http://fake-kaggle-worker")
+
+    rerank_calls = {"count": 0}
+    hybrid_done = threading.Event()
+    hybrid_obs = {"exc": None, "elapsed": 99.0}
+
+    def slow_dense_rank(query, passages, **kwargs):
+        ev = get_current_cancel_event()
+        assert ev is not None
+        ev.wait(timeout=2.5)
+        return list(passages[:4]), "0" * 40
+
+    def tracked_rerank(*args, **kwargs):
+        rerank_calls["count"] += 1
+        return list(args[1]), "0" * 40, False
+
+    monkeypatch.setattr(hybrid_agent.dense, "rank", slow_dense_rank)
+    monkeypatch.setattr(semantic_pipeline, "rerank_passages", tracked_rerank)
+
+    def _run_real_hybrid():
+        t0 = time.perf_counter()
+        try:
+            return hybrid_agent.run({
+                "query": "What is the Transformer BLEU score?",
+                "sub_queries": ["Transformer BLEU score"],
+                "top_k": 5,
+                "retry_count": 0,
+            })
+        except BaseException as exc:
+            hybrid_obs["exc"] = type(exc).__name__
+            raise
+        finally:
+            hybrid_obs["elapsed"] = time.perf_counter() - t0
+            hybrid_done.set()
+
+    async def _sched_hybrid():
+        sched = TaskScheduler(
+            [ResearchTask("real_hybrid")],
+            max_concurrency=1,
+            task_policies={"real_hybrid": TaskPolicy(timeout_seconds=0.14, max_retries=0)},
+        )
+        return await sched.run(lambda task, deps: run_in_thread_cancellable(_run_real_hybrid))
+
+    hybrid_outcomes = asyncio.run(asyncio.wait_for(_sched_hybrid(), timeout=4.0))
+    assert hybrid_outcomes["real_hybrid"].status == TaskStatus.FAILED
+    assert isinstance(hybrid_outcomes["real_hybrid"].error, TaskTimeoutError)
+    assert hybrid_done.wait(timeout=1.5), "Real HybridRetrievalAgent worker did not exit promptly!"
+    assert hybrid_obs["exc"] == TaskCancelledError.__name__
+    assert hybrid_obs["elapsed"] < 1.0
+    assert rerank_calls["count"] == 0, "Reranker must NEVER run after cooperative cancellation!"
+
+    # ---- Real Worker B: CPUMinRetrievalAgent (multi-query FTS5/BM25 aborts after query #1) ----
+    cpu_agent = CPUMinRetrievalAgent()
+    cpu_agent.corpus_docs = list(corpus)
+    cpu_agent.fts5_searcher.fit(corpus)
+    cpu_agent.bm25_fallback.fit(corpus)
+
+    orig_fts_search = cpu_agent.fts5_searcher.search
+    orig_bm25_search = cpu_agent.bm25_fallback.search
+    fts_calls = {"count": 0}
+    bm25_calls = {"count": 0}
+    cpu_done = threading.Event()
+    cpu_obs = {"exc": None, "elapsed": 99.0}
+
+    def slow_fts_search(q, top_k=6):
+        fts_calls["count"] += 1
+        if fts_calls["count"] == 1:
+            ev = get_current_cancel_event()
+            assert ev is not None
+            ev.wait(timeout=2.5)
+        return orig_fts_search(q, top_k=top_k)
+
+    def counted_bm25_search(q, top_k=6):
+        bm25_calls["count"] += 1
+        return orig_bm25_search(q, top_k=top_k)
+
+    monkeypatch.setattr(cpu_agent.fts5_searcher, "search", slow_fts_search)
+    monkeypatch.setattr(cpu_agent.bm25_fallback, "search", counted_bm25_search)
+
+    def _run_real_cpu():
+        t0 = time.perf_counter()
+        try:
+            return cpu_agent.run({
+                "query": "Transformer BLEU WMT14",
+                "sub_queries": ["Transformer BLEU", "WMT14 EN-DE", "attention heads", "encoder layers"],
+                "top_k": 5,
+                "retry_count": 0,
+            })
+        except BaseException as exc:
+            cpu_obs["exc"] = type(exc).__name__
+            raise
+        finally:
+            cpu_obs["elapsed"] = time.perf_counter() - t0
+            cpu_done.set()
+
+    async def _sched_cpu():
+        sched = TaskScheduler(
+            [ResearchTask("real_cpu_min")],
+            max_concurrency=1,
+            task_policies={"real_cpu_min": TaskPolicy(timeout_seconds=0.14, max_retries=0)},
+        )
+        return await sched.run(lambda task, deps: run_in_thread_cancellable(_run_real_cpu))
+
+    cpu_outcomes = asyncio.run(asyncio.wait_for(_sched_cpu(), timeout=4.0))
+    assert cpu_outcomes["real_cpu_min"].status == TaskStatus.FAILED
+    assert isinstance(cpu_outcomes["real_cpu_min"].error, TaskTimeoutError)
+    assert cpu_done.wait(timeout=1.5), "Real CPUMinRetrievalAgent worker did not exit promptly!"
+    assert cpu_obs["exc"] == TaskCancelledError.__name__
+    assert cpu_obs["elapsed"] < 1.0
+    assert fts_calls["count"] == 1, f"Expected abort after query #1, saw {fts_calls['count']} FTS queries"
+    assert bm25_calls["count"] == 0, f"BM25 should not run after FTS cancellation, saw {bm25_calls['count']}"
+
+

@@ -12,6 +12,7 @@ from typing import Any
 
 from core.config import agent_inference_mode, get_run_settings
 from core.state import AgentState
+from core.task_scheduler import TaskCancelledError, raise_if_task_cancelled
 from utils.logger import logger
 
 
@@ -82,6 +83,7 @@ class BaseAgent(ABC):
         stopped_reason = "max_steps_reached"
 
         for step_idx in range(cap):
+            raise_if_task_cancelled(f"tool_loop:{self.name}:step_{step_idx}")
             proposal = planner_fn(step_idx, history)
             if proposal is None:
                 stopped_reason = "completed"
@@ -108,6 +110,8 @@ class BaseAgent(ABC):
                     "ok": True,
                     "output": output,
                 })
+            except TaskCancelledError:
+                raise
             except Exception as exc:
                 self.logger.warning("[%s] Bounded tool '%s' failed on step %d: %s", self.name, clean_name, step_idx, exc)
                 history.append({
