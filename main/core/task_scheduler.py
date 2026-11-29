@@ -14,6 +14,119 @@ from typing import Any
 from core.research_tasks import DependencyStatus, ResearchPlan, ResearchTask, TaskStatus
 
 
+@dataclass(frozen=True)
+class HttpClientConfig:
+    """
+    Canonical HTTP client configuration shared between `UnifiedLLMClient` and per-attempt
+    pooled `httpx.Client` instances created inside `_AttemptControl.get_or_create_http_client()`.
+    """
+
+    timeout: Any = 120.0
+    headers: Mapping[str, str] | None = None
+    follow_redirects: bool = False
+    auth: Any = None
+    base_url: str | None = None
+    event_hooks: Mapping[str, list[Callable[..., Any]]] | None = None
+    cookies: Any = None
+    params: Any = None
+    trust_env: bool = True
+    verify: Any = True
+    cert: Any = None
+    proxy: Any = None
+    limits: Any = None
+    mounts: Mapping[str, Any] | None = None
+
+    def to_client_kwargs(self) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {
+            "timeout": self.timeout,
+            "follow_redirects": bool(self.follow_redirects),
+            "trust_env": bool(self.trust_env),
+            "verify": self.verify,
+        }
+        if self.headers is not None:
+            kwargs["headers"] = dict(self.headers)
+        if self.auth is not None:
+            kwargs["auth"] = self.auth
+        if self.base_url:
+            kwargs["base_url"] = str(self.base_url)
+        if isinstance(self.event_hooks, Mapping) and any(self.event_hooks.values()):
+            kwargs["event_hooks"] = {k: list(v) for k, v in self.event_hooks.items()}
+        if self.cookies is not None:
+            kwargs["cookies"] = dict(self.cookies) if isinstance(self.cookies, Mapping) else self.cookies
+        if self.params is not None:
+            kwargs["params"] = dict(self.params) if isinstance(self.params, Mapping) else self.params
+        if self.cert is not None:
+            kwargs["cert"] = self.cert
+        if self.proxy is not None:
+            kwargs["proxy"] = self.proxy
+        if self.limits is not None:
+            kwargs["limits"] = self.limits
+        if isinstance(self.mounts, Mapping) and self.mounts:
+            kwargs["mounts"] = dict(self.mounts)
+        return kwargs
+
+    @classmethod
+    def from_client(cls, base_client: Any) -> "HttpClientConfig":
+        """Build an `HttpClientConfig` from an attached config or by inspecting an existing `httpx.Client`."""
+        attached = getattr(base_client, "_http_client_config", None)
+        if isinstance(attached, cls):
+            return attached
+        headers = dict(base_client.headers) if getattr(base_client, "headers", None) else None
+        raw_base_url = getattr(base_client, "base_url", None)
+        base_url = str(raw_base_url) if raw_base_url and str(raw_base_url) else None
+        raw_hooks = getattr(base_client, "event_hooks", None)
+        event_hooks = (
+            {k: list(v) for k, v in raw_hooks.items()}
+            if isinstance(raw_hooks, Mapping) and any(raw_hooks.values())
+            else None
+        )
+        raw_cookies = getattr(base_client, "cookies", None)
+        cookies = dict(raw_cookies) if raw_cookies else None
+        raw_params = getattr(base_client, "params", None)
+        params = dict(raw_params) if raw_params else None
+        trust_env = bool(getattr(base_client, "_trust_env", True))
+
+        limits = None
+        try:
+            import httpx
+
+            pool = getattr(getattr(base_client, "_transport", None), "_pool", None)
+            if pool is not None:
+                max_conn = getattr(pool, "_max_connections", None)
+                max_ka = getattr(pool, "_max_keepalive_connections", None)
+                ka_exp = getattr(pool, "_keepalive_expiry", None)
+                if max_conn is not None or max_ka is not None or ka_exp is not None:
+                    limits = httpx.Limits(
+                        max_connections=max_conn,
+                        max_keepalive_connections=max_ka,
+                        keepalive_expiry=ka_exp,
+                    )
+        except Exception:
+            limits = None
+
+        return cls(
+            timeout=getattr(base_client, "timeout", 120.0),
+            headers=headers,
+            follow_redirects=bool(getattr(base_client, "follow_redirects", False)),
+            auth=getattr(base_client, "auth", None),
+            base_url=base_url,
+            event_hooks=event_hooks,
+            cookies=cookies,
+            params=params,
+            trust_env=trust_env,
+            limits=limits,
+        )
+
+
+def build_http_client(config: HttpClientConfig) -> Any:
+    """Create an `httpx.Client` from `HttpClientConfig` and attach the canonical config for per-attempt cloning."""
+    import httpx
+
+    client = httpx.Client(**config.to_client_kwargs())
+    client._http_client_config = config  # type: ignore[attr-defined]
+    return client
+
+
 class _AttemptControl:
     """Thread-safe cancellation signal, monotonic deadline, cancel hooks, and worker-thread trackers."""
 
@@ -69,11 +182,16 @@ class _AttemptControl:
             except Exception:
                 pass
 
-    def get_or_create_http_client(self, base_client: Any) -> Any:
+    def get_or_create_http_client(
+        self,
+        base_client: Any,
+        *,
+        config: HttpClientConfig | None = None,
+    ) -> Any:
         """
-        Return a per-attempt pooled `httpx.Client` cloned from `base_client` so repeated HTTP calls
-        within the same task attempt reuse TCP/TLS keep-alive connections while remaining cleanly
-        cancellable without closing any shared singleton client.
+        Return a per-attempt pooled `httpx.Client` created from the canonical `HttpClientConfig`
+        so repeated HTTP calls within the same task attempt reuse TCP/TLS keep-alive connections
+        while remaining cleanly cancellable without closing any shared singleton client.
         """
         key = id(base_client)
         with self._lock:
@@ -82,21 +200,8 @@ class _AttemptControl:
             existing = self._pooled_clients.get(key)
             if existing is not None and not getattr(existing, "is_closed", False):
                 return existing
-            import httpx
-            client_kwargs: dict[str, Any] = {
-                "timeout": base_client.timeout,
-                "headers": dict(base_client.headers),
-                "follow_redirects": bool(getattr(base_client, "follow_redirects", False)),
-            }
-            if getattr(base_client, "auth", None) is not None:
-                client_kwargs["auth"] = base_client.auth
-            base_url = getattr(base_client, "base_url", None)
-            if base_url and str(base_url):
-                client_kwargs["base_url"] = base_url
-            event_hooks = getattr(base_client, "event_hooks", None)
-            if isinstance(event_hooks, dict) and any(event_hooks.values()):
-                client_kwargs["event_hooks"] = {k: list(v) for k, v in event_hooks.items()}
-            pooled = httpx.Client(**client_kwargs)
+            resolved_cfg = config if isinstance(config, HttpClientConfig) else HttpClientConfig.from_client(base_client)
+            pooled = build_http_client(resolved_cfg)
             self._pooled_clients[key] = pooled
             return pooled
 
@@ -259,13 +364,17 @@ def _abort_httpx_client_sockets(client: Any) -> None:
         pass
 
 
-def make_cancellable_post(client: Any) -> Callable[..., Any]:
+def make_cancellable_post(
+    client: Any,
+    *,
+    client_config: HttpClientConfig | None = None,
+) -> Callable[..., Any]:
     """
     Wrap `client.post` so requests running inside a `TaskScheduler` attempt:
       1. Clamp `timeout` to the remaining task/schedule deadline (`effective_http_timeout`).
-      2. Reuse one per-attempt pooled `httpx.Client` (preserving TCP/TLS keep-alive pooling across
-         multi-batch requests inside the same attempt) that is aborted & closed on cancellation
-         without ever closing a shared singleton `client`.
+      2. Reuse one per-attempt pooled `httpx.Client` created from `HttpClientConfig` (preserving
+         TCP/TLS keep-alive pooling across multi-batch requests inside the same attempt) that is
+         aborted & closed on cancellation without ever closing a shared singleton `client`.
       3. Preserve custom `httpx.MockTransport` and monkeypatched `client.post` callables.
     """
     def _post(url: str, **kwargs: Any) -> Any:
@@ -304,7 +413,7 @@ def make_cancellable_post(client: Any) -> Callable[..., Any]:
             raise_if_task_cancelled("http_post_response")
             return resp
 
-        pooled = control.get_or_create_http_client(client)
+        pooled = control.get_or_create_http_client(client, config=client_config)
         try:
             raise_if_task_cancelled("http_pre_send")
             resp = pooled.post(url, **req_kwargs)
@@ -315,6 +424,88 @@ def make_cancellable_post(client: Any) -> Callable[..., Any]:
         return resp
 
     return _post
+
+
+def cancellable_get(
+    url: str,
+    *,
+    timeout: float = 5.0,
+    headers: dict[str, str] | None = None,
+    client: Any | None = None,
+    **kwargs: Any,
+) -> Any:
+    """
+    Execute an HTTP GET request that respects the active `TaskScheduler` deadline and cooperative
+    cancellation control (`_AttemptControl`):
+      - Outside a scheduled task, falls back cleanly to `client.get(...)` or `httpx.get(...)`.
+      - Inside a scheduled attempt, clamps `timeout` via `effective_http_timeout()` and aborts
+        the underlying TCP socket immediately on cancellation without touching any shared client.
+      - Always re-raises `TaskCancelledError` when cancelled.
+    """
+    import httpx
+
+    control = _CURRENT_ATTEMPT_CONTROL.get()
+    req_kwargs: dict[str, Any] = dict(kwargs)
+    if headers is not None:
+        req_kwargs["headers"] = headers
+
+    if control is None:
+        if client is not None:
+            return client.get(url, timeout=timeout, **req_kwargs)
+        return httpx.get(url, timeout=timeout, **req_kwargs)
+
+    raise_if_task_cancelled("http_get_pre_request")
+    if isinstance(timeout, (int, float)):
+        req_timeout: Any = effective_http_timeout(float(timeout))
+    else:
+        rem = get_remaining_task_timeout()
+        if rem is not None:
+            if rem <= 0:
+                raise TaskCancelledError("Scheduled task deadline exhausted before HTTP GET request.")
+            req_timeout = max(0.01, rem)
+        else:
+            req_timeout = timeout
+
+    if client is not None:
+        use_attempt_pool = (
+            isinstance(client, httpx.Client)
+            and type(getattr(client, "_transport", None)) is httpx.HTTPTransport
+            and "get" not in getattr(client, "__dict__", {})
+        )
+        if not use_attempt_pool:
+            try:
+                resp = client.get(url, timeout=req_timeout, **req_kwargs)
+            except Exception:
+                raise_if_task_cancelled("http_get_error")
+                raise
+            raise_if_task_cancelled("http_get_response")
+            return resp
+        pooled = control.get_or_create_http_client(client)
+        try:
+            raise_if_task_cancelled("http_get_pre_send")
+            resp = pooled.get(url, timeout=req_timeout, **req_kwargs)
+        except Exception:
+            raise_if_task_cancelled("http_get_aborted_in_flight")
+            raise
+        raise_if_task_cancelled("http_get_response")
+        return resp
+
+    scoped = httpx.Client(timeout=req_timeout)
+    unregister = control.register_hook(lambda: _abort_httpx_client_sockets(scoped))
+    try:
+        raise_if_task_cancelled("http_get_pre_send")
+        resp = scoped.get(url, timeout=req_timeout, **req_kwargs)
+    except Exception:
+        raise_if_task_cancelled("http_get_aborted_in_flight")
+        raise
+    finally:
+        unregister()
+        try:
+            scoped.close()
+        except Exception:
+            pass
+    raise_if_task_cancelled("http_get_response")
+    return resp
 
 
 async def run_in_thread_cancellable(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:

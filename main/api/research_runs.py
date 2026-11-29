@@ -64,6 +64,7 @@ CHECKPOINT_STATE_KEYS = (
     "dag_round_index",
     "draft_revision_needed",
     "supervisor_mode",
+    "enable_retrieval_strategy_switch",
     "pending_tasks",
     "last_result",
     "agent_messages",
@@ -169,6 +170,7 @@ class ResearchRequest:
     token_budget: int | None = None
     answer_language: str | None = None
     supervisor_mode: str | None = None
+    enable_retrieval_strategy_switch: bool = False
     resume_state: dict[str, Any] | None = None
     resumed_from_run_id: str | None = None
     resumed_from_step: int | None = None
@@ -310,6 +312,7 @@ class ResearchRunService:
             or manifest_cfg.get("supervisor_mode")
             or "pipeline"
         )
+        saved_strategy_switch = bool(ckpt_state.get("enable_retrieval_strategy_switch", False))
         start_at_node = resolve_next_node_after_checkpoint(
             checkpoint.get("node_name"),
             ckpt_state,
@@ -332,6 +335,7 @@ class ResearchRunService:
             token_budget=token_budget,
             answer_language=saved_answer_lang,
             supervisor_mode=saved_supervisor_mode,
+            enable_retrieval_strategy_switch=saved_strategy_switch,
             session_id=record.get("session_id"),
             resume_state=ckpt_state,
             resumed_from_run_id=source_run_id,
@@ -497,6 +501,7 @@ class ResearchRunService:
             ],
             "retry_count": 0,
             "supervisor_mode": effective_supervisor_mode,
+            "enable_retrieval_strategy_switch": bool(request.enable_retrieval_strategy_switch),
             "chat_history": request.chat_history,
         }
         if isinstance(request.resume_state, dict):

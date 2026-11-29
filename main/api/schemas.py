@@ -28,6 +28,7 @@ class CreateRunRequest(BaseModel):
     session_id: Optional[str] = None
     answer_language: Optional[str] = None
     supervisor_mode: Optional[str] = None
+    enable_retrieval_strategy_switch: bool = False
 
 
 class RenameSessionRequest(BaseModel):
@@ -46,3 +47,4 @@ class DirectResearchRequest(BaseModel):
     session_id: str | None = None
     answer_language: Optional[str] = None
     supervisor_mode: Optional[str] = None
+    enable_retrieval_strategy_switch: bool = False

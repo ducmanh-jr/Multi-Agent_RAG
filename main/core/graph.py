@@ -441,6 +441,23 @@ def _handoff_for(state: AgentState, role: str, key: str) -> dict[str, Any] | Non
     return None
 
 
+_HUB_SPECIALIST_RETURN_NODES: tuple[str, ...] = (
+    "scout_node",
+    "retrieval_node",
+    "parallel_dispatch_node",
+    "reader_node",
+    "summarizer_node",
+    "fact_checker_node",
+    "writer_node",
+)
+
+_HUB_RETURN_TO_SUPERVISOR_NODES: frozenset[str] = frozenset({
+    "orchestrator_router",
+    *_HUB_SPECIALIST_RETURN_NODES,
+    "comparison_review_node",
+})
+
+
 def dispatch_next_node(
     completed_node: str | None,
     state: AgentState,
@@ -462,16 +479,7 @@ def dispatch_next_node(
             return route_from_supervisor_hub(state)
         if node in {"escalation_node", END, "__end__"}:
             return END
-        if node in {
-            "orchestrator_router",
-            "scout_node",
-            "retrieval_node",
-            "reader_node",
-            "summarizer_node",
-            "fact_checker_node",
-            "writer_node",
-            "comparison_review_node",
-        }:
+        if node in _HUB_RETURN_TO_SUPERVISOR_NODES:
             return "supervisor_node"
         return "orchestrator_router"
 
@@ -744,6 +752,7 @@ def build_research_rag_graph(
         tools_used = tuple(str(t) for t in raw_tools if isinstance(t, str) and t.strip()) if isinstance(raw_tools, (list, tuple)) else ()
         parent_tid = task.parent_task_id if task else None
         corr_id = (task.correlation_id if task else None) or (task.task_id if task else None)
+        active_run_id = str(state.get("run_id") or (task.run_id if task else "") or "").strip() or None
         result_obj = AgentResult(
             role=role,
             status=str(dec_dict.get("status") or "completed"),
@@ -751,6 +760,7 @@ def build_research_rag_graph(
             task_id=task.task_id if task else None,
             parent_task_id=parent_tid,
             correlation_id=corr_id,
+            run_id=active_run_id,
             batch_id=batch_id,
             child_task_ids=child_task_ids,
             summary=summary,
@@ -767,6 +777,7 @@ def build_research_rag_graph(
             task_id=task.task_id if task else None,
             parent_task_id=parent_tid,
             correlation_id=corr_id,
+            run_id=active_run_id,
             focus=(dec_dict.get("parameters") or {}).get("focus") if isinstance(dec_dict.get("parameters"), dict) else (),
             summary=summary,
             round_index=round_idx,
@@ -1032,21 +1043,61 @@ def build_research_rag_graph(
         if role == "retrieval":
             # Track cumulative seen_chunks & truthful evidence growth across retries for ALL retrieval modes
             prev_seen_list = list(state.get("seen_chunks") or [])
+            new_docs = [d for d in (update.get("retrieved_docs") or []) if isinstance(d, dict)]
+            prev_ids = {
+                (d.get("id") or d.get("chunk_id") or (d.get("doc_id"), d.get("page_no"), str(d.get("text") or "")[:80]))
+                for d in prev_seen_list
+                if isinstance(d, dict)
+            }
+            fresh_docs = [
+                d for d in new_docs
+                if (d.get("id") or d.get("chunk_id") or (d.get("doc_id"), d.get("page_no"), str(d.get("text") or "")[:80])) not in prev_ids
+            ]
             if "retrieved_docs" in update and "no_new_evidence" not in update:
-                new_docs = [d for d in (update.get("retrieved_docs") or []) if isinstance(d, dict)]
-                prev_ids = {
-                    (d.get("id") or d.get("chunk_id") or (d.get("doc_id"), d.get("page_no"), str(d.get("text") or "")[:80]))
-                    for d in prev_seen_list
-                    if isinstance(d, dict)
-                }
-                fresh_docs = [
-                    d for d in new_docs
-                    if (d.get("id") or d.get("chunk_id") or (d.get("doc_id"), d.get("page_no"), str(d.get("text") or "")[:80])) not in prev_ids
-                ]
                 if "seen_chunks" not in update:
                     update = {**update, "seen_chunks": [*prev_seen_list, *fresh_docs]}
                 if state.get("retry_count", 0) > 0 and prev_seen_list and not fresh_docs:
                     update = {**update, "no_new_evidence": True}
+            is_strategy_switch = bool(
+                (request and (request.get("sender") == "retrieval" or request.get("strategy_hint")))
+                or (task and (task.metadata or {}).get("strategy_switched"))
+            )
+            if is_strategy_switch:
+                missing_ents = list(
+                    (request or {}).get("missing_entities")
+                    or ((task.metadata or {}).get("missing_entities") if task else None)
+                    or (request or {}).get("focus")
+                    or (list(task.focus) if task else [])
+                )
+                switch_ev = {
+                    "agent": "retrieval",
+                    "action": "retrieval_strategy_switch_outcome",
+                    "reason": str(
+                        (request or {}).get("decision_reason")
+                        or ((task.metadata or {}).get("decision_reason") if task else "")
+                        or (request or {}).get("reason")
+                        or (task.reason if task else "")
+                        or "low_entity_coverage_switch_strategy"
+                    ),
+                    "strategy_hint": str(
+                        (request or {}).get("strategy_hint")
+                        or ((task.metadata or {}).get("strategy_hint") if task else "")
+                        or ""
+                    ),
+                    "missing_entities": missing_ents,
+                    "new_evidence_count": len(fresh_docs),
+                    "new_evidence_ids": [
+                        str(d.get("id") or d.get("chunk_id") or "")
+                        for d in fresh_docs
+                        if d.get("id") or d.get("chunk_id")
+                    ][:8],
+                    "total_retrieved_count": len(new_docs),
+                    "retry_count": int(state.get("retry_count") or 0),
+                }
+                update = {
+                    **update,
+                    "reasoning_trace": [*(update.get("reasoning_trace") or []), switch_ev],
+                }
 
         if role == "retrieval" and dag_manifest is not None:
             schema = dict(update.get("document_schema") or existing_schema)
@@ -1391,6 +1442,7 @@ def build_research_rag_graph(
                 task_id=task.task_id if task else None,
             )
             comp_summary = compact_result_summary("comparison_review", state, out)
+            comp_run_id = str(state.get("run_id") or (task.run_id if task else "") or "").strip() or None
             out = {
                 **out,
                 "pending_tasks": [],
@@ -1399,6 +1451,9 @@ def build_research_rag_graph(
                     status="completed",
                     decision=comp_dec,
                     task_id=task.task_id if task else None,
+                    parent_task_id=task.parent_task_id if task else None,
+                    correlation_id=task.correlation_id if task else None,
+                    run_id=comp_run_id,
                     summary=comp_summary,
                     round_index=int(out.get("retry_count") or state.get("retry_count") or 0),
                 ).to_dict(),
@@ -1643,6 +1698,7 @@ def build_research_rag_graph(
                     task_id=t.task_id,
                     parent_task_id=t.parent_task_id or batch_id,
                     correlation_id=t.correlation_id or batch_corr,
+                    run_id=t.run_id or (str(state.get("run_id") or "").strip() or None),
                     focus=t.focus,
                     summary={
                         "retrieved_count": len(branch_docs),
@@ -1678,6 +1734,7 @@ def build_research_rag_graph(
                     task_id=t.task_id,
                     parent_task_id=t.parent_task_id or batch_id,
                     correlation_id=t.correlation_id or batch_corr,
+                    run_id=t.run_id or (str(state.get("run_id") or "").strip() or None),
                     focus=t.focus,
                     summary={
                         "batch_kind": batch_kind,
@@ -1721,6 +1778,7 @@ def build_research_rag_graph(
                     task_id=t.task_id,
                     parent_task_id=t.parent_task_id or batch_id,
                     correlation_id=t.correlation_id or batch_corr,
+                    run_id=t.run_id or (str(state.get("run_id") or "").strip() or None),
                     focus=t.focus,
                     summary={"batch_kind": batch_kind, "batch_id": batch_id, "error": err_name},
                     round_index=round_idx,
@@ -1962,15 +2020,7 @@ def build_research_rag_graph(
             hub_targets.append("comparison_review_node")
         workflow.add_edge("orchestrator_router", "supervisor_node")
         workflow.add_conditional_edges("supervisor_node", route_from_supervisor_hub, hub_targets)
-        for specialist_node in (
-            "scout_node",
-            "retrieval_node",
-            "parallel_dispatch_node",
-            "reader_node",
-            "summarizer_node",
-            "fact_checker_node",
-            "writer_node",
-        ):
+        for specialist_node in _HUB_SPECIALIST_RETURN_NODES:
             workflow.add_edge(specialist_node, "supervisor_node")
         if comparison_enabled:
             workflow.add_edge("comparison_review_node", "supervisor_node")

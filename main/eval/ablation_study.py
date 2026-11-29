@@ -42,6 +42,7 @@ from eval.strict_metrics import (
     compute_strict_citation_f1,
     compute_strict_groundedness,
     compute_strict_abstention_accuracy,
+    keyword_matches_text,
 )
 
 
@@ -237,6 +238,37 @@ def _resolve_doc_paths(item: Dict[str, Any], pdf_root: Path | None = None) -> Li
     return [str(cand if cand.is_absolute() or cand.exists() else (base / selected_doc))]
 
 
+def _serialize_references_for_eval(refs: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for pos, r in enumerate(refs or [], 1):
+        if not isinstance(r, dict):
+            continue
+        out.append({
+            "ref_id": int(r.get("ref_id") or pos),
+            "doc_id": str(r.get("doc_id") or ""),
+            "page_no": r.get("page_no") if r.get("page_no") is not None else r.get("page"),
+            "unit_id": str(r.get("unit_id") or r.get("id") or r.get("chunk_id") or ""),
+            "text": str(r.get("text") or r.get("content") or r.get("preview") or "")[:2000],
+        })
+    return out
+
+
+def _compact_retrieved_docs_for_eval(docs: List[Dict[str, Any]], *, limit: int = 12) -> List[Dict[str, Any]]:
+    out: List[Dict[str, Any]] = []
+    for d in (docs or [])[:limit]:
+        if not isinstance(d, dict):
+            continue
+        out.append({
+            "id": str(d.get("id") or d.get("unit_id") or d.get("chunk_id") or ""),
+            "doc_id": str(d.get("doc_id") or d.get("title") or ""),
+            "page_no": d.get("page_no") if d.get("page_no") is not None else d.get("page"),
+            "unit_type": str(d.get("unit_type") or "text"),
+            "score": d.get("score"),
+            "text": str(d.get("text") or d.get("content") or "")[:2000],
+        })
+    return out
+
+
 def _invoke_compiled_graph(
     app: Any,
     question: str,
@@ -279,6 +311,7 @@ def _invoke_compiled_graph(
     )
     raw_evidence = list(final_state.get("source_units") or final_state.get("retrieved_docs") or [])
     references = report_data.get("references") if isinstance(report_data.get("references"), list) else []
+    resolved_refs: List[Dict[str, Any]] = []
     if references:
         # Align positions 1..K to exact inline [1]..[K] bibliography references while retaining
         # uncited retrieved source units afterwards so Recall still penalizes missed relevant sources.
@@ -288,25 +321,47 @@ def _invoke_compiled_graph(
         )
         aligned_evidence: List[Dict[str, Any]] = []
         used_unit_indices: set[int] = set()
-        for ref in ordered_refs:
+        for ref_pos, ref in enumerate(ordered_refs, 1):
+            r_id = int(ref.get("ref_id") or ref_pos)
             r_doc = str(ref.get("doc_id") or "").strip()
             r_page = ref.get("page_no")
+            r_uid = str(ref.get("unit_id") or ref.get("chunk_id") or "").strip()
             matched_idx: int | None = None
-            for u_idx, u in enumerate(raw_evidence):
-                if u_idx in used_unit_indices or not isinstance(u, dict):
-                    continue
-                if str(u.get("doc_id") or "").strip() == r_doc and u.get("page_no") == r_page:
-                    matched_idx = u_idx
-                    break
+            if r_uid:
+                for u_idx, u in enumerate(raw_evidence):
+                    if u_idx in used_unit_indices or not isinstance(u, dict):
+                        continue
+                    if str(u.get("id") or u.get("unit_id") or u.get("chunk_id") or "").strip() == r_uid:
+                        matched_idx = u_idx
+                        break
+            if matched_idx is None:
+                for u_idx, u in enumerate(raw_evidence):
+                    if u_idx in used_unit_indices or not isinstance(u, dict):
+                        continue
+                    if str(u.get("doc_id") or "").strip() == r_doc and u.get("page_no") == r_page:
+                        matched_idx = u_idx
+                        break
             if matched_idx is not None:
                 used_unit_indices.add(matched_idx)
-                aligned_evidence.append(raw_evidence[matched_idx])
+                matched_u = raw_evidence[matched_idx]
+                aligned_evidence.append(matched_u)
+                resolved_refs.append({
+                    "ref_id": r_id,
+                    "doc_id": str(matched_u.get("doc_id") or r_doc),
+                    "page_no": matched_u.get("page_no") if matched_u.get("page_no") is not None else r_page,
+                    "unit_id": str(matched_u.get("id") or matched_u.get("unit_id") or r_uid),
+                    "text": str(matched_u.get("text") or matched_u.get("content") or ref.get("preview") or ""),
+                })
             else:
-                aligned_evidence.append({
+                fallback_u = {
+                    "ref_id": r_id,
                     "doc_id": r_doc,
                     "page_no": r_page,
-                    "text": str(ref.get("preview") or ""),
-                })
+                    "unit_id": r_uid or f"ref_{r_id}",
+                    "text": str(ref.get("text") or ref.get("preview") or ""),
+                }
+                aligned_evidence.append(fallback_u)
+                resolved_refs.append(fallback_u)
         for u_idx, u in enumerate(raw_evidence):
             if u_idx not in used_unit_indices:
                 aligned_evidence.append(u)
@@ -317,6 +372,7 @@ def _invoke_compiled_graph(
     return {
         "answer": answer,
         "retrieved_docs": evidence,
+        "references": resolved_refs,
         "latency_sec": latency,
         "critic_loops": int(final_state.get("critic_iterations", 0)),
         "outer_retries": int(final_state.get("retry_count", 0)),
@@ -486,7 +542,13 @@ def _run_paired_graph_ablation(
         def _score(res: Dict[str, Any]) -> Dict[str, Any]:
             ans = res["answer"]
             ev = res["retrieved_docs"]
-            ground = compute_strict_groundedness(ans, ev, is_unanswerable=is_unanswerable)
+            refs = res.get("references") or None
+            ground = compute_strict_groundedness(
+                ans,
+                ev,
+                is_unanswerable=is_unanswerable,
+                references=refs,
+            )
             abstain = compute_strict_abstention_accuracy(ans, is_unanswerable)
             if is_unanswerable:
                 # Unanswerable traps are excluded from Citation F1 averages and scored via abstention + groundedness
@@ -506,9 +568,10 @@ def _run_paired_graph_ablation(
                 gold_keywords,
                 is_unanswerable=False,
                 gold_sources=gold_sources,
+                references=refs,
             )
             kw_hits = (
-                sum(1 for kw in gold_keywords if kw and kw.lower() in ans.lower()) / len(gold_keywords)
+                sum(1 for kw in gold_keywords if kw and keyword_matches_text(kw, ans)) / len(gold_keywords)
                 if gold_keywords
                 else 0.0
             )
@@ -565,7 +628,10 @@ def _run_paired_graph_ablation(
             {
                 "id": qid,
                 "category": q.get("category", "unspecified"),
+                "question": prompt,
                 "is_unanswerable": is_unanswerable,
+                "gold_keywords": list(gold_keywords),
+                "gold_sources": [list(gs) for gs in gold_sources] if gold_sources else [],
                 "order": orders_used[0] if len(orders_used) == 1 else orders_used,
                 "outcome": outcome,
                 "composite_delta": delta,
@@ -574,8 +640,22 @@ def _run_paired_graph_ablation(
                 "handoff_count": res_on["handoff_count"],
                 "reader_handoff_count": res_on["reader_handoff_count"],
                 "handoff_pairs": res_on["handoff_pairs"],
-                "off": {**m_off, "latency_sec": med_off_lat},
-                "on": {**m_on, "latency_sec": med_on_lat},
+                "off": {
+                    **m_off,
+                    "latency_sec": med_off_lat,
+                    "answer": res_off["answer"],
+                    "answer_preview": res_off["answer"][:220],
+                    "references": _serialize_references_for_eval(res_off.get("references") or []),
+                    "retrieved_docs": _compact_retrieved_docs_for_eval(res_off.get("retrieved_docs") or []),
+                },
+                "on": {
+                    **m_on,
+                    "latency_sec": med_on_lat,
+                    "answer": res_on["answer"],
+                    "answer_preview": res_on["answer"][:220],
+                    "references": _serialize_references_for_eval(res_on.get("references") or []),
+                    "retrieved_docs": _compact_retrieved_docs_for_eval(res_on.get("retrieved_docs") or []),
+                },
             }
         )
 
@@ -596,6 +676,7 @@ def _run_paired_graph_ablation(
 
     return {
         "experiment_type": experiment_type,
+        "blind_inference": True,
         "mode": mode,
         "parallel_retrieval": parallel_retrieval,
         "total_questions": len(questions),

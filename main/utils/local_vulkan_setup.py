@@ -14,6 +14,15 @@ from typing import Any, Optional
 import httpx
 
 from core.config import get_run_settings
+from core.task_scheduler import (
+    TaskCancelledError,
+    cancellable_get,
+    get_current_cancel_event,
+    get_remaining_task_timeout,
+    is_task_cancelled,
+    raise_if_task_cancelled,
+    register_cancel_hook,
+)
 from utils.logger import logger
 
 
@@ -26,6 +35,45 @@ os.environ.setdefault("OMP_NUM_THREADS", "8")
 
 _PROBE_CACHE: tuple[tuple[Any, ...], float, dict[str, Any]] | None = None
 _PROBE_LOCK = threading.RLock()
+_PROBE_IN_FLIGHT: dict[tuple[Any, ...], threading.Event] = {}
+
+
+def _wait_for_in_flight_probe(event: threading.Event, *, max_wait: float = 2.0) -> bool:
+    """
+    Bounded single-flight waiter that honors the waiting task's own deadline and cooperative
+    cancellation without ever cancelling or modifying the leader's probe event.
+    """
+    raise_if_task_cancelled("probe_single_flight_wait_entry")
+    wait_budget = max(0.01, float(max_wait))
+    rem = get_remaining_task_timeout()
+    if rem is not None:
+        if rem <= 0:
+            raise TaskCancelledError("Scheduled task deadline exhausted while waiting for capability probe.")
+        wait_budget = min(wait_budget, rem)
+
+    cancel_ev = get_current_cancel_event()
+    if cancel_ev is None and rem is None:
+        return event.wait(timeout=wait_budget)
+
+    end_at = time.monotonic() + wait_budget
+    wake = threading.Event()
+    unregister = register_cancel_hook(wake.set)
+    try:
+        while not event.is_set():
+            raise_if_task_cancelled("probe_single_flight_wait")
+            cur_rem = get_remaining_task_timeout()
+            if cur_rem is not None and cur_rem <= 0:
+                raise TaskCancelledError("Scheduled task deadline exhausted while waiting for capability probe.")
+            slice_rem = end_at - time.monotonic()
+            if slice_rem <= 0:
+                return event.is_set()
+            if event.wait(timeout=min(0.02, slice_rem)):
+                return True
+            if wake.is_set() or is_task_cancelled():
+                raise_if_task_cancelled("probe_single_flight_wait_aborted")
+        return True
+    finally:
+        unregister()
 
 
 def get_local_hardware_profile() -> dict[str, Any]:
@@ -72,7 +120,7 @@ def probe_ollama_models(base_url: Optional[str] = None, timeout: float = 0.6) ->
     settings = get_run_settings()
     url = (base_url or settings.LOCAL_CPU_URL or "http://localhost:11434").rstrip("/")
     try:
-        resp = httpx.get(f"{url}/api/tags", timeout=timeout)
+        resp = cancellable_get(f"{url}/api/tags", timeout=timeout)
         if resp.status_code == 200:
             data = resp.json()
             models = [m.get("name", "") for m in data.get("models", []) if m.get("name")]
@@ -92,6 +140,8 @@ def probe_ollama_models(base_url: Optional[str] = None, timeout: float = 0.6) ->
                 "cpu_min_model": small_model,
                 "cpu_max_model": large_model,
             }
+    except TaskCancelledError:
+        raise
     except Exception:
         pass
     return {
@@ -111,7 +161,7 @@ def probe_kaggle_worker(remote_url: Optional[str] = None, timeout: float = 2.0) 
 
     health_reachable = False
     try:
-        resp = httpx.get(f"{url}/health", timeout=timeout)
+        resp = cancellable_get(f"{url}/health", timeout=timeout)
         health_reachable = True
         if resp.status_code == 200:
             data = resp.json() if resp.headers.get("content-type", "").startswith("application/json") else {}
@@ -134,6 +184,8 @@ def probe_kaggle_worker(remote_url: Optional[str] = None, timeout: float = 2.0) 
                 "has_nli": bool(data.get("nli_loaded", True)),
                 "is_gpu_finetune": is_gpu_finetune,
             }
+    except TaskCancelledError:
+        raise
     except Exception:
         # Fast-fail if host/tunnel is completely unreachable instead of timing out a second time on /v1/models
         return {"online": False, "url": url, "adapters": [], "has_vllm_32b": False}
@@ -141,7 +193,7 @@ def probe_kaggle_worker(remote_url: Optional[str] = None, timeout: float = 2.0) 
     # Only check OpenAI-compatible /v1/models if host responded over HTTP (e.g. 404 on /health for pure vLLM)
     if health_reachable:
         try:
-            resp = httpx.get(f"{url}/v1/models", timeout=timeout)
+            resp = cancellable_get(f"{url}/v1/models", timeout=timeout)
             if resp.status_code == 200:
                 data = resp.json()
                 model_ids = [m.get("id", "") for m in data.get("data", [])]
@@ -153,6 +205,8 @@ def probe_kaggle_worker(remote_url: Optional[str] = None, timeout: float = 2.0) 
                     "has_vllm_32b": True,
                     "has_nli": False,
                 }
+        except TaskCancelledError:
+            raise
         except Exception:
             pass
 
@@ -191,11 +245,12 @@ def probe_gemini_model_access(
 
     url = f"https://generativelanguage.googleapis.com/v1beta/models/{clean_model}"
     try:
-        if http_client is not None:
-            resp = http_client.get(url, headers={"x-goog-api-key": key}, timeout=timeout)
-        else:
-            with httpx.Client(timeout=timeout) as client:
-                resp = client.get(url, headers={"x-goog-api-key": key})
+        resp = cancellable_get(
+            url,
+            timeout=timeout,
+            headers={"x-goog-api-key": key},
+            client=http_client,
+        )
         code = int(resp.status_code)
         if code == 200:
             data = resp.json() if resp.content else {}
@@ -224,6 +279,8 @@ def probe_gemini_model_access(
             res = {"ok": False, "status": "quota_exhausted", "model": clean_model, "http_status": code, "detail": "HTTP 429 Gemini API quota exhausted"}
         else:
             res = {"ok": False, "status": f"http_{code}", "model": clean_model, "http_status": code, "detail": f"Unexpected HTTP {code}"}
+    except TaskCancelledError:
+        raise
     except Exception as exc:
         res = {"ok": False, "status": "unreachable", "model": clean_model, "http_status": None, "detail": f"{type(exc).__name__}: {exc}"}
 
@@ -232,31 +289,17 @@ def probe_gemini_model_access(
     return dict(res)
 
 
-def probe_all_capabilities(force_refresh: bool = False, *, live_gemini_probe: bool | None = None) -> dict[str, Any]:
-    """
-    Cached capability probe (TTL = 10s) across Local CPU/Vulkan, Gemini API, and Kaggle GPU.
-    Used by Hybrid Mode to dynamically route Generator and Cross-Model Verifier.
-    When `live_gemini_probe` is True (or `GEMINI_LIVE_PROBE_ENABLED=true`), verifies actual
-    per-model API permission via `probe_gemini_model_access` instead of key presence alone.
-    """
-    global _PROBE_CACHE
-    settings = get_run_settings()
-    gemini_ready = bool(settings.GEMINI_API_KEY and len(settings.GEMINI_API_KEY.strip()) > 10)
-    do_live_probe = (
-        live_gemini_probe
-        if live_gemini_probe is not None
-        else os.getenv("GEMINI_LIVE_PROBE_ENABLED", "false").strip().lower() in {"true", "1", "yes"}
-    )
-    default_model = getattr(settings, "DEFAULT_LLM_MODEL", "") or ""
-    key = (settings.LOCAL_CPU_URL, settings.LOCAL_CPU_MODEL, settings.REMOTE_INFERENCE_URL, gemini_ready, default_model, do_live_probe)
-    with _PROBE_LOCK:
-        now = time.monotonic()
-        cached = _PROBE_CACHE
-        if not force_refresh and cached and cached[0] == key and now - cached[1] < 45.0:
-            return cached[2]
-
-        ollama_info = probe_ollama_models()
-        kaggle_info = probe_kaggle_worker()
+def _execute_capability_probe(
+    settings: Any,
+    *,
+    gemini_ready: bool,
+    default_model: str,
+    do_live_probe: bool,
+    force_refresh: bool,
+) -> dict[str, Any]:
+    """Executes outbound capability probes strictly OUTSIDE `_PROBE_LOCK` with full cancellation support."""
+    ollama_info = probe_ollama_models()
+    kaggle_info = probe_kaggle_worker()
 
     # Check remaining Gemini quota today
     gemini_used_today = 0
@@ -283,7 +326,7 @@ def probe_all_capabilities(force_refresh: bool = False, *, live_gemini_probe: bo
         )
         gemini_quota_ok = bool(gemini_access.get("ok"))
 
-    status = {
+    return {
         "hardware": get_local_hardware_profile(),
         "cpu_min": {"online": True, "engine": "BM25 C-Engine + PyMuPDF + Ollama 1.5B Vulkan"},
         "cpu_max": {
@@ -313,6 +356,94 @@ def probe_all_capabilities(force_refresh: bool = False, *, live_gemini_probe: bo
             "has_vllm_32b": kaggle_info.get("has_vllm_32b", False),
         },
     }
-    with _PROBE_LOCK:
-        _PROBE_CACHE = (key, time.monotonic(), status)
-    return status
+
+
+def probe_all_capabilities(force_refresh: bool = False, *, live_gemini_probe: bool | None = None) -> dict[str, Any]:
+    """
+    Lock-free, bounded single-flight capability probe (TTL = 45s) across Local CPU/Vulkan, Gemini API,
+    and Kaggle GPU:
+      - `_PROBE_LOCK` protects ONLY short in-memory snapshot/in-flight state reads & writes (ZERO HTTP I/O under lock).
+      - Fresh cache (< 45s) returns immediately.
+      - Expired cache with stale snapshot & active leader refresh returns the stale snapshot immediately.
+      - Empty cache with concurrent same-key callers lets 1 leader probe while waiters wait bounded by
+        `min(remaining_task_timeout, 2.0)` and abort promptly with `TaskCancelledError` on cancel/deadline.
+      - Cancelled probes (`TaskCancelledError`) NEVER overwrite a previously valid cached snapshot with `online=False`.
+    """
+    global _PROBE_CACHE
+    raise_if_task_cancelled("probe_all_capabilities_entry")
+
+    settings = get_run_settings()
+    gemini_ready = bool(settings.GEMINI_API_KEY and len(settings.GEMINI_API_KEY.strip()) > 10)
+    do_live_probe = (
+        live_gemini_probe
+        if live_gemini_probe is not None
+        else os.getenv("GEMINI_LIVE_PROBE_ENABLED", "false").strip().lower() in {"true", "1", "yes"}
+    )
+    default_model = getattr(settings, "DEFAULT_LLM_MODEL", "") or ""
+    key = (settings.LOCAL_CPU_URL, settings.LOCAL_CPU_MODEL, settings.REMOTE_INFERENCE_URL, gemini_ready, default_model, do_live_probe)
+
+    while True:
+        is_leader = False
+        leader_event: threading.Event | None = None
+        wait_event: threading.Event | None = None
+
+        with _PROBE_LOCK:
+            now = time.monotonic()
+            cached = _PROBE_CACHE
+            same_key_cached = cached if (cached is not None and cached[0] == key) else None
+            if not force_refresh and same_key_cached is not None and (now - same_key_cached[1]) < 45.0:
+                return same_key_cached[2]
+
+            existing_in_flight = _PROBE_IN_FLIGHT.get(key)
+            if existing_in_flight is not None:
+                if not force_refresh and same_key_cached is not None:
+                    return same_key_cached[2]
+                wait_event = existing_in_flight
+            else:
+                leader_event = threading.Event()
+                _PROBE_IN_FLIGHT[key] = leader_event
+                is_leader = True
+
+        if not is_leader:
+            assert wait_event is not None
+            _wait_for_in_flight_probe(wait_event, max_wait=2.0)
+            raise_if_task_cancelled("probe_all_capabilities_post_wait")
+            with _PROBE_LOCK:
+                cached = _PROBE_CACHE
+                if cached is not None and cached[0] == key:
+                    return cached[2]
+                # Leader finished without populating cache (e.g. leader was cancelled) OR wait cap hit:
+                # loop once so a healthy waiter can claim leadership if no leader remains.
+                if key not in _PROBE_IN_FLIGHT:
+                    continue
+            # Leader is still running past the 2.0s cap and waiter is NOT cancelled: run direct probe cleanly
+            status = _execute_capability_probe(
+                settings,
+                gemini_ready=gemini_ready,
+                default_model=default_model,
+                do_live_probe=do_live_probe,
+                force_refresh=force_refresh,
+            )
+            raise_if_task_cancelled("probe_all_capabilities_before_cache_write")
+            with _PROBE_LOCK:
+                _PROBE_CACHE = (key, time.monotonic(), status)
+            return status
+
+        assert leader_event is not None
+        try:
+            status = _execute_capability_probe(
+                settings,
+                gemini_ready=gemini_ready,
+                default_model=default_model,
+                do_live_probe=do_live_probe,
+                force_refresh=force_refresh,
+            )
+            raise_if_task_cancelled("probe_all_capabilities_before_cache_write")
+            with _PROBE_LOCK:
+                _PROBE_CACHE = (key, time.monotonic(), status)
+            return status
+        finally:
+            with _PROBE_LOCK:
+                if _PROBE_IN_FLIGHT.get(key) is leader_event:
+                    _PROBE_IN_FLIGHT.pop(key, None)
+            leader_event.set()

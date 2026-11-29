@@ -21,6 +21,7 @@ import os
 import re
 from typing import Dict, Any, List, Optional, Sequence, Set, Tuple
 
+from core.verifier import check_entity_value_binding, check_table_cell_binding
 from eval.three_layer_evaluator import (
     check_polarity_alignment,
     expand_cross_lingual_tokens,
@@ -128,13 +129,170 @@ def _select_polarity_reference_sentence(claim_sent: str, ctx_sentences: List[str
     return best_sent
 
 
+_KNOWN_DOC_EXTENSIONS = {".pdf", ".txt", ".md", ".json", ".jsonl"}
+_THOUSANDS_GROUPED_RE = re.compile(r"^[1-9]\d{0,2}(?:[.,]\d{3})+$")
+_PLAIN_THOUSANDS_RE = re.compile(r"^[1-9]\d{3,}$")
+_DECIMAL_NUMBER_RE = re.compile(r"^\d+[.,]\d+$")
+
+
 def _normalize_doc_key(doc_id: Any) -> str:
+    """
+    Normalizes document identifiers while stripping ONLY real document file extensions
+    (`.pdf`, `.txt`, `.md`, `.json`, `.jsonl`) so dotted IDs such as arXiv IDs
+    (`2301.11111` vs `2301.22222`) remain completely distinct.
+    """
     raw = str(doc_id or "").strip().lower()
     if not raw:
         return ""
-    base = os.path.basename(raw)
-    stem, _ = os.path.splitext(base)
-    return stem or base
+    base = os.path.basename(raw.replace("\\", "/"))
+    stem, ext = os.path.splitext(base)
+    if ext in _KNOWN_DOC_EXTENSIONS and stem:
+        return stem
+    return base
+
+
+def _keyword_match_variants(keyword: str) -> List[str]:
+    norm = " ".join(normalize_pdf_ligatures(str(keyword or "")).casefold().split())
+    if not norm:
+        return []
+    variants: List[str] = [norm]
+    # Handle trailing percent sign cleanly when building numeric format variants
+    pct = "%" if norm.endswith("%") else ""
+    core = norm[:-1].strip() if pct else norm
+    if _THOUSANDS_GROUPED_RE.fullmatch(core):
+        plain = core.replace(",", "").replace(".", "")
+        for cand in (plain, core.replace(",", "."), core.replace(".", ",")):
+            v = f"{cand}{pct}"
+            if v not in variants:
+                variants.append(v)
+    elif _PLAIN_THOUSANDS_RE.fullmatch(core) and len(core) <= 9:
+        # e.g. "10000" -> "10,000", "10.000"
+        grouped_comma = f"{int(core):,}"
+        for cand in (grouped_comma, grouped_comma.replace(",", ".")):
+            v = f"{cand}{pct}"
+            if v not in variants:
+                variants.append(v)
+    elif _DECIMAL_NUMBER_RE.fullmatch(core):
+        # Accept Vietnamese/English decimal separator (14.6 <-> 14,6) without stripping the decimal point!
+        swapped = core.replace(".", ",") if "." in core else core.replace(",", ".")
+        v = f"{swapped}{pct}"
+        if v not in variants:
+            variants.append(v)
+    return variants
+
+
+def keyword_matches_text(keyword: str, text: str) -> bool:
+    """
+    Strict token- and numeric-boundary keyword matcher:
+      - Prevents `"14.6"` from matching `"114.6 ms"`, `"14.65 ms"`, or `"146"`.
+      - Prevents `"14"` from matching `"14.6"`.
+      - Supports ligature normalization, thousands-grouped equivalents (`10,000` <-> `10.000` <-> `10000`),
+        and decimal separator variants (`14.6` <-> `14,6`).
+    """
+    variants = _keyword_match_variants(keyword)
+    if not variants:
+        return False
+    norm_text = " ".join(normalize_pdf_ligatures(str(text or "")).casefold().split())
+    if not norm_text:
+        return False
+    for cand in variants:
+        left_guard = r"(?<![0-9a-zA-ZÀ-ỹ_])"
+        if cand[0].isdigit():
+            left_guard = r"(?<![0-9a-zA-ZÀ-ỹ_])(?<!\d[.,])"
+        right_guard = r"(?![0-9a-zA-ZÀ-ỹ_])"
+        if cand[-1].isdigit():
+            right_guard = r"(?![0-9a-zA-ZÀ-ỹ_])(?![.,]\d)"
+        pattern = left_guard + re.escape(cand) + right_guard
+        if re.search(pattern, norm_text):
+            return True
+    return False
+
+
+def _unit_identity_key(u: Dict[str, Any]) -> Tuple[str, int, str]:
+    doc_k = _normalize_doc_key(u.get("doc_id") or u.get("title") or u.get("source_path"))
+    try:
+        page_k = int(u.get("page_no") if u.get("page_no") is not None else u.get("page", 1))
+    except (TypeError, ValueError):
+        page_k = 1
+    uid = str(u.get("id") or u.get("unit_id") or u.get("chunk_id") or "").strip()
+    if uid:
+        return (doc_k, page_k, f"id:{uid}")
+    txt_head = " ".join(normalize_pdf_ligatures(str(u.get("text") or u.get("content") or "")).split())[:100].lower()
+    return (doc_k, page_k, f"txt:{txt_head}")
+
+
+def _resolve_citation_slots(
+    evidence_list: Sequence[Dict[str, Any]],
+    references: Optional[Sequence[Dict[str, Any]]] = None,
+) -> Dict[int, Dict[str, Any]]:
+    """
+    Resolves 1-based inline citation markers `[1]..[K]` into evidence unit dicts.
+    When Writer's explicit `references` bibliography is supplied, ONLY indices declared in
+    `references` are valid citation targets (trailing uncited units in `evidence_list` are
+    never accidentally addressable as `[K+1]`).
+    """
+    ev_dicts = [u for u in (evidence_list or []) if isinstance(u, dict)]
+    if references is None:
+        return {idx: u for idx, u in enumerate(ev_dicts, 1)}
+
+    ref_dicts = [r for r in references if isinstance(r, dict)]
+    if not ref_dicts:
+        return {}
+
+    slots: Dict[int, Dict[str, Any]] = {}
+    used_ev: Set[int] = set()
+    for pos, ref in enumerate(ref_dicts, 1):
+        try:
+            ref_id = int(ref.get("ref_id") or ref.get("id") or pos)
+        except (TypeError, ValueError):
+            ref_id = pos
+        if ref_id < 1:
+            continue
+        r_uid = str(ref.get("unit_id") or ref.get("chunk_id") or "").strip()
+        r_doc = _normalize_doc_key(ref.get("doc_id") or ref.get("title") or ref.get("source_path"))
+        r_page_raw = ref.get("page_no") if ref.get("page_no") is not None else ref.get("page")
+        try:
+            r_page: Optional[int] = int(r_page_raw) if r_page_raw is not None else None
+        except (TypeError, ValueError):
+            r_page = None
+        r_text = str(ref.get("text") or ref.get("content") or "").strip()
+        r_preview = str(ref.get("preview") or "").strip()
+
+        matched: Optional[Dict[str, Any]] = None
+        if r_uid:
+            for e_idx, u in enumerate(ev_dicts):
+                if str(u.get("id") or u.get("unit_id") or u.get("chunk_id") or "").strip() == r_uid:
+                    matched = u
+                    used_ev.add(e_idx)
+                    break
+        if matched is None and r_doc:
+            for e_idx, u in enumerate(ev_dicts):
+                if e_idx in used_ev:
+                    continue
+                u_doc = _normalize_doc_key(u.get("doc_id") or u.get("title") or u.get("source_path"))
+                try:
+                    u_page = int(u.get("page_no") if u.get("page_no") is not None else u.get("page", 1))
+                except (TypeError, ValueError):
+                    u_page = 1
+                if u_doc == r_doc and (r_page is None or u_page == r_page):
+                    matched = u
+                    used_ev.add(e_idx)
+                    break
+        if matched is not None:
+            if r_text and len(r_text) > len(str(matched.get("text") or matched.get("content") or "")):
+                merged = dict(matched)
+                merged["text"] = r_text
+                slots[ref_id] = merged
+            else:
+                slots[ref_id] = matched
+        else:
+            slots[ref_id] = {
+                "id": r_uid or f"ref_{ref_id}",
+                "doc_id": ref.get("doc_id") or ref.get("title") or "",
+                "page_no": r_page if r_page is not None else 1,
+                "text": r_text or r_preview,
+            }
+    return slots
 
 
 def compute_strict_citation_f1(
@@ -144,10 +302,13 @@ def compute_strict_citation_f1(
     *,
     is_unanswerable: bool = False,
     gold_sources: Optional[Sequence[Tuple[str, int]]] = None,
+    references: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> Tuple[float, float, float]:
     """
     Computes strict Citation Precision, Recall, and F1.
     - Penalizes out-of-range citation markers (e.g., [999], [0]) as false positives in Precision.
+    - When Writer's `references` is provided, resolves `[k]` strictly against those declared references
+      while keeping Recall grounded over all relevant evidence items.
     - Separates unanswerable/abstention queries (`is_unanswerable=True`) from answerable queries:
       an answerable query with empty evidence or no relevant retrieved evidence scores 0.0, not 1.0.
     - Optionally accepts `gold_sources` as `(doc_id, page_no)` pairs so Recall reflects retrieval misses.
@@ -161,10 +322,11 @@ def compute_strict_citation_f1(
             return (0.0, 0.0, 0.0)
         return (1.0, 1.0, 1.0) if is_strict_abstention(answer) else (0.0, 0.0, 0.0)
 
-    if not evidence_list or not all_cited_set:
+    slot_map = _resolve_citation_slots(evidence_list, references)
+    if (not evidence_list and not slot_map) or not all_cited_set:
         return (0.0, 0.0, 0.0)
 
-    valid_cited_set = {i for i in all_cited_set if 1 <= i <= len(evidence_list)}
+    valid_cited_set = {i for i in all_cited_set if i in slot_map}
 
     if gold_sources:
         normalized_gold: Set[Tuple[str, int]] = set()
@@ -180,7 +342,7 @@ def compute_strict_citation_f1(
             return (0.0, 0.0, 0.0)
 
         idx_to_gold_key: Dict[int, Tuple[str, int]] = {}
-        for idx, ev in enumerate(evidence_list, 1):
+        for idx, ev in slot_map.items():
             ev_doc = _normalize_doc_key(ev.get("doc_id") or ev.get("title") or ev.get("source_path"))
             try:
                 ev_page = int(ev.get("page_no") if ev.get("page_no") is not None else ev.get("page", 1))
@@ -198,22 +360,45 @@ def compute_strict_citation_f1(
         precision = tp_precision / len(all_cited_set)
         recall = len(recalled_gold) / len(normalized_gold)
     else:
-        # Find evidence chunks that actually contain at least one gold keyword
-        relevant_indices: Set[int] = set()
-        cleaned_keywords = [kw.lower().strip() for kw in (gold_keywords or []) if kw and len(kw.strip()) > 1]
-
-        for idx, ev in enumerate(evidence_list, 1):
-            txt = normalize_pdf_ligatures(str(ev.get("text") or ev.get("content") or "")).lower()
-            if any(kw in txt for kw in cleaned_keywords):
-                relevant_indices.add(idx)
-
-        if not relevant_indices:
+        # Find evidence chunks that strictly match at least one gold keyword (with numeric/token boundaries)
+        cleaned_keywords = [
+            kw.strip() for kw in (gold_keywords or [])
+            if isinstance(kw, str) and (len(kw.strip()) > 1 or kw.strip().isdigit())
+        ]
+        if not cleaned_keywords:
             return (0.0, 0.0, 0.0)
 
-        # STRICT TP: Exact intersection; precision denominator includes out-of-range markers like [999]
-        tp = len(valid_cited_set & relevant_indices)
-        precision = tp / len(all_cited_set)
-        recall = tp / len(relevant_indices)
+        relevant_slot_indices: Set[int] = set()
+        relevant_unit_keys: Set[Tuple[str, int, str]] = set()
+        recalled_unit_keys: Set[Tuple[str, int, str]] = set()
+
+        for idx, ev in slot_map.items():
+            txt = str(ev.get("text") or ev.get("content") or "")
+            if any(keyword_matches_text(kw, txt) for kw in cleaned_keywords):
+                relevant_slot_indices.add(idx)
+                uk = _unit_identity_key(ev)
+                relevant_unit_keys.add(uk)
+                if idx in valid_cited_set:
+                    recalled_unit_keys.add(uk)
+
+        # Include uncited relevant units from `evidence_list` in Recall denominator when `references` is narrower
+        if references is not None:
+            for ev in (evidence_list or []):
+                if not isinstance(ev, dict):
+                    continue
+                txt = str(ev.get("text") or ev.get("content") or "")
+                if any(keyword_matches_text(kw, txt) for kw in cleaned_keywords):
+                    relevant_unit_keys.add(_unit_identity_key(ev))
+
+        if not relevant_unit_keys:
+            return (0.0, 0.0, 0.0)
+
+        tp_precision = len(valid_cited_set & relevant_slot_indices)
+        precision = tp_precision / len(all_cited_set)
+        if references is None:
+            recall = tp_precision / len(relevant_slot_indices)
+        else:
+            recall = len(recalled_unit_keys) / len(relevant_unit_keys)
 
     if precision + recall == 0:
         f1 = 0.0
@@ -227,13 +412,17 @@ def compute_strict_groundedness(
     answer: str,
     evidence_list: List[Dict[str, Any]],
     is_unanswerable: bool = False,
+    *,
+    references: Optional[Sequence[Dict[str, Any]]] = None,
 ) -> float:
     """
     Strict Groundedness (Faithfulness):
     - Splits answer into sentences.
-    - Each factual sentence must find support in the specific context.
-    - Zero tolerance for hallucinated numbers.
-    - Token overlap threshold set to >= 0.50 (with stopwords removed).
+    - When a sentence carries inline citations `[k]`, evaluates it STRICTLY against ONLY those cited
+      sources (resolved via Writer's `references` when provided; out-of-range markers fail immediately).
+    - Enforces polarity alignment, directed comparative alignment, strict quantity/unit matching,
+      same-sentence/same-table-row entity-value binding (`check_entity_value_binding` & `check_table_cell_binding`),
+      and cross-lingual token support (>= 0.45).
     """
     if not answer or not answer.strip():
         return 1.0 if is_unanswerable else 0.0
@@ -245,16 +434,20 @@ def compute_strict_groundedness(
         # Erroneously abstained on answerable question
         return 0.0
 
-    full_context = normalize_pdf_ligatures(
-        "\n".join(str(u.get("text") or u.get("content") or "") for u in evidence_list)
-    )
-    if not full_context.strip():
+    slot_map = _resolve_citation_slots(evidence_list, references)
+    all_units = [u for u in (evidence_list or []) if isinstance(u, dict)]
+    if not all_units and slot_map:
+        all_units = list(slot_map.values())
+    if not all_units and not slot_map:
         return 0.0
 
-    # Sentence-level claim verification WITHOUT dropping short factual sentences (<= 25 chars)
+    # Sentence-level claim verification WITHOUT dropping short factual sentences (<= 25 chars).
+    # Keep trailing citation brackets placed after sentence punctuation (e.g. `28.4. [1]`) attached
+    # to their sentence so `[1]` scopes that sentence instead of being split off and discarded.
     clean_ans = normalize_pdf_ligatures(re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL))
+    clean_ans = re.sub(r"([.!?])\s+(\[\d{1,3}\](?:\s*\[\d{1,3}\])*)", r"\1\2", clean_ans)
     raw_sents = []
-    for seg in re.split(r"(?<=[.!?])\s+|\n+", clean_ans):
+    for seg in re.split(r"(?<=[.!?])(?:\[\d{1,3}\])*\s+|\n+", clean_ans):
         s_clean = seg.strip()
         if not s_clean or s_clean.startswith("#") or set(s_clean) <= {"-", "=", "*"}:
             continue
@@ -264,19 +457,52 @@ def compute_strict_groundedness(
     if not raw_sents:
         return 0.0
 
-    ctx_sentences = [
-        seg.strip()
-        for seg in re.split(r"(?<=[.!?])\s+|\n+", full_context)
-        if len(seg.strip()) >= 8
-    ] or [full_context]
+    scope_cache: Dict[Optional[Tuple[int, ...]], Tuple[str, List[Dict[str, Any]], List[str], List[Any], Set[str], Set[str], Set[Tuple[str, str]]]] = {}
 
-    ctx_quants = extract_quantities(full_context)
-    ctx_nums_str = set(extract_numbers_and_years_strict(normalize_word_numbers(full_context)))
-    ctx_bilingual_tokens = expand_cross_lingual_tokens(full_context) - _STOPWORDS
-    ctx_rel_pairs = extract_canonical_greater_pairs(full_context)
+    def _get_scope_bundle(cited_ids: Tuple[int, ...] | None):
+        if cited_ids in scope_cache:
+            return scope_cache[cited_ids]
+        if cited_ids is not None:
+            units_for_scope = [slot_map[i] for i in cited_ids if i in slot_map]
+        else:
+            units_for_scope = all_units
+        ctx_text = normalize_pdf_ligatures(
+            "\n".join(str(u.get("text") or u.get("content") or "") for u in units_for_scope)
+        )
+        ctx_sents = [
+            seg.strip()
+            for seg in re.split(r"(?<=[.!?])\s+|\n+", ctx_text)
+            if len(seg.strip()) >= 8
+        ] or ([ctx_text] if ctx_text.strip() else [])
+        bundle = (
+            ctx_text,
+            units_for_scope,
+            ctx_sents,
+            extract_quantities(ctx_text),
+            set(extract_numbers_and_years_strict(normalize_word_numbers(ctx_text))),
+            expand_cross_lingual_tokens(ctx_text) - _STOPWORDS,
+            extract_canonical_greater_pairs(ctx_text),
+        )
+        scope_cache[cited_ids] = bundle
+        return bundle
 
     verified_count = 0
     for s in raw_sents:
+        cited_in_s = list(dict.fromkeys(int(m) for m in re.findall(r"\[(\d{1,3})\]", s)))
+        scope_key: Optional[Tuple[int, ...]] = tuple(cited_in_s) if cited_in_s else None
+        (
+            scoped_context,
+            scoped_units,
+            ctx_sentences,
+            ctx_quants,
+            ctx_nums_str,
+            ctx_bilingual_tokens,
+            ctx_rel_pairs,
+        ) = _get_scope_bundle(scope_key)
+        if not scoped_units or not scoped_context.strip():
+            # Either all cited `[k]` markers were out of range, or the cited source has empty text
+            continue
+
         # 1. Sentence-focused negation polarity alignment against the closest supporting context sentence
         polarity_ref = _select_polarity_reference_sentence(s, ctx_sentences)
         pol_ok, _ = check_polarity_alignment(s, polarity_ref)
@@ -322,7 +548,15 @@ def compute_strict_groundedness(
         if not num_ok:
             continue
 
-        # 4. Cross-lingual token support (supports faithful EN<->VI translations as well as monolingual)
+        # 4. Same-sentence / same-clause / same-table-row entity-value binding on the scoped evidence
+        bind_ok, _ = check_entity_value_binding(s, scoped_context)
+        if not bind_ok:
+            continue
+        tbl_ok, _ = check_table_cell_binding(s, scoped_units)
+        if not tbl_ok:
+            continue
+
+        # 5. Cross-lingual token support (supports faithful EN<->VI translations as well as monolingual)
         s_norm = normalize_word_numbers(re.sub(r"\[\d{1,3}\]", " ", s)).lower()
         s_tokens = {
             w for w in re.findall(r"[a-z0-9à-ỹ]+", s_norm)

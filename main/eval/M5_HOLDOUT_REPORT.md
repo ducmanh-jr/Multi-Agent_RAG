@@ -1,8 +1,12 @@
 # Báo cáo Nghiệm thu Giai đoạn M5 — Tập Holdout Đa Tài liệu (12 PDF / 36 Câu hỏi)
 
+> [!WARNING]
+> **Chế độ đánh giá:** `simulated_offline_integration_harness` (`uses_oracle_gold_in_simulated_worker=True`). Bảng điểm `91.7%` dưới đây là kết quả kiểm thử tích hợp ngoại tuyến với worker mô phỏng (dùng dữ liệu chuẩn trong harness để kiểm thử đường ống, cache, failover và resume), **không** dùng để kết luận chất lượng mô hình ngôn ngữ thực tế. Đánh giá mù cho mô hình thật dùng `main/eval/extended_ablation_suite.py`.
+
+- **Chế độ kiểm thử:** `simulated_offline_integration_harness` (`uses_oracle_gold_in_simulated_worker=True`)
 - **Trạng thái Gate M5:** **PASSED**
 - **Quy mô tập Holdout niêm phong:** **12 họ tài liệu độc lập** (12 PDF đa trang), **36 câu hỏi** đủ 4 chiều VI/EN, bảng nhiều split, công thức có miền xác định, trang scan OCR, phép tính suy ra (`pp` vs `%`), phủ định, hỏi nối tiếp hội thoại, tổng hợp đa PDF và câu bẫy thiếu bằng chứng.
-- **Kiểm tra tách biệt họ tài liệu (Zero Leakage):** `disjoint=True` (đã đối chiếu với `42` tài liệu M0/M3/Pilot và `76` bài QASPER holdout — **0 trùng lặp**).
+- **Kiểm tra tách biệt họ tài liệu:** Các tập đã đối chiếu không trùng họ tài liệu (`disjoint=True`, đối chiếu `42` tài liệu M0/M3/Pilot và `76` bài QASPER — **0 trùng lặp**).
 - **Stress-test truy hồi đồng thời trên cả 12 PDF:** Top-1 = **12/12**, Top-3 = **12/12**, Top-5 = **12/12**, fan-out DAG 12 nhánh = `completed` (`12/12`, giữ đủ lineage cả 12 file).
 
 ## 1. So sánh các cấu hình trên tập Holdout (chế độ `warm_no_cache`)

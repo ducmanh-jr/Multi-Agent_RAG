@@ -254,7 +254,11 @@ def decide_retrieval(
                 target_agent="retrieval",
                 reason="low_entity_coverage_switch_strategy",
                 focus=_focus(missing_ents, query or "broad_search"),
-                parameters={"strategy_hint": "broad_lexical_bilingual", "strategy_switched": True},
+                parameters={
+                    "strategy_hint": "broad_lexical_bilingual",
+                    "strategy_switched": True,
+                    "missing_entities": list(missing_ents),
+                },
                 round_index=round_idx,
                 status="partial",
                 task_id=tid,

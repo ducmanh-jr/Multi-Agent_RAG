@@ -34,14 +34,21 @@ if str(MAIN_DIR) not in sys.path:
     sys.path.insert(0, str(MAIN_DIR))
 
 from core.graph import build_research_rag_graph  # noqa: E402
+from core.tools import load_or_parse_selected_pdf  # noqa: E402
 from eval.ablation_study import (  # noqa: E402
+    _compact_retrieved_docs_for_eval,
+    _serialize_references_for_eval,
     run_per_agent_autonomy_ablation,
     run_pipeline_vs_hub_ablation,
 )
+from eval.retrieval_metrics import CANDIDATE_LIMIT as _RM_CANDIDATE_LIMIT, score_ranked_pages  # noqa: E402
 from eval.strict_metrics import (  # noqa: E402
+    _normalize_doc_key,
+    _resolve_citation_slots,
     compute_strict_abstention_accuracy,
     compute_strict_citation_f1,
     compute_strict_groundedness,
+    keyword_matches_text,
 )
 
 
@@ -348,17 +355,70 @@ def compute_retrieval_ranking_metrics(
     gold_keywords: list[str],
     *,
     k: int = 10,
+    gold_sources: list[tuple[str, int]] | tuple[tuple[str, int], ...] | None = None,
 ) -> dict[str, float]:
     """
-    Computes graded Retrieval ranking metrics (`recall_at_k`, `mrr`, `ndcg_at_k`)
-    over the top-K retrieved chunks using expected gold keywords/values.
+    Computes strict Retrieval ranking metrics (`recall_at_k`, `mrr`, `ndcg_at_k`) over the top-K
+    retrieved chunks:
+      - When page-level `gold_sources` (`[(doc_id, page_no), ...]`) are supplied, delegates to the
+        canonical `score_ranked_pages()` evaluator in `eval/retrieval_metrics.py`.
+      - When evaluated by `gold_keywords`, enforces strict token/number boundaries (`keyword_matches_text`)
+        so `"14.6"` never false-matches `"114.6 ms"` or `"146"`.
+      - Never returns `1.0` for empty `gold_keywords` or empty `retrieved_docs` (returns `0.0`).
     """
-    keywords = [_normalize_match_text(kw) for kw in (gold_keywords or []) if str(kw).strip()]
-    if not keywords:
-        return {"recall_at_k": 1.0, "mrr": 1.0, "ndcg_at_k": 1.0}
+    cutoff = max(1, int(k))
+    top_docs = [d for d in (retrieved_docs or [])[:cutoff] if isinstance(d, dict)]
 
-    top_docs = [d for d in (retrieved_docs or [])[: max(1, k)] if isinstance(d, dict)]
-    if not top_docs:
+    if gold_sources:
+        relevant: dict[tuple[str, int], int] = {}
+        for doc_ref, page_ref in gold_sources:
+            doc_key = _normalize_doc_key(doc_ref)
+            try:
+                page_int = int(page_ref)
+            except (TypeError, ValueError):
+                continue
+            if doc_key:
+                relevant[(doc_key, page_int)] = 1
+        if not relevant or not top_docs:
+            return {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
+
+        ranked: list[tuple[str, int]] = []
+        for doc in top_docs:
+            doc_key = _normalize_doc_key(doc.get("doc_id") or doc.get("title") or doc.get("source_path"))
+            try:
+                page_int = int(doc.get("page_no") if doc.get("page_no") is not None else doc.get("page", 1))
+            except (TypeError, ValueError):
+                page_int = 1
+            ranked.append((doc_key, page_int))
+
+        if cutoff <= _RM_CANDIDATE_LIMIT:
+            page_scores = score_ranked_pages(ranked[:cutoff], relevant)
+            return {
+                "recall_at_k": round(float(page_scores["recall_at_10"] or 0.0), 4),
+                "mrr": round(float(page_scores["mrr_at_10"] or 0.0), 4),
+                "ndcg_at_k": round(float(page_scores["ndcg_at_10"] or 0.0), 4),
+            }
+        # Exact general-K extension matching `score_ranked_pages` semantics when k > 10
+        credited: set[tuple[str, int]] = set()
+        gains: list[int] = []
+        for loc in ranked[:cutoff]:
+            grade = relevant.get(loc, 0)
+            gains.append(grade if loc not in credited else 0)
+            credited.add(loc)
+        recall_val = sum(g > 0 for g in gains) / len(relevant)
+        first_hit = next((rank for rank, g in enumerate(gains, start=1) if g > 0), None)
+        mrr_val = (1.0 / first_hit) if first_hit is not None else 0.0
+        dcg = sum(((2 ** g) - 1) / math.log2(rank + 1) for rank, g in enumerate(gains, start=1))
+        ideal = sorted(relevant.values(), reverse=True)[:cutoff]
+        idcg = sum(((2 ** g) - 1) / math.log2(rank + 1) for rank, g in enumerate(ideal, start=1))
+        return {
+            "recall_at_k": round(recall_val, 4),
+            "mrr": round(mrr_val, 4),
+            "ndcg_at_k": round((dcg / idcg) if idcg > 0 else 0.0, 4),
+        }
+
+    keywords = [str(kw).strip() for kw in (gold_keywords or []) if str(kw).strip()]
+    if not keywords or not top_docs:
         return {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
 
     matched_union: set[str] = set()
@@ -366,20 +426,18 @@ def compute_retrieval_ranking_metrics(
     first_hit_rank: int | None = None
 
     for rank_idx, doc in enumerate(top_docs, start=1):
-        blob = _normalize_match_text(str(doc.get("text") or doc.get("content") or ""))
-        blob_no_sep = blob.replace(",", "").replace(".", "")
+        raw_text = str(doc.get("text") or doc.get("content") or "")
         hits = 0
         for kw in keywords:
-            kw_no_sep = kw.replace(",", "").replace(".", "")
-            if kw in blob or (kw_no_sep and kw_no_sep in blob_no_sep and any(ch.isdigit() for ch in kw)):
-                matched_union.add(kw)
+            if keyword_matches_text(kw, raw_text):
+                matched_union.add(_normalize_match_text(kw))
                 hits += 1
         rel = hits / len(keywords)
         chunk_rels.append(rel)
         if hits > 0 and first_hit_rank is None:
             first_hit_rank = rank_idx
 
-    recall_at_k = len(matched_union) / len(keywords)
+    recall_at_k = len(matched_union) / len({_normalize_match_text(kw) for kw in keywords})
     mrr = (1.0 / first_hit_rank) if first_hit_rank is not None else 0.0
 
     dcg = sum(((2.0 ** rel) - 1.0) / math.log2(rank_idx + 1) for rank_idx, rel in enumerate(chunk_rels, start=1))
@@ -425,8 +483,10 @@ def run_retrieval_and_orchestration_diagnostics(
         parallel_batches = 0
         parallel_completed = 0
         parallel_failed = 0
+        per_question_records: list[dict[str, Any]] = []
 
         for q in questions:
+            # Blind inference input: NEVER pass gold_answer, gold_keywords, or gold_sources into app.invoke()
             t0 = time.perf_counter()
             out = app.invoke({
                 "query": q["question"],
@@ -434,7 +494,8 @@ def run_retrieval_and_orchestration_diagnostics(
                 "pdf_path": q["pdf_paths"][0],
                 "max_reflection_loops": max_reflection_loops,
             })
-            latencies.append(time.perf_counter() - t0)
+            q_lat = time.perf_counter() - t0
+            latencies.append(q_lat)
 
             trace = out.get("reasoning_trace") or []
             dispatches = [e for e in trace if isinstance(e, dict) and e.get("action") == "supervisor_hub_dispatched"]
@@ -453,35 +514,86 @@ def run_retrieval_and_orchestration_diagnostics(
                     parallel_completed += int(ev.get("completed_tasks") or 0)
                     parallel_failed += int(ev.get("failed_tasks") or 0)
 
+            rm: dict[str, float] | None = None
             if not q.get("is_unanswerable"):
-                rm = compute_retrieval_ranking_metrics(out.get("retrieved_docs") or [], q.get("gold_keywords") or [], k=10)
+                rm = compute_retrieval_ranking_metrics(
+                    out.get("retrieved_docs") or [],
+                    q.get("gold_keywords") or [],
+                    k=10,
+                    gold_sources=q.get("gold_sources"),
+                )
                 recalls.append(rm["recall_at_k"])
                 mrrs.append(rm["mrr"])
                 ndcgs.append(rm["ndcg_at_k"])
 
+            report_data = out.get("written_report_data") if isinstance(out.get("written_report_data"), dict) else {}
+            writer_refs = report_data.get("references") if isinstance(report_data.get("references"), list) else None
             raw_report = str(out.get("final_report") or out.get("answer") or "")
             ans_report = _strip_report_appendices_for_scoring(raw_report) or str(out.get("answer") or "")
-            ans_ground = str(out.get("answer") or ans_report)
+            ans_ground = str(report_data.get("answer") or out.get("answer") or ans_report)
             units = out.get("source_units") or out.get("retrieved_docs") or []
             is_unans = bool(q.get("is_unanswerable"))
+            f1_val: float | None = None
             if not is_unans:
-                _, _, f1_val = compute_strict_citation_f1(
+                _, _, f1_raw = compute_strict_citation_f1(
                     ans_report,
                     units,
                     q.get("gold_keywords") or [],
                     is_unanswerable=False,
+                    gold_sources=q.get("gold_sources"),
+                    references=writer_refs,
                 )
-                f1s.append(float(f1_val))
-            grd_val = float(compute_strict_groundedness(ans_ground, units, is_unanswerable=is_unans))
+                f1_val = float(f1_raw)
+                f1s.append(f1_val)
+            grd_val = float(
+                compute_strict_groundedness(
+                    ans_ground,
+                    units,
+                    is_unanswerable=is_unans,
+                    references=writer_refs,
+                )
+            )
             abst_val = float(compute_strict_abstention_accuracy(ans_ground, is_unans))
             grds.append(grd_val)
             absts.append(abst_val)
+
+            resolved_slots = _resolve_citation_slots(units, writer_refs) if writer_refs else {}
+            serialized_refs = _serialize_references_for_eval([
+                {
+                    "ref_id": rid,
+                    "doc_id": u.get("doc_id") or "",
+                    "page_no": u.get("page_no") if u.get("page_no") is not None else u.get("page"),
+                    "unit_id": u.get("id") or u.get("unit_id") or u.get("chunk_id") or "",
+                    "text": u.get("text") or u.get("content") or "",
+                }
+                for rid, u in sorted(resolved_slots.items())
+            ])
+            per_question_records.append({
+                "id": str(q.get("id") or ""),
+                "category": str(q.get("category") or "unspecified"),
+                "question": str(q.get("question") or ""),
+                "is_unanswerable": is_unans,
+                "gold_keywords": list(q.get("gold_keywords") or []),
+                "gold_sources": [list(gs) for gs in (q.get("gold_sources") or [])],
+                "answer": ans_ground,
+                "answer_report": ans_report,
+                "answer_preview": ans_ground[:220],
+                "references": serialized_refs,
+                "retrieved_docs": _compact_retrieved_docs_for_eval(out.get("retrieved_docs") or []),
+                "source_units": _compact_retrieved_docs_for_eval(units),
+                "retrieval_metrics": rm,
+                "citation_f1": f1_val,
+                "groundedness": grd_val,
+                "abstention": abst_val,
+                "latency_sec": round(q_lat, 4),
+            })
 
         mean_f1 = statistics.fmean(f1s) if f1s else 0.0
         mean_grd = statistics.fmean(grds) if grds else 0.0
         mean_abst = statistics.fmean(absts) if absts else 0.0
         composite = 0.35 * mean_f1 + 0.35 * mean_grd + 0.30 * mean_abst
         results[label] = {
+            "blind_inference": True,
             "parallel_retrieval": parallel_flag,
             "retrieval": {
                 "recall_at_10": round(statistics.fmean(recalls) if recalls else 0.0, 4),
@@ -505,8 +617,153 @@ def run_retrieval_and_orchestration_diagnostics(
                 "composite": round(composite, 4),
                 "latency_p50_s": round(statistics.median(latencies) if latencies else 0.0, 3),
             },
+            "per_question": per_question_records,
         }
     return results
+
+
+def run_gemini_pdf_direct_baseline(
+    questions: list[dict[str, Any]],
+    *,
+    llm_fn: Any | None = None,
+    max_chars_per_doc: int = 12000,
+) -> dict[str, Any]:
+    """
+    Blind single-pass `gemini_pdf_direct` baseline for fair real-model comparison against
+    Pipeline and Hub on identical PDFs:
+      - Extracts actual PDF page text & Markdown tables via `load_or_parse_selected_pdf()`
+        (never just the filename).
+      - NEVER includes `gold_answer`, `gold_keywords`, or `gold_sources` in the model prompt.
+      - Scores predictions with the exact same `strict_metrics` functions and persists full
+        `answer`, `[k] -> doc/page/unit` `references`, and gold labels for reproducible re-scoring.
+    """
+    if llm_fn is None:
+        from utils.llm_client import UnifiedLLMClient
+
+        client = UnifiedLLMClient()
+
+        def _default_gemini_call(prompt_text: str) -> str:
+            return str(client.generate_text(prompt_text, provider="gemini") or "")
+
+        invoke_llm = _default_gemini_call
+    else:
+        invoke_llm = llm_fn
+
+    f1s: list[float] = []
+    grds: list[float] = []
+    absts: list[float] = []
+    latencies: list[float] = []
+    per_question: list[dict[str, Any]] = []
+
+    for q in questions:
+        pdf_paths = [str(p) for p in (q.get("pdf_paths") or []) if str(p).strip()]
+        prompt_units: list[dict[str, Any]] = []
+        context_blocks: list[str] = []
+        ref_idx = 0
+
+        for pdf_p in pdf_paths:
+            doc_chunks = load_or_parse_selected_pdf(pdf_p) or []
+            char_used = 0
+            for ch in doc_chunks:
+                if not isinstance(ch, dict):
+                    continue
+                txt = str(ch.get("text") or ch.get("content") or "").strip()
+                if not txt:
+                    continue
+                if char_used >= max_chars_per_doc:
+                    break
+                remaining = max_chars_per_doc - char_used
+                snippet = txt[:remaining]
+                char_used += len(snippet)
+                ref_idx += 1
+                doc_id = str(ch.get("doc_id") or Path(pdf_p).stem)
+                page_no = ch.get("page_no") if ch.get("page_no") is not None else ch.get("page", 1)
+                unit_id = str(ch.get("id") or ch.get("unit_id") or f"{doc_id}_p{page_no}_{ref_idx}")
+                unit_rec = {
+                    "ref_id": ref_idx,
+                    "id": unit_id,
+                    "unit_id": unit_id,
+                    "doc_id": doc_id,
+                    "page_no": page_no,
+                    "text": snippet,
+                }
+                prompt_units.append(unit_rec)
+                context_blocks.append(f"[{ref_idx}] ({doc_id}, page {page_no})\n{snippet}")
+
+        blind_prompt = (
+            "Answer the question strictly using ONLY the provided PDF excerpts below. "
+            "Cite supporting excerpts using inline markers like [1], [2]. "
+            "If the excerpts do not contain sufficient evidence to answer the question, explicitly state "
+            "that there is insufficient evidence and do NOT cite any number.\n\n"
+            "=== PDF EXCERPTS ===\n"
+            + ("\n\n".join(context_blocks) if context_blocks else "(No PDF text extracted)")
+            + f"\n\n=== QUESTION ===\n{q['question']}\n"
+        )
+        t0 = time.perf_counter()
+        raw_ans = str(invoke_llm(blind_prompt) or "").strip()
+        q_lat = time.perf_counter() - t0
+        latencies.append(q_lat)
+
+        is_unans = bool(q.get("is_unanswerable"))
+        f1_val: float | None = None
+        if not is_unans:
+            _, _, f1_raw = compute_strict_citation_f1(
+                raw_ans,
+                prompt_units,
+                q.get("gold_keywords") or [],
+                is_unanswerable=False,
+                gold_sources=q.get("gold_sources"),
+                references=prompt_units,
+            )
+            f1_val = float(f1_raw)
+            f1s.append(f1_val)
+        grd_val = float(
+            compute_strict_groundedness(
+                raw_ans,
+                prompt_units,
+                is_unanswerable=is_unans,
+                references=prompt_units,
+            )
+        )
+        abst_val = float(compute_strict_abstention_accuracy(raw_ans, is_unans))
+        grds.append(grd_val)
+        absts.append(abst_val)
+
+        per_question.append({
+            "id": str(q.get("id") or ""),
+            "category": str(q.get("category") or "unspecified"),
+            "question": str(q.get("question") or ""),
+            "is_unanswerable": is_unans,
+            "gold_keywords": list(q.get("gold_keywords") or []),
+            "gold_sources": [list(gs) for gs in (q.get("gold_sources") or [])],
+            "answer": raw_ans,
+            "answer_preview": raw_ans[:220],
+            "references": _serialize_references_for_eval(prompt_units),
+            "retrieved_docs": _compact_retrieved_docs_for_eval(prompt_units),
+            "citation_f1": f1_val,
+            "groundedness": grd_val,
+            "abstention": abst_val,
+            "latency_sec": round(q_lat, 4),
+        })
+
+    mean_f1 = statistics.fmean(f1s) if f1s else 0.0
+    mean_grd = statistics.fmean(grds) if grds else 0.0
+    mean_abst = statistics.fmean(absts) if absts else 0.0
+    composite = 0.35 * mean_f1 + 0.35 * mean_grd + 0.30 * mean_abst
+    return {
+        "baseline": "gemini_pdf_direct",
+        "blind_inference": True,
+        "uses_actual_pdf_content": True,
+        "question_count": len(questions),
+        "end_to_end": {
+            "citation_f1": round(mean_f1, 4),
+            "groundedness": round(mean_grd, 4),
+            "abstention": round(mean_abst, 4),
+            "composite": round(composite, 4),
+            "latency_p50_s": round(statistics.median(latencies) if latencies else 0.0, 3),
+        },
+        "per_question": per_question,
+    }
 
 
 def run_extended_ablation(
@@ -517,6 +774,8 @@ def run_extended_ablation(
     per_agent_repeats: int = 1,
     arxiv_dir: Path | None = None,
     output_json: Path | None = None,
+    include_gemini_pdf_direct: bool = False,
+    gemini_llm_fn: Any | None = None,
 ) -> dict[str, Any]:
     questions = build_20_question_suite(work_dir, arxiv_dir=arxiv_dir)
     started = datetime.datetime.now(datetime.timezone.utc).isoformat()
@@ -545,6 +804,8 @@ def run_extended_ablation(
 
     report = {
         "suite": "extended_bilingual_20",
+        "evaluation_mode": "blind_real_pipeline_evaluation",
+        "blind_inference": True,
         "mode": mode,
         "question_count": len(questions),
         "started_utc": started,
@@ -553,6 +814,11 @@ def run_extended_ablation(
         "per_agent_autonomy": per_agent,
         "retrieval_and_orchestration": ret_orch,
     }
+    if include_gemini_pdf_direct:
+        report["gemini_pdf_direct"] = run_gemini_pdf_direct_baseline(
+            questions,
+            llm_fn=gemini_llm_fn,
+        )
     if output_json is not None:
         output_json.parent.mkdir(parents=True, exist_ok=True)
         output_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -567,6 +833,7 @@ def main() -> None:
     parser.add_argument("--work-dir", type=Path, default=Path("main/data/eval_bench_20"))
     parser.add_argument("--arxiv-dir", type=Path, default=None)
     parser.add_argument("--output-json", type=Path, default=None)
+    parser.add_argument("--include-gemini-pdf-direct", action="store_true", default=False)
     args = parser.parse_args()
 
     res = run_extended_ablation(
@@ -576,6 +843,7 @@ def main() -> None:
         per_agent_repeats=args.per_agent_repeats,
         arxiv_dir=args.arxiv_dir,
         output_json=args.output_json,
+        include_gemini_pdf_direct=args.include_gemini_pdf_direct,
     )
     pvh = res["pipeline_vs_hub"]
     print(

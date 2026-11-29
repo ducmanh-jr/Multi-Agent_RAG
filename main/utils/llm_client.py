@@ -21,7 +21,9 @@ from core.config import get_role_max_tokens, get_run_settings
 from core.db import get_cached_llm, log_api_usage, set_cached_llm
 from core.schemas import canonical_adapter_name
 from core.task_scheduler import (
+    HttpClientConfig,
     TaskCancelledError,
+    build_http_client,
     effective_http_timeout,
     make_cancellable_post,
     raise_if_task_cancelled,
@@ -38,8 +40,9 @@ _REMOTE_MODES = {"model", "kaggle", "kaggle_max", "kaggle_gpu", "gpu_max", "gpu_
 class UnifiedLLMClient:
     """Client for generating completions, structured JSON, and routing remote/local inference."""
 
-    def __init__(self):
-        self.http_client = httpx.Client(timeout=120.0)
+    def __init__(self, *, http_client_config: HttpClientConfig | None = None):
+        self.http_client_config = http_client_config or HttpClientConfig(timeout=120.0)
+        self.http_client = build_http_client(self.http_client_config)
         self._circuit_breaker_until: dict[str, float] = {}
 
     @property
@@ -248,9 +251,11 @@ class UnifiedLLMClient:
     ) -> httpx.Response:
         """Unified deadline-aware, cooperatively cancellable HTTP POST gateway for all LLM providers."""
         req_timeout = effective_http_timeout(timeout)
+        attached_cfg = getattr(self.http_client, "_http_client_config", None)
+        effective_cfg = attached_cfg if isinstance(attached_cfg, HttpClientConfig) else None
         try:
             return metered_post(
-                make_cancellable_post(self.http_client),
+                make_cancellable_post(self.http_client, client_config=effective_cfg),
                 url,
                 provider=provider,
                 operation=operation,

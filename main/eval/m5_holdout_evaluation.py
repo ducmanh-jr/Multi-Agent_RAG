@@ -2177,6 +2177,8 @@ def run_m5_holdout_evaluation(
 
         report = {
             "milestone": "M5",
+            "evaluation_mode": "simulated_offline_integration_harness",
+            "uses_oracle_gold_in_simulated_worker": True,
             "gate_passed": gate_passed,
             "gate_checks": gate_checks,
             "corpus_summary": {
@@ -2239,9 +2241,15 @@ def _write_m5_markdown_report(path: Path, report: dict[str, Any]) -> None:
     lines = [
         "# Báo cáo Nghiệm thu Giai đoạn M5 — Tập Holdout Đa Tài liệu (12 PDF / 36 Câu hỏi)",
         "",
+        "> [!WARNING]",
+        "> **Chế độ đánh giá:** `simulated_offline_integration_harness` (`uses_oracle_gold_in_simulated_worker=True`). "
+        "Bảng điểm `91.7%` dưới đây là kết quả kiểm thử tích hợp ngoại tuyến với worker mô phỏng (dùng dữ liệu chuẩn trong harness để kiểm thử đường ống, cache, failover và resume), "
+        "**không** dùng để kết luận chất lượng mô hình ngôn ngữ thực tế. Đánh giá mù cho mô hình thật dùng `main/eval/extended_ablation_suite.py`.",
+        "",
+        f"- **Chế độ kiểm thử:** `{report.get('evaluation_mode', 'simulated_offline_integration_harness')}` (`uses_oracle_gold_in_simulated_worker={report.get('uses_oracle_gold_in_simulated_worker', True)}`)",
         f"- **Trạng thái Gate M5:** {'**PASSED**' if report['gate_passed'] else '**FAILED**'}",
         f"- **Quy mô tập Holdout niêm phong:** **{report['corpus_summary']['document_count']} họ tài liệu độc lập** (12 PDF đa trang), **{report['corpus_summary']['question_count']} câu hỏi** đủ 4 chiều VI/EN, bảng nhiều split, công thức có miền xác định, trang scan OCR, phép tính suy ra (`pp` vs `%`), phủ định, hỏi nối tiếp hội thoại, tổng hợp đa PDF và câu bẫy thiếu bằng chứng.",
-        f"- **Kiểm tra tách biệt họ tài liệu (Zero Leakage):** `disjoint={disj['disjoint']}` (đã đối chiếu với `{disj['prior_document_count_checked']}` tài liệu M0/M3/Pilot và `{disj['qasper_arxiv_ids_checked']}` bài QASPER holdout — **0 trùng lặp**).",
+        f"- **Kiểm tra tách biệt họ tài liệu:** Các tập đã đối chiếu không trùng họ tài liệu (`disjoint={disj['disjoint']}`, đối chiếu `{disj['prior_document_count_checked']}` tài liệu M0/M3/Pilot và `{disj['qasper_arxiv_ids_checked']}` bài QASPER — **0 trùng lặp**).",
         f"- **Stress-test truy hồi đồng thời trên cả 12 PDF:** Top-1 = **{stress['top1_recall']}**, Top-3 = **{stress['top3_recall']}**, Top-5 = **{stress['top5_recall']}**, fan-out DAG 12 nhánh = `{stress['fanout_status']}` (`{stress['fanout_completed_documents']}/12`, giữ đủ lineage cả 12 file).",
         "",
         "## 1. So sánh các cấu hình trên tập Holdout (chế độ `warm_no_cache`)",

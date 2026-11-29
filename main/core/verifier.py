@@ -98,15 +98,39 @@ _QUANTIFIED_SINGLE_DIGIT_RE = re.compile(
 _INLINE_PARAM_DIGIT_RE = re.compile(r"\b(?:top[-_\s]?|k\s*=\s*|n\s*=\s*|r\s*=\s*)(\d)\b", re.IGNORECASE)
 
 _ENTITY_STOPWORDS = {
-    "the", "this", "that", "these", "those", "model", "models", "method", "methods",
-    "paper", "document", "study", "experiment", "trial", "table", "figure", "section",
-    "page", "result", "results", "system", "approach", "framework", "architecture",
+    "the", "this", "that", "these", "those", "there", "here", "both", "each", "every",
+    "some", "many", "most", "several", "only", "also", "even", "still", "just", "very",
+    "more", "less", "than", "then", "thus", "hence", "such", "using", "given", "since",
+    "after", "before", "under", "during", "across", "between", "among", "compared",
+    "overall", "specifically", "notably", "finally", "first", "second", "third",
+    "model", "models", "method", "methods", "baseline", "baselines", "benchmark", "benchmarks",
+    "paper", "document", "study", "experiment", "experiments", "trial", "table", "tables",
+    "figure", "figures", "section", "sections", "page", "pages", "result", "results",
+    "system", "approach", "framework", "architecture", "evaluation", "summary", "conclusion",
+    "note", "data", "context", "evidence", "answer", "claim", "source", "sources",
+    "total", "average", "mean", "median", "minimum", "maximum", "accuracy", "latency", "throughput", "performance",
+    "treatment", "control", "training", "inference", "memory", "warning", "concrete",
+    "normal", "standard", "primary", "secondary", "final", "initial", "during",
     "according", "based", "however", "therefore", "moreover", "furthermore", "although",
     "because", "while", "when", "where", "which", "what", "with", "from", "into",
     "theo", "trong", "ngoài", "trên", "dưới", "của", "cho", "với", "nhưng", "tuy",
     "mô", "hình", "bài", "báo", "tài", "liệu", "bảng", "kết", "quả", "phương", "pháp",
     "thử", "nghiệm", "nghiên", "cứu", "hệ", "thống", "được", "không", "đạt", "chỉ",
+    "cấu", "độ", "tốc", "số", "tổng", "trung", "các", "một", "hai", "những", "đây",
+    "đó", "sau", "trước", "giữa", "về", "tại", "còn", "nên", "chưa", "câu", "ngữ", "bằng",
 }
+
+_METRIC_ENTITY_SKIP = {
+    "bleu", "rouge", "vram", "mrr", "ndcg", "auc", "ms", "gb", "mb", "kb", "tb",
+    "fps", "qps", "tps", "p50", "p95", "p99", "em", "f1", "gpu", "cpu", "ram",
+    "http", "https", "json", "pdf", "api", "sql", "csv", "html", "xml",
+}
+
+_ENTITY_ROLE_PREFIX_RE = re.compile(
+    r"^(?:model|method|system|group|config|variant|baseline|dataset|agent|worker|engine|profile|"
+    r"nhóm|mô hình|hệ thống|phương pháp)\s+",
+    re.IGNORECASE,
+)
 
 
 _SUPERSCRIPT_SUBSCRIPT_MAP = str.maketrans({
@@ -178,30 +202,46 @@ def extract_numbers_and_years(text: str) -> list[str]:
 def extract_salient_entities(text: str) -> list[str]:
     """
     Extracts specific named entities, model identifiers, acronyms, and multi-word model names
-    (e.g., 'Model A', 'ResNet-50', 'Qwen2.5', 'BGE-M3', 'Orchard') for entity-value binding checks.
+    (e.g., 'Model A', 'Model Alpha', 'Alpha', 'ResNet-50', 'Qwen2.5', 'BGE-M3', 'Hybrid-X', 'Orchard')
+    for entity-value binding checks.
     """
     clean = re.sub(r"\[\d{1,3}\]", " ", text or "")
     candidates: list[str] = []
+    covered_tails: set[str] = set()
 
-    # 1. Explicit "Model/Method/System/Group/Variant + short label Identifier" pairs (e.g. "Model A", "Group B", "Config D", "Mô hình A")
+    # 1. Explicit "Model/Method/System/Group/Variant + Identifier" pairs
+    #    (e.g. "Model A", "Model Alpha", "Group B", "Config D", "Mô hình Beta")
     for m in re.finditer(
-        r"\b(?:Model|Method|System|Group|Config|Variant|Baseline|Dataset|Agent|Worker|Nhóm|Mô hình)\s+(?:[A-Z0-9]{1,2}|\d+)\b",
+        r"\b(?:Model|Method|System|Group|Config|Variant|Baseline|Dataset|Agent|Worker|Engine|Profile|Nhóm|Mô hình|Hệ thống|Phương pháp)\s+"
+        r"([A-Z][A-Za-z0-9._-]{0,23}|[0-9]+)\b",
         clean,
     ):
-        phrase = " ".join(m.group(0).split())
+        tail = m.group(1).strip(".,;:()")
+        if tail.lower() in _ENTITY_STOPWORDS:
+            continue
+        phrase = " ".join(m.group(0).split()).strip(".,;:()")
         if phrase not in candidates:
             candidates.append(phrase)
+            covered_tails.add(tail.lower())
 
-    # 2. Alphanumeric model/metric identifiers or uppercase acronyms (e.g., Qwen2.5, BGE-M3, ResNet-50, MethodR01_BaselineConfig)
-    for m in re.finditer(r"\b(?:[A-Z]{2,}[A-Za-z0-9._-]*|[A-Z][a-zA-Z]*[-_]?\d+(?:[.\-_]\w+)*)\b", clean):
-        tok = m.group(0).strip(".,;:()")
-        if len(tok) >= 2 and tok.lower() not in _ENTITY_STOPWORDS and tok not in candidates:
+    # 2. Alphanumeric model/metric identifiers, hyphenated model tags, or uppercase acronyms
+    #    (e.g., Qwen2.5, BGE-M3, ResNet-50, Hybrid-X, RAG-Sequence, RAG-Seq., MethodR01_BaselineConfig)
+    for m in re.finditer(
+        r"\b(?:[A-Z]{2,}[A-Za-z0-9._-]*|[A-Z][a-zA-Z]*[-_]?\d+(?:[.\-_]\w+)*|[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9.]+)+)\b",
+        clean,
+    ):
+        tok = m.group(0).strip(",;:()")
+        if tok.endswith(".") and "-" not in tok:
+            tok = tok.rstrip(".")
+        tok_l = tok.lower().rstrip(".")
+        if len(tok) >= 2 and tok_l not in _ENTITY_STOPWORDS and tok_l not in covered_tails and tok not in candidates:
             candidates.append(tok)
 
-    # 3. Non-sentence-initial capitalized proper nouns (e.g., Orchard, Greenhouse, ImageNet, Transformer)
-    for m in re.finditer(r"(?<!^)(?<![.!?]\s)\b([A-Z][a-z]{3,}(?:-[A-Za-z0-9]+)?)\b", clean):
+    # 3. Capitalized proper nouns (including sentence-initial named models like 'Alpha', 'Beta', 'Orchard')
+    for m in re.finditer(r"\b([A-Z][a-z]{3,}(?:-[A-Za-z0-9]+)?)\b", clean):
         tok = m.group(1).strip(".,;:()")
-        if tok.lower() not in _ENTITY_STOPWORDS and tok not in candidates:
+        tok_l = tok.lower()
+        if tok_l not in _ENTITY_STOPWORDS and tok_l not in covered_tails and tok not in candidates:
             candidates.append(tok)
 
     return candidates[:8]
@@ -243,7 +283,16 @@ def _entity_matches_text(ent: str, target_lower: str) -> bool:
         variants.append("model " + ent_l[len("mô hình "):])
     elif ent_l.startswith("nhóm "):
         variants.append("group " + ent_l[len("nhóm "):])
-    if any(re.search(r"(?<!\w)" + re.escape(v) + r"(?!\w)", target_lower) for v in variants):
+    elif ent_l.startswith("hệ thống "):
+        variants.append("system " + ent_l[len("hệ thống "):])
+    elif ent_l.startswith("phương pháp "):
+        variants.append("method " + ent_l[len("phương pháp "):])
+    # Allow named suffixes of length >= 3 (e.g. "Model Alpha" <-> "Alpha") without ever stripping
+    # short 1-2 char labels like "Model A" -> "a".
+    stripped_suffix = _ENTITY_ROLE_PREFIX_RE.sub("", ent_l).strip()
+    if stripped_suffix and stripped_suffix != ent_l and len(stripped_suffix) >= 3 and stripped_suffix not in _ENTITY_STOPWORDS:
+        variants.append(stripped_suffix)
+    if any(re.search(r"(?<![a-z0-9à-ỹ])" + re.escape(v) + r"(?![a-z0-9à-ỹ])", target_lower) for v in variants):
         return True
 
     # Hyphenated academic model abbreviation: e.g. `rag-sequence` <-> `rag-seq.`
@@ -297,6 +346,63 @@ def _col_header_matches_claim(col_header: str, claim_lower: str) -> bool:
     return False
 
 
+_CLAIM_PAIR_SPLIT_RE = re.compile(
+    r"(?<=[.!?])\s+|\n+|;\s+|"
+    r",?\s+(?:whereas|while|but|compared\s+with|compared\s+to|versus|vs\.?|cao\s+hơn|thấp\s+hơn|"
+    r"greater\s+than|higher\s+than|lower\s+than|trong\s+khi|còn)\s+|"
+    r",?\s+(?:and|và)\s+",
+    re.IGNORECASE,
+)
+
+
+def _split_claim_into_atomic_clauses(claim_text: str) -> list[str]:
+    """
+    Splits a multi-fact / comparative claim sentence (e.g., 'Sulfide-B (89%) cao hơn Sulfide-A (74%)'
+    or '180 ms for QuakePulse, 14.6 ms for FuseMLIR on T4, and 18 ms for LFP') into atomic clauses
+    whenever >= 2 clauses carry their own numeric values, so each entity is checked against ITS OWN
+    paired numbers rather than distant entities' numbers in the same synthesis sentence.
+    """
+    raw = (claim_text or "").strip()
+    if not raw:
+        return []
+    parts = [p.strip(" ,;") for p in _CLAIM_PAIR_SPLIT_RE.split(raw) if len(p.strip(" ,;")) >= 4]
+    # Further split comma-separated numeric lists like "180 ms for QuakePulse, 14.6 ms for FuseMLIR"
+    refined: list[str] = []
+    for part in parts:
+        comma_subs = [s.strip() for s in re.split(r",\s+", part) if len(s.strip()) >= 4]
+        if len(comma_subs) >= 2 and sum(1 for s in comma_subs if extract_numbers_and_years(s)) >= 2:
+            refined.extend(comma_subs)
+        else:
+            refined.append(part)
+    return refined
+
+
+def _is_verbatim_contained_in_evidence(claim_text: str, evidence_text: str) -> bool:
+    """
+    Returns True when `claim_text` (stripped of inline `[k]` citations and whitespace-normalized)
+    is an exact verbatim substring of `evidence_text` (or its pipe-stripped Markdown table text).
+    Guarantees faithful verbatim extractions and flattened table excerpts never suffer false
+    entity-value or cell-swap rejections, while any swapped/fabricated claim never matches verbatim.
+    """
+    claim_clean = re.sub(r"\[\d{1,3}\]", " ", claim_text or "")
+    norm_claim = " ".join(claim_clean.split()).strip(" .,:;").casefold()
+    if len(norm_claim) < 12:
+        return False
+    norm_ev = " ".join((evidence_text or "").split()).casefold()
+    if norm_claim in norm_ev:
+        return True
+    if "|" in (evidence_text or ""):
+        no_sep = re.sub(r"(?m)^\s*\|?[\s|:\-]+\|?\s*$", " ", evidence_text or "")
+        no_pipes = " ".join(no_sep.replace("|", " ").split()).casefold()
+        if norm_claim in no_pipes:
+            return True
+        # Also handle Markdown pipe-table rows copied into claim_text directly
+        claim_no_pipes = " ".join(claim_clean.replace("|", " ").split()).strip(" .,:;").casefold()
+        if len(claim_no_pipes) >= 12 and claim_no_pipes in no_pipes:
+            return True
+    return False
+
+
 def check_table_cell_binding(
     claim_text: str,
     units: list[dict[str, Any]],
@@ -308,6 +414,11 @@ def check_table_cell_binding(
     """
     if not claim_text or not units:
         return True, "ok"
+    if any(
+        isinstance(u, dict) and _is_verbatim_contained_in_evidence(claim_text, str(u.get("text") or u.get("content") or ""))
+        for u in units
+    ):
+        return True, "verbatim_evidence"
     claim_items = extract_numbers_with_units(claim_text)
     if not claim_items:
         return True, "ok"
@@ -319,6 +430,27 @@ def check_table_cell_binding(
             entities.append(tok)
     if not entities:
         return True, "ok"
+
+    # If the claim compares/lists multiple entity-value pairs in one sentence (e.g., "Sulfide-B (89%)
+    # cao hơn Sulfide-A (74%)"), verify each sub-clause's entity against its own paired numbers.
+    if len(entities) >= 2 and len(claim_items) >= 2:
+        sub_clauses = _split_claim_into_atomic_clauses(claim_text)
+        rich_clauses = [
+            c for c in sub_clauses
+            if extract_numbers_with_units(c) and (extract_salient_entities(c) or re.search(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", c))
+        ]
+        if len(rich_clauses) >= 2:
+            # Preserve shared leading split/column context (e.g., "Trên RoomTemp_25C, ...") for all clauses
+            prefix = sub_clauses[0] if sub_clauses and sub_clauses[0] not in rich_clauses else ""
+            last_reason = "ok"
+            for sc in rich_clauses:
+                scoped_sc = f"{prefix} {sc}".strip() if prefix and prefix.lower() not in sc.lower() else sc
+                sc_ok, sc_reason = check_table_cell_binding(scoped_sc, units)
+                if not sc_ok:
+                    return False, sc_reason
+                if sc_reason.startswith("matched_table_cell:"):
+                    last_reason = sc_reason
+            return True, last_reason
 
     # Collect structured cells across table SourceUnits (from metadata or Markdown pipe rows)
     cells: list[dict[str, str]] = []
@@ -428,12 +560,100 @@ def check_table_cell_binding(
     return True, "ok"
 
 
+_CONTRASTIVE_CLAUSE_SPLIT_RE = re.compile(
+    r"(?<=[.!?])\s+|\n+|;\s+|,\s+(?=(?:whereas|while|but|trong khi|còn)\b)",
+    re.IGNORECASE,
+)
+
+
+def _split_evidence_segments(evidence_text: str) -> list[tuple[str, bool, str]]:
+    """
+    Splits `evidence_text` into atomic `(segment_text, is_table_row, table_header_text)` units:
+      - Markdown pipe-table data rows stay intact as one segment per row while attaching their
+        table header row so column-header entities (e.g. `A100_Throughput`, `T4_Latency`, `WHO`)
+        remain recognized as valid column scopes for every row in that table.
+      - Prose lines are split into sentences and contrastive clauses (`;`, `, whereas`, `, while`, `, trong khi`, `, còn`).
+    """
+    lines = (evidence_text or "").splitlines()
+    segments: list[tuple[str, bool, str]] = []
+    prose_buf: list[str] = []
+
+    def _flush_prose() -> None:
+        if not prose_buf:
+            return
+        joined = "\n".join(prose_buf)
+        prose_buf.clear()
+        # Unwrap soft PDF line-breaks mid-sentence (e.g., "...a gain\nof 15 percentage points."
+        # or "...for 3.5 days on 8\nP100 GPUs.") while preserving hard paragraph breaks and
+        # sentence-final newlines.
+        joined = re.sub(r"(?<=[a-zà-ỹ0-9,])\n(?!\s*\n)", " ", joined)
+        for seg in _CONTRASTIVE_CLAUSE_SPLIT_RE.split(joined):
+            s = seg.strip()
+            if len(s) >= 4:
+                segments.append((s, False, ""))
+
+    i = 0
+    while i < len(lines):
+        ln = lines[i].strip()
+        if ln.startswith("|") and ln.endswith("|"):
+            block: list[str] = []
+            while i < len(lines) and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
+                block.append(lines[i].strip())
+                i += 1
+            _flush_prose()
+            if len(block) >= 3 and re.match(r"^[\s|:\-]+$", block[1]):
+                header_line = block[0]
+                for row in block[2:]:
+                    if not re.match(r"^[\s|:\-]+$", row):
+                        segments.append((row, True, header_line))
+            elif len(block) >= 2:
+                # Headerless separator-free Markdown tables (common in PDF extraction): row 0 is header
+                header_line = block[0]
+                for row in block[1:]:
+                    if not re.match(r"^[\s|:\-]+$", row):
+                        segments.append((row, True, header_line))
+            else:
+                for row in block:
+                    if not re.match(r"^[\s|:\-]+$", row):
+                        segments.append((row, True, ""))
+        else:
+            prose_buf.append(lines[i])
+            i += 1
+    _flush_prose()
+    return segments
+
+
+def _entities_overlap(ent_a: str, ent_b: str) -> bool:
+    return _entity_matches_text(ent_a, ent_b.lower()) or _entity_matches_text(ent_b, ent_a.lower())
+
+
+def _entity_in_table_header(ent: str, header_text: str) -> bool:
+    """Checks whether `ent` matches a table column header token (e.g., `WHO`, `A100` in `A100_Throughput`, `T4` in `T4_Latency`)."""
+    if not ent or not header_text:
+        return False
+    hdr_l = header_text.lower()
+    if _entity_matches_text(ent, hdr_l):
+        return True
+    ent_l = ent.strip().lower()
+    # Match compound underscore/slash column names like `A100_Throughput` or `T4_Latency`
+    tokens = re.findall(r"[a-z0-9à-ỹ]+", hdr_l)
+    if ent_l in tokens:
+        return True
+    for col in header_text.strip("|").split("|"):
+        if _col_header_matches_claim(col, ent_l):
+            return True
+    return False
+
+
 def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[bool, list[str]]:
     """
-    Verifies that when a claim pairs named entities/models with numeric values, the specific
-    evidence passage supporting that claim actually mentions the claimed entity (preventing
-    entity-value swaps across table rows or models such as attributing Model B's score to Model A).
-    Returns (binding_ok, missing_entities).
+    Verifies that when a claim pairs named entities/models with numeric values:
+      1. The supporting evidence actually mentions the claimed entity.
+      2. If the evidence contains a Markdown table, `(row_entity, column, value, unit)` cell binding holds.
+      3. When the evidence contains multiple sentences, clauses, or table rows, the claimed entity and
+         claimed numeric value co-occur in the same supporting sentence/clause/row (or its table header)
+         rather than belonging to different entities in the same passage (catching "right page, wrong sentence/row").
+    Returns (binding_ok, missing_or_mismatched_entities).
     """
     lower_claim = (claim_text or "").lower()
     if any(
@@ -458,19 +678,109 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
     if not ev_lower.strip():
         return False, entities
 
+    if _is_verbatim_contained_in_evidence(claim_text, evidence_text):
+        return True, []
+
+    # If the claim itself combines multiple entity-value facts/comparisons in one sentence
+    # (e.g., "Alpha achieved 83%, while Beta achieved 92%" or "46.5% for wind and 88.4% for LFP"),
+    # verify each atomic clause independently so entities only bind to their own clause's numbers.
+    if len(claim_nums) >= 2:
+        claim_clauses = _split_claim_into_atomic_clauses(claim_text)
+        num_clauses = [c for c in claim_clauses if extract_numbers_and_years(c)]
+        if len(num_clauses) >= 2:
+            for sub_clause in num_clauses:
+                if extract_salient_entities(sub_clause):
+                    sub_ok, sub_missing = check_entity_value_binding(sub_clause, evidence_text)
+                    if not sub_ok:
+                        return False, sub_missing
+            return True, []
+
     missing = []
     for ent in entities:
         if not _entity_matches_text(ent, ev_lower):
             missing.append(ent)
 
     # Reject if NONE of the claimed entities appear in the evidence passage, OR if an explicit
-    # paired label like "Model A" / "Group B" is completely missing from the passage.
+    # paired label like "Model A" / "Model Alpha" / "Group B" is completely missing from the passage.
     explicit_pair_missing = [
         ent for ent in missing
-        if re.match(r"^(?:Model|Method|System|Group|Config|Variant|Baseline|Dataset|Agent|Worker|Nhóm|Mô hình)\s+", ent)
+        if _ENTITY_ROLE_PREFIX_RE.match(ent)
     ]
     if explicit_pair_missing or len(missing) == len(entities):
         return False, explicit_pair_missing or missing
+
+    # Table-level row/column/unit guard when evidence contains a Markdown pipe table
+    pipe_lines = [ln.strip() for ln in (evidence_text or "").splitlines() if ln.strip().startswith("|") and ln.strip().endswith("|")]
+    if len(pipe_lines) >= 3:
+        tbl_ok, _ = check_table_cell_binding(claim_text, [{"text": evidence_text}])
+        if not tbl_ok:
+            return False, entities
+
+    # Same-sentence / same-clause / same-row co-occurrence guard
+    segments = _split_evidence_segments(evidence_text)
+    if len(segments) >= 2:
+        present_entities = [
+            e for e in entities
+            if _entity_matches_text(e, ev_lower) and e.lower().rstrip(".") not in _METRIC_ENTITY_SKIP
+        ]
+        if present_entities:
+            seg_info: list[tuple[str, bool, str, list[str], list[str], set[str]]] = []
+            for seg_text, is_row, hdr_text in segments:
+                seg_l = seg_text.lower()
+                seg_nums = [n.rstrip("%") for n in extract_numbers_and_years(seg_text)]
+                seg_units = {u for _, u, _ in extract_numbers_with_units(seg_text)}
+                seg_ents = [
+                    e for e in extract_salient_entities(seg_text)
+                    if e.lower().rstrip(".") not in _METRIC_ENTITY_SKIP
+                ]
+                seg_info.append((seg_l, is_row, hdr_text, seg_nums, seg_ents, seg_units))
+
+            claim_num_units: dict[str, set[str]] = {}
+            for norm_n, c_u, _ in extract_numbers_with_units(claim_text):
+                claim_num_units.setdefault(norm_n.rstrip("%"), set()).add(c_u)
+
+            for c_num in claim_nums:
+                c_core = c_num.rstrip("%")
+                c_units = claim_num_units.get(c_core, set())
+                num_segs = [
+                    idx for idx, (_, _, _, s_nums, _, _) in enumerate(seg_info)
+                    if any(_numeric_tokens_match(c_core, sn) for sn in s_nums)
+                ]
+                if not num_segs:
+                    continue
+                for ent in present_entities:
+                    # Co-occurrence in the same sentence/row OR matching the row's table column header
+                    if any(
+                        _entity_matches_text(ent, seg_info[idx][0])
+                        or (seg_info[idx][1] and _entity_in_table_header(ent, seg_info[idx][2]))
+                        for idx in num_segs
+                    ):
+                        continue
+                    # Entity does NOT co-occur with this number in any supporting segment.
+                    # Reject if:
+                    #  (1) Every segment carrying `c_num` is a table row (row swap), OR
+                    #  (2) Every segment carrying `c_num` explicitly names another competing entity, OR
+                    #  (3) `ent` is already bound in another segment to a competing measurement of the
+                    #      SAME unit (distinguishing swapped same-metric values like 83% vs 92% from
+                    #      a single entity's distinct attributes like 88.4% efficiency + 18 ms latency).
+                    all_table_rows = all(seg_info[idx][1] for idx in num_segs)
+                    all_have_competing_entity = all(
+                        any(
+                            not any(_entities_overlap(se, pe) for pe in present_entities)
+                            for se in seg_info[idx][4]
+                        )
+                        for idx in num_segs
+                    )
+                    ent_bound_elsewhere = any(
+                        idx not in num_segs
+                        and bool(seg_info[idx][3])
+                        and _entity_matches_text(ent, seg_info[idx][0])
+                        and (not c_units or not seg_info[idx][5] or bool(c_units & seg_info[idx][5]))
+                        for idx in range(len(seg_info))
+                    )
+                    if all_table_rows or all_have_competing_entity or ent_bound_elsewhere:
+                        return False, [ent]
+
     return True, []
 
 
