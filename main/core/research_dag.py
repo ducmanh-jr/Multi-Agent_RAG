@@ -17,7 +17,7 @@ from typing import Any, Literal
 from core.comparison_plan import run_coro_sync
 from core.research_tasks import ResearchPlan, ResearchTask, TaskStatus
 from core.schemas import RouterPlanOutput
-from core.task_scheduler import TaskOutcome, TaskPolicy, TaskScheduler
+from core.task_scheduler import TaskOutcome, TaskPolicy, TaskScheduler, run_in_thread_cancellable
 
 TaskKind = Literal["investigate", "gap_investigate", "merge", "synthesize", "verify", "write"]
 ReviewOutcome = Literal["PASSED", "NEEDS_MORE_EVIDENCE", "CONTRADICTED", "UNVERIFIED"]
@@ -632,6 +632,115 @@ def merge_seen_chunks_across_branches(
     return list(seen_by_key.values()), no_new_evidence
 
 
+def build_dag_task_summaries(
+    outcomes: Mapping[str, TaskOutcome],
+    *,
+    query_by_task: Mapping[str, str] | None = None,
+    path_by_task: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
+    """
+    Canonical task-level execution summary schema shared by all parallel schedulers
+    (`execute_retrieval_dag_async`, `execute_document_fanout_dag_async`, `_parallel_dispatch_node`).
+    """
+    summaries: list[dict[str, Any]] = []
+    for tid, out in outcomes.items():
+        hits = 0
+        if out is not None and out.status == TaskStatus.COMPLETED and isinstance(out.output, Mapping):
+            hits = len(out.output.get("retrieved_docs") or [])
+        entry: dict[str, Any] = {
+            "id": str(tid),
+            "status": str(out.status) if out is not None else str(TaskStatus.FAILED),
+            "attempts": int(getattr(out, "attempts", 0) or 0) if out is not None else 0,
+            "hits": hits,
+            "error": type(out.error).__name__ if (out is not None and out.error) else None,
+        }
+        if query_by_task is not None and tid in query_by_task:
+            entry["query"] = query_by_task.get(tid, "")
+        if path_by_task is not None and tid in path_by_task:
+            entry["doc_path"] = path_by_task.get(tid, "")
+        summaries.append(entry)
+    return summaries
+
+
+def merge_parallel_branch_results(
+    branch_outputs: Sequence[tuple[str, Mapping[str, Any]]],
+    *,
+    top_k: int = 10,
+    guarantee_top_per_branch: bool = True,
+    previous_seen_chunks: Sequence[Mapping[str, Any]] | None = None,
+    round_index: int = 0,
+    doc_path_by_branch: Mapping[str, str | None] | None = None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """
+    Unified parallel evidence aggregator shared across sub-query DAGs, document fan-out DAGs,
+    and Supervisor Hub parallel dispatch.
+    Preserves multi-branch provenance, `discovered_by_branches`, per-branch top-1 coverage,
+    and full pre-truncation `seen_chunks` / `no_new_evidence` calculation.
+    """
+    enriched_branch_outputs: list[tuple[str, dict[str, Any]]] = []
+    branch_lists: list[list[dict[str, Any]]] = []
+    branch_ids: list[str] = []
+    top_per_branch: list[dict[str, Any]] = []
+
+    for branch_id, output in branch_outputs:
+        if not isinstance(output, Mapping):
+            continue
+        d_path = doc_path_by_branch.get(branch_id) if doc_path_by_branch else None
+        enriched_docs = [
+            _enrich_chunk_lineage(c, doc_path=d_path, task_id=branch_id)
+            for c in (output.get("retrieved_docs") or [])
+            if isinstance(c, Mapping)
+        ]
+        enriched_seen = [
+            _enrich_chunk_lineage(c, doc_path=d_path, task_id=branch_id)
+            for c in (output.get("seen_chunks") or [])
+            if isinstance(c, Mapping)
+        ]
+        enriched_branch_outputs.append(
+            (branch_id, {**output, "retrieved_docs": enriched_docs, "seen_chunks": enriched_seen})
+        )
+        if enriched_docs:
+            branch_lists.append(enriched_docs)
+            branch_ids.append(branch_id)
+            top_per_branch.append(enriched_docs[0])
+
+    effective_top_k = max(int(top_k or 8), len(branch_lists) if guarantee_top_per_branch else 1)
+    if branch_lists:
+        fused = merge_branch_chunks(
+            branch_lists,
+            top_k=effective_top_k + (len(branch_lists) if guarantee_top_per_branch else 0),
+            branch_ids=branch_ids,
+        )
+        if guarantee_top_per_branch:
+            balanced: list[dict[str, Any]] = []
+            seen_keys: set[str] = set()
+            fused_by_key = {_chunk_dedup_key(c): c for c in fused}
+            for lead in top_per_branch:
+                k = _chunk_dedup_key(lead)
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    balanced.append(fused_by_key.get(k, lead))
+            for cand in fused:
+                k = _chunk_dedup_key(cand)
+                if k not in seen_keys:
+                    seen_keys.add(k)
+                    balanced.append(cand)
+                if len(balanced) >= effective_top_k:
+                    break
+            merged_docs = balanced[:effective_top_k]
+        else:
+            merged_docs = fused[:effective_top_k]
+    else:
+        merged_docs = []
+
+    merged_seen, no_new_ev = merge_seen_chunks_across_branches(
+        enriched_branch_outputs,
+        previous_seen_chunks=previous_seen_chunks,
+        round_index=round_index,
+    )
+    return merged_docs, merged_seen, no_new_ev
+
+
 def pending_dag_investigation_nodes(
     manifest: Mapping[str, Any] | None,
     *,
@@ -775,24 +884,12 @@ async def execute_retrieval_dag_async(
             return result_payload
 
         branch_query = query_by_task[task.id]
-        return await asyncio.to_thread(retrieve_branch, branch_query)
+        return await run_in_thread_cancellable(retrieve_branch, branch_query)
 
     outcomes = await scheduler.run(_executor)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
 
-    task_summaries = []
-    for tid, out in outcomes.items():
-        hits = 0
-        if out.status == TaskStatus.COMPLETED and isinstance(out.output, dict):
-            hits = len(out.output.get("retrieved_docs") or [])
-        task_summaries.append({
-            "id": tid,
-            "query": query_by_task.get(tid, ""),
-            "status": str(out.status),
-            "attempts": out.attempts,
-            "hits": hits,
-            "error": type(out.error).__name__ if out.error else None,
-        })
+    task_summaries = build_dag_task_summaries(outcomes, query_by_task=query_by_task)
 
     merge_outcome = outcomes[merge_tid]
     merged_update = (
@@ -980,21 +1077,11 @@ async def execute_document_fanout_dag_async(
             }
 
         d_path = path_by_task[task.id]
-        return await asyncio.to_thread(retrieve_document, d_path)
+        return await run_in_thread_cancellable(retrieve_document, d_path)
 
     outcomes = await scheduler.run(_executor)
     elapsed_ms = round((time.perf_counter() - started) * 1000, 2)
-    task_summaries = []
-    for tid, out in outcomes.items():
-        hits = len(out.output.get("retrieved_docs") or []) if out.status == TaskStatus.COMPLETED and isinstance(out.output, dict) else 0
-        task_summaries.append({
-            "id": tid,
-            "doc_path": path_by_task.get(tid, ""),
-            "status": str(out.status),
-            "attempts": out.attempts,
-            "hits": hits,
-            "error": type(out.error).__name__ if out.error else None,
-        })
+    task_summaries = build_dag_task_summaries(outcomes, path_by_task=path_by_task)
     merge_out = outcomes[merge_tid]
     merged_update = (
         dict(merge_out.output)
@@ -1067,12 +1154,37 @@ def sync_dag_manifest_from_retrieval(
         )
     )
 
-    has_task_event_payload = isinstance(trace_event, Mapping) and ("tasks" in trace_event)
+    has_task_event_payload = isinstance(trace_event, Mapping) and (
+        ("tasks" in trace_event)
+        or ("branches" in trace_event)
+        or ("task_outcomes" in trace_event)
+    )
     task_by_id: dict[str, Mapping[str, Any]] = {}
     if isinstance(trace_event, Mapping):
         for t in trace_event.get("tasks") or []:
             if isinstance(t, Mapping) and t.get("id"):
                 task_by_id[str(t["id"])] = t
+        if not task_by_id:
+            for b in trace_event.get("branches") or []:
+                if isinstance(b, Mapping):
+                    bid = b.get("id") or b.get("task_id")
+                    if bid:
+                        task_by_id[str(bid)] = {
+                            "id": str(bid),
+                            "status": b.get("status"),
+                            "attempts": b.get("attempts", 1),
+                            "hits": b.get("hits", b.get("retrieved_count", 0)),
+                            "error": b.get("error"),
+                        }
+        if not task_by_id and isinstance(trace_event.get("task_outcomes"), Mapping):
+            for tid, st in (trace_event.get("task_outcomes") or {}).items():
+                if tid:
+                    task_by_id[str(tid)] = {
+                        "id": str(tid),
+                        "status": str(st),
+                        "attempts": 1,
+                        "hits": 0,
+                    }
 
     terminal_statuses = {
         str(TaskStatus.COMPLETED),
@@ -1275,7 +1387,7 @@ async def execute_full_research_dag_async(
     async def _executor(task: ResearchTask, deps: Mapping[str, TaskOutcome]) -> Any:
         node = dag.nodes[task.id]
         if node.kind in {"investigate", "gap_investigate"}:
-            return await asyncio.to_thread(retriever, node.query)
+            return await run_in_thread_cancellable(retriever, node.query)
         if node.kind == "merge":
             branch_lists: list[list[dict[str, Any]]] = []
             branch_ids: list[str] = []
@@ -1305,17 +1417,17 @@ async def execute_full_research_dag_async(
                 "no_new_evidence": no_new_ev,
             }
         if node.kind == "synthesize":
-            out = await asyncio.to_thread(synthesize_fn, dict(state))
+            out = await run_in_thread_cancellable(synthesize_fn, dict(state))
             if isinstance(out, dict):
                 state.update(out)
             return out
         if node.kind == "verify":
-            out = await asyncio.to_thread(verify_fn, dict(state))
+            out = await run_in_thread_cancellable(verify_fn, dict(state))
             if isinstance(out, dict):
                 state.update(out)
             return out
         if node.kind == "write":
-            out = await asyncio.to_thread(write_fn, dict(state))
+            out = await run_in_thread_cancellable(write_fn, dict(state))
             if isinstance(out, dict):
                 state.update(out)
             return out
