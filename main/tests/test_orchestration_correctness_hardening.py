@@ -653,3 +653,167 @@ def test_phase5_retrieval_ranking_metrics_recall_mrr_ndcg():
 
     m_miss = compute_retrieval_ranking_metrics([docs[0]], ["99.9"], k=10)
     assert m_miss == {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
+
+
+# ===================== 8. LIVE GPU FIXES: TABLE HEADER UNITS, ABBREVIATIONS & 429 BACKOFF =====================
+
+def test_verifier_table_column_header_unit_inheritance_and_row_swap_guard():
+    """
+    Reproduces the live GPU false-rejection on Table 2 (`23.54 gb`) and Table 4 (`68.5 ms`, `14.6 samples/s`):
+      - Bare numbers inside Markdown table cells MUST inherit the explicit unit declared in their column header.
+      - Wrong units (`23.54 MB`), row swaps (`hybrid_sota_base -> 23.54 GB`), and bare prose without table headers
+        MUST STILL be strictly rejected!
+    """
+    from core.verifier import (
+        check_numerical_and_date_consistency,
+        check_table_cell_binding,
+        deterministic_verify_claims,
+    )
+
+    table2_unit = {
+        "id": "study_bilingual_vi_p3_t1",
+        "text": (
+            "Table 2: Dual-T4 VRAM Allocation by Deployment Profile\n"
+            "| Profile | GPU0 (GB) | GPU1 (GB) | Total (GB) |\n"
+            "| --- | --- | --- | --- |\n"
+            "| hybrid_sota_base | 6.45 | 3.28 | 9.73 |\n"
+            "| hybrid_sota_max | 11.36 | 12.18 | 23.54 |"
+        ),
+    }
+    # Valid claims with Vietnamese comma decimals + column-header unit GB MUST pass!
+    num_ok, date_ok, missing = check_numerical_and_date_consistency(
+        "Cấu hình hybrid_sota_max tiêu thụ tổng cộng 23,54 GB VRAM.", table2_unit["text"]
+    )
+    assert num_ok is True and date_ok is True and missing == []
+
+    verified, rejected, _ = deterministic_verify_claims(
+        [
+            {"claim_text": "Cấu hình hybrid_sota_max tiêu thụ tổng cộng 23,54 GB VRAM.", "evidence_ids": ["study_bilingual_vi_p3_t1"]},
+            {"claim_text": "Cấu hình hybrid_sota_base tiêu thụ tổng cộng 9,73 GB VRAM.", "evidence_ids": ["study_bilingual_vi_p3_t1"]},
+        ],
+        [table2_unit],
+    )
+    assert len(verified) == 2 and len(rejected) == 0
+
+    # Wrong unit (`MB` instead of `GB`) MUST still fail!
+    bad_unit_ok, _, _ = check_numerical_and_date_consistency(
+        "hybrid_sota_max consumes 23.54 MB VRAM.", table2_unit["text"]
+    )
+    assert bad_unit_ok is False
+
+    # Row swap (`hybrid_sota_base` paired with `hybrid_sota_max`'s 23.54 GB) MUST still fail!
+    swap_ok, swap_reason = check_table_cell_binding(
+        "Cấu hình hybrid_sota_base tiêu thụ tổng cộng 23,54 GB VRAM.", [table2_unit]
+    )
+    assert swap_ok is False and "table_cell_mismatch" in swap_reason
+
+    # Bare prose (NOT a Markdown table with `(GB)` column header) MUST NOT invent `gb`!
+    prose_ok, _, _ = check_numerical_and_date_consistency(
+        "The model uses 23.54 GB.", "The measured score was 23.54 on the benchmark."
+    )
+    assert prose_ok is False
+
+
+def test_verifier_academic_abbreviation_rag_seq_and_multi_col_row_header():
+    """
+    Reproduces `q_rag_nq` (*RAG Lewis et al.*, Table 1):
+      - `|  | RAG-Seq. | 44.5 | 56.8/68.0 | ... |` has merged group column `Col_1` + abbreviated row `RAG-Seq.`
+        and column `NQ`.
+      - Claim `RAG-Sequence achieves 44.5 on Natural Questions` MUST verify as SUPPORT,
+        while swapped row `RAG-Token achieves 44.5 on Natural Questions` MUST STILL be rejected!
+    """
+    from core.verifier import (
+        check_entity_value_binding,
+        check_table_cell_binding,
+        deterministic_verify_claims,
+    )
+
+    rag_t1_unit = {
+        "id": "rag_lewis_2005.11401_p6_t1",
+        "text": (
+            "Table 1: Open-Domain QA Test Scores.\n"
+            "| Col_1 | Model | NQ | TQA | WQ | CT |\n"
+            "| --- | --- | --- | --- | --- | --- |\n"
+            "| Closed | T5-11B [52] | 34.5 | - /50.1 | 37.4 | - |\n"
+            "|  | RAG-Token | 44.1 | 55.2/66.1 | 45.5 | 50.0 |\n"
+            "|  | RAG-Seq. | 44.5 | 56.8/68.0 | 45.2 | 52.2 |"
+        ),
+    }
+    bind_ok, missing = check_entity_value_binding(
+        "RAG-Sequence achieves an exact match score of 44.5 on Natural Questions.",
+        rag_t1_unit["text"],
+    )
+    assert bind_ok is True and missing == []
+
+    tbl_ok, tbl_reason = check_table_cell_binding(
+        "RAG-Sequence achieves an exact match score of 44.5 on Natural Questions.",
+        [rag_t1_unit],
+    )
+    assert tbl_ok is True and tbl_reason == "matched_table_cell:rag_lewis_2005.11401_p6_t1"
+
+    verified, rejected, _ = deterministic_verify_claims(
+        [{"claim_text": "RAG-Sequence achieves an exact match score of 44.5 on Natural Questions.", "evidence_ids": ["rag_lewis_2005.11401_p6_t1"]}],
+        [rag_t1_unit],
+    )
+    assert len(verified) == 1 and len(rejected) == 0
+
+    # Sibling model swap (`RAG-Token` claiming `RAG-Seq.`'s 44.5) MUST STILL FAIL!
+    swap_ok, swap_reason = check_table_cell_binding(
+        "RAG-Token achieves an exact match score of 44.5 on Natural Questions.",
+        [rag_t1_unit],
+    )
+    assert swap_ok is False and "table_cell_mismatch" in swap_reason
+
+
+def test_gemini_429_exponential_cooldown_and_fail_fast(monkeypatch):
+    """
+    Verifies that repeated Gemini HTTP 429 responses escalate cooldown (`60s -> 120s`)
+    and fail fast when all candidates are in cooldown (>30s remaining) instead of re-hammering API.
+    """
+    import httpx
+    import pytest
+    from utils.llm_client import UnifiedLLMClient
+    from core.config import settings
+
+    client = UnifiedLLMClient()
+    calls: list[str] = []
+
+    def fake_post(url, **kwargs):
+        model_part = url.split("/models/")[1].split(":")[0]
+        calls.append(model_part)
+        return httpx.Response(429, headers={"Retry-After": "0"}, json={"error": "rate_limited"})
+
+    monkeypatch.setattr(client.http_client, "post", fake_post)
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "DEFAULT_LLM_MODEL", "gemini-3.5-flash")
+    monkeypatch.setattr(settings, "FALLBACK_LLM_MODEL", "gemini-3.5-flash-lite")
+
+    with pytest.raises(RuntimeError):
+        client._call_gemini("hi")
+    first_call_count = len(calls)
+    assert first_call_count == 3  # tried each candidate once
+    assert client._quota_429_strikes["gemini-3.5-flash"] == 1
+    assert client._quota_cooldown_until["gemini-3.5-flash"] > time.monotonic() + 45.0
+
+    # Immediate second call MUST fail fast without issuing ANY HTTP requests!
+    with pytest.raises(RuntimeError, match="All Gemini models in quota cooldown"):
+        client._call_gemini("hi again")
+    assert len(calls) == first_call_count
+
+
+def test_strip_report_appendices_preserves_inline_citations_and_removes_gap_radar():
+    from eval.extended_ablation_suite import _strip_report_appendices_for_scoring
+
+    report = (
+        "Transformer (big) achieves 28.4 BLEU on WMT 2014 EN-DE [1].\n\n"
+        "### 🔬 Research Gap Radar\n"
+        "- Hypothesis 1: Future speculative work could explore 128-layer models.\n\n"
+        "### 📚 References\n"
+        "[1] Vaswani et al., p. 8"
+    )
+    cleaned = _strip_report_appendices_for_scoring(report)
+    assert "28.4 BLEU" in cleaned and "[1]" in cleaned
+    assert "Research Gap Radar" not in cleaned
+    assert "128-layer" not in cleaned
+    assert "References" not in cleaned
+

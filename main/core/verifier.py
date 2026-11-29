@@ -207,6 +207,96 @@ def extract_salient_entities(text: str) -> list[str]:
     return candidates[:8]
 
 
+def _extract_header_unit(header_text: str) -> str:
+    """
+    Extracts an explicit canonical measurement unit declared in a table column header,
+    such as `Total (GB)` -> `gb`, `Latency p50 (ms)` -> `ms`, `Throughput (samples/s)` -> `samples/s`,
+    `Accuracy (%)` -> `%`, or `Memory in GB` -> `gb`. Never guesses units from bare prose.
+    """
+    hdr = str(header_text or "").strip()
+    if not hdr:
+        return ""
+    for paren in re.findall(r"\(([^()]{1,28})\)", hdr):
+        cand = re.sub(r"\s+", " ", paren.strip().lower())
+        if cand in _UNIT_CANONICAL_MAP:
+            return _UNIT_CANONICAL_MAP[cand]
+    m_in = re.search(r"\b(?:in|unit[:\s]+)\s*([a-zA-Z%/]+)\s*$", hdr, re.IGNORECASE)
+    if m_in:
+        cand = m_in.group(1).strip().lower()
+        if cand in _UNIT_CANONICAL_MAP:
+            return _UNIT_CANONICAL_MAP[cand]
+    return ""
+
+
+def _entity_matches_text(ent: str, target_lower: str) -> bool:
+    """
+    Matches a salient entity against evidence text with support for:
+      - Exact word-boundary match + bilingual `mô hình`/`nhóm` aliases
+      - Hyphenated academic abbreviations (e.g., `RAG-Sequence` <-> `RAG-Seq.`, `RAG-Token` <-> `RAG-Tok.`)
+        requiring matching prefix and >= 3-char suffix prefix before `.` so sibling models never cross-match.
+    """
+    ent_l = (ent or "").strip().lower()
+    if not ent_l or not target_lower:
+        return False
+    variants = [ent_l]
+    if ent_l.startswith("mô hình "):
+        variants.append("model " + ent_l[len("mô hình "):])
+    elif ent_l.startswith("nhóm "):
+        variants.append("group " + ent_l[len("nhóm "):])
+    if any(re.search(r"(?<!\w)" + re.escape(v) + r"(?!\w)", target_lower) for v in variants):
+        return True
+
+    # Hyphenated academic model abbreviation: e.g. `rag-sequence` <-> `rag-seq.`
+    if "-" in ent_l:
+        prefix, suffix = ent_l.split("-", 1)
+        prefix = prefix.strip()
+        suffix_clean = suffix.strip().rstrip(".")
+        if len(prefix) >= 2 and len(suffix_clean) >= 3:
+            # 1. Claim has full form (`rag-sequence`), evidence has dot-truncated form (`rag-seq.`)
+            for m in re.finditer(rf"(?<!\w){re.escape(prefix)}-([a-z0-9]{{3,}})\.", target_lower):
+                abbr = m.group(1)
+                if suffix_clean.startswith(abbr):
+                    return True
+            # 2. Claim has dot-truncated form (`rag-seq.`), evidence has full form (`rag-sequence`)
+            if suffix.strip().endswith("."):
+                if re.search(rf"(?<!\w){re.escape(prefix)}-{re.escape(suffix_clean)}[a-z0-9]*(?!\w)", target_lower):
+                    return True
+    return False
+
+
+def _col_header_matches_claim(col_header: str, claim_lower: str) -> bool:
+    """Matches a table column header against claim text, including academic dataset/metric acronyms (e.g., `NQ` <-> `Natural Questions`)."""
+    col = (col_header or "").strip().lower()
+    if not col or not claim_lower:
+        return False
+    if any(
+        len(tok) >= 3 and re.search(rf"\b{re.escape(tok)}\b", claim_lower)
+        for tok in re.findall(r"[a-z0-9à-ỹ]+", col)
+        if tok not in {"col", "acc", "pct", "the", "and"}
+    ):
+        return True
+    col_alpha = re.sub(r"[^a-z]", "", col)
+    if 2 <= len(col_alpha) <= 5:
+        words = re.findall(r"[a-z]+", claim_lower)
+        # Match contiguous multi-word initials (e.g., "natural questions" -> "nq", "exact match" -> "em")
+        for i in range(0, len(words) - len(col_alpha) + 1):
+            initials = "".join(w[0] for w in words[i : i + len(col_alpha)])
+            if initials == col_alpha:
+                return True
+        # Match CamelCase/compound dataset names (e.g., "triviaqa" -> "tqa", "webquestions" -> "wq", "curatedtrec" -> "ct")
+        _KNOWN_DATASET_ACRONYMS = {
+            "nq": ("natural questions",),
+            "tqa": ("triviaqa", "trivia qa"),
+            "wq": ("webquestions", "web questions"),
+            "ct": ("curatedtrec", "curated trec"),
+            "em": ("exact match",),
+        }
+        if col_alpha in _KNOWN_DATASET_ACRONYMS:
+            if any(alias in claim_lower for alias in _KNOWN_DATASET_ACRONYMS[col_alpha]):
+                return True
+    return False
+
+
 def check_table_cell_binding(
     claim_text: str,
     units: list[dict[str, Any]],
@@ -221,7 +311,12 @@ def check_table_cell_binding(
     claim_items = extract_numbers_with_units(claim_text)
     if not claim_items:
         return True, "ok"
-    entities = extract_salient_entities(claim_text)
+    entities = list(extract_salient_entities(claim_text))
+    # Also capture snake_case config/profile identifiers (e.g., `hybrid_sota_max`, `hybrid_sota_base`)
+    for m_snake in re.finditer(r"\b[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b", claim_text):
+        tok = m_snake.group(0)
+        if tok not in entities:
+            entities.append(tok)
     if not entities:
         return True, "ok"
 
@@ -235,47 +330,56 @@ def check_table_cell_binding(
         if isinstance(meta_cells, list) and meta_cells:
             for mc in meta_cells:
                 if isinstance(mc, dict):
+                    col_h = str(mc.get("col_header") or "")
+                    u_str = str(mc.get("unit") or "") or _extract_header_unit(col_h)
                     cells.append({
                         "unit_id": u_id,
                         "row_header": str(mc.get("row_header") or ""),
-                        "col_header": str(mc.get("col_header") or ""),
+                        "col_header": col_h,
                         "value": str(mc.get("value") or ""),
-                        "unit": str(mc.get("unit") or ""),
+                        "unit": u_str,
                     })
             continue
         txt = str(u.get("text") or u.get("content") or "")
         pipe_lines = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith("|") and ln.strip().endswith("|")]
         if len(pipe_lines) >= 3:
             headers = [c.strip() for c in pipe_lines[0].strip("|").split("|")]
+            col_units = [_extract_header_unit(h) for h in headers]
+            has_group_col = bool(
+                len(headers) >= 3
+                and (not headers[0] or headers[0].lower().startswith("col_"))
+                and any(k in headers[1].lower() for k in ("model", "method", "system", "profile", "task", "name", "dataset"))
+            )
             for r_ln in pipe_lines[2:]:
                 if re.match(r"^[\s|:\-]+$", r_ln):
                     continue
                 cols = [c.strip() for c in r_ln.strip("|").split("|")]
                 if len(cols) >= 2:
-                    row_hdr = cols[0]
-                    for ci in range(1, min(len(cols), len(headers))):
+                    if has_group_col and len(cols) >= 3:
+                        row_hdr = cols[1] or cols[0]
+                        val_start = 2
+                    elif not cols[0] and len(cols) >= 3 and not re.match(r"^[\d.,/\-\s%]+$", cols[1]):
+                        row_hdr = cols[1]
+                        val_start = 2
+                    else:
+                        row_hdr = cols[0]
+                        val_start = 1
+                    for ci in range(val_start, min(len(cols), len(headers))):
                         cells.append({
                             "unit_id": u_id,
                             "row_header": row_hdr,
                             "col_header": headers[ci],
                             "value": cols[ci],
-                            "unit": "",
+                            "unit": col_units[ci] if ci < len(col_units) else "",
                         })
 
     if not cells:
         return True, "ok"
 
     c_lower = claim_text.lower()
-    # Identify if claim names a specific column/split header (e.g. 'validation', 'test', 'precision', 'f1')
+    # Identify if claim names a specific column/split header (e.g. 'validation', 'test', 'total (gb)', 'nq' <-> 'natural questions')
     distinct_cols = {c["col_header"].strip().lower() for c in cells if c["col_header"].strip()}
-    mentioned_cols = [
-        col for col in distinct_cols
-        if any(
-            len(tok) >= 3 and re.search(rf"\b{re.escape(tok)}\b", c_lower)
-            for tok in re.findall(r"[a-z0-9à-ỹ]+", col)
-            if tok not in {"col", "acc", "pct", "the", "and"}
-        )
-    ]
+    mentioned_cols = [col for col in distinct_cols if _col_header_matches_claim(col, c_lower)]
 
     def _ent_key(s: str) -> str:
         return re.sub(r"[\s_\-]+", "", (s or "").lower())
@@ -289,6 +393,7 @@ def check_table_cell_binding(
         ent_rows = [
             c for c in cells
             if ent_l in c["row_header"].lower()
+            or _entity_matches_text(ent, c["row_header"].lower())
             or (len(ent_k) >= 4 and ent_k in _ent_key(c["row_header"]))
             or (ent_short and re.search(rf"(?<!\w){re.escape(ent_short)}(?!\w)", c["row_header"].lower()))
             or (len(ent_short_k) >= 4 and ent_short_k in _ent_key(c["row_header"]))
@@ -355,13 +460,7 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
 
     missing = []
     for ent in entities:
-        ent_l = ent.lower()
-        variants = [ent_l]
-        if ent_l.startswith("mô hình "):
-            variants.append("model " + ent_l[len("mô hình "):])
-        elif ent_l.startswith("nhóm "):
-            variants.append("group " + ent_l[len("nhóm "):])
-        if not any(re.search(r"(?<!\w)" + re.escape(v) + r"(?!\w)", ev_lower) for v in variants):
+        if not _entity_matches_text(ent, ev_lower):
             missing.append(ent)
 
     # Reject if NONE of the claimed entities appear in the evidence passage, OR if an explicit
@@ -390,6 +489,7 @@ _UNIT_CANONICAL_MAP: dict[str, str] = {
     "m/s": "m/s", "mps": "m/s", "m/giây": "m/s",
     "km/s": "km/s",
     "tokens/s": "tokens/s", "token/s": "tokens/s", "tok/s": "tokens/s", "toks/s": "tokens/s",
+    "samples/s": "samples/s", "sample/s": "samples/s", "samples/sec": "samples/s",
     "mb/s": "mb/s", "mbps": "mb/s", "gb/s": "gb/s", "gbps": "gb/s", "kb/s": "kb/s",
     "req/s": "req/s", "qps": "req/s", "fps": "fps",
     # Distance / length / volume
@@ -422,7 +522,7 @@ _UNIT_PATTERN = re.compile(
     r"(?<!\d)(\d+(?:[.,]\d+)?)\s*("
     r"điểm\s+phần\s+trăm|diem\s+phan\s+tram|percentage\s+points?\b|pct\s+points?\b|pp\b|"
     r"km/h|kmh|kph|km/giờ|km/gio|m/h|m/giờ|m/gio|m/s|mps|m/giây|km/s|"
-    r"tokens?/s|toks?/s|gb/s|gbps|mb/s|mbps|kb/s|req/s|qps|fps|"
+    r"tokens?/s|toks?/s|samples?/s|samples?/sec|gb/s|gbps|mb/s|mbps|kb/s|req/s|qps|fps|"
     r"%|phần\s+trăm|phan\s+tram|percent\b|pct\b|"
     r"kilometers?|kilomet|km\b|meters?|mét|met|cm\b|mm\b|"
     r"milliliters?\b|ml\b|liters?\b|litres?\b|lít\b|lit\b|"
@@ -536,14 +636,68 @@ _WORD_NUM_PATTERN = re.compile(
 )
 
 
+def _extract_markdown_table_cell_units(ctx_text: str) -> list[tuple[str, str, int]]:
+    """
+    Extracts `(normalized_number, inherited_header_unit, char_offset)` for bare numbers inside
+    Markdown pipe-table cells whose column header explicitly declares a canonical unit
+    (e.g., `| Total (GB) |` -> `| 23.54 |` emits `('23.54', 'gb', offset)`).
+    """
+    if "|" not in (ctx_text or ""):
+        return []
+    out: list[tuple[str, str, int]] = []
+    lines = ctx_text.splitlines(keepends=True)
+    offsets: list[int] = []
+    pos = 0
+    for ln in lines:
+        offsets.append(pos)
+        pos += len(ln)
+
+    idx = 0
+    n = len(lines)
+    while idx + 2 < n:
+        s0 = lines[idx].strip()
+        s1 = lines[idx + 1].strip()
+        if (
+            s0.startswith("|")
+            and s0.endswith("|")
+            and s1.startswith("|")
+            and s1.endswith("|")
+            and re.match(r"^[\s|:\-]+$", s1)
+        ):
+            headers = [c.strip() for c in s0.strip("|").split("|")]
+            col_units = [_extract_header_unit(h) for h in headers]
+            idx += 2
+            while idx < n:
+                sr = lines[idx].strip()
+                if not (sr.startswith("|") and sr.endswith("|")):
+                    break
+                if not re.match(r"^[\s|:\-]+$", sr):
+                    cols = [c.strip() for c in sr.strip("|").split("|")]
+                    row_off = offsets[idx]
+                    for ci, cell_val in enumerate(cols):
+                        if ci >= len(col_units) or not col_units[ci]:
+                            continue
+                        col_u = col_units[ci]
+                        for m in _UNIT_PATTERN.finditer(cell_val):
+                            explicit_u = _canonicalize_unit(m.group(2))
+                            if not explicit_u:
+                                norm_num = m.group(1).replace(",", ".")
+                                out.append((norm_num, col_u, row_off))
+                idx += 1
+            continue
+        idx += 1
+    return out
+
+
 def _extract_context_matches(full_context_text: str) -> list[tuple[str, str, int]]:
-    """Extracts all (normalized_number, canonical_unit, char_index) occurrences in context."""
+    """Extracts all (normalized_number, canonical_unit, char_index) occurrences in context, including table column-header units."""
     ctx = _expand_unicode_math_digits(full_context_text or "")
     out: list[tuple[str, str, int]] = []
     for m in _UNIT_PATTERN.finditer(ctx):
         norm_num = m.group(1).replace(",", ".")
         canon_unit = _canonicalize_unit(m.group(2))
         out.append((norm_num, canon_unit, m.start()))
+    out.extend(_extract_markdown_table_cell_units(ctx))
     for wm in _WORD_NUM_PATTERN.finditer(ctx):
         digit = _WORD_TO_DIGIT_MAP.get(wm.group(1).lower())
         if digit:

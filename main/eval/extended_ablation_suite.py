@@ -20,6 +20,7 @@ import argparse
 import datetime
 import json
 import math
+import re
 import statistics
 import sys
 import time
@@ -317,6 +318,26 @@ def build_20_question_suite(work_dir: Path, *, arxiv_dir: Path | None = None) ->
     ]
 
 
+def _strip_report_appendices_for_scoring(report_text: str) -> str:
+    """
+    Removes speculative Research Gap Radar hypotheses and trailing reference listings from
+    Writer `final_report` so Citation F1 retains inline `[1]` markers while Groundedness
+    evaluates only factual answer sentences.
+    """
+    text = str(report_text or "")
+    cut_patterns = [
+        r"\n#{1,4}\s*(?:🔬\s*)?(?:Research Gap Radar|Novel Research Hypotheses|Hướng nghiên cứu|Đề xuất hướng nghiên cứu)",
+        r"\n\*\*(?:🔬\s*)?(?:Research Gap Radar|Novel Research Hypotheses|Hướng nghiên cứu)",
+        r"\n#{1,4}\s*(?:📚\s*)?(?:References|Tài liệu tham khảo|Nguồn trích dẫn)",
+    ]
+    cut_idx = len(text)
+    for pat in cut_patterns:
+        m = re.search(pat, text, flags=re.IGNORECASE)
+        if m and m.start() < cut_idx:
+            cut_idx = m.start()
+    return text[:cut_idx].strip()
+
+
 def _normalize_match_text(text: str) -> str:
     cleaned = (text or "").replace("\ufb01", "fi").replace("\ufb02", "fl").replace("\ufb00", "ff")
     return " ".join(cleaned.casefold().split())
@@ -438,19 +459,21 @@ def run_retrieval_and_orchestration_diagnostics(
                 mrrs.append(rm["mrr"])
                 ndcgs.append(rm["ndcg_at_k"])
 
-            ans = str(out.get("answer") or out.get("final_report") or "")
+            raw_report = str(out.get("final_report") or out.get("answer") or "")
+            ans_report = _strip_report_appendices_for_scoring(raw_report) or str(out.get("answer") or "")
+            ans_ground = str(out.get("answer") or ans_report)
             units = out.get("source_units") or out.get("retrieved_docs") or []
             is_unans = bool(q.get("is_unanswerable"))
             if not is_unans:
                 _, _, f1_val = compute_strict_citation_f1(
-                    ans,
+                    ans_report,
                     units,
                     q.get("gold_keywords") or [],
                     is_unanswerable=False,
                 )
                 f1s.append(float(f1_val))
-            grd_val = float(compute_strict_groundedness(ans, units, is_unanswerable=is_unans))
-            abst_val = float(compute_strict_abstention_accuracy(ans, is_unans))
+            grd_val = float(compute_strict_groundedness(ans_ground, units, is_unanswerable=is_unans))
+            abst_val = float(compute_strict_abstention_accuracy(ans_ground, is_unans))
             grds.append(grd_val)
             absts.append(abst_val)
 
