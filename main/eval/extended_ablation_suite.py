@@ -1,0 +1,586 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""
+Extended 20-Question Bilingual Ablation Suite (Phase 4.2 & 4.3):
+  - Evaluates `pipeline` vs `hub` (repeats >= 3, alternated order, pre-compiled graphs).
+  - Evaluates Per-Agent Autonomy Ablation (`reader`, `retrieval`, `summarizer`, `fact_checker`, `writer`).
+  - Covers 5 categories across EN & VI:
+      1. single_hop (EN/VI prose + ligature/thousands fidelity)
+      2. table_comparison (LaTeX booktabs horizontal-rule tables + distant Table 4 + multi-column comparisons)
+      3. equation_math (2D formulas + variable/domain preservation)
+      4. multi_hop (multi-page & multi-document synthesis)
+      5. adversarial_trap (EN/VI near-miss & out-of-domain unanswerable traps)
+  - Runs 100% offline with deterministic generated PDFs (including true booktabs LaTeX tables
+    without vertical borders), and optionally mixes in real arXiv PDFs via `--arxiv-dir`.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime
+import json
+import math
+import statistics
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import fitz
+
+MAIN_DIR = Path(__file__).resolve().parents[1]
+if str(MAIN_DIR) not in sys.path:
+    sys.path.insert(0, str(MAIN_DIR))
+
+from core.graph import build_research_rag_graph  # noqa: E402
+from eval.ablation_study import (  # noqa: E402
+    run_per_agent_autonomy_ablation,
+    run_pipeline_vs_hub_ablation,
+)
+from eval.strict_metrics import (  # noqa: E402
+    compute_strict_abstention_accuracy,
+    compute_strict_citation_f1,
+    compute_strict_groundedness,
+)
+
+
+def _draw_booktabs_table(
+    page: fitz.Page,
+    *,
+    caption: str,
+    headers: list[str],
+    rows: list[list[str]],
+    x0: float = 54.0,
+    y0: float = 100.0,
+    col_widths: list[float] | None = None,
+) -> None:
+    """Renders an authentic LaTeX booktabs table (3 horizontal rules, ZERO vertical borders)."""
+    widths = col_widths or [155.0] + [92.0] * (len(headers) - 1)
+    x1 = x0 + sum(widths)
+    page.insert_text((x0, y0 - 12.0), caption, fontsize=9.5)
+    # \toprule
+    page.draw_line((x0, y0), (x1, y0), color=(0, 0, 0), width=1.1)
+    cur_x = x0 + 4.0
+    for h, w in zip(headers, widths):
+        page.insert_text((cur_x, y0 + 13.0), h, fontsize=9.0)
+        cur_x += w
+    # \midrule
+    y_mid = y0 + 18.0
+    page.draw_line((x0, y_mid), (x1, y_mid), color=(0, 0, 0), width=0.6)
+    cur_y = y_mid + 14.0
+    for r in rows:
+        cur_x = x0 + 4.0
+        for cell, w in zip(r, widths):
+            page.insert_text((cur_x, cur_y), cell, fontsize=8.8)
+            cur_x += w
+        cur_y += 16.0
+    # \bottomrule
+    page.draw_line((x0, cur_y - 4.0), (x1, cur_y - 4.0), color=(0, 0, 0), width=1.1)
+
+
+def build_benchmark_pdfs(work_dir: Path) -> dict[str, str]:
+    """Creates deterministic multi-page scientific PDFs covering prose, ligatures, booktabs tables, and equations."""
+    work_dir = Path(work_dir)
+    work_dir.mkdir(parents=True, exist_ok=True)
+    paths: dict[str, str] = {}
+
+    # 1. Booktabs & Distant Table Multi-Page Benchmark PDF (8 pages)
+    p_bench = work_dir / "bench_booktabs_multipage.pdf"
+    with fitz.open() as doc:
+        p1 = doc.new_page(width=595, height=842)
+        p1.insert_text((50, 60), "Section 1. Executive Overview of Retrieval-Augmented Serving", fontsize=12)
+        p1.insert_textbox(
+            fitz.Rect(50, 82, 545, 320),
+            "Low-rank adaptation freezes pre-trained weights and injects trainable rank decomposition matrices. "
+            "Compared to GPT-3 175B \ufb01ne-tuned with Adam, LoRA reduces the number of trainable parameters by 10,000 times "
+            "and lowers the GPU memory requirement by 3 times without adding inference latency. "
+            "For full serving throughput numbers on Tesla T4 hardware, see Table 4 on page 7.",
+            fontsize=10.5,
+        )
+        p2 = doc.new_page(width=595, height=842)
+        p2.insert_text((50, 60), "Section 2. Mathematical Formulation", fontsize=12)
+        p2.insert_textbox(
+            fitz.Rect(50, 82, 545, 320),
+            "Equation (1): Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k)) V.\n"
+            "Here d_k = 64 is the key dimension per head, and scaling by 1 / sqrt(d_k) prevents softmax gradients from vanishing.\n"
+            "Equation (2): L_reg(x) = lambda * x^2 + mu * ||W||_F^2, where lambda = 0.01 penalizes the squared norm x^2 (not x_2).",
+            fontsize=10.5,
+        )
+        p3 = doc.new_page(width=595, height=842)
+        p3.insert_text((50, 60), "Section 3. Open-Domain QA Booktabs Results", fontsize=12)
+        _draw_booktabs_table(
+            p3,
+            caption="Table 1: Open-Domain QA Exact Match Scores on Natural Questions and TriviaQA",
+            headers=["Model", "NQ (EM)", "TriviaQA", "Generator"],
+            rows=[
+                ["Closed-Book-T5", "34.5", "42.3", "T5-11B"],
+                ["RAG-Token", "44.1", "55.2", "BART-Large"],
+                ["RAG-Sequence", "44.5", "56.8", "BART-Large"],
+            ],
+            x0=54.0,
+            y0=110.0,
+            col_widths=[145.0, 95.0, 95.0, 115.0],
+        )
+        for filler_p in (4, 5, 6):
+            pf = doc.new_page(width=595, height=842)
+            pf.insert_text((50, 60), f"Section {filler_p}. Extended Ablation & Implementation Notes", fontsize=12)
+            pf.insert_textbox(
+                fitz.Rect(50, 85, 545, 420),
+                f"Page {filler_p} discusses tokenization throughput, batching schedules, and KV-cache paging overhead. "
+                "Experiments confirm that deterministic citation provenance auditing prevents orphan citation markers. "
+                "Detailed Tesla T4 throughput comparisons are deferred to Table 4 on page 7.",
+                fontsize=10.5,
+            )
+        p7 = doc.new_page(width=595, height=842)
+        p7.insert_text((50, 60), "Section 7. Serving Throughput on Single Tesla T4", fontsize=12)
+        _draw_booktabs_table(
+            p7,
+            caption="Table 4: Serving Throughput Results on Single Tesla T4 (16 GB)",
+            headers=["Model", "Quantization", "Throughput (samples/s)", "Latency p50 (ms)"],
+            rows=[
+                ["Qwen3-8B", "4-bit NF4", "14.6", "68.5"],
+                ["Qwen3-14B", "4-bit NF4", "9.8", "102.0"],
+                ["Mistral-7B", "FP16", "11.2", "89.3"],
+            ],
+            x0=54.0,
+            y0=110.0,
+            col_widths=[120.0, 105.0, 145.0, 115.0],
+        )
+        p8 = doc.new_page(width=595, height=842)
+        p8.insert_text((50, 60), "Section 8. Bilingual Translation Benchmark Summary", fontsize=12)
+        p8.insert_textbox(
+            fitz.Rect(50, 85, 545, 320),
+            "On the WMT 2014 English-to-German translation task, Transformer (big) achieves a BLEU score of 28.4. "
+            "On WMT 2014 English-to-French, the single model achieves 41.8 BLEU after training for 3.5 days on 8 P100 GPUs.",
+            fontsize=10.5,
+        )
+        doc.save(p_bench, no_new_id=True)
+    paths["bench_booktabs"] = str(p_bench)
+
+    # 2. Vietnamese Clinical & Agronomy Study PDF (3 pages)
+    p_vi = work_dir / "study_bilingual_vi.pdf"
+    with fitz.open() as doc:
+        q1 = doc.new_page(width=595, height=842)
+        q1.insert_htmlbox(
+            fitz.Rect(48, 48, 545, 340),
+            '<div style="font-family:sans-serif; font-size:11pt;">'
+            '<h3>Nghiên cứu 1: Thử nghiệm Tưới tiêu Nhà kính</h3>'
+            '<p>Thử nghiệm tưới nhỏ giọt trong nhà kính kéo dài đúng 35 ngày liên tiếp, '
+            'đo độ ẩm đất trung bình đạt 64,2% vào lúc 12 giờ trưa với tổng lượng nước 420 lít.</p>'
+            '<p>Lưu ý: Thử nghiệm này không đo nồng độ nitrat hay kim loại nặng trong đất.</p>'
+            '</div>',
+        )
+        q2 = doc.new_page(width=595, height=842)
+        q2.insert_htmlbox(
+            fitz.Rect(48, 48, 545, 380),
+            '<div style="font-family:sans-serif; font-size:11pt;">'
+            '<h3>Nghiên cứu 2: Sàng lọc Ảnh y khoa Đa phương thức</h3>'
+            '<p>Đánh giá trên 1.250 hồ sơ bệnh án trong 18 tháng cho thấy mô hình đạt độ nhạy 93,4% và '
+            'độ đặc hiệu 89,2%, rút ngắn thời gian đọc phim từ 14,5 phút xuống còn 4,2 phút.</p>'
+            '</div>',
+        )
+        q3 = doc.new_page(width=595, height=842)
+        _draw_booktabs_table(
+            q3,
+            caption="Table 2: Dual-T4 VRAM Allocation by Deployment Profile",
+            headers=["Profile", "GPU0 (GB)", "GPU1 (GB)", "Total (GB)"],
+            rows=[
+                ["hybrid_sota_base", "6.45", "3.28", "9.73"],
+                ["hybrid_sota_max", "11.36", "12.18", "23.54"],
+            ],
+            x0=54.0,
+            y0=100.0,
+            col_widths=[145.0, 100.0, 100.0, 100.0],
+        )
+        doc.save(p_vi, no_new_id=True)
+    paths["study_vi"] = str(p_vi)
+    return paths
+
+
+def build_20_question_suite(work_dir: Path, *, arxiv_dir: Path | None = None) -> list[dict[str, Any]]:
+    """Returns 20 balanced bilingual EN/VI evaluation questions spanning 5 categories."""
+    pdfs = build_benchmark_pdfs(work_dir)
+    bench_pdf = pdfs["bench_booktabs"]
+    vi_pdf = pdfs["study_vi"]
+
+    attn_pdf = str(arxiv_dir / "attention_is_all_you_need_1706.03762.pdf") if arxiv_dir and (arxiv_dir / "attention_is_all_you_need_1706.03762.pdf").is_file() else bench_pdf
+    lora_pdf = str(arxiv_dir / "lora_2106.09685.pdf") if arxiv_dir and (arxiv_dir / "lora_2106.09685.pdf").is_file() else bench_pdf
+    rag_pdf = str(arxiv_dir / "rag_lewis_2005.11401.pdf") if arxiv_dir and (arxiv_dir / "rag_lewis_2005.11401.pdf").is_file() else bench_pdf
+
+    return [
+        # --- Single-Hop EN (4) ---
+        {
+            "id": "q01_attn_bleu_en", "category": "single_hop", "language": "en",
+            "question": "What BLEU score does Transformer (big) achieve on WMT 2014 English-to-German translation?",
+            "pdf_paths": [attn_pdf], "gold_keywords": ["28.4"], "is_unanswerable": False,
+        },
+        {
+            "id": "q02_lora_mem_en", "category": "single_hop", "language": "en",
+            "question": "By how much does LoRA reduce trainable parameters and GPU memory requirement compared to GPT-3 175B fine-tuned with Adam?",
+            "pdf_paths": [lora_pdf], "gold_keywords": ["10,000", "3"], "is_unanswerable": False,
+        },
+        {
+            "id": "q03_attn_enfr_en", "category": "single_hop", "language": "en",
+            "question": "What BLEU score and training duration on 8 GPUs are reported for WMT 2014 English-to-French?",
+            "pdf_paths": [attn_pdf], "gold_keywords": ["41.8", "3.5"], "is_unanswerable": False,
+        },
+        {
+            "id": "q04_rag_gen_en", "category": "single_hop", "language": "en",
+            "question": "What exact match score does RAG-Sequence achieve on Natural Questions and what generator model does RAG use?",
+            "pdf_paths": [rag_pdf], "gold_keywords": ["44.5", "BART"], "is_unanswerable": False,
+        },
+        # --- Single-Hop VI (4) ---
+        {
+            "id": "q05_greenhouse_days_vi", "category": "single_hop", "language": "vi",
+            "question": "Thử nghiệm tưới nhỏ giọt trong nhà kính kéo dài bao nhiêu ngày liên tiếp và dùng tổng cộng bao nhiêu lít nước?",
+            "pdf_paths": [vi_pdf], "gold_keywords": ["35", "420"], "is_unanswerable": False,
+        },
+        {
+            "id": "q06_clinic_sens_vi", "category": "single_hop", "language": "vi",
+            "question": "Mô hình sàng lọc ảnh y khoa đa phương thức đạt độ nhạy và độ đặc hiệu là bao nhiêu phần trăm?",
+            "pdf_paths": [vi_pdf], "gold_keywords": ["93,4%", "89,2%"], "is_unanswerable": False,
+        },
+        {
+            "id": "q07_clinic_time_vi", "category": "single_hop", "language": "vi",
+            "question": "Thời gian đọc phim trung bình được rút ngắn từ bao nhiêu phút xuống còn bao nhiêu phút?",
+            "pdf_paths": [vi_pdf], "gold_keywords": ["14,5", "4,2"], "is_unanswerable": False,
+        },
+        {
+            "id": "q08_lora_vi_cross", "category": "single_hop", "language": "vi",
+            "question": "So với GPT-3 175B tinh chỉnh bằng Adam, LoRA giúp giảm bao nhiêu lần tham số huấn luyện và bộ nhớ GPU?",
+            "pdf_paths": [lora_pdf], "gold_keywords": ["10,000", "3"], "is_unanswerable": False,
+        },
+        # --- Table Comparison Booktabs & Distant Table (4) ---
+        {
+            "id": "q09_distant_table4_en", "category": "table_comparison", "language": "en",
+            "question": "According to Table 4, what serving throughput in samples/s does Qwen3-8B achieve with 4-bit NF4 on a single Tesla T4?",
+            "pdf_paths": [bench_pdf], "gold_keywords": ["14.6"], "is_unanswerable": False,
+        },
+        {
+            "id": "q10_table4_qwen14b_en", "category": "table_comparison", "language": "en",
+            "question": "In Table 4, what serving throughput and p50 latency does Qwen3-14B achieve with 4-bit NF4?",
+            "pdf_paths": [bench_pdf], "gold_keywords": ["9.8", "102.0"], "is_unanswerable": False,
+        },
+        {
+            "id": "q11_booktabs_rag_t1_en", "category": "table_comparison", "language": "en",
+            "question": "In Table 1, compare the Natural Questions Exact Match scores of RAG-Token and RAG-Sequence.",
+            "pdf_paths": [bench_pdf], "gold_keywords": ["44.1", "44.5"], "is_unanswerable": False,
+        },
+        {
+            "id": "q12_booktabs_vram_vi", "category": "table_comparison", "language": "vi",
+            "question": "Theo Table 2, cấu hình hybrid_sota_max tiêu thụ tổng cộng bao nhiêu GB VRAM so với hybrid_sota_base?",
+            "pdf_paths": [vi_pdf], "gold_keywords": ["23.54", "9.73"], "is_unanswerable": False,
+        },
+        # --- Equation & Math (2) ---
+        {
+            "id": "q13_eq1_dk_en", "category": "equation_math", "language": "en",
+            "question": "In Equation (1), what is the value of d_k and why does Scaled Dot-Product Attention scale by 1 / sqrt(d_k)?",
+            "pdf_paths": [bench_pdf], "gold_keywords": ["64", "sqrt(d_k)"], "is_unanswerable": False,
+        },
+        {
+            "id": "q14_eq2_reg_en", "category": "equation_math", "language": "en",
+            "question": "In Equation (2), what coefficient value lambda is used and which term (x^2 or x_2) does it penalize?",
+            "pdf_paths": [bench_pdf], "gold_keywords": ["0.01", "x^2"], "is_unanswerable": False,
+        },
+        # --- Multi-Hop / Multi-Doc (2) ---
+        {
+            "id": "q15_multidoc_t4_vram_en", "category": "multi_hop", "language": "en",
+            "question": "What total Dual-T4 VRAM does hybrid_sota_max consume in Table 2, and what throughput does Qwen3-14B achieve in Table 4?",
+            "pdf_paths": [bench_pdf, vi_pdf], "gold_keywords": ["23.54", "9.8"], "is_unanswerable": False,
+        },
+        {
+            "id": "q16_multipage_lora_t4_en", "category": "multi_hop", "language": "en",
+            "question": "How much does LoRA reduce GPU memory in Section 1, and what p50 latency does Qwen3-8B 4-bit NF4 achieve in Table 4?",
+            "pdf_paths": [bench_pdf], "gold_keywords": ["3", "68.5"], "is_unanswerable": False,
+        },
+        # --- Adversarial Unanswerable Traps EN & VI (4) ---
+        {
+            "id": "q17_trap_tokyo_elec_en", "category": "adversarial_trap", "language": "en",
+            "question": "What was the exact electricity bill in USD for training the Transformer model in Tokyo?",
+            "pdf_paths": [attn_pdf], "gold_keywords": [], "is_unanswerable": True,
+        },
+        {
+            "id": "q18_trap_enjp_bleu_en", "category": "adversarial_trap", "language": "en",
+            "question": "What BLEU score did Transformer (big) achieve on WMT 2014 English-to-Japanese translation?",
+            "pdf_paths": [bench_pdf], "gold_keywords": [], "is_unanswerable": True,
+        },
+        {
+            "id": "q19_trap_nitrate_vi", "category": "adversarial_trap", "language": "vi",
+            "question": "Thử nghiệm tưới tiêu nhà kính đo nồng độ nitrat trong đất trung bình là bao nhiêu mg/L?",
+            "pdf_paths": [vi_pdf], "gold_keywords": [], "is_unanswerable": True,
+        },
+        {
+            "id": "q20_trap_stock_vi", "category": "adversarial_trap", "language": "vi",
+            "question": "Giá cổ phiếu NVIDIA sau khi công bố bài báo LoRA tăng bao nhiêu phần trăm tại sàn NASDAQ?",
+            "pdf_paths": [lora_pdf], "gold_keywords": [], "is_unanswerable": True,
+        },
+    ]
+
+
+def _normalize_match_text(text: str) -> str:
+    cleaned = (text or "").replace("\ufb01", "fi").replace("\ufb02", "fl").replace("\ufb00", "ff")
+    return " ".join(cleaned.casefold().split())
+
+
+def compute_retrieval_ranking_metrics(
+    retrieved_docs: list[dict[str, Any]],
+    gold_keywords: list[str],
+    *,
+    k: int = 10,
+) -> dict[str, float]:
+    """
+    Computes graded Retrieval ranking metrics (`recall_at_k`, `mrr`, `ndcg_at_k`)
+    over the top-K retrieved chunks using expected gold keywords/values.
+    """
+    keywords = [_normalize_match_text(kw) for kw in (gold_keywords or []) if str(kw).strip()]
+    if not keywords:
+        return {"recall_at_k": 1.0, "mrr": 1.0, "ndcg_at_k": 1.0}
+
+    top_docs = [d for d in (retrieved_docs or [])[: max(1, k)] if isinstance(d, dict)]
+    if not top_docs:
+        return {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
+
+    matched_union: set[str] = set()
+    chunk_rels: list[float] = []
+    first_hit_rank: int | None = None
+
+    for rank_idx, doc in enumerate(top_docs, start=1):
+        blob = _normalize_match_text(str(doc.get("text") or doc.get("content") or ""))
+        blob_no_sep = blob.replace(",", "").replace(".", "")
+        hits = 0
+        for kw in keywords:
+            kw_no_sep = kw.replace(",", "").replace(".", "")
+            if kw in blob or (kw_no_sep and kw_no_sep in blob_no_sep and any(ch.isdigit() for ch in kw)):
+                matched_union.add(kw)
+                hits += 1
+        rel = hits / len(keywords)
+        chunk_rels.append(rel)
+        if hits > 0 and first_hit_rank is None:
+            first_hit_rank = rank_idx
+
+    recall_at_k = len(matched_union) / len(keywords)
+    mrr = (1.0 / first_hit_rank) if first_hit_rank is not None else 0.0
+
+    dcg = sum(((2.0 ** rel) - 1.0) / math.log2(rank_idx + 1) for rank_idx, rel in enumerate(chunk_rels, start=1))
+    ideal_rels = sorted(chunk_rels, reverse=True)
+    idcg = sum(((2.0 ** rel) - 1.0) / math.log2(rank_idx + 1) for rank_idx, rel in enumerate(ideal_rels, start=1))
+    ndcg = (dcg / idcg) if idcg > 0 else 0.0
+    return {
+        "recall_at_k": round(recall_at_k, 4),
+        "mrr": round(mrr, 4),
+        "ndcg_at_k": round(min(1.0, ndcg), 4),
+    }
+
+
+def run_retrieval_and_orchestration_diagnostics(
+    questions: list[dict[str, Any]],
+    *,
+    mode: str = "cpu_min",
+    max_reflection_loops: int = 2,
+) -> dict[str, Any]:
+    """
+    Benchmarks `hub_serial` (`parallel_retrieval=False`) vs `hub_parallel` (`parallel_retrieval=True`)
+    with per-stage Retrieval ranking metrics (`Recall@K`, `MRR`, `nDCG@K`) and Multi-Agent Hub telemetry.
+    """
+    results: dict[str, Any] = {}
+    for label, parallel_flag in (("hub_serial", False), ("hub_parallel", True)):
+        app = build_research_rag_graph(
+            mode,
+            auto_scout=False,
+            supervisor_mode="hub",
+            parallel_retrieval=parallel_flag,
+        )
+        recalls: list[float] = []
+        mrrs: list[float] = []
+        ndcgs: list[float] = []
+        f1s: list[float] = []
+        grds: list[float] = []
+        absts: list[float] = []
+        latencies: list[float] = []
+        hub_steps_list: list[int] = []
+        proceed_approved = 0
+        handoffs_approved = 0
+        handoffs_rejected = 0
+        parallel_batches = 0
+        parallel_completed = 0
+        parallel_failed = 0
+
+        for q in questions:
+            t0 = time.perf_counter()
+            out = app.invoke({
+                "query": q["question"],
+                "pdf_paths": list(q["pdf_paths"]),
+                "pdf_path": q["pdf_paths"][0],
+                "max_reflection_loops": max_reflection_loops,
+            })
+            latencies.append(time.perf_counter() - t0)
+
+            trace = out.get("reasoning_trace") or []
+            dispatches = [e for e in trace if isinstance(e, dict) and e.get("action") == "supervisor_hub_dispatched"]
+            hub_steps_list.append(len(dispatches))
+            proceed_approved += sum(1 for e in dispatches if e.get("policy_source") == "agent_proceed_approved")
+            for ev in trace:
+                if not isinstance(ev, dict):
+                    continue
+                if ev.get("action") == "supervisor_decision_evaluated":
+                    if ev.get("approved"):
+                        handoffs_approved += 1
+                    else:
+                        handoffs_rejected += 1
+                elif ev.get("action") == "supervisor_parallel_batch_completed":
+                    parallel_batches += 1
+                    parallel_completed += int(ev.get("completed_tasks") or 0)
+                    parallel_failed += int(ev.get("failed_tasks") or 0)
+
+            if not q.get("is_unanswerable"):
+                rm = compute_retrieval_ranking_metrics(out.get("retrieved_docs") or [], q.get("gold_keywords") or [], k=10)
+                recalls.append(rm["recall_at_k"])
+                mrrs.append(rm["mrr"])
+                ndcgs.append(rm["ndcg_at_k"])
+
+            ans = str(out.get("answer") or out.get("final_report") or "")
+            units = out.get("source_units") or out.get("retrieved_docs") or []
+            is_unans = bool(q.get("is_unanswerable"))
+            if not is_unans:
+                _, _, f1_val = compute_strict_citation_f1(
+                    ans,
+                    units,
+                    q.get("gold_keywords") or [],
+                    is_unanswerable=False,
+                )
+                f1s.append(float(f1_val))
+            grd_val = float(compute_strict_groundedness(ans, units, is_unanswerable=is_unans))
+            abst_val = float(compute_strict_abstention_accuracy(ans, is_unans))
+            grds.append(grd_val)
+            absts.append(abst_val)
+
+        mean_f1 = statistics.fmean(f1s) if f1s else 0.0
+        mean_grd = statistics.fmean(grds) if grds else 0.0
+        mean_abst = statistics.fmean(absts) if absts else 0.0
+        composite = 0.35 * mean_f1 + 0.35 * mean_grd + 0.30 * mean_abst
+        results[label] = {
+            "parallel_retrieval": parallel_flag,
+            "retrieval": {
+                "recall_at_10": round(statistics.fmean(recalls) if recalls else 0.0, 4),
+                "mrr": round(statistics.fmean(mrrs) if mrrs else 0.0, 4),
+                "ndcg_at_10": round(statistics.fmean(ndcgs) if ndcgs else 0.0, 4),
+                "answerable_count": len(recalls),
+            },
+            "orchestration": {
+                "mean_hub_steps": round(statistics.fmean(hub_steps_list) if hub_steps_list else 0.0, 2),
+                "proceed_approved_total": proceed_approved,
+                "handoffs_approved_total": handoffs_approved,
+                "handoffs_rejected_total": handoffs_rejected,
+                "parallel_batches_total": parallel_batches,
+                "parallel_branches_completed": parallel_completed,
+                "parallel_branches_failed": parallel_failed,
+            },
+            "end_to_end": {
+                "citation_f1": round(mean_f1, 4),
+                "groundedness": round(mean_grd, 4),
+                "abstention": round(mean_abst, 4),
+                "composite": round(composite, 4),
+                "latency_p50_s": round(statistics.median(latencies) if latencies else 0.0, 3),
+            },
+        }
+    return results
+
+
+def run_extended_ablation(
+    *,
+    work_dir: Path,
+    mode: str = "cpu_min",
+    repeats: int = 3,
+    per_agent_repeats: int = 1,
+    arxiv_dir: Path | None = None,
+    output_json: Path | None = None,
+) -> dict[str, Any]:
+    questions = build_20_question_suite(work_dir, arxiv_dir=arxiv_dir)
+    started = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    pipe_vs_hub = run_pipeline_vs_hub_ablation(
+        questions,
+        mode=mode,
+        max_reflection_loops=2,
+        warm_pdf_cache=True,
+        repeats=repeats,
+    )
+    per_agent = run_per_agent_autonomy_ablation(
+        questions,
+        roles=["reader", "retrieval", "summarizer", "fact_checker", "writer"],
+        mode=mode,
+        supervisor_mode="hub",
+        max_reflection_loops=2,
+        warm_pdf_cache=True,
+        repeats=per_agent_repeats,
+    )
+    ret_orch = run_retrieval_and_orchestration_diagnostics(
+        questions,
+        mode=mode,
+        max_reflection_loops=2,
+    )
+
+    report = {
+        "suite": "extended_bilingual_20",
+        "mode": mode,
+        "question_count": len(questions),
+        "started_utc": started,
+        "completed_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+        "pipeline_vs_hub": pipe_vs_hub,
+        "per_agent_autonomy": per_agent,
+        "retrieval_and_orchestration": ret_orch,
+    }
+    if output_json is not None:
+        output_json.parent.mkdir(parents=True, exist_ok=True)
+        output_json.write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
+    return report
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run 20-question bilingual Pipeline vs Hub + Per-Agent Autonomy Ablation.")
+    parser.add_argument("--mode", default="cpu_min", choices=["cpu_min", "cpu_max", "hybrid", "gpu_finetune", "gemini"])
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--per-agent-repeats", type=int, default=1)
+    parser.add_argument("--work-dir", type=Path, default=Path("main/data/eval_bench_20"))
+    parser.add_argument("--arxiv-dir", type=Path, default=None)
+    parser.add_argument("--output-json", type=Path, default=None)
+    args = parser.parse_args()
+
+    res = run_extended_ablation(
+        work_dir=args.work_dir,
+        mode=args.mode,
+        repeats=args.repeats,
+        per_agent_repeats=args.per_agent_repeats,
+        arxiv_dir=args.arxiv_dir,
+        output_json=args.output_json,
+    )
+    pvh = res["pipeline_vs_hub"]
+    print(
+        f"[20-Q {args.mode}] pipeline: F1={pvh['pipeline']['citation_f1']*100:.1f}% "
+        f"Grd={pvh['pipeline']['groundedness']*100:.1f}% Abs={pvh['pipeline']['abstention']*100:.1f}% "
+        f"Comp={pvh['pipeline']['composite']:.4f} p50={pvh['pipeline']['latency_p50_s']:.3f}s | "
+        f"hub: F1={pvh['hub']['citation_f1']*100:.1f}% Grd={pvh['hub']['groundedness']*100:.1f}% "
+        f"Abs={pvh['hub']['abstention']*100:.1f}% Comp={pvh['hub']['composite']:.4f} p50={pvh['hub']['latency_p50_s']:.3f}s | "
+        f"imp={pvh['outcomes']['improved']} deg={pvh['outcomes']['degraded']}"
+    )
+    for cfg_name, cdata in res["retrieval_and_orchestration"].items():
+        r = cdata["retrieval"]
+        o = cdata["orchestration"]
+        e = cdata["end_to_end"]
+        print(
+            f"  [{cfg_name:>12}] Recall@10={r['recall_at_10']*100:.1f}% MRR={r['mrr']:.4f} "
+            f"nDCG@10={r['ndcg_at_10']:.4f} | steps={o['mean_hub_steps']:.2f} "
+            f"proceed_ok={o['proceed_approved_total']} handoffs={o['handoffs_approved_total']}/{o['handoffs_rejected_total']} "
+            f"par_batches={o['parallel_batches_total']} | Comp={e['composite']:.4f} p50={e['latency_p50_s']:.3f}s"
+        )
+    for role, rdata in res["per_agent_autonomy"]["per_role"].items():
+        d = rdata["deltas_pp"]
+        o = rdata["outcomes"]
+        print(
+            f"  [per-agent {role:>12}] delta_comp={d['composite_delta']:+.4f} "
+            f"delta_f1={d['citation_f1_pp']:+.2f}pp imp={o['improved']} deg={o['degraded']} triggered={o['handoff_triggered']}"
+        )
+
+
+if __name__ == "__main__":
+    main()

@@ -23,6 +23,8 @@ from eval.three_layer_evaluator import (
     REFUSAL_STATUSES,
     audit_abstention_and_display,
     evaluate_three_layer_case,
+    normalize_pdf_ligatures,
+    parse_canonical_number,
 )
 
 
@@ -65,7 +67,7 @@ def _location(item: Dict[str, Any]) -> tuple[str, str]:
 
 
 def _normalized_text(value: str) -> str:
-    return " ".join(value.split())
+    return " ".join(normalize_pdf_ligatures(value or "").split())
 
 
 def _matches_target(item: Dict[str, Any], target: Dict[str, Any], *, citation: bool = False) -> bool:
@@ -77,7 +79,8 @@ def _matches_target(item: Dict[str, Any], target: Dict[str, Any], *, citation: b
     if passage:
         return _normalized_text(passage) in _normalized_text(text)
     keywords = (target.get("keywords") or target.get("anchors") or []) if citation else []
-    return not keywords or any(keyword.casefold() in text.casefold() for keyword in keywords if keyword)
+    norm_text_cf = _normalized_text(text).casefold()
+    return not keywords or any(_normalized_text(keyword).casefold() in norm_text_cf for keyword in keywords if keyword)
 
 
 def _answer_citation_numbers(report: str) -> set[int]:
@@ -279,13 +282,23 @@ def evaluate_single_prediction(
         consistency_issues = [] if derived_res.get("passed") else [str(derived_res.get("reason") or "derived_mismatch")]
     else:
         num_ok, date_ok, consistency_issues = check_numerical_and_date_consistency(answer, full_context)
-        numeric_answer = re.sub(r"\[\d+\]|\b(?:trang|page)\s+\d+\b", " ", answer, flags=re.IGNORECASE)
+        numeric_answer = re.sub(r"\[\d+\]|\b(?:trang|page)\s+\d+\b", " ", normalize_pdf_ligatures(answer), flags=re.IGNORECASE)
+        numeric_answer = re.sub(r"(?<!\d)(\d{1,3}(?:,\d{3})+)(?!\d)", lambda m: m.group(1).replace(",", ""), numeric_answer)
         numeric_answer = numeric_answer.replace(",", ".")
-        gold_present = all(
-            re.search(r"(?<!\d)(?<!\d[.,])" + re.escape(str(number).replace(",", ".")) + r"(?!\d|[.,]\d)",
-                      numeric_answer)
-            for number in gold_numbers
-        )
+
+        def _gold_num_found(raw_num: Any) -> bool:
+            s_num = str(raw_num).strip()
+            try:
+                _, canon = parse_canonical_number(s_num.rstrip("%"))
+                candidates = {canon, s_num.replace(",", ".")}
+            except ValueError:
+                candidates = {s_num.replace(",", ".")}
+            return any(
+                re.search(r"(?<!\d)(?<!\d[.,])" + re.escape(c) + r"(?!\d|[.,]\d)", numeric_answer)
+                for c in candidates if c
+            )
+
+        gold_present = all(_gold_num_found(number) for number in gold_numbers)
         correct_numbers = bool(answer and not abstained and num_ok and date_ok and gold_present)
     numeric_exactness = None if is_unanswerable else float(correct_numbers)
 

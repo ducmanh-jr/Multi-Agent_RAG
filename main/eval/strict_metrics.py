@@ -27,7 +27,9 @@ from eval.three_layer_evaluator import (
     extract_canonical_greater_pairs,
     extract_quantities,
     has_refusal_phrasing,
+    normalize_pdf_ligatures,
     normalize_word_numbers,
+    parse_canonical_number,
 )
 
 
@@ -69,19 +71,61 @@ def is_strict_abstention(answer: str) -> bool:
 
 
 def extract_numbers_and_years_strict(text: str) -> List[str]:
-    """Extract normalized numbers, percentages, decimals, and 4-digit years."""
-    cleaned = re.sub(r"\[\d{1,3}\]", " ", text or "")
+    """Extract normalized numbers, comma-thousands integers, percentages, decimals, and 4-digit years."""
+    cleaned = normalize_pdf_ligatures(text or "")
+    cleaned = re.sub(r"\[\d{1,3}\]", " ", cleaned)
     cleaned = re.sub(r"(?i)\b(?:trang|page|mục|section|hình|figure|table|bảng)\s*\d+\b", " ", cleaned)
     cleaned = re.sub(r"\b\d{4}\.\d{4,5}(?:v\d+)?\b", " ", cleaned)
-    raw_nums = re.findall(r"\b\d+(?:[.,]\d+)?%?\b", cleaned)
+    raw_nums = re.findall(r"\b(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)%?\b", cleaned)
     normalized: List[str] = []
     for n in raw_nums:
-        norm = n.replace(",", ".")
+        pct = "%" if n.endswith("%") else ""
+        core = n[:-1] if pct else n
+        try:
+            _, canon = parse_canonical_number(core)
+            norm = f"{canon}{pct}"
+        except ValueError:
+            norm = n.replace(",", ".")
         if len(norm) == 1 and norm.isdigit():
             continue
         if norm not in normalized:
             normalized.append(norm)
     return normalized
+
+
+def _numeric_variants_for_match(num: str) -> Set[str]:
+    """Builds exact + thousands-equivalent variants (e.g. `10.000` <-> `10000`) while keeping decimals strict."""
+    base = num.rstrip("%")
+    variants = {num, base, num.replace(".", ","), base.replace(".", ",")}
+    if re.fullmatch(r"[1-9]\d{0,2}\.\d{3}", base):
+        variants.add(base.replace(".", ""))
+    if re.fullmatch(r"[1-9]\d{3,5}", base):
+        variants.add(f"{base[:-3]}.{base[-3:]}")
+    return variants
+
+
+def _select_polarity_reference_sentence(claim_sent: str, ctx_sentences: List[str]) -> str:
+    """
+    Matches `claim_sent` to its closest supporting sentence in a multi-page context so that an unrelated
+    negation on page 5 ('does not add inference latency') never false-rejects a positive claim on page 1,
+    while true inversions ('It is false that treatment works.' vs 'Treatment works.') still fail cleanly.
+    """
+    if len(ctx_sentences) <= 1:
+        return ctx_sentences[0] if ctx_sentences else ""
+    s_toks = expand_cross_lingual_tokens(claim_sent) - _STOPWORDS
+    s_nums = set(extract_numbers_and_years_strict(normalize_word_numbers(claim_sent)))
+    best_sent = ctx_sentences[0]
+    best_score = -1.0
+    for cs in ctx_sentences:
+        c_toks = expand_cross_lingual_tokens(cs) - _STOPWORDS
+        ov = len(s_toks & c_toks)
+        c_nums = set(extract_numbers_and_years_strict(normalize_word_numbers(cs)))
+        num_ov = len(s_nums & c_nums) if s_nums else 0
+        score = ov + 2.5 * num_ov
+        if score > best_score:
+            best_score = score
+            best_sent = cs
+    return best_sent
 
 
 def _normalize_doc_key(doc_id: Any) -> str:
@@ -159,7 +203,7 @@ def compute_strict_citation_f1(
         cleaned_keywords = [kw.lower().strip() for kw in (gold_keywords or []) if kw and len(kw.strip()) > 1]
 
         for idx, ev in enumerate(evidence_list, 1):
-            txt = str(ev.get("text") or ev.get("content") or "").lower()
+            txt = normalize_pdf_ligatures(str(ev.get("text") or ev.get("content") or "")).lower()
             if any(kw in txt for kw in cleaned_keywords):
                 relevant_indices.add(idx)
 
@@ -201,14 +245,14 @@ def compute_strict_groundedness(
         # Erroneously abstained on answerable question
         return 0.0
 
-    full_context = "\n".join(
-        str(u.get("text") or u.get("content") or "") for u in evidence_list
+    full_context = normalize_pdf_ligatures(
+        "\n".join(str(u.get("text") or u.get("content") or "") for u in evidence_list)
     )
     if not full_context.strip():
         return 0.0
 
     # Sentence-level claim verification WITHOUT dropping short factual sentences (<= 25 chars)
-    clean_ans = re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL)
+    clean_ans = normalize_pdf_ligatures(re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL))
     raw_sents = []
     for seg in re.split(r"(?<=[.!?])\s+|\n+", clean_ans):
         s_clean = seg.strip()
@@ -220,6 +264,12 @@ def compute_strict_groundedness(
     if not raw_sents:
         return 0.0
 
+    ctx_sentences = [
+        seg.strip()
+        for seg in re.split(r"(?<=[.!?])\s+|\n+", full_context)
+        if len(seg.strip()) >= 8
+    ] or [full_context]
+
     ctx_quants = extract_quantities(full_context)
     ctx_nums_str = set(extract_numbers_and_years_strict(normalize_word_numbers(full_context)))
     ctx_bilingual_tokens = expand_cross_lingual_tokens(full_context) - _STOPWORDS
@@ -227,8 +277,9 @@ def compute_strict_groundedness(
 
     verified_count = 0
     for s in raw_sents:
-        # 1. Negation polarity alignment against context sentences
-        pol_ok, _ = check_polarity_alignment(s, full_context)
+        # 1. Sentence-focused negation polarity alignment against the closest supporting context sentence
+        polarity_ref = _select_polarity_reference_sentence(s, ctx_sentences)
+        pol_ok, _ = check_polarity_alignment(s, polarity_ref)
         if not pol_ok:
             continue
 
@@ -241,9 +292,12 @@ def compute_strict_groundedness(
         # 3. Quantity + unit + word-number verification ("fourteen" <-> "14" <-> "mười bốn", "km/h" != "m/h")
         s_quants = extract_quantities(s)
         num_ok = True
-        for s_val, s_unit, _ in s_quants:
+        for s_val, s_unit, s_raw in s_quants:
+            alt_vals = [s_val]
+            if re.fullmatch(r"[1-9]\d{0,2}\.\d{3}", s_raw):
+                alt_vals.append(float(s_raw.replace(".", "")))
             matched_q = any(
-                math.isclose(c_val, s_val, abs_tol=1e-4)
+                any(math.isclose(c_val, av, abs_tol=1e-4) for av in alt_vals)
                 and (not s_unit or not c_unit or s_unit == c_unit)
                 for c_val, c_unit, _ in ctx_quants
             )
@@ -254,11 +308,14 @@ def compute_strict_groundedness(
             continue
 
         for num in extract_numbers_and_years_strict(normalize_word_numbers(s)):
-            raw_variants = {num, num.replace(".", ","), num.rstrip("%")}
+            raw_variants = _numeric_variants_for_match(num)
+            float_candidates = []
+            for v in raw_variants:
+                if re.match(r"^-?\d+(?:\.\d+)?$", v):
+                    float_candidates.append(float(v))
             if not (raw_variants & ctx_nums_str) and not any(
-                math.isclose(c_val, float(num.rstrip("%")), abs_tol=1e-4)
+                any(math.isclose(c_val, fv, abs_tol=1e-4) for fv in float_candidates)
                 for c_val, _, _ in ctx_quants
-                if re.match(r"^-?\d+(?:\.\d+)?$", num.rstrip("%"))
             ):
                 num_ok = False
                 break

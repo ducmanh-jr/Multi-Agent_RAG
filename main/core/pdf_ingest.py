@@ -1024,6 +1024,16 @@ def _extract_page_table_entries_robust(
                         if isinstance(globs, dict) and "_get_layout" in globs:
                             globs["_get_layout"] = prev_layout_fn
 
+        # Booktabs LaTeX horizontal-rule tables (e.g. arXiv Table 1/2 without vertical grid lines)
+        booktabs_entries: list[tuple[list[float], list[list[str]]]] = []
+        if has_drawings:
+            try:
+                from core.pdf_booktabs import extract_booktabs_tables_from_page
+
+                booktabs_entries = extract_booktabs_tables_from_page(page, mat)
+            except Exception:
+                booktabs_entries = []
+
         # Default / layout-assisted pass (captures borderless tables & non-drawing pages)
         try:
             tabs = page.find_tables()
@@ -1031,25 +1041,31 @@ def _extract_page_table_entries_robust(
         except Exception:
             layout_entries = []
 
-    if not classic_entries:
+    if not classic_entries and not booktabs_entries:
         return layout_entries
 
-    # Prefer exact vector-grid tables first, then append genuinely disjoint borderless/layout tables
+    # Prefer exact vector-grid tables first, then crisp booktabs horizontal-rule tables,
+    # then append genuinely disjoint borderless/layout tables.
     merged = list(classic_entries)
     existing_boxes = [entry[0] for entry in merged]
     existing_sigs = [_table_cell_signature(entry[1]) for entry in merged]
-    for lb, lrows in layout_entries:
-        if any(_rect_overlap_ratio(lb, eb) >= 0.35 for eb in existing_boxes):
-            continue
-        lsig = _table_cell_signature(lrows)
-        if lsig and any(
-            esig and (len(lsig & esig) / max(min(len(lsig), len(esig)), 1)) >= 0.5
-            for esig in existing_sigs
-        ):
-            continue
-        merged.append((lb, lrows))
-        existing_boxes.append(lb)
-        existing_sigs.append(lsig)
+
+    def _append_if_disjoint(candidates: list[tuple[list[float], list[list[str]]]]) -> None:
+        for cb, crows in candidates:
+            if any(_rect_overlap_ratio(cb, eb) >= 0.35 for eb in existing_boxes):
+                continue
+            csig = _table_cell_signature(crows)
+            if csig and any(
+                esig and (len(csig & esig) / max(min(len(csig), len(esig)), 1)) >= 0.5
+                for esig in existing_sigs
+            ):
+                continue
+            merged.append((cb, crows))
+            existing_boxes.append(cb)
+            existing_sigs.append(csig)
+
+    _append_if_disjoint(booktabs_entries)
+    _append_if_disjoint(layout_entries)
 
     merged.sort(key=lambda entry: (round(float(entry[0][1]), 1), float(entry[0][0])))
     return merged

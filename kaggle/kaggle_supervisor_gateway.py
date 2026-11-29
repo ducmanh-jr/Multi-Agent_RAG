@@ -200,18 +200,9 @@ ALLOWED_ORIGINS = (
     else list(_DEFAULT_ALLOWED_ORIGINS)
 )
 
-app = FastAPI(title="Kaggle Master Process Supervisor Gateway", version="2.2.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=ALLOWED_ORIGINS,
-    allow_credentials=bool(ALLOWED_ORIGINS),
-    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
-    allow_headers=["Authorization", "Content-Type", "Accept"],
-)
+from contextlib import asynccontextmanager
 
 
-@app.on_event("startup")
 async def startup_event():
     init_mode = os.environ.get("INITIAL_MODE", "gpu_finetune").lower().strip()
     auto_spawn = os.environ.get("AUTO_SPAWN_WORKER", "true").lower() in ("true", "1")
@@ -224,7 +215,6 @@ async def startup_event():
         asyncio.create_task(worker_manager.request_switch_mode(init_mode))
 
 
-@app.on_event("shutdown")
 async def shutdown_event():
     print("[Supervisor] Gateway đang tắt, dọn dẹp GPU worker hiện tại...")
     try:
@@ -235,6 +225,30 @@ async def shutdown_event():
         await _http_client.aclose()
     except Exception:
         pass
+
+
+@asynccontextmanager
+async def _gateway_lifespan(_app: FastAPI):
+    await startup_event()
+    try:
+        yield
+    finally:
+        await shutdown_event()
+
+
+app = FastAPI(
+    title="Kaggle Master Process Supervisor Gateway",
+    version="2.2.0",
+    lifespan=_gateway_lifespan,
+)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ALLOWED_ORIGINS,
+    allow_credentials=bool(ALLOWED_ORIGINS),
+    allow_methods=["GET", "POST", "PUT", "DELETE", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "Accept"],
+)
 
 
 class SwitchModeRequest(BaseModel):

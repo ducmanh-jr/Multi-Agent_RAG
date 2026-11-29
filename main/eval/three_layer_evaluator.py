@@ -165,8 +165,27 @@ _CANONICAL_UNITS_ORDERED: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^(?:layers?|lớp|tầng)$", re.I), "layer"),
 ]
 
+_LIGATURE_TABLE = str.maketrans({
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+    "\u00ad": "",
+})
+
+
+def normalize_pdf_ligatures(text: str) -> str:
+    """Expands common PDF typographic ligatures (ﬁ, ﬂ, ﬀ, ﬃ, ﬄ) without altering math scripts (x²/x₂)."""
+    if not text:
+        return ""
+    out = text.translate(_LIGATURE_TABLE)
+    out = re.sub(r"([A-Za-zÀ-ỹ])-\s*\n\s*([A-Za-zÀ-ỹ])", r"\1\2", out)
+    return out
+
+
 _QUANTITY_RE = re.compile(
-    r"(?<![\w.,])([−+-]?\d+(?:[.,]\d+)?)"
+    r"(?<![\w.,])([−+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?))"
     r"(?:\s+(?:consecutive|clear|encoder|attention|total|full|additional))?\s*("
     r"điểm\s+phần\s+trăm|diem\s+phan\s+tram|percentage\s+points?|pct\s+points?|\bpp\b|"
     r"%|phần\s+trăm|phan\s+tram|\bpercent\b|\bpct\b|"
@@ -181,6 +200,16 @@ _QUANTITY_RE = re.compile(
     r")?",
     re.IGNORECASE,
 )
+
+
+def parse_canonical_number(raw: str) -> tuple[float, str]:
+    """Parses EN comma-thousands (`10,000` -> `10000.0`) and VI/EN decimals (`28,4` / `28.4` -> `28.4`)."""
+    cleaned = (raw or "").strip().replace("−", "-")
+    if re.fullmatch(r"[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?", cleaned):
+        norm = cleaned.replace(",", "")
+    else:
+        norm = cleaned.replace(",", ".")
+    return float(norm), norm
 
 
 def canonicalize_unit(raw_unit: str | None) -> str:
@@ -216,15 +245,14 @@ def _strip_citations_and_locators(text: str) -> str:
 def extract_quantities(text: str) -> list[tuple[float, str, str]]:
     """
     Extract `(float_value, canonical_unit, raw_number_str)` from text after expanding
-    English/Vietnamese number words and stripping citation/locator indices.
+    English/Vietnamese number words, PDF ligatures, and stripping citation/locator indices.
     """
-    expanded = normalize_word_numbers(_strip_citations_and_locators(text))
+    expanded = normalize_word_numbers(_strip_citations_and_locators(normalize_pdf_ligatures(text)))
     items: list[tuple[float, str, str]] = []
     for match in _QUANTITY_RE.finditer(expanded):
-        raw_num = match.group(1).replace("−", "-").replace(",", ".")
         unit = canonicalize_unit(match.group(2))
         try:
-            val = float(raw_num)
+            val, raw_num = parse_canonical_number(match.group(1))
         except ValueError:
             continue
         items.append((val, unit, raw_num))
