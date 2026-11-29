@@ -36,6 +36,8 @@ WAITING_MESSAGE = "Vui lòng chọn một tài liệu trong kho hoặc bật Aut
 WAITING_REPORT = f"# Thông báo Hệ thống\n\n> **Trạng thái:** `WAITING_FOR_DOCUMENT`\n\n{WAITING_MESSAGE}"
 DOCUMENT_EXTENSIONS = {".pdf", ".txt", ".md"}
 CHECKPOINT_STATE_KEYS = (
+    "run_id",
+    "source_run_id",
     "query",
     "query_with_context",
     "resolved_query",
@@ -476,6 +478,7 @@ class ResearchRunService:
             else "hub"
         )
         state: dict[str, Any] = {
+            "run_id": run_id,
             "query": request.query,
             "query_language": lang_bundle["query_language"],
             "answer_language": lang_bundle["answer_language"],
@@ -503,6 +506,25 @@ class ResearchRunService:
             if paths:
                 state["pdf_path"] = paths[0]
                 state["pdf_paths"] = paths
+        # Always bind the active executing `run_id` (and preserve `source_run_id` lineage when resuming).
+        state["run_id"] = run_id
+        if request.resumed_from_run_id:
+            state["source_run_id"] = request.resumed_from_run_id
+            if isinstance(state.get("pending_tasks"), list):
+                rebound_tasks: list[Any] = []
+                for item in state["pending_tasks"]:
+                    if isinstance(item, dict):
+                        tcopy = deepcopy(item)
+                        prev_task_run = tcopy.get("run_id")
+                        tcopy["run_id"] = run_id
+                        if prev_task_run and prev_task_run != run_id:
+                            tmeta = dict(tcopy.get("metadata") or {})
+                            tmeta.setdefault("source_run_id", prev_task_run)
+                            tcopy["metadata"] = tmeta
+                        rebound_tasks.append(tcopy)
+                    else:
+                        rebound_tasks.append(item)
+                state["pending_tasks"] = rebound_tasks
         if request.max_reflection_loops is not None:
             state["max_reflection_loops"] = request.max_reflection_loops
         deadline_at = execution.budget.deadline_at if execution else None

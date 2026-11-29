@@ -22,6 +22,27 @@ MAX_FOCUS_ITEMS = 4
 MAX_FOCUS_LEN = 220
 MAX_SOURCE_IDS = 12
 
+# Canonical mapping from protocol `AgentResult.status` / DAG status strings to `TaskStatus` values.
+# `blocked` (e.g. Scout rejection/clarification/download_failed) is an explicit terminal non-success
+# outcome mapped to `SKIPPED`: it blocks `depends_on_success` while satisfying `depends_on_terminal`,
+# distinguishing a finished blocked turn from an unknown/pending dependency.
+TERMINAL_RESULT_STATUS_MAP: dict[str, str] = {
+    "completed": "COMPLETED",
+    "failed": "FAILED",
+    "error": "FAILED",
+    "skipped": "SKIPPED",
+    "blocked": "SKIPPED",
+    "cancelled": "CANCELLED",
+}
+
+
+def resolve_terminal_task_status(raw_status: Any) -> str | None:
+    """Resolve a protocol result or task status string into a canonical terminal TaskStatus name, or None."""
+    key = str(raw_status or "").strip().lower()
+    if not key:
+        return None
+    return TERMINAL_RESULT_STATUS_MAP.get(key)
+
 
 def _clean_focus(items: Iterable[Any] | None) -> tuple[str, ...]:
     cleaned: list[str] = []

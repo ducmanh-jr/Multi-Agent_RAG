@@ -236,23 +236,53 @@ class UnifiedLLMClient:
         token = (getattr(self.settings, "REMOTE_INFERENCE_TOKEN", "") or "").strip()
         return {"Authorization": f"Bearer {token}"} if token else {}
 
-    def _post_worker(
-        self, base_url: str, endpoint: str, payload: dict[str, Any], timeout: float, adapter: str | None,
+    def _post_with_deadline(
+        self,
+        url: str,
+        *,
+        provider: str,
+        operation: str,
+        protocol: str,
+        timeout: float,
+        **kwargs: Any,
     ) -> httpx.Response:
-        headers = self._worker_headers()
+        """Unified deadline-aware, cooperatively cancellable HTTP POST gateway for all LLM providers."""
         req_timeout = effective_http_timeout(timeout)
-        kwargs: dict[str, Any] = {"json": payload, "timeout": req_timeout}
-        if headers:
-            kwargs["headers"] = headers
         try:
-            response = metered_post(
-                make_cancellable_post(self.http_client), f"{base_url}/{endpoint}", provider="kaggle", operation=endpoint,
-                protocol="openai" if endpoint == "v1/chat/completions" else "worker", **kwargs,
+            return metered_post(
+                make_cancellable_post(self.http_client),
+                url,
+                provider=provider,
+                operation=operation,
+                protocol=protocol,
+                timeout=req_timeout,
+                **kwargs,
             )
         except TaskCancelledError:
             raise
         except httpx.RequestError:
-            raise_if_task_cancelled(f"worker_request_error:{endpoint}")
+            raise_if_task_cancelled(f"llm_http_error:{provider}:{operation}")
+            raise
+
+    def _post_worker(
+        self, base_url: str, endpoint: str, payload: dict[str, Any], timeout: float, adapter: str | None,
+    ) -> httpx.Response:
+        headers = self._worker_headers()
+        kwargs: dict[str, Any] = {"json": payload}
+        if headers:
+            kwargs["headers"] = headers
+        try:
+            response = self._post_with_deadline(
+                f"{base_url}/{endpoint}",
+                provider="kaggle",
+                operation=endpoint,
+                protocol="openai" if endpoint == "v1/chat/completions" else "worker",
+                timeout=timeout,
+                **kwargs,
+            )
+        except TaskCancelledError:
+            raise
+        except httpx.RequestError:
             record_worker_observation(endpoint, adapter)
             raise
         record_worker_observation(endpoint, adapter, response)
@@ -501,12 +531,14 @@ class UnifiedLLMClient:
                     payload["systemInstruction"] = {"parts": [{"text": system_instruction}]}
 
                 try:
-                    req_timeout = effective_http_timeout(35.0)
-                    resp = metered_post(
-                        make_cancellable_post(self.http_client), url, provider="gemini", operation="generateContent", protocol="gemini",
+                    resp = self._post_with_deadline(
+                        url,
+                        provider="gemini",
+                        operation="generateContent",
+                        protocol="gemini",
+                        timeout=35.0,
                         json=payload,
                         headers=headers,
-                        timeout=req_timeout,
                     )
                     if resp.status_code == 200:
                         log_api_usage("gemini", model, "generateContent")
@@ -673,10 +705,12 @@ class UnifiedLLMClient:
             payload["response_format"] = {"type": "json_object"}
 
         provider_name = "deepseek" if self.settings.DEEPSEEK_API_KEY else "openai"
-        resp = metered_post(
-            self.http_client.post, f"{base_url}/chat/completions",
+        resp = self._post_with_deadline(
+            f"{base_url}/chat/completions",
             provider=provider_name,
-            operation="chat/completions", protocol="openai",
+            operation="chat/completions",
+            protocol="openai",
+            timeout=45.0,
             json=payload,
             headers={"Authorization": f"Bearer {api_key}"},
         )
@@ -709,8 +743,10 @@ class UnifiedLLMClient:
         via Ollama or OpenAI-compatible server.
         Automatically picks 1.5B for CPU Min and 7B/8B for CPU Max when installed.
         """
+        raise_if_task_cancelled("llm_local_cpu_probe")
         base_url = (self.settings.LOCAL_CPU_URL or "http://localhost:11434").rstrip("/")
         ollama_probe = probe_ollama_models(base_url=base_url)
+        raise_if_task_cancelled("llm_local_cpu_post_probe")
         if not ollama_probe["online"]:
             raise ConnectionError("Ollama local server not running on port 11434")
 
@@ -739,9 +775,13 @@ class UnifiedLLMClient:
         if json_mode:
             payload["format"] = "json"
 
-        resp = metered_post(
-            self.http_client.post, ollama_url, provider="ollama", operation="api/chat",
-            protocol="ollama", json=payload, timeout=75.0,
+        resp = self._post_with_deadline(
+            ollama_url,
+            provider="ollama",
+            operation="api/chat",
+            protocol="ollama",
+            timeout=75.0,
+            json=payload,
         )
         if resp.status_code == 200:
             data = resp.json()
@@ -772,9 +812,13 @@ class UnifiedLLMClient:
         if json_mode:
             compat_payload["response_format"] = {"type": "json_object"}
 
-        resp = metered_post(
-            self.http_client.post, compat_url, provider="local_openai", operation="chat/completions",
-            protocol="openai", json=compat_payload, timeout=75.0,
+        resp = self._post_with_deadline(
+            compat_url,
+            provider="local_openai",
+            operation="chat/completions",
+            protocol="openai",
+            timeout=75.0,
+            json=compat_payload,
         )
         resp.raise_for_status()
         data = resp.json()

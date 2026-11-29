@@ -1778,4 +1778,479 @@ def test_wave5_p2_legacy_scout_fallback_rejects_stale_or_mismatched_traces():
     assert dispatches_6[-1]["next_role"] == END
 
 
+# ===================== 11. WAVE 6 HARDENING (ALL LLM PROVIDERS, POOLING, RUN_ID, BLOCKED) =====================
+
+def test_wave6_p1_openai_compatible_and_local_cpu_llm_calls_abort_promptly_on_cancel(monkeypatch):
+    """
+    Verifies previously unprotected LLM provider paths in `UnifiedLLMClient`
+    (`_call_openai_compatible` for DeepSeek/OpenAI fallback and `_call_local_cpu` for Ollama)
+    both route through `_post_with_deadline()` and abort real blocking loopback TCP requests
+    promptly when `TaskScheduler` hits its deadline.
+    """
+    import socket
+    from core.config import settings
+    from core.task_scheduler import TaskCancelledError
+    from utils import llm_client as llm_mod
+    from utils.llm_client import UnifiedLLMClient
+
+    stop_server = threading.Event()
+    conns: list[socket.socket] = []
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(("127.0.0.1", 0))
+    port = srv.getsockname()[1]
+    srv.listen(4)
+    srv.settimeout(0.2)
+
+    def _stall_server():
+        while not stop_server.is_set():
+            try:
+                conn, _ = srv.accept()
+                conns.append(conn)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+
+    th = threading.Thread(target=_stall_server, daemon=True)
+    th.start()
+
+    try:
+        client = UnifiedLLMClient()
+        loopback_base = f"http://127.0.0.1:{port}"
+
+        # ---- Case A: _call_openai_compatible (DeepSeek/OpenAI fallback) ----
+        monkeypatch.setattr(settings, "DEEPSEEK_API_KEY", "test-deepseek-key")
+        orig_post_with_deadline = client._post_with_deadline
+        seen_providers: list[str] = []
+
+        def _redirect_openai_to_loopback(url, *, provider, operation, protocol, timeout, **kwargs):
+            seen_providers.append(provider)
+            if "deepseek.com" in url or "openai.com" in url:
+                url = f"{loopback_base}/v1/chat/completions"
+            return orig_post_with_deadline(
+                url, provider=provider, operation=operation, protocol=protocol, timeout=timeout, **kwargs
+            )
+
+        monkeypatch.setattr(client, "_post_with_deadline", _redirect_openai_to_loopback)
+
+        obs_openai = {"exc": None, "elapsed": 99.0}
+        done_openai = threading.Event()
+
+        def _run_openai():
+            t0 = time.perf_counter()
+            try:
+                return client._call_openai_compatible("hello", None, 0.2, 128, False)
+            except BaseException as exc:
+                obs_openai["exc"] = type(exc).__name__
+                raise
+            finally:
+                obs_openai["elapsed"] = time.perf_counter() - t0
+                done_openai.set()
+
+        async def _sched_openai():
+            sched = TaskScheduler(
+                [ResearchTask("deepseek_fallback")],
+                max_concurrency=1,
+                task_policies={"deepseek_fallback": TaskPolicy(timeout_seconds=0.18, max_retries=0)},
+            )
+            return await sched.run(lambda t, d: run_in_thread_cancellable(_run_openai))
+
+        out_openai = asyncio.run(asyncio.wait_for(_sched_openai(), timeout=5.0))["deepseek_fallback"]
+        assert out_openai.status == TaskStatus.FAILED
+        assert isinstance(out_openai.error, TaskTimeoutError)
+        assert done_openai.wait(timeout=1.5)
+        assert obs_openai["exc"] == TaskCancelledError.__name__
+        assert obs_openai["elapsed"] < 1.2
+        assert "deepseek" in seen_providers
+        assert not client.http_client.is_closed
+
+        # ---- Case B: _call_local_cpu (Ollama /api/chat hitting loopback directly) ----
+        monkeypatch.setattr(client, "_post_with_deadline", orig_post_with_deadline)
+        monkeypatch.setattr(settings, "LOCAL_CPU_URL", loopback_base)
+        monkeypatch.setattr(
+            llm_mod,
+            "probe_ollama_models",
+            lambda base_url=None: {
+                "online": True,
+                "cpu_min_model": "qwen2.5:1.5b",
+                "cpu_max_model": "qwen2.5:7b-instruct",
+            },
+        )
+
+        obs_ollama = {"exc": None, "elapsed": 99.0}
+        done_ollama = threading.Event()
+
+        def _run_ollama():
+            t0 = time.perf_counter()
+            try:
+                return client._call_local_cpu("hello", model_tier="1.5b")
+            except BaseException as exc:
+                obs_ollama["exc"] = type(exc).__name__
+                raise
+            finally:
+                obs_ollama["elapsed"] = time.perf_counter() - t0
+                done_ollama.set()
+
+        async def _sched_ollama():
+            sched = TaskScheduler(
+                [ResearchTask("ollama_local")],
+                max_concurrency=1,
+                task_policies={"ollama_local": TaskPolicy(timeout_seconds=0.18, max_retries=0)},
+            )
+            return await sched.run(lambda t, d: run_in_thread_cancellable(_run_ollama))
+
+        out_ollama = asyncio.run(asyncio.wait_for(_sched_ollama(), timeout=5.0))["ollama_local"]
+        assert out_ollama.status == TaskStatus.FAILED
+        assert isinstance(out_ollama.error, TaskTimeoutError)
+        assert done_ollama.wait(timeout=1.5)
+        assert obs_ollama["exc"] == TaskCancelledError.__name__
+        assert obs_ollama["elapsed"] < 1.2
+        assert not client.http_client.is_closed
+    finally:
+        stop_server.set()
+        for c in conns:
+            try:
+                c.close()
+            except OSError:
+                pass
+        try:
+            srv.close()
+        except OSError:
+            pass
+        th.join(timeout=1.0)
+
+
+def test_wave6_p2_per_attempt_http_client_reuses_tcp_connection_and_still_cancels_promptly():
+    """
+    Mini performance & cancellation benchmark on a real HTTP/1.1 keep-alive loopback server:
+      - 5 sequential POST requests inside ONE `TaskScheduler` attempt reuse 1 single TCP
+        connection (`tcp_accept_count == 1`, `http_request_count == 5`), confirming per-attempt
+        connection pooling avoids per-request TCP/TLS handshake overhead.
+      - A subsequent stalled request on `/stall` STILL aborts cleanly within < 1.0s when the
+        attempt deadline (`0.18s`) expires, leaving the shared base `httpx.Client` open.
+    """
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    import httpx
+    from core.task_scheduler import TaskCancelledError, make_cancellable_post
+
+    metrics = {"tcp_accepts": 0, "http_requests": 0}
+    metrics_lock = threading.Lock()
+    stall_release = threading.Event()
+
+    class KeepAliveServer(ThreadingHTTPServer):
+        allow_reuse_address = True
+
+        def get_request(self):
+            conn, addr = super().get_request()
+            with metrics_lock:
+                metrics["tcp_accepts"] += 1
+            return conn, addr
+
+    class Handler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_POST(self):  # noqa: N802
+            content_len = int(self.headers.get("Content-Length") or 0)
+            if content_len > 0:
+                self.rfile.read(content_len)
+            with metrics_lock:
+                metrics["http_requests"] += 1
+            if self.path == "/stall":
+                stall_release.wait(timeout=5.0)
+                return
+            body = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Connection", "keep-alive")
+            self.end_headers()
+            self.wfile.write(body)
+
+    server = KeepAliveServer(("127.0.0.1", 0), Handler)
+    port = server.server_address[1]
+    srv_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    srv_thread.start()
+
+    try:
+        base_url = f"http://127.0.0.1:{port}"
+        with httpx.Client(timeout=30.0) as shared_client:
+            # ---- Phase 1: 5 consecutive requests inside 1 attempt -> MUST reuse 1 TCP socket ----
+            def _run_five_batched_posts() -> list[int]:
+                post_fn = make_cancellable_post(shared_client)
+                codes: list[int] = []
+                for idx in range(5):
+                    r = post_fn(f"{base_url}/batch/{idx}", json={"batch": idx}, timeout=10.0)
+                    codes.append(r.status_code)
+                return codes
+
+            async def _sched_pool():
+                sched = TaskScheduler(
+                    [ResearchTask("pooled_batches")],
+                    max_concurrency=1,
+                    task_policies={"pooled_batches": TaskPolicy(timeout_seconds=5.0, max_retries=0)},
+                )
+                return await sched.run(lambda t, d: run_in_thread_cancellable(_run_five_batched_posts))
+
+            t0 = time.perf_counter()
+            pool_out = asyncio.run(asyncio.wait_for(_sched_pool(), timeout=5.0))["pooled_batches"]
+            pool_elapsed = time.perf_counter() - t0
+            assert pool_out.status == TaskStatus.COMPLETED
+            assert pool_out.output == [200, 200, 200, 200, 200]
+            assert metrics["http_requests"] == 5
+            assert metrics["tcp_accepts"] == 1, f"Expected 1 reused TCP connection, opened {metrics['tcp_accepts']}!"
+            assert pool_elapsed < 2.0
+            assert not shared_client.is_closed
+
+            # ---- Phase 2: Stalled request inside a new attempt STILL aborts promptly ----
+            cancel_obs = {"exc": None, "elapsed": 99.0}
+            cancel_done = threading.Event()
+
+            def _run_stalled_post():
+                t_start = time.perf_counter()
+                try:
+                    post_fn = make_cancellable_post(shared_client)
+                    return post_fn(f"{base_url}/stall", json={"slow": True}, timeout=30.0)
+                except BaseException as exc:
+                    cancel_obs["exc"] = type(exc).__name__
+                    raise
+                finally:
+                    cancel_obs["elapsed"] = time.perf_counter() - t_start
+                    cancel_done.set()
+
+            async def _sched_stall():
+                sched = TaskScheduler(
+                    [ResearchTask("stalled_req")],
+                    max_concurrency=1,
+                    task_policies={"stalled_req": TaskPolicy(timeout_seconds=0.18, max_retries=0)},
+                )
+                return await sched.run(lambda t, d: run_in_thread_cancellable(_run_stalled_post))
+
+            stall_out = asyncio.run(asyncio.wait_for(_sched_stall(), timeout=5.0))["stalled_req"]
+            assert stall_out.status == TaskStatus.FAILED
+            assert isinstance(stall_out.error, TaskTimeoutError)
+            assert cancel_done.wait(timeout=1.5)
+            assert cancel_obs["exc"] == TaskCancelledError.__name__
+            assert cancel_obs["elapsed"] < 1.0
+            assert not shared_client.is_closed
+    finally:
+        stall_release.set()
+        server.shutdown()
+        server.server_close()
+        srv_thread.join(timeout=1.0)
+
+
+def test_wave6_p2_research_run_service_propagates_run_id_and_source_run_id_through_checkpoint_resume(
+    monkeypatch,
+    tmp_path,
+):
+    """
+    End-to-end API -> Graph -> SupervisorHub -> AgentTask -> SQLite Checkpoint & Resume test:
+      - Run 1 executed via `ResearchRunService.run()` populates `state["run_id"]`, propagates it
+        into dispatched `AgentTask.run_id`, stamps Scout traces, and saves it in SQLite checkpoints.
+      - Run 2 resumed via `ResearchRunService.resume()` runs under its NEW `run_id` while
+        preserving `source_run_id == run_1_id` in state and saved checkpoints.
+    """
+    import fitz
+    from api.research_runs import ResearchRequest, ResearchRunService
+    from core.config import RunConfig
+
+    db_path = tmp_path / "wave6_run_lineage.db"
+    monkeypatch.setattr(db, "DB_PATH", str(db_path))
+    db.init_db()
+
+    pdf_file = tmp_path / "sample_metrics.pdf"
+    doc = fitz.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Transformer (big) achieves 28.4 BLEU on WMT 2014 English-to-German.")
+    doc.save(str(pdf_file))
+    doc.close()
+
+    graph_mod = importlib.import_module("core.graph")
+    seen_task_run_ids: list[tuple[str, str | None]] = []
+    fail_reader_once = {"flag": True}
+
+    orig_get_runners = graph_mod.get_agent_runners
+
+    def _wrapped_get_runners(mode: str):
+        base = dict(orig_get_runners(mode))
+        for role_name in ("retrieval", "reader"):
+            orig_fn = base[role_name]
+
+            def _make_spy(rname, fn):
+                def _spy(state, *args, **kwargs):
+                    for t in state.get("pending_tasks") or []:
+                        if isinstance(t, dict) and t.get("role") == rname:
+                            seen_task_run_ids.append((rname, t.get("run_id")))
+                    if rname == "reader" and fail_reader_once["flag"]:
+                        fail_reader_once["flag"] = False
+                        raise RuntimeError("simulated_crash_before_reader_checkpoint")
+                    return fn(state, *args, **kwargs)
+                return _spy
+
+            base[role_name] = _make_spy(role_name, orig_fn)
+        return base
+
+    monkeypatch.setattr(graph_mod, "get_agent_runners", _wrapped_get_runners)
+
+    service = ResearchRunService()
+    cfg = RunConfig.capture().with_overrides(EXECUTION_MODE="cpu_min", SUPERVISOR_MODE="hub")
+
+    async def _exercise_api_run_and_resume():
+        # ---- Run 1: Crashes right as reader starts so latest checkpoint is pre-reader ----
+        req1 = ResearchRequest(
+            query="What BLEU score does Transformer (big) achieve?",
+            config=cfg,
+            mode="cpu_min",
+            pdf_path=str(pdf_file),
+            auto_scout=False,
+            parallel_retrieval=False,
+            supervisor_mode="hub",
+            max_reflection_loops=1,
+        )
+        handle1 = await service.start(req1)
+        res1 = await handle1.result()
+        run1_id = res1.record["id"]
+        assert run1_id.startswith("run_")
+        assert res1.record["status"] == "failed"
+
+        # Dispatched AgentTasks in Run 1 must carry `run_id == run1_id`!
+        assert any(role == "retrieval" and rid == run1_id for role, rid in seen_task_run_ids)
+        assert any(role == "reader" and rid == run1_id for role, rid in seen_task_run_ids)
+
+        # Saved SQLite checkpoints must record `run_id == run1_id`, including stamped Scout trace!
+        ckpts_1 = db.list_run_checkpoints(run1_id)
+        assert ckpts_1, "Expected saved SQLite checkpoints for Run 1"
+        latest_ckpt_1 = db.get_latest_run_checkpoint(run1_id)
+        assert latest_ckpt_1 is not None
+        assert latest_ckpt_1["state"].get("run_id") == run1_id
+
+        scout_ckpts = [c for c in ckpts_1 if c["node_name"] == "scout_node"]
+        assert scout_ckpts, "Expected scout_node checkpoint"
+        scout_traces = [
+            ev for ev in (latest_ckpt_1["state"].get("reasoning_trace") or [])
+            if isinstance(ev, dict) and ev.get("action") == "bypass_discovery"
+        ]
+        assert scout_traces and scout_traces[-1].get("run_id") == run1_id
+
+        # ---- Run 2: Resume from Run 1's latest SQLite checkpoint ----
+        seen_task_run_ids.clear()
+        handle2 = await service.resume(run1_id, config=cfg, mode="cpu_min")
+        res2 = await handle2.result()
+        run2_id = res2.record["id"]
+
+        assert run2_id != run1_id
+        assert res2.record["status"] == "completed"
+        # Tasks dispatched during Run 2 MUST use the new active `run2_id`, never stale `run1_id`!
+        assert any(role == "reader" and rid == run2_id for role, rid in seen_task_run_ids)
+        assert not any(rid == run1_id for _, rid in seen_task_run_ids)
+
+        latest_ckpt_2 = db.get_latest_run_checkpoint(run2_id)
+        assert latest_ckpt_2 is not None
+        assert latest_ckpt_2["state"].get("run_id") == run2_id
+        assert latest_ckpt_2["state"].get("source_run_id") == run1_id
+
+    asyncio.run(asyncio.wait_for(_exercise_api_run_and_resume(), timeout=30.0))
+
+
+def test_wave6_p2_terminal_status_blocked_and_dependency_mode_matrix(monkeypatch):
+    """
+    Verifies explicit terminal-status protocol semantics (`TERMINAL_RESULT_STATUS_MAP`):
+      - `blocked` (e.g. Scout rejection/clarification) maps to terminal `SKIPPED`:
+        * Blocks `dependency_mode="success"` (`SKIPPED`, `blocked_by=["scout_blocked_1"]`)
+        * Satisfies `dependency_mode="terminal"` (task EXECUTES cleanly!)
+      - `failed`, `skipped`, `cancelled` likewise block `success` and satisfy `terminal`.
+      - `unknown` external dependency blocks BOTH `success` AND `terminal`!
+    """
+    from core.agent_protocol import TERMINAL_RESULT_STATUS_MAP, resolve_terminal_task_status
+
+    assert TERMINAL_RESULT_STATUS_MAP["blocked"] == "SKIPPED"
+    assert resolve_terminal_task_status("blocked") == "SKIPPED"
+    assert resolve_terminal_task_status("pending") is None
+
+    graph_mod = importlib.import_module("core.graph")
+    ran_queries: list[str] = []
+
+    def tracking_retrieval(state: dict[str, Any]) -> dict[str, Any]:
+        q = str(state.get("query") or "")
+        ran_queries.append(q)
+        return {"retrieved_docs": [{"id": f"c_{q}", "doc_id": "d1", "page_no": 1, "text": f"Hit {q} 77."}]}
+
+    runners = {
+        "retrieval": tracking_retrieval,
+        "reader": lambda s: {"source_units": list(s.get("retrieved_docs") or [])},
+        "summarizer": lambda s: {"answer": "Hit 77 [1].", "claims": [{"id": "cl1", "text": "Hit 77.", "evidence_ids": ["c_term_blocked"]}]},
+        "fact_checker": lambda s: {
+            "fact_check_label": "support",
+            "verified_claims": [{"id": "cl1", "claim_text": "Hit 77.", "status": "SUPPORT", "evidence_ids": ["c_term_blocked"]}],
+            "rejected_claims": [],
+        },
+        "writer": lambda s: {"final_report": "Hit 77 [1]."},
+    }
+    monkeypatch.setattr(graph_mod, "get_agent_runners", lambda mode: runners)
+    monkeypatch.setattr(graph_mod.ScoutAgent, "run", lambda self, s: {"pdf_path": "d1.pdf", "pdf_paths": ["d1.pdf"]})
+    monkeypatch.setattr(graph_mod, "add_figure_evidence", lambda inputs, update, mode: update)
+
+    app = build_research_rag_graph(
+        "cpu_min",
+        auto_scout=False,
+        supervisor_mode="hub",
+        parallel_retrieval=True,
+        start_at_node="parallel_dispatch_node",
+    )
+
+    tasks = [
+        AgentTask(
+            role="retrieval", objective="success on blocked", task_id="t_succ_blocked",
+            dependencies=("scout_blocked_1",),
+            metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "succ_blocked", "dependency_mode": "success"},
+        ),
+        AgentTask(
+            role="retrieval", objective="terminal on blocked", task_id="t_term_blocked",
+            dependencies=("scout_blocked_1",),
+            metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "term_blocked", "dependency_mode": "terminal"},
+        ),
+        AgentTask(
+            role="retrieval", objective="terminal on failed/cancelled", task_id="t_term_fail_cancel",
+            dependencies=("ext_failed", "ext_cancelled"),
+            metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "term_fc", "dependency_mode": "terminal"},
+        ),
+        AgentTask(
+            role="retrieval", objective="terminal on unknown", task_id="t_term_unknown",
+            dependencies=("ext_unknown_999",),
+            metadata={"parallel_batch": True, "batch_kind": "sub_query", "target_query": "term_unknown", "dependency_mode": "terminal"},
+        ),
+    ]
+
+    out = app.invoke({
+        "query": "blocked and terminal matrix",
+        "pdf_path": "d1.pdf",
+        "pdf_paths": ["d1.pdf"],
+        "max_reflection_loops": 0,
+        "last_result": {"role": "scout", "task_id": "scout_blocked_1", "status": "blocked"},
+        "reasoning_trace": [{
+            "action": "research_dag_executed",
+            "tasks": [
+                {"id": "ext_failed", "status": "FAILED"},
+                {"id": "ext_cancelled", "status": "CANCELLED"},
+            ],
+        }],
+        "pending_tasks": [t.to_dict() for t in tasks],
+    })
+
+    assert set(ran_queries) == {"term_blocked", "term_fc"}
+    dag_ev = [e for e in out["reasoning_trace"] if e.get("action") == "research_dag_executed"][-1]
+    by_id = {t["id"]: t for t in dag_ev["tasks"]}
+    assert by_id["t_succ_blocked"]["status"] == "SKIPPED"
+    assert by_id["t_succ_blocked"]["blocked_by"] == ["scout_blocked_1"]
+    assert by_id["t_term_blocked"]["status"] == "COMPLETED"
+    assert by_id["t_term_fail_cancel"]["status"] == "COMPLETED"
+    assert by_id["t_term_unknown"]["status"] == "SKIPPED"
+    assert by_id["t_term_unknown"]["blocked_by"] == ["ext_unknown_999"]
+
+
+
 

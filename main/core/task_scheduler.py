@@ -29,6 +29,8 @@ class _AttemptControl:
         self._hooks: dict[int, Callable[[], None]] = {}
         self._next_hook_id = 0
         self._worker_done_events: list[Event] = []
+        self._pooled_clients: dict[int, Any] = {}
+        self._closed = False
         self._parent_unregister: Callable[[], None] | None = None
 
         if parent is not None:
@@ -45,11 +47,58 @@ class _AttemptControl:
             self.cancel_event.set()
             hooks = list(self._hooks.values())
             self._hooks.clear()
+            clients = list(self._pooled_clients.values())
+            self._pooled_clients.clear()
+        for client in clients:
+            _abort_httpx_client_sockets(client)
         for callback in hooks:
             try:
                 callback()
             except Exception:
                 pass
+
+    def close(self) -> None:
+        """Close all per-attempt pooled HTTP clients cleanly when the attempt finishes."""
+        with self._lock:
+            self._closed = True
+            clients = list(self._pooled_clients.values())
+            self._pooled_clients.clear()
+        for client in clients:
+            try:
+                client.close()
+            except Exception:
+                pass
+
+    def get_or_create_http_client(self, base_client: Any) -> Any:
+        """
+        Return a per-attempt pooled `httpx.Client` cloned from `base_client` so repeated HTTP calls
+        within the same task attempt reuse TCP/TLS keep-alive connections while remaining cleanly
+        cancellable without closing any shared singleton client.
+        """
+        key = id(base_client)
+        with self._lock:
+            if self.cancel_event.is_set() or self._closed:
+                raise TaskCancelledError("Scheduled task cooperatively cancelled before HTTP client dispatch.")
+            existing = self._pooled_clients.get(key)
+            if existing is not None and not getattr(existing, "is_closed", False):
+                return existing
+            import httpx
+            client_kwargs: dict[str, Any] = {
+                "timeout": base_client.timeout,
+                "headers": dict(base_client.headers),
+                "follow_redirects": bool(getattr(base_client, "follow_redirects", False)),
+            }
+            if getattr(base_client, "auth", None) is not None:
+                client_kwargs["auth"] = base_client.auth
+            base_url = getattr(base_client, "base_url", None)
+            if base_url and str(base_url):
+                client_kwargs["base_url"] = base_url
+            event_hooks = getattr(base_client, "event_hooks", None)
+            if isinstance(event_hooks, dict) and any(event_hooks.values()):
+                client_kwargs["event_hooks"] = {k: list(v) for k, v in event_hooks.items()}
+            pooled = httpx.Client(**client_kwargs)
+            self._pooled_clients[key] = pooled
+            return pooled
 
     def detach_parent(self) -> None:
         unreg = self._parent_unregister
@@ -214,9 +263,9 @@ def make_cancellable_post(client: Any) -> Callable[..., Any]:
     """
     Wrap `client.post` so requests running inside a `TaskScheduler` attempt:
       1. Clamp `timeout` to the remaining task/schedule deadline (`effective_http_timeout`).
-      2. Abort real in-flight TCP sockets immediately upon cooperative cancellation via a
-         per-request scoped `httpx.Client` hooked into the attempt's cancel callbacks
-         (without ever closing a shared singleton `client`).
+      2. Reuse one per-attempt pooled `httpx.Client` (preserving TCP/TLS keep-alive pooling across
+         multi-batch requests inside the same attempt) that is aborted & closed on cancellation
+         without ever closing a shared singleton `client`.
       3. Preserve custom `httpx.MockTransport` and monkeypatched `client.post` callables.
     """
     def _post(url: str, **kwargs: Any) -> Any:
@@ -235,18 +284,18 @@ def make_cancellable_post(client: Any) -> Callable[..., Any]:
                     raise TaskCancelledError("Scheduled task deadline exhausted before HTTP request.")
                 req_kwargs["timeout"] = max(0.01, rem)
 
-        use_scoped_client = False
+        use_attempt_pool = False
         try:
             import httpx
-            use_scoped_client = (
+            use_attempt_pool = (
                 isinstance(client, httpx.Client)
                 and type(getattr(client, "_transport", None)) is httpx.HTTPTransport
                 and "post" not in getattr(client, "__dict__", {})
             )
         except Exception:
-            use_scoped_client = False
+            use_attempt_pool = False
 
-        if not use_scoped_client:
+        if not use_attempt_pool:
             try:
                 resp = client.post(url, **req_kwargs)
             except Exception:
@@ -255,26 +304,13 @@ def make_cancellable_post(client: Any) -> Callable[..., Any]:
             raise_if_task_cancelled("http_post_response")
             return resp
 
-        import httpx
-        scoped_timeout = req_kwargs.get("timeout", client.timeout)
-        scoped = httpx.Client(
-            timeout=scoped_timeout,
-            headers=dict(client.headers),
-            follow_redirects=bool(getattr(client, "follow_redirects", False)),
-        )
-        unregister = control.register_hook(lambda: _abort_httpx_client_sockets(scoped))
+        pooled = control.get_or_create_http_client(client)
         try:
             raise_if_task_cancelled("http_pre_send")
-            resp = scoped.post(url, **req_kwargs)
+            resp = pooled.post(url, **req_kwargs)
         except Exception:
             raise_if_task_cancelled("http_aborted_in_flight")
             raise
-        finally:
-            unregister()
-            try:
-                scoped.close()
-            except Exception:
-                pass
         raise_if_task_cancelled("http_post_response")
         return resp
 
@@ -401,6 +437,7 @@ async def _execute(
                 if deadline.expired() or (expires_at is not None and clock() >= expires_at):
                     control.cancel()
         finally:
+            control.close()
             control.detach_parent()
             _CURRENT_CANCEL_EVENT.reset(cancel_token)
             _CURRENT_ATTEMPT_CONTROL.reset(control_token)
@@ -550,6 +587,7 @@ class TaskScheduler:
             # asyncio.to_thread cannot be forcibly killed and exit cooperatively via schedule_control
             # (cancel_event + deadline-clamped socket timeouts + registered socket-abort hooks).
             schedule_control.cancel()
+            schedule_control.close()
             schedule_control.detach_parent()
             try:
                 for task in self.tasks.values():
