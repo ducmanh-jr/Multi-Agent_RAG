@@ -338,6 +338,8 @@ class AgentState(TypedDict, total=False):
     written_report_data: dict[str, Any]
 
     # 7. Orchestration & Budget Controls
+    run_id: Optional[str]
+    source_run_id: Optional[str]
     retry_count: int
     max_reflection_loops: int
     enable_reader_handoff: bool

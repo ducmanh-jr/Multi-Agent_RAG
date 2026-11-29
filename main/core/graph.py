@@ -16,6 +16,7 @@ from core.agent_protocol import (
     compact_result_summary,
     make_agent_message,
     normalize_decision_dict,
+    resolve_terminal_task_status,
 )
 from core.citation_audit import citation_location, get_citation_audit, write_with_citation_audit
 from core.comparison_plan import (
@@ -82,6 +83,8 @@ def _collect_run_task_statuses(state: AgentState) -> dict[str, TaskStatus]:
     Reconstruct known terminal task statuses across the current research run from Blackboard state
     (`research_dag`, `reasoning_trace`, `agent_messages`, `last_result`) so out-of-batch
     `AgentTask.dependencies` are verified against real execution history rather than silently dropped.
+    Uses `resolve_terminal_task_status` so explicit terminal statuses (including Scout `blocked -> SKIPPED`)
+    are distinguished cleanly from unknown/pending dependencies.
     """
     statuses: dict[str, TaskStatus] = {}
 
@@ -93,9 +96,9 @@ def _collect_run_task_statuses(state: AgentState) -> dict[str, TaskStatus]:
                 if not isinstance(node, dict):
                     continue
                 nid = str(node.get("id") or "").strip()
-                st = _TERMINAL_TASK_STATUS_MAP.get(str(node.get("status") or "").strip().upper())
-                if nid and st is not None:
-                    statuses[nid] = st
+                resolved = resolve_terminal_task_status(node.get("status"))
+                if nid and resolved is not None:
+                    statuses[nid] = _TERMINAL_TASK_STATUS_MAP[resolved]
 
     for ev in state.get("reasoning_trace") or []:
         if not isinstance(ev, dict):
@@ -104,9 +107,9 @@ def _collect_run_task_statuses(state: AgentState) -> dict[str, TaskStatus]:
             if not isinstance(t, dict):
                 continue
             tid = str(t.get("id") or "").strip()
-            st = _TERMINAL_TASK_STATUS_MAP.get(str(t.get("status") or "").strip().upper())
-            if tid and st is not None:
-                statuses[tid] = st
+            resolved = resolve_terminal_task_status(t.get("status"))
+            if tid and resolved is not None:
+                statuses[tid] = _TERMINAL_TASK_STATUS_MAP[resolved]
         if ev.get("action") == "supervisor_parallel_batch_completed" and ev.get("batch_id"):
             bid = str(ev["batch_id"]).strip()
             if bid:
@@ -117,6 +120,11 @@ def _collect_run_task_statuses(state: AgentState) -> dict[str, TaskStatus]:
             continue
         tid = str(msg.get("task_id") or "").strip()
         if not tid:
+            continue
+        summary = msg.get("summary") if isinstance(msg.get("summary"), dict) else {}
+        explicit_msg_status = resolve_terminal_task_status(summary.get("status") or msg.get("status"))
+        if explicit_msg_status is not None:
+            statuses[tid] = _TERMINAL_TASK_STATUS_MAP[explicit_msg_status]
             continue
         kind = str(msg.get("kind") or "").strip().lower()
         mtype = str(msg.get("message_type") or "").strip().lower()
@@ -129,17 +137,9 @@ def _collect_run_task_statuses(state: AgentState) -> dict[str, TaskStatus]:
 
     last_res = state.get("last_result")
     if isinstance(last_res, dict):
-        lr_status = str(last_res.get("status") or "").strip().lower()
-        mapped: TaskStatus | None = None
-        if lr_status == "completed":
-            mapped = TaskStatus.COMPLETED
-        elif lr_status in {"failed", "error"}:
-            mapped = TaskStatus.FAILED
-        elif lr_status == "skipped":
-            mapped = TaskStatus.SKIPPED
-        elif lr_status == "cancelled":
-            mapped = TaskStatus.CANCELLED
-        if mapped is not None:
+        resolved_lr = resolve_terminal_task_status(last_res.get("status"))
+        if resolved_lr is not None:
+            mapped = _TERMINAL_TASK_STATUS_MAP[resolved_lr]
             for key in ("task_id", "batch_id"):
                 tid = str(last_res.get(key) or "").strip()
                 if tid:
