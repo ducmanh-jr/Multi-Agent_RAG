@@ -59,6 +59,22 @@ ALLOWED_HANDOFF_TARGETS: dict[str, set[str]] = {
     "writer": {"summarizer", "fact_checker"},
 }
 
+# Policy matrix for normal forward progression (`action == "proceed"`).
+# Kept separate from corrective `ALLOWED_HANDOFF_TARGETS` so validated progression
+# does not consume corrective retry/handoff budgets or alter dead-edge invariants.
+ALLOWED_PROCEED_TARGETS: dict[str, set[str]] = {
+    "supervisor": {"scout", "retrieval"},
+    "scout": {"retrieval"},
+    "retrieval": {"reader"},
+    "reader": {"summarizer"},
+    "summarizer": {"fact_checker"},
+    "fact_checker": {"writer"},
+    "writer": set(),
+    "comparison_review": {"writer", "summarizer", "comparison_review"},
+}
+
+VALID_PROCEED_SENDERS: frozenset[str] = VALID_SENDERS | {"comparison_review"}
+
 ACTION_TO_HANDOFF_REASON: dict[str, str] = {
     "request_more_evidence": "missing_evidence",
     "request_unread_chunks": "unread_chunks",
@@ -539,7 +555,10 @@ def supervisor_evaluate_decision(
     elif decision.status not in VALID_DECISION_STATUSES:
         rejection_reason = f"invalid_decision_status:{decision.status}"
     elif decision.action == "escalate_or_finalize":
-        rejection_reason = None
+        if decision.round_index != current_round:
+            rejection_reason = f"round_index_mismatch:{decision.round_index}!={current_round}"
+        else:
+            rejection_reason = None
     elif decision.source_agent in disabled_senders:
         rejection_reason = f"agent_handoff_disabled:{decision.source_agent}"
     elif total_used >= effective_total_limit:
@@ -594,6 +613,75 @@ def supervisor_evaluate_decision(
     if not approved or decision.action == "escalate_or_finalize":
         return None, audit_event
     return decision.to_handoff(), audit_event
+
+
+def supervisor_evaluate_proceed(
+    decision: AgentDecision | Mapping[str, Any] | None,
+    state: AgentState,
+    *,
+    expected_sender: str | None = None,
+) -> tuple[str | None, dict[str, Any] | None]:
+    """
+    Validate a specialist's forward-progression (`action == "proceed"`) proposal against
+    sender identity, schema invariants, round index, `ALLOWED_PROCEED_TARGETS`, and
+    zero-hallucination safety gates without consuming corrective handoff budgets.
+    Returns `(approved_target_role_or_none, audit_event)`.
+    """
+    if decision is None:
+        return None, None
+    if not isinstance(decision, AgentDecision):
+        if isinstance(decision, Mapping):
+            fallback_sender: Sender = (expected_sender or str(decision.get("source_agent") or "fact_checker"))  # type: ignore[assignment]
+            decision = _coerce_explicit_decision(fallback_sender, decision, state)
+            if decision is None:
+                return None, None
+        else:
+            return None, None
+    if decision.action != "proceed":
+        return None, None
+
+    current_round = int(state.get("retry_count") or 0)
+    target = str(decision.target_agent or "").strip() or None
+    allowed_targets = ALLOWED_PROCEED_TARGETS.get(decision.source_agent, set())
+
+    rejection_reason: str | None = None
+    if expected_sender is not None and decision.source_agent != expected_sender:
+        rejection_reason = f"source_agent_mismatch:{decision.source_agent}!={expected_sender}"
+    elif decision.source_agent not in VALID_PROCEED_SENDERS:
+        rejection_reason = f"invalid_source_agent:{decision.source_agent}"
+    elif decision.status not in VALID_DECISION_STATUSES:
+        rejection_reason = f"invalid_decision_status:{decision.status}"
+    elif decision.round_index != current_round:
+        rejection_reason = f"round_index_mismatch:{decision.round_index}!={current_round}"
+    elif target is not None and target not in allowed_targets:
+        rejection_reason = f"proceed_target_not_permitted:{decision.source_agent}->{target}"
+    elif decision.source_agent == "fact_checker" and target == "writer":
+        from core.figure_qa import figure_context
+
+        explicit_visual_ok = bool(figure_context(state).get("explicit") and not state.get("rejected_claims"))
+        if not fact_check_accepted(state) and not explicit_visual_ok:
+            rejection_reason = "fact_check_not_accepted_for_writer"
+
+    approved = rejection_reason is None
+    audit_event = {
+        "action": "supervisor_proceed_evaluated",
+        "node": "SupervisorGatekeeper",
+        "decision_id": decision.decision_id,
+        "task_id": decision.task_id,
+        "source_agent": decision.source_agent,
+        "proposed_action": decision.action,
+        "proposed_status": decision.status,
+        "proposed_round_index": decision.round_index,
+        "target_agent": target,
+        "reason": decision.reason or "proceed",
+        "round_index": current_round,
+        "approved": approved,
+        "decision_state": "APPROVED" if approved else "REJECTED",
+        "rejection_reason": rejection_reason,
+    }
+    if not approved:
+        return None, audit_event
+    return target, audit_event
 
 
 def evaluate_agent_handoff(sender: Sender, state: AgentState) -> tuple[Handoff | None, dict[str, Any] | None]:

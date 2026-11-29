@@ -1,14 +1,49 @@
 """Bounded asynchronous execution of a validated research DAG."""
 
 import asyncio
+import contextvars
 import math
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
-from threading import Lock
+from threading import Event, Lock
 from types import MappingProxyType
 from typing import Any
 
 from core.research_tasks import DependencyStatus, ResearchPlan, ResearchTask, TaskStatus
+
+
+_CURRENT_CANCEL_EVENT: contextvars.ContextVar[Event | None] = contextvars.ContextVar(
+    "task_scheduler_cancel_event",
+    default=None,
+)
+
+
+def get_current_cancel_event() -> Event | None:
+    """Return the cooperative cancellation `threading.Event` for the active scheduled attempt, if any."""
+    return _CURRENT_CANCEL_EVENT.get()
+
+
+def is_task_cancelled() -> bool:
+    """Return True when the active scheduled attempt has timed out or been cancelled."""
+    ev = _CURRENT_CANCEL_EVENT.get()
+    return bool(ev is not None and ev.is_set())
+
+
+async def run_in_thread_cancellable(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """
+    Execute a synchronous callable inside a worker thread while propagating the active
+    `TaskScheduler` cooperative cancellation `Event` and short-circuiting if already cancelled.
+    """
+    cancel_event = _CURRENT_CANCEL_EVENT.get()
+    if cancel_event is not None and cancel_event.is_set():
+        raise asyncio.CancelledError("Task cancelled before worker thread dispatch.")
+
+    def _invoke() -> Any:
+        if cancel_event is not None and cancel_event.is_set():
+            raise asyncio.CancelledError("Task cancelled before worker execution.")
+        return func(*args, **kwargs)
+
+    return await asyncio.to_thread(_invoke)
 
 
 class TaskTimeoutError(TimeoutError):
@@ -77,13 +112,26 @@ async def _execute(
         attempt += 1
         attempt_counts[task.id] = attempt
         deadline = asyncio.timeout(policy.timeout_seconds)
+        attempt_cancel = Event()
+        cancel_token = _CURRENT_CANCEL_EVENT.set(attempt_cancel)
         error = None
         output = None
         try:
-            async with deadline:
-                output = await executor(task, dependencies)
-        except Exception as exc:
-            error = exc
+            try:
+                async with deadline:
+                    output = await executor(task, dependencies)
+            except Exception as exc:
+                attempt_cancel.set()
+                error = exc
+            except BaseException:
+                attempt_cancel.set()
+                raise
+            finally:
+                expires_at = deadline.when()
+                if deadline.expired() or (expires_at is not None and clock() >= expires_at):
+                    attempt_cancel.set()
+        finally:
+            _CURRENT_CANCEL_EVENT.reset(cancel_token)
         if execution is not None and execution.cancelling():
             raise asyncio.CancelledError
         expires_at = deadline.when()

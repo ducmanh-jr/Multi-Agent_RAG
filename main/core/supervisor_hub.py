@@ -27,6 +27,7 @@ from core.coordination import (
     fact_check_accepted,
     next_handoff_budgets,
     supervisor_evaluate_decision,
+    supervisor_evaluate_proceed,
 )
 from core.figure_qa import figure_context
 from core.provider_router import is_gemini_permitted
@@ -233,6 +234,14 @@ def supervisor_hub_step(
     last_result = state.get("last_result") if isinstance(state.get("last_result"), Mapping) else {}
     last_role = str(last_result.get("role") or "").strip()
     raw_decision = last_result.get("decision") if isinstance(last_result.get("decision"), Mapping) else None
+    parent_task_id = str(last_result.get("task_id") or "").strip() or None
+    run_id = str(state.get("run_id") or "").strip() or None
+    correlation_id = (
+        str(last_result.get("correlation_id") or "").strip()
+        or parent_task_id
+        or run_id
+        or None
+    )
 
     trace: list[dict[str, Any]] = []
     messages: list[dict[str, Any]] = []
@@ -247,6 +256,9 @@ def supervisor_hub_step(
             sender="supervisor",
             reason="hub_step_limit_reached",
             round_index=round_idx,
+            parent_task_id=parent_task_id,
+            correlation_id=correlation_id,
+            run_id=run_id,
         )
         trace.append({
             "node": "SupervisorHub",
@@ -255,6 +267,8 @@ def supervisor_hub_step(
             "next_node": "escalation_node",
             "reason": "hub_step_limit_reached",
             "task_id": esc_task.task_id,
+            "parent_task_id": esc_task.parent_task_id,
+            "correlation_id": esc_task.correlation_id,
             "round_index": round_idx,
         })
         messages.append(make_agent_message(
@@ -264,6 +278,8 @@ def supervisor_hub_step(
             action="escalate_or_finalize",
             reason="hub_step_limit_reached",
             task_id=esc_task.task_id,
+            parent_task_id=esc_task.parent_task_id,
+            correlation_id=esc_task.correlation_id,
             round_index=round_idx,
         ))
         return {
@@ -274,13 +290,13 @@ def supervisor_hub_step(
 
     # Case 1: Evaluate specialist's explicit decision when present
     approved_handoff = None
+    approved_proceed_target: str | None = None
     audit_event: dict[str, Any] | None = None
     evaluated_terminal = False
 
     if last_role and raw_decision:
         action = str(raw_decision.get("action") or "proceed").strip()
         if action == "escalate_or_finalize":
-            evaluated_terminal = True
             _, audit_event = supervisor_evaluate_decision(
                 raw_decision,
                 {**state, "allow_scout_handoff": allow_scout_handoff},
@@ -288,7 +304,41 @@ def supervisor_hub_step(
             )
             if audit_event is not None:
                 trace.append(audit_event)
-        elif action != "proceed":
+                evaluated_terminal = bool(audit_event.get("approved"))
+                messages.append(make_agent_message(
+                    sender="supervisor",
+                    recipient=last_role,
+                    kind="decision_approved" if evaluated_terminal else "decision_rejected",
+                    action=str(audit_event.get("proposed_action") or action),
+                    reason=str(audit_event.get("rejection_reason") or audit_event.get("reason") or ""),
+                    task_id=audit_event.get("task_id") or parent_task_id,
+                    parent_task_id=parent_task_id,
+                    correlation_id=correlation_id,
+                    focus=raw_decision.get("parameters", {}).get("focus") if isinstance(raw_decision.get("parameters"), Mapping) else (),
+                    summary={"approved": evaluated_terminal, "terminal": True},
+                    round_index=round_idx,
+                ))
+        elif action == "proceed":
+            approved_proceed_target, proceed_audit = supervisor_evaluate_proceed(
+                raw_decision,
+                state,
+                expected_sender=last_role,
+            )
+            if proceed_audit is not None and not proceed_audit.get("approved"):
+                trace.append(proceed_audit)
+                messages.append(make_agent_message(
+                    sender="supervisor",
+                    recipient=last_role,
+                    kind="decision_rejected",
+                    action="proceed",
+                    reason=str(proceed_audit.get("rejection_reason") or "proceed_rejected"),
+                    task_id=proceed_audit.get("task_id") or parent_task_id,
+                    parent_task_id=parent_task_id,
+                    correlation_id=correlation_id,
+                    summary={"approved": False, "target_agent": proceed_audit.get("target_agent")},
+                    round_index=round_idx,
+                ))
+        else:
             reviewed_state = {
                 **state,
                 "allow_scout_handoff": allow_scout_handoff,
@@ -306,7 +356,9 @@ def supervisor_hub_step(
                     kind="decision_approved" if audit_event.get("approved") else "decision_rejected",
                     action=str(audit_event.get("proposed_action") or action),
                     reason=str(audit_event.get("rejection_reason") or audit_event.get("reason") or ""),
-                    task_id=audit_event.get("task_id"),
+                    task_id=audit_event.get("task_id") or parent_task_id,
+                    parent_task_id=parent_task_id,
+                    correlation_id=correlation_id,
                     focus=raw_decision.get("parameters", {}).get("focus") if isinstance(raw_decision.get("parameters"), Mapping) else (),
                     summary={"approved": bool(audit_event.get("approved")), "budget_category": audit_event.get("budget_category")},
                     round_index=round_idx,
@@ -344,6 +396,11 @@ def supervisor_hub_step(
             round_index=attempt,
             task_id=approved_handoff.task_id or "",
             metadata=task_meta,
+            parent_task_id=parent_task_id,
+            correlation_id=correlation_id,
+            run_id=run_id,
+            dependencies=(parent_task_id,) if parent_task_id else (),
+            priority=1,
         )
 
         # Replan Research DAG if Fact-Checker requested new evidence for gaps
@@ -382,6 +439,8 @@ def supervisor_hub_step(
             "reason": approved_handoff.reason,
             "policy_source": "agent_decision",
             "task_id": next_task.task_id,
+            "parent_task_id": next_task.parent_task_id,
+            "correlation_id": next_task.correlation_id,
             "round_index": attempt,
         })
         messages.append(make_agent_message(
@@ -391,6 +450,8 @@ def supervisor_hub_step(
             action=str((raw_decision or {}).get("action") or approved_handoff.reason),
             reason=approved_handoff.reason,
             task_id=next_task.task_id,
+            parent_task_id=next_task.parent_task_id,
+            correlation_id=next_task.correlation_id,
             focus=approved_handoff.focus,
             summary={"retry_count": attempt, "budget_category": budget_cat},
             round_index=attempt,
@@ -425,6 +486,9 @@ def supervisor_hub_step(
             sender=last_role or "supervisor",
             reason=str((raw_decision or {}).get("reason") or "escalate_or_finalize"),
             round_index=round_idx,
+            parent_task_id=parent_task_id,
+            correlation_id=correlation_id,
+            run_id=run_id,
         )
         trace.append({
             "node": "SupervisorHub",
@@ -434,6 +498,8 @@ def supervisor_hub_step(
             "reason": esc_task.reason,
             "policy_source": "agent_terminal",
             "task_id": esc_task.task_id,
+            "parent_task_id": esc_task.parent_task_id,
+            "correlation_id": esc_task.correlation_id,
             "round_index": round_idx,
         })
         messages.append(make_agent_message(
@@ -443,6 +509,8 @@ def supervisor_hub_step(
             action="escalate_or_finalize",
             reason=esc_task.reason,
             task_id=esc_task.task_id,
+            parent_task_id=esc_task.parent_task_id,
+            correlation_id=esc_task.correlation_id,
             round_index=round_idx,
         ))
         return {
@@ -451,9 +519,26 @@ def supervisor_hub_step(
             "reasoning_trace": trace,
         }
 
-    # Case 4: Deterministic fast-path (+ optional selective LLM arbitration on genuine ambiguity)
-    next_role = _next_default_role(last_role, state, comparison_plan=comparison_plan)
-    policy_source = "deterministic_fast_path"
+    # Case 4: Policy-checked agent `proceed` target OR deterministic fast-path (+ selective LLM arbitration)
+    default_next_role = _next_default_role(last_role, state, comparison_plan=comparison_plan)
+    active_comparison_override = bool(
+        comparison_plan
+        and last_role in {"retrieval", "reader"}
+        and comparison_schedule(state.get("reasoning_trace") or []) is not None
+    )
+    scout_terminal_override = bool(last_role == "scout" and default_next_role == END)
+
+    if (
+        approved_proceed_target
+        and approved_proceed_target in _ROLE_TO_NODE
+        and not active_comparison_override
+        and not scout_terminal_override
+    ):
+        next_role = approved_proceed_target
+        policy_source = "agent_proceed_approved"
+    else:
+        next_role = default_next_role
+        policy_source = "deterministic_fast_path"
 
     # Optional LLM arbitration ONLY when Fact-Checker has ambiguous conflict + remaining budget
     if (
@@ -552,6 +637,7 @@ def supervisor_hub_step(
         batch_kind = ""
         if len(sub_queries) >= 2:
             batch_kind = "sub_query"
+            batch_corr = correlation_id or f"batch_sub_query_r{round_idx}"
             for idx_q, sub_q in enumerate(sub_queries[:3], start=1):
                 parallel_tasks.append(AgentTask(
                     role="retrieval",
@@ -562,9 +648,14 @@ def supervisor_hub_step(
                     round_index=round_idx,
                     task_id=f"investigate_{idx_q}",
                     metadata={"parallel_batch": True, "batch_kind": "sub_query", "branch_index": idx_q, "target_query": sub_q},
+                    parent_task_id=parent_task_id,
+                    correlation_id=batch_corr,
+                    run_id=run_id,
+                    deadline_seconds=75.0,
                 ))
         elif len(selected_pdfs) >= 2:
             batch_kind = "document"
+            batch_corr = correlation_id or f"batch_document_r{round_idx}"
             for idx_d, pdf_p in enumerate(selected_pdfs[:6], start=1):
                 parallel_tasks.append(AgentTask(
                     role="retrieval",
@@ -576,6 +667,10 @@ def supervisor_hub_step(
                     round_index=round_idx,
                     task_id=f"doc_fanout_{idx_d}",
                     metadata={"parallel_batch": True, "batch_kind": "document", "branch_index": idx_d, "target_pdf": pdf_p},
+                    parent_task_id=parent_task_id,
+                    correlation_id=batch_corr,
+                    run_id=run_id,
+                    deadline_seconds=75.0,
                 ))
 
         if len(parallel_tasks) >= 2:
@@ -589,6 +684,8 @@ def supervisor_hub_step(
                 "policy_source": "parallel_hub_scheduler",
                 "batch_size": len(parallel_tasks),
                 "task_ids": task_ids,
+                "parent_task_id": parent_task_id,
+                "correlation_id": parallel_tasks[0].correlation_id,
                 "round_index": round_idx,
             })
             for ptask in parallel_tasks:
@@ -599,6 +696,8 @@ def supervisor_hub_step(
                     action=f"parallel_{batch_kind}_batch",
                     reason=ptask.reason,
                     task_id=ptask.task_id,
+                    parent_task_id=ptask.parent_task_id,
+                    correlation_id=ptask.correlation_id,
                     focus=ptask.focus,
                     summary={"parallel_batch": True, "batch_kind": batch_kind, "batch_size": len(parallel_tasks)},
                     round_index=round_idx,
@@ -619,6 +718,10 @@ def supervisor_hub_step(
         budget_category=handoff_budget_cat,
         round_index=round_idx,
         metadata=handoff_meta,
+        parent_task_id=parent_task_id,
+        correlation_id=correlation_id,
+        run_id=run_id,
+        dependencies=(parent_task_id,) if parent_task_id else (),
     )
     trace.append({
         "node": "SupervisorHub",
@@ -628,6 +731,8 @@ def supervisor_hub_step(
         "reason": handoff_reason,
         "policy_source": policy_source,
         "task_id": next_task.task_id,
+        "parent_task_id": next_task.parent_task_id,
+        "correlation_id": next_task.correlation_id,
         "round_index": round_idx,
     })
     messages.append(make_agent_message(
@@ -637,6 +742,8 @@ def supervisor_hub_step(
         action="execute_task",
         reason=handoff_reason,
         task_id=next_task.task_id,
+        parent_task_id=next_task.parent_task_id,
+        correlation_id=next_task.correlation_id,
         focus=handoff_focus,
         round_index=round_idx,
     ))

@@ -1,4 +1,4 @@
-# Version constraints for the Windows Research V2 baseline on Python 3.11.9.
+# Cross-platform version constraints for the Research V2 baseline on Python 3.11 (Windows + Ubuntu CI).
 # Install with: python -m pip install -r requirements.txt -c requirements-baseline.txt
 annotated-doc==0.0.4
 annotated-types==0.7.0
@@ -7,7 +7,7 @@ arxiv==4.1.0
 certifi==2026.10.23
 charset-normalizer==3.4.7
 click==8.5.0
-colorama==0.4.6
+colorama==0.4.6; sys_platform == "win32"
 distro==1.9.0
 fastapi==0.141.1
 h11==0.16.0

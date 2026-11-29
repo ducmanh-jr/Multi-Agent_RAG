@@ -37,16 +37,18 @@ from core.figure_qa import (
 from core.handoff_inputs import prepare_handoff_input
 from core.provider_router import is_gemini_permitted
 from core.research_dag import (
+    build_dag_task_summaries,
     build_research_dag_plan,
     execute_document_fanout_dag,
     execute_retrieval_dag,
     mark_dag_stage_status,
+    merge_parallel_branch_results,
     pending_dag_investigation_queries,
     replan_research_dag_for_gaps,
     sync_dag_manifest_from_retrieval,
 )
 from core.research_tasks import ResearchTask, TaskStatus
-from core.task_scheduler import TaskPolicy, TaskScheduler
+from core.task_scheduler import TaskPolicy, TaskScheduler, is_task_cancelled, run_in_thread_cancellable
 from core.schemas import RouterPlanOutput
 from core.state import AgentState
 from core.supervisor import supervisor_planner
@@ -645,11 +647,15 @@ def build_research_rag_graph(
         summary = compact_result_summary(role, state, update)
         raw_tools = update.get("tools_used")
         tools_used = tuple(str(t) for t in raw_tools if isinstance(t, str) and t.strip()) if isinstance(raw_tools, (list, tuple)) else ()
+        parent_tid = task.parent_task_id if task else None
+        corr_id = (task.correlation_id if task else None) or (task.task_id if task else None)
         result_obj = AgentResult(
             role=role,
             status=str(dec_dict.get("status") or "completed"),
             decision=dec_dict,
             task_id=task.task_id if task else None,
+            parent_task_id=parent_tid,
+            correlation_id=corr_id,
             summary=summary,
             tools_used=tools_used,
             round_index=round_idx,
@@ -662,6 +668,8 @@ def build_research_rag_graph(
             action=str(dec_dict.get("action") or "proceed"),
             reason=str(dec_dict.get("reason") or ""),
             task_id=task.task_id if task else None,
+            parent_task_id=parent_tid,
+            correlation_id=corr_id,
             focus=(dec_dict.get("parameters") or {}).get("focus") if isinstance(dec_dict.get("parameters"), dict) else (),
             summary=summary,
             round_index=round_idx,
@@ -1303,6 +1311,8 @@ def build_research_rag_graph(
         round_idx = int(state.get("retry_count") or 0)
 
         def _run_one_task(t: AgentTask) -> dict[str, Any]:
+            if is_task_cancelled():
+                raise TimeoutError(f"Parallel retrieval task {t.task_id!r} cancelled before start.")
             meta = t.metadata or {}
             branch_state: dict[str, Any] = {**state, "pending_tasks": [t.to_dict()]}
             if meta.get("target_pdf"):
@@ -1328,28 +1338,38 @@ def build_research_rag_graph(
             )
 
             async def _exec(rtask: ResearchTask, _deps: Any) -> dict[str, Any]:
-                return await asyncio.to_thread(_run_one_task, by_id[rtask.id])
+                return await run_in_thread_cancellable(_run_one_task, by_id[rtask.id])
 
             return await scheduler.run(_exec)
 
         outcomes = run_coro_sync(_execute_batch())
 
-        # Deterministic RRF merge + round-robin per-branch coverage guarantee across completed parallel branches
-        rrf_k = 60.0
-        merged_scores: dict[str, float] = {}
-        merged_by_key: dict[str, dict[str, Any]] = {}
-        per_branch_top_keys: list[str] = []
+        # Unified RRF merge + multi-branch provenance + pre-truncation seen_chunks & no_new_evidence
         completed_ids: list[str] = []
         failed_ids: list[str] = []
+        branch_outputs: list[tuple[str, dict[str, Any]]] = []
+        doc_path_by_branch: dict[str, str | None] = {}
+        query_by_task: dict[str, str] = {}
+        path_by_task: dict[str, str] = {}
         branch_messages: list[dict[str, Any]] = []
         branch_schedule_traces: list[dict[str, Any]] = []
         branch_tools_used: list[str] = ["task_scheduler_parallel_batch"]
         branch_summaries: list[dict[str, Any]] = []
 
         for t in tasks:
+            meta = t.metadata or {}
+            t_pdf = str(meta.get("target_pdf") or "").strip() or None
+            t_query = str(meta.get("target_query") or "").strip()
+            doc_path_by_branch[t.task_id] = t_pdf
+            if t_query:
+                query_by_task[t.task_id] = t_query
+            if t_pdf:
+                path_by_task[t.task_id] = t_pdf
+
             outcome = outcomes.get(t.task_id)
             if outcome and outcome.status == TaskStatus.COMPLETED and isinstance(outcome.output, dict):
                 completed_ids.append(t.task_id)
+                branch_outputs.append((t.task_id, outcome.output))
                 for ev in outcome.output.get("reasoning_trace") or []:
                     if isinstance(ev, dict) and ev.get("action") == "retrieval_task_schedule":
                         branch_schedule_traces.append(ev)
@@ -1357,25 +1377,16 @@ def build_research_rag_graph(
                     if isinstance(tool_name, str) and tool_name.strip() and tool_name not in branch_tools_used:
                         branch_tools_used.append(tool_name)
                 branch_docs = [d for d in (outcome.output.get("retrieved_docs") or []) if isinstance(d, dict)]
-                branch_keys: list[str] = []
-                for rank_idx, doc in enumerate(branch_docs):
-                    key = str(
-                        doc.get("id")
-                        or doc.get("chunk_id")
-                        or f"{doc.get('doc_id')}:{doc.get('page_no')}:{str(doc.get('text') or '')[:80]}"
-                    )
-                    merged_scores[key] = merged_scores.get(key, 0.0) + (1.0 / (rrf_k + rank_idx + 1.0))
-                    if key not in merged_by_key:
-                        merged_by_key[key] = dict(doc)
-                    branch_keys.append(key)
-                if branch_keys:
-                    per_branch_top_keys.append(branch_keys[0])
                 branch_summaries.append({
+                    "id": t.task_id,
                     "task_id": t.task_id,
                     "status": "COMPLETED",
+                    "attempts": int(getattr(outcome, "attempts", 1) or 1),
+                    "hits": len(branch_docs),
                     "retrieved_count": len(branch_docs),
-                    "target_pdf": (t.metadata or {}).get("target_pdf"),
-                    "target_query": (t.metadata or {}).get("target_query"),
+                    "error": None,
+                    "target_pdf": meta.get("target_pdf"),
+                    "target_query": meta.get("target_query"),
                 })
                 branch_messages.append(make_agent_message(
                     sender=t.role,
@@ -1384,18 +1395,26 @@ def build_research_rag_graph(
                     action="parallel_branch_done",
                     reason=t.reason,
                     task_id=t.task_id,
+                    parent_task_id=t.parent_task_id,
+                    correlation_id=t.correlation_id or t.task_id,
                     focus=t.focus,
                     summary={"retrieved_count": len(branch_docs), "batch_kind": batch_kind},
                     round_index=round_idx,
                 ))
             else:
                 failed_ids.append(t.task_id)
+                err_name = type(outcome.error).__name__ if (outcome and outcome.error) else "TaskFailed"
+                st_str = str(outcome.status) if outcome is not None else str(TaskStatus.FAILED)
                 branch_summaries.append({
+                    "id": t.task_id,
                     "task_id": t.task_id,
-                    "status": "FAILED",
+                    "status": st_str,
+                    "attempts": int(getattr(outcome, "attempts", 0) or 0) if outcome is not None else 0,
+                    "hits": 0,
                     "retrieved_count": 0,
-                    "target_pdf": (t.metadata or {}).get("target_pdf"),
-                    "target_query": (t.metadata or {}).get("target_query"),
+                    "error": err_name,
+                    "target_pdf": meta.get("target_pdf"),
+                    "target_query": meta.get("target_query"),
                 })
                 branch_messages.append(make_agent_message(
                     sender=t.role,
@@ -1404,35 +1423,28 @@ def build_research_rag_graph(
                     action="parallel_branch_failed",
                     reason=str(getattr(outcome, "error", "failed"))[:180],
                     task_id=t.task_id,
+                    parent_task_id=t.parent_task_id,
+                    correlation_id=t.correlation_id or t.task_id,
                     focus=t.focus,
-                    summary={"batch_kind": batch_kind},
+                    summary={"batch_kind": batch_kind, "error": err_name},
                     round_index=round_idx,
                 ))
 
         effective_limit = max(top_k, len(tasks) * 2)
-        ranked_keys = sorted(merged_scores.keys(), key=lambda k: merged_scores[k], reverse=True)
-        # Guarantee at least the top-1 chunk from every completed branch is retained (essential for 6-PDF coverage)
-        selected_keys: list[str] = []
-        for bk in per_branch_top_keys:
-            if bk in merged_by_key and bk not in selected_keys:
-                selected_keys.append(bk)
-        for rk in ranked_keys:
-            if len(selected_keys) >= effective_limit:
-                break
-            if rk not in selected_keys:
-                selected_keys.append(rk)
-        merged_docs = [merged_by_key[k] for k in selected_keys[:effective_limit]]
-
         prev_seen_list = list(state.get("seen_chunks") or [])
-        prev_ids = {
-            (d.get("id") or d.get("chunk_id") or (d.get("doc_id"), d.get("page_no"), str(d.get("text") or "")[:80]))
-            for d in prev_seen_list
-            if isinstance(d, dict)
-        }
-        fresh_docs = [
-            d for d in merged_docs
-            if (d.get("id") or d.get("chunk_id") or (d.get("doc_id"), d.get("page_no"), str(d.get("text") or "")[:80])) not in prev_ids
-        ]
+        merged_docs, merged_seen, no_new_ev = merge_parallel_branch_results(
+            branch_outputs,
+            top_k=effective_limit,
+            guarantee_top_per_branch=True,
+            previous_seen_chunks=prev_seen_list,
+            round_index=round_idx,
+            doc_path_by_branch=doc_path_by_branch,
+        )
+        canonical_tasks = build_dag_task_summaries(
+            outcomes,
+            query_by_task=query_by_task or None,
+            path_by_task=path_by_task or None,
+        )
 
         batch_trace = {
             "agent": "task_scheduler",
@@ -1455,6 +1467,8 @@ def build_research_rag_graph(
                 "completed_documents": len(completed_ids),
                 "failed_documents": len(failed_ids),
                 "merged_chunks": len(merged_docs),
+                "tasks": canonical_tasks,
+                "task_outcomes": {b["task_id"]: b["status"] for b in branch_summaries},
                 "branches": branch_summaries,
             }
             if batch_kind == "document"
@@ -1467,14 +1481,15 @@ def build_research_rag_graph(
                 "completed_branches": len(completed_ids),
                 "failed_branches": len(failed_ids),
                 "merged_chunks": len(merged_docs),
+                "tasks": canonical_tasks,
                 "task_outcomes": {b["task_id"]: b["status"] for b in branch_summaries},
                 "branches": branch_summaries,
             }
         )
         batch_update: dict[str, Any] = {
             "retrieved_docs": merged_docs,
-            "seen_chunks": [*prev_seen_list, *fresh_docs],
-            "no_new_evidence": bool(state.get("retry_count", 0) > 0 and prev_seen_list and not fresh_docs),
+            "seen_chunks": merged_seen,
+            "no_new_evidence": bool(no_new_ev and prev_seen_list),
             "tools_used": branch_tools_used,
             "agent_messages": branch_messages,
             "reasoning_trace": [*branch_schedule_traces, canonical_dag_trace, batch_trace],

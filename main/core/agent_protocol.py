@@ -82,6 +82,13 @@ class AgentTask:
     round_index: int = 0
     task_id: str = ""
     metadata: dict[str, Any] = field(default_factory=dict)
+    parent_task_id: str | None = None
+    correlation_id: str | None = None
+    run_id: str | None = None
+    dependencies: tuple[str, ...] = ()
+    priority: int = 0
+    deadline_seconds: float | None = None
+    status: str = "pending"
 
     def __post_init__(self):
         object.__setattr__(self, "role", str(self.role or "").strip())
@@ -92,6 +99,22 @@ class AgentTask:
         object.__setattr__(self, "source_ids", _clean_ids(self.source_ids))
         object.__setattr__(self, "round_index", max(0, int(self.round_index or 0)))
         object.__setattr__(self, "metadata", _compact_metadata(self.metadata))
+        parent_tid = str(self.parent_task_id or "").strip() or None
+        run_id_val = str(self.run_id or "").strip() or None
+        object.__setattr__(self, "parent_task_id", parent_tid)
+        object.__setattr__(self, "run_id", run_id_val)
+        object.__setattr__(self, "dependencies", _clean_ids(self.dependencies))
+        try:
+            object.__setattr__(self, "priority", int(self.priority or 0))
+        except (TypeError, ValueError):
+            object.__setattr__(self, "priority", 0)
+        if self.deadline_seconds is not None:
+            try:
+                dl = float(self.deadline_seconds)
+                object.__setattr__(self, "deadline_seconds", dl if dl > 0 else None)
+            except (TypeError, ValueError):
+                object.__setattr__(self, "deadline_seconds", None)
+        object.__setattr__(self, "status", str(self.status or "pending").strip().lower() or "pending")
         if not self.task_id:
             basis = json.dumps(
                 [
@@ -104,14 +127,17 @@ class AgentTask:
                     self.metadata.get("branch_index"),
                     self.metadata.get("target_pdf"),
                     self.metadata.get("target_query"),
+                    parent_tid,
                 ],
                 ensure_ascii=False,
             )
             tid = f"task_{self.role}_{sha256(basis.encode('utf-8')).hexdigest()[:10]}"
             object.__setattr__(self, "task_id", tid)
+        corr_id = str(self.correlation_id or "").strip() or self.task_id
+        object.__setattr__(self, "correlation_id", corr_id)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "task_id": self.task_id,
             "role": self.role,
             "objective": self.objective,
@@ -122,7 +148,18 @@ class AgentTask:
             "budget_category": self.budget_category,
             "round_index": self.round_index,
             "metadata": dict(self.metadata),
+            "parent_task_id": self.parent_task_id,
+            "correlation_id": self.correlation_id,
+            "status": self.status,
+            "priority": self.priority,
         }
+        if self.run_id:
+            payload["run_id"] = self.run_id
+        if self.dependencies:
+            payload["dependencies"] = list(self.dependencies)
+        if self.deadline_seconds is not None:
+            payload["deadline_seconds"] = self.deadline_seconds
+        return payload
 
     def to_handoff_request(self) -> dict[str, Any] | None:
         """Convert a corrective task into the legacy handoff request dict consumed by `prepare_handoff_input`."""
@@ -138,6 +175,10 @@ class AgentTask:
             "task_id": self.task_id,
             "retry_count": self.round_index,
         }
+        if self.parent_task_id:
+            payload["parent_task_id"] = self.parent_task_id
+        if self.correlation_id:
+            payload["correlation_id"] = self.correlation_id
         if self.metadata.get("signature"):
             payload["signature"] = self.metadata["signature"]
         if self.metadata.get("decision_id"):
@@ -159,6 +200,13 @@ class AgentTask:
             budget_category=raw.get("budget_category"),
             round_index=int(raw.get("round_index") or 0),
             metadata=dict(raw.get("metadata") or {}),
+            parent_task_id=raw.get("parent_task_id"),
+            correlation_id=raw.get("correlation_id"),
+            run_id=raw.get("run_id"),
+            dependencies=tuple(raw.get("dependencies") or ()),
+            priority=int(raw.get("priority") or 0),
+            deadline_seconds=raw.get("deadline_seconds"),
+            status=str(raw.get("status") or "pending"),
         )
 
 
@@ -173,6 +221,9 @@ class AgentResult:
     summary: dict[str, Any] = field(default_factory=dict)
     tools_used: tuple[str, ...] = ()
     round_index: int = 0
+    parent_task_id: str | None = None
+    correlation_id: str | None = None
+    result_ref: str | None = None
 
     def __post_init__(self):
         object.__setattr__(self, "role", str(self.role or "").strip())
@@ -180,9 +231,13 @@ class AgentResult:
         object.__setattr__(self, "summary", _compact_metadata(self.summary))
         object.__setattr__(self, "tools_used", tuple(str(t) for t in (self.tools_used or ())[:8] if str(t).strip()))
         object.__setattr__(self, "round_index", max(0, int(self.round_index or 0)))
+        object.__setattr__(self, "parent_task_id", str(self.parent_task_id or "").strip() or None)
+        corr = str(self.correlation_id or "").strip() or (str(self.task_id or "").strip() or None)
+        object.__setattr__(self, "correlation_id", corr)
+        object.__setattr__(self, "result_ref", str(self.result_ref or "").strip() or None)
 
     def to_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "task_id": self.task_id,
             "role": self.role,
             "status": self.status,
@@ -190,7 +245,12 @@ class AgentResult:
             "decision": dict(self.decision),
             "tools_used": list(self.tools_used),
             "round_index": self.round_index,
+            "parent_task_id": self.parent_task_id,
+            "correlation_id": self.correlation_id,
         }
+        if self.result_ref:
+            payload["result_ref"] = self.result_ref
+        return payload
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> "AgentResult":
@@ -202,7 +262,34 @@ class AgentResult:
             decision=dict(raw.get("decision") or {}),
             tools_used=tuple(raw.get("tools_used") or ()),
             round_index=int(raw.get("round_index") or 0),
+            parent_task_id=raw.get("parent_task_id"),
+            correlation_id=raw.get("correlation_id"),
+            result_ref=raw.get("result_ref"),
         )
+
+
+def _resolve_message_type(kind: str, action: str) -> str:
+    k = str(kind or "").strip().lower()
+    a = str(action or "").strip().lower()
+    if k == "task_assigned":
+        return "task_request"
+    if k == "decision_approved":
+        return "task_accepted"
+    if k == "decision_rejected":
+        return "task_rejected"
+    if k in {"result_reported", "parallel_task_completed"}:
+        return "task_completed"
+    if k == "parallel_task_failed":
+        return "task_failed"
+    if k == "decision_proposed":
+        if a in {"request_more_evidence", "request_unread_chunks", "discover_additional_literature"}:
+            return "evidence_request"
+        if a in {"request_verification", "revise_draft", "revise_rejected_claims"}:
+            return "review_request"
+        return "task_request"
+    if k == "arbitration":
+        return "review_response"
+    return k or "task_event"
 
 
 def make_agent_message(
@@ -213,6 +300,9 @@ def make_agent_message(
     action: str,
     reason: str = "",
     task_id: str | None = None,
+    parent_task_id: str | None = None,
+    correlation_id: str | None = None,
+    message_type: str | None = None,
     focus: Iterable[str] | None = None,
     summary: Mapping[str, Any] | None = None,
     round_index: int = 0,
@@ -220,13 +310,19 @@ def make_agent_message(
     """Create a compact, checkpoint-safe blackboard message for `state['agent_messages']`."""
     ts = round(time.time(), 3)
     cleaned_focus = list(_clean_focus(focus))
-    basis = f"{sender}:{recipient}:{kind}:{action}:{task_id or ''}:{round_index}:{ts}"
+    resolved_corr = str(correlation_id or "").strip() or (str(task_id or "").strip() or None)
+    resolved_parent = str(parent_task_id or "").strip() or None
+    resolved_type = str(message_type or "").strip() or _resolve_message_type(kind, action)
+    basis = f"{sender}:{recipient}:{kind}:{action}:{task_id or ''}:{resolved_corr or ''}:{round_index}:{ts}"
     return {
         "message_id": f"msg_{sha256(basis.encode('utf-8')).hexdigest()[:10]}",
         "sender": str(sender),
         "recipient": str(recipient),
         "kind": str(kind),
+        "message_type": resolved_type,
         "task_id": task_id,
+        "parent_task_id": resolved_parent,
+        "correlation_id": resolved_corr,
         "action": str(action),
         "reason": str(reason or "")[:200],
         "focus": cleaned_focus,
