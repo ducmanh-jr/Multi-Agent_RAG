@@ -224,6 +224,8 @@ class AgentResult:
     parent_task_id: str | None = None
     correlation_id: str | None = None
     result_ref: str | None = None
+    batch_id: str | None = None
+    child_task_ids: tuple[str, ...] = ()
 
     def __post_init__(self):
         object.__setattr__(self, "role", str(self.role or "").strip())
@@ -235,6 +237,8 @@ class AgentResult:
         corr = str(self.correlation_id or "").strip() or (str(self.task_id or "").strip() or None)
         object.__setattr__(self, "correlation_id", corr)
         object.__setattr__(self, "result_ref", str(self.result_ref or "").strip() or None)
+        object.__setattr__(self, "batch_id", str(self.batch_id or "").strip() or None)
+        object.__setattr__(self, "child_task_ids", _clean_ids(self.child_task_ids))
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -250,6 +254,10 @@ class AgentResult:
         }
         if self.result_ref:
             payload["result_ref"] = self.result_ref
+        if self.batch_id:
+            payload["batch_id"] = self.batch_id
+        if self.child_task_ids:
+            payload["child_task_ids"] = list(self.child_task_ids)
         return payload
 
     @classmethod
@@ -265,6 +273,8 @@ class AgentResult:
             parent_task_id=raw.get("parent_task_id"),
             correlation_id=raw.get("correlation_id"),
             result_ref=raw.get("result_ref"),
+            batch_id=raw.get("batch_id"),
+            child_task_ids=tuple(raw.get("child_task_ids") or ()),
         )
 
 
@@ -279,6 +289,8 @@ def _resolve_message_type(kind: str, action: str) -> str:
         return "task_rejected"
     if k in {"result_reported", "parallel_task_completed"}:
         return "task_completed"
+    if k == "parallel_task_skipped":
+        return "task_skipped"
     if k == "parallel_task_failed":
         return "task_failed"
     if k == "decision_proposed":

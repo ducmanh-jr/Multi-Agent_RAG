@@ -23,10 +23,21 @@ def get_current_cancel_event() -> Event | None:
     return _CURRENT_CANCEL_EVENT.get()
 
 
+class TaskCancelledError(RuntimeError):
+    """Cooperative cancellation triggered inside a scheduled worker thread."""
+
+
 def is_task_cancelled() -> bool:
     """Return True when the active scheduled attempt has timed out or been cancelled."""
     ev = _CURRENT_CANCEL_EVENT.get()
     return bool(ev is not None and ev.is_set())
+
+
+def raise_if_task_cancelled(stage: str = "") -> None:
+    """Abort the active scheduled worker promptly when its cooperative cancel event is set."""
+    if is_task_cancelled():
+        suffix = f" at stage '{stage}'" if stage else ""
+        raise TaskCancelledError(f"Scheduled task cooperatively cancelled{suffix}.")
 
 
 async def run_in_thread_cancellable(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:

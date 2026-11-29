@@ -35,6 +35,7 @@ from core.base_agent import BaseAgent
 from core.schemas import RouterPlanOutput
 from core.state import AgentState
 from core.supervisor import supervisor_planner
+from core.task_scheduler import TaskCancelledError, raise_if_task_cancelled
 from core.tools import load_or_parse_selected_pdf
 from utils.llm_client import llm_client
 
@@ -132,6 +133,7 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
             and retry_count == 0
             and not state.get("sub_queries")
         ):
+            raise_if_task_cancelled("gpu_finetune_router")
             try:
                 router_res = llm_client.call_kaggle_specialist(
                     endpoint="api/router",
@@ -149,18 +151,23 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                 top_k = lora_plan.top_k
                 intent = lora_plan.intent
                 self.logger.info(f"[GPU Finetune Retrieval] Router fine-tuned plan: intent={intent}, sub_queries={len(sub_queries)}, alpha={alpha:.2f}")
+            except TaskCancelledError:
+                raise
             except Exception as e:
                 self.logger.warning(f"[GPU Finetune Retrieval] Remote router fallback to Supervisor ({e})")
 
         # 2. Scope strictly to user-selected PDF if provided
         pdf_chunks = []
         for path in dict.fromkeys(pdf_paths):
+            raise_if_task_cancelled("gpu_finetune_pdf_parse")
             pdf_chunks.extend(load_or_parse_selected_pdf(path))
+        raise_if_task_cancelled("gpu_finetune_figure_chunks")
         figure_chunks = extract_searchable_figure_chunks(pdf_paths)
         if figure_chunks:
             existing_cids = {c.get("id") for c in pdf_chunks if isinstance(c, dict)}
             pdf_chunks.extend(fc for fc in figure_chunks if fc.get("id") not in existing_cids)
         if pdf_paths:
+            raise_if_task_cancelled("gpu_finetune_index_fit")
             active_fts = SQLiteFTS5Searcher()
             active_bm25 = SimpleBM25()
             active_fts.fit(pdf_chunks)
@@ -178,6 +185,7 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
         candidate_limit = 2 * top_k if self.page_diverse else top_k
         candidate_lists = []
         for sq in search_queries:
+            raise_if_task_cancelled("gpu_finetune_lexical_search")
             res_fts = active_fts.search(sq, top_k=candidate_limit)
             res_bm25 = active_bm25.search(sq, top_k=candidate_limit)
             if res_fts:
@@ -190,6 +198,7 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
         dense_trace = {"status": "disabled"}
         sparse_hashes = None
         if self.dense is not None:
+            raise_if_task_cancelled("gpu_finetune_dense")
             try:
                 if not self.settings.REMOTE_INFERENCE_URL:
                     raise DenseRetrievalError("embedding_worker_not_configured")
@@ -199,6 +208,7 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                     url=self.settings.REMOTE_INFERENCE_URL, model=self.settings.EMBEDDING_MODEL,
                     timeout=float(self.settings.REMOTE_TIMEOUT_SECONDS),
                 )
+                raise_if_task_cancelled("gpu_finetune_post_dense")
             except DenseRetrievalError as exc:
                 dense_trace = {"status": "fallback", "reason": str(exc)}
                 self.logger.warning("[GPU Finetune Retrieval] Dense fallback to Sparse: %s", exc)
@@ -231,6 +241,7 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
         if sparse_hashes is not None:
             dense_trace["admitted_passages"] = sum(doc["context_hash"] not in sparse_hashes for doc in final_docs)
 
+        raise_if_task_cancelled("gpu_finetune_pre_rerank")
         rerank_trace = {"status": "disabled"}
         if self.enable_rerank:
             if dense_trace["status"] == "fallback":
@@ -248,6 +259,7 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                         keep_prefix=self.rerank_keep_prefix,
                         max_text_length=1600,
                     )
+                    raise_if_task_cancelled("gpu_finetune_post_rerank")
                 except RerankError as exc:
                     rerank_trace = {"status": "fallback", "reason": str(exc)}
                     self.logger.warning("[GPU Finetune Retrieval] Keeping original ranking: %s", exc)
