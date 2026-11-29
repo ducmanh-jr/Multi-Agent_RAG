@@ -27,7 +27,7 @@ import math
 import os
 import re
 import time
-from contextlib import nullcontext
+from contextlib import asynccontextmanager, nullcontext
 from pathlib import Path
 from threading import Lock
 from typing import Annotated, Any, Dict, List, Literal, Optional
@@ -47,7 +47,16 @@ def _cuda_available() -> bool:
 def _cuda_device_count() -> int:
     return int(torch.cuda.device_count()) if _cuda_available() else 0
 
-app = FastAPI(title="Kaggle Dual-T4 GPU Finetune Worker (7-Model SOTA Pipeline)")
+@asynccontextmanager
+async def _worker_lifespan(_app: FastAPI):
+    warmup_all_gpus()
+    yield
+
+
+app = FastAPI(
+    title="Kaggle Dual-T4 GPU Finetune Worker (7-Model SOTA Pipeline)",
+    lifespan=_worker_lifespan,
+)
 
 # Global model holders
 _models: dict[str, Any] = {}
@@ -650,7 +659,6 @@ def _canonical_worker_profile(profile: str) -> str:
     return mapping.get(profile, profile)
 
 
-@app.on_event("startup")
 def warmup_all_gpus():
     profile = _get_worker_profile()
     load_qwen = (

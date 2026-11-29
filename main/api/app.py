@@ -54,6 +54,14 @@ from api.citations import citation_references, format_run_evidence
 from api.figures import answer_figures
 from api.research_runs import ResearchRequest, ResearchRunService, run_answer_status
 from api.run_manifest import RUN_MANIFEST_ACTION, get_run_manifest
+from api.schemas import CreateRunRequest, DirectResearchRequest, RenameSessionRequest
+from api.sessions import (
+    HANDOFF_ACTIONS as _HANDOFF_ACTIONS,
+    HANDOFF_REASONS as _HANDOFF_REASONS,
+    HANDOFF_ROLES as _HANDOFF_ROLES,
+    format_handoff_trace_message as _trace_message,
+    router as sessions_router,
+)
 from core.citation_audit import claim_text, get_citation_audit, published_claim_id
 from core.comparison_plan import DEFAULT_COMPARISON_TIMEOUT_SECONDS
 from core.config import RunConfig, run_defaults_lock, settings
@@ -70,6 +78,22 @@ from utils.logger import logger
 
 
 
+from contextlib import asynccontextmanager
+
+
+def _sync_existing_uploads_on_startup():
+    try:
+        db.sync_uploads_to_db(settings.UPLOAD_DIR)
+    except Exception as exc:
+        logger.warning(f"[Startup Sync] Failed to sync uploads: {exc}")
+
+
+@asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
+    _sync_existing_uploads_on_startup()
+    yield
+
+
 app = FastAPI(
 
     title="Unified Multi-Agent Research RAG API",
@@ -77,8 +101,11 @@ app = FastAPI(
     description="Evidence-First Scientific Literature Research System with 5 Specialized Agents",
 
     version="1.0.0",
+
+    lifespan=_app_lifespan,
 )
 app.include_router(auth.router)
+app.include_router(sessions_router)
 
 
 
@@ -108,14 +135,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-@app.on_event("startup")
-def _sync_existing_uploads_on_startup():
-    try:
-        db.sync_uploads_to_db(settings.UPLOAD_DIR)
-    except Exception as exc:
-        logger.warning(f"[Startup Sync] Failed to sync uploads: {exc}")
-
 
 @app.get('/health')
 @app.get('/api/health')
@@ -168,49 +187,7 @@ def _legacy_run_config() -> tuple[str | None, RunConfig]:
 
 
 
-# ==================== DATA SCHEMAS ====================
-
-
-
-class CreateRunRequest(BaseModel):
-    question: Optional[str] = None
-    query: Optional[str] = None
-    document_ids: Optional[list[str]] = None
-    document_id: Optional[str] = None
-    auto_scout: bool = False
-    parallel_retrieval: bool = False
-    comparison_plan: bool = False
-    comparison_timeout_seconds: float = Field(default=DEFAULT_COMPARISON_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
-    token_budget: int | None = Field(default=None, gt=0, strict=True)
-    profile: Optional[str] = "balanced"
-    model: Optional[str] = None
-    mode: Optional[str] = None
-    agent_modes: Optional[dict[str, str]] = None
-    max_iterations: Optional[int] = Field(default=2, ge=0)
-    chat_history: Optional[list[dict[str, str]]] = None
-    session_id: Optional[str] = None
-    answer_language: Optional[str] = None
-    supervisor_mode: Optional[str] = None
-
-
-class RenameSessionRequest(BaseModel):
-    title: str
-
-
-class DirectResearchRequest(BaseModel):
-
-    query: str
-
-    pdf_path: Optional[str] = None
-    document_ids: list[str] | None = None
-    auto_scout: bool = True
-    parallel_retrieval: bool = False
-    comparison_plan: bool = False
-    comparison_timeout_seconds: float = Field(default=DEFAULT_COMPARISON_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
-    token_budget: int | None = Field(default=None, gt=0, strict=True)
-    session_id: str | None = None
-    answer_language: Optional[str] = None
-    supervisor_mode: Optional[str] = None
+# ==================== DATA SCHEMAS (imported from api/schemas.py) ====================
 
 
 
@@ -1653,87 +1630,7 @@ def get_upload_status(upload_id: str):
 
 
 
-_HANDOFF_ACTIONS = {"agent_handoff", "agent_handoff_received"}
-_HANDOFF_ROLES = {
-    "retrieval": "Retrieval",
-    "reader": "Reader",
-    "summarizer": "Summarizer",
-    "fact_checker": "Fact Checker",
-}
-_HANDOFF_REASONS = {
-    "unread_chunks": "Cần đọc thêm đoạn đã truy hồi",
-    "missing_evidence": "Cần tìm thêm bằng chứng",
-    "revise_draft": "Cần sửa bản nháp",
-    "revise_rejected_claims": "Cần sửa nhận định bị bác bỏ",
-}
-
-
-def _trace_message(trace: dict[str, Any]) -> str:
-    action = str(trace.get("action") or "Xử lý thành công")
-    if action not in _HANDOFF_ACTIONS:
-        return action
-    sender = _HANDOFF_ROLES.get(str(trace.get("sender")), "Tác tử gửi")
-    recipient = _HANDOFF_ROLES.get(str(trace.get("recipient")), "tác tử nhận")
-    if action == "agent_handoff_received":
-        return f"{recipient} đã nhận yêu cầu từ {sender}"
-    reason = _HANDOFF_REASONS.get(str(trace.get("reason")))
-    message = f"{sender} gửi yêu cầu đến {recipient}"
-    return f"{message}. {reason}." if reason else message
-
-
-# ==================== CHAT SESSIONS (ĐOẠN CHAT) ====================
-
-@app.get("/api/sessions")
-def list_chat_sessions():
-    return {"sessions": db.list_sessions()}
-
-
-@app.get("/api/sessions/{session_id}")
-def get_chat_session(session_id: str):
-    sess = db.get_session(session_id)
-    if not sess:
-        raise HTTPException(status_code=404, detail="Session not found.")
-    runs = db.get_session_runs(session_id)
-    documents = db.list_documents() if runs else []
-    for run in runs:
-        spans = run.get("evidence_spans") or []
-        traces = run.get("reasoning_trace") or []
-        references = citation_references(traces, spans, documents)
-        run["citation_references"] = references
-        run["citation_audit"] = get_citation_audit(traces)
-        run["run_manifest"] = get_run_manifest(run)
-        run["figures"] = answer_figures(traces)
-        run["evidence"] = format_run_evidence(spans, references)
-        run["reasoning_trace"] = [
-            {**entry, "message": _trace_message(entry)}
-            if isinstance(entry, dict) and entry.get("action") in _HANDOFF_ACTIONS else entry
-            for entry in traces
-        ]
-    return {"session": sess, "runs": runs}
-
-
-@app.post("/api/sessions/{session_id}/rename")
-@app.patch("/api/sessions/{session_id}")
-def rename_chat_session(session_id: str, req: RenameSessionRequest):
-    new_title = req.title.strip()
-    if not new_title:
-        raise HTTPException(status_code=400, detail="Title cannot be empty.")
-    ok = db.rename_session(session_id, new_title)
-    if not ok:
-        raise HTTPException(status_code=404, detail="Session not found.")
-    return {"status": "success", "session_id": session_id, "title": new_title}
-
-
-@app.delete("/api/sessions/{session_id}")
-def delete_chat_session(session_id: str):
-    ok = db.delete_session(session_id)
-    return {"status": "success", "deleted": ok}
-
-
-@app.delete("/api/sessions")
-def clear_all_chat_sessions():
-    deleted = db.clear_all_sessions()
-    return {"status": "success", "deleted_count": deleted}
+# ==================== CHAT SESSIONS (mounted from api/sessions.py) ====================
 
 
 # ==================== RUNS & ORCHESTRATION ====================
