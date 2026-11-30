@@ -123,6 +123,7 @@ _ENTITY_STOPWORDS = {
 _METRIC_ENTITY_SKIP = {
     "bleu", "rouge", "vram", "mrr", "ndcg", "auc", "ms", "gb", "mb", "kb", "tb",
     "fps", "qps", "tps", "p50", "p95", "p99", "em", "f1", "gpu", "cpu", "ram",
+    "flops", "gflops", "tflops", "mflops", "macs", "params",
     "http", "https", "json", "pdf", "api", "sql", "csv", "html", "xml",
 }
 
@@ -238,10 +239,19 @@ def extract_salient_entities(text: str) -> list[str]:
             candidates.append(tok)
 
     # 3. Capitalized proper nouns (including sentence-initial named models like 'Alpha', 'Beta', 'Orchard')
-    for m in re.finditer(r"\b([A-Z][a-z]{3,}(?:-[A-Za-z0-9]+)?)\b", clean):
+    #    Negative lookahead prevents chopping prefixes like 'English-to' from 'English-to-German'.
+    for m in re.finditer(r"\b([A-Z][a-z]{3,}(?:-[A-Za-z0-9]+)?)\b(?![-][A-Za-z0-9])", clean):
         tok = m.group(1).strip(".,;:()")
         tok_l = tok.lower()
-        if tok_l not in _ENTITY_STOPWORDS and tok_l not in covered_tails and tok not in candidates:
+        if (
+            tok_l not in _ENTITY_STOPWORDS
+            and tok_l not in covered_tails
+            and tok not in candidates
+            and not any(
+                c.lower().startswith(tok_l + "-") or c.lower().endswith("-" + tok_l)
+                for c in candidates
+            )
+        ):
             candidates.append(tok)
 
     return candidates[:8]
@@ -272,12 +282,24 @@ def _entity_matches_text(ent: str, target_lower: str) -> bool:
     """
     Matches a salient entity against evidence text with support for:
       - Exact word-boundary match + bilingual `mô hình`/`nhóm` aliases
+      - PDF line-wrap hyphenation normalization (`English- to-German` -> `English-to-German`,
+        `short- cut` -> `shortcut`)
+      - Architectural depth aliases (`ResNet-152` <-> `152-layer ResNet`, exact depth required)
       - Hyphenated academic abbreviations (e.g., `RAG-Sequence` <-> `RAG-Seq.`, `RAG-Token` <-> `RAG-Tok.`)
         requiring matching prefix and >= 3-char suffix prefix before `.` so sibling models never cross-match.
     """
     ent_l = (ent or "").strip().lower()
     if not ent_l or not target_lower:
         return False
+    # Normalize PDF line-wrap hyphenation (e.g. "English- to-German" or "Trans-\nformer")
+    norm_hyphen = re.sub(r"([a-z0-9])-\s+([a-z0-9])", r"\1-\2", target_lower)
+    joined_hyphen = re.sub(r"([a-z])-\s+([a-z])", r"\1\2", target_lower)
+    search_targets = [target_lower]
+    if norm_hyphen != target_lower:
+        search_targets.append(norm_hyphen)
+    if joined_hyphen not in search_targets:
+        search_targets.append(joined_hyphen)
+
     variants = [ent_l]
     if ent_l.startswith("mô hình "):
         variants.append("model " + ent_l[len("mô hình "):])
@@ -292,24 +314,63 @@ def _entity_matches_text(ent: str, target_lower: str) -> bool:
     stripped_suffix = _ENTITY_ROLE_PREFIX_RE.sub("", ent_l).strip()
     if stripped_suffix and stripped_suffix != ent_l and len(stripped_suffix) >= 3 and stripped_suffix not in _ENTITY_STOPWORDS:
         variants.append(stripped_suffix)
-    if any(re.search(r"(?<![a-z0-9à-ỹ])" + re.escape(v) + r"(?![a-z0-9à-ỹ])", target_lower) for v in variants):
-        return True
+    for tgt in search_targets:
+        if any(re.search(r"(?<![a-z0-9à-ỹ])" + re.escape(v) + r"(?![a-z0-9à-ỹ])", tgt) for v in variants):
+            return True
+
+    # Architectural depth alias: e.g. `resnet-152` <-> `152-layer resnet` (exact depth number required)
+    core_ent = stripped_suffix or ent_l
+    m_depth = re.match(r"^([a-z][a-z0-9]{2,})-(\d{1,3})$", core_ent)
+    if m_depth:
+        arch_base, depth_num = m_depth.group(1), m_depth.group(2)
+        depth_pat = re.compile(
+            rf"(?<![a-z0-9])(?:{re.escape(depth_num)}[-\s]*layers?\s+{re.escape(arch_base)}"
+            rf"|{re.escape(arch_base)}[-\s]*{re.escape(depth_num)}[-\s]*layers?)(?![a-z0-9])"
+        )
+        for tgt in search_targets:
+            if depth_pat.search(tgt):
+                return True
+            if (
+                re.search(rf"(?<![a-z0-9]){re.escape(arch_base)}(?![a-z0-9])", tgt)
+                and re.search(rf"(?<![a-z0-9]){re.escape(depth_num)}[-\s]*layers?(?![a-z0-9])", tgt)
+            ):
+                return True
+
+    # Language-pair & standard architecture shorthands
+    _ENTITY_SHORTHAND = {
+        "english-to-german": ("en-de", "en–de"),
+        "english-to-french": ("en-fr", "en–fr"),
+        "english-to-chinese": ("en-zh", "en–zh"),
+        "english-to-vietnamese": ("en-vi", "en–vi"),
+        "vietnamese-to-english": ("vi-en", "vi–en"),
+        "en-de": ("english-to-german",),
+        "en-fr": ("english-to-french",),
+        "en-zh": ("english-to-chinese",),
+        "en-vi": ("english-to-vietnamese",),
+        "vi-en": ("vietnamese-to-english",),
+        "resnet": ("residual net", "residual nets", "residual network", "residual networks"),
+    }
+    for alias in _ENTITY_SHORTHAND.get(core_ent, ()):
+        for tgt in search_targets:
+            if re.search(rf"(?<![a-z0-9]){re.escape(alias)}(?![a-z0-9])", tgt):
+                return True
 
     # Hyphenated academic model abbreviation: e.g. `rag-sequence` <-> `rag-seq.`
-    if "-" in ent_l:
-        prefix, suffix = ent_l.split("-", 1)
+    if "-" in core_ent:
+        prefix, suffix = core_ent.split("-", 1)
         prefix = prefix.strip()
         suffix_clean = suffix.strip().rstrip(".")
         if len(prefix) >= 2 and len(suffix_clean) >= 3:
-            # 1. Claim has full form (`rag-sequence`), evidence has dot-truncated form (`rag-seq.`)
-            for m in re.finditer(rf"(?<!\w){re.escape(prefix)}-([a-z0-9]{{3,}})\.", target_lower):
-                abbr = m.group(1)
-                if suffix_clean.startswith(abbr):
-                    return True
-            # 2. Claim has dot-truncated form (`rag-seq.`), evidence has full form (`rag-sequence`)
-            if suffix.strip().endswith("."):
-                if re.search(rf"(?<!\w){re.escape(prefix)}-{re.escape(suffix_clean)}[a-z0-9]*(?!\w)", target_lower):
-                    return True
+            for tgt in search_targets:
+                # 1. Claim has full form (`rag-sequence`), evidence has dot-truncated form (`rag-seq.`)
+                for m in re.finditer(rf"(?<!\w){re.escape(prefix)}-([a-z0-9]{{3,}})\.", tgt):
+                    abbr = m.group(1)
+                    if suffix_clean.startswith(abbr):
+                        return True
+                # 2. Claim has dot-truncated form (`rag-seq.`), evidence has full form (`rag-sequence`)
+                if suffix.strip().endswith("."):
+                    if re.search(rf"(?<!\w){re.escape(prefix)}-{re.escape(suffix_clean)}[a-z0-9]*(?!\w)", tgt):
+                        return True
     return False
 
 
@@ -491,6 +552,9 @@ def check_table_cell_binding(
                         row_hdr = cols[1] or cols[0]
                         val_start = 2
                     elif not cols[0] and len(cols) >= 3 and not re.match(r"^[\d.,/\-\s%]+$", cols[1]):
+                        # Skip multi-row column sub-headers (e.g. `|  | EN-DE EN-FR | EN-DE EN-FR |`) with zero digits
+                        if not any(re.search(r"\d", c) for c in cols[1:]):
+                            continue
                         row_hdr = cols[1]
                         val_start = 2
                     else:
@@ -596,26 +660,54 @@ def _split_evidence_segments(evidence_text: str) -> list[tuple[str, bool, str]]:
     while i < len(lines):
         ln = lines[i].strip()
         if ln.startswith("|") and ln.endswith("|"):
+            # Capture an immediately preceding table caption line (e.g., "Table 2: WMT 2014 results...")
+            # so dataset/benchmark scope in the caption applies to every row of that table.
+            table_caption_scope = ""
+            if prose_buf:
+                tail_caption_lines: list[str] = []
+                for p_ln in reversed(prose_buf[-3:]):
+                    p_s = p_ln.strip()
+                    if not p_s:
+                        if tail_caption_lines:
+                            break
+                        continue
+                    tail_caption_lines.insert(0, p_s)
+                    if re.match(r"^(?:Table|Tab\.|Bảng)\s*[A-Z]?\d+", p_s, re.IGNORECASE):
+                        table_caption_scope = " ".join(tail_caption_lines)
+                        break
             block: list[str] = []
             while i < len(lines) and lines[i].strip().startswith("|") and lines[i].strip().endswith("|"):
                 block.append(lines[i].strip())
                 i += 1
             _flush_prose()
             if len(block) >= 3 and re.match(r"^[\s|:\-]+$", block[1]):
-                header_line = block[0]
-                for row in block[2:]:
+                header_line = f"{table_caption_scope} {block[0]}".strip() if table_caption_scope else block[0]
+                data_start = 2
+                # Merge multi-row column sub-headers (e.g. `|  | EN-DE EN-FR | EN-DE EN-FR |`) into header_line
+                while data_start < len(block):
+                    sub_row = block[data_start]
+                    if re.match(r"^[\s|:\-]+$", sub_row):
+                        data_start += 1
+                        continue
+                    sub_cols = [c.strip() for c in sub_row.strip("|").split("|")]
+                    if len(sub_cols) >= 2 and not sub_cols[0] and not any(re.search(r"\d", c) for c in sub_cols[1:]):
+                        header_line = f"{header_line} {sub_row}"
+                        data_start += 1
+                        continue
+                    break
+                for row in block[data_start:]:
                     if not re.match(r"^[\s|:\-]+$", row):
                         segments.append((row, True, header_line))
             elif len(block) >= 2:
                 # Headerless separator-free Markdown tables (common in PDF extraction): row 0 is header
-                header_line = block[0]
+                header_line = f"{table_caption_scope} {block[0]}".strip() if table_caption_scope else block[0]
                 for row in block[1:]:
                     if not re.match(r"^[\s|:\-]+$", row):
                         segments.append((row, True, header_line))
             else:
                 for row in block:
                     if not re.match(r"^[\s|:\-]+$", row):
-                        segments.append((row, True, ""))
+                        segments.append((row, True, table_caption_scope))
         else:
             prose_buf.append(lines[i])
             i += 1
@@ -739,12 +831,22 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
             for norm_n, c_u, _ in extract_numbers_with_units(claim_text):
                 claim_num_units.setdefault(norm_n.rstrip("%"), set()).add(c_u)
 
+            def _is_bare_year_tok(tok: str) -> bool:
+                return bool(re.match(r"^(?:19\d\d|20\d\d)$", tok))
+
             for c_num in claim_nums:
                 c_core = c_num.rstrip("%")
+                c_is_year = _is_bare_year_tok(c_core)
                 c_units = claim_num_units.get(c_core, set())
                 num_segs = [
-                    idx for idx, (_, _, _, s_nums, _, _) in enumerate(seg_info)
+                    idx for idx, (_, is_r, hdr_t, s_nums, _, _) in enumerate(seg_info)
                     if any(_numeric_tokens_match(c_core, sn) for sn in s_nums)
+                    or (
+                        is_r
+                        and c_is_year
+                        and hdr_t
+                        and any(_numeric_tokens_match(c_core, hn.rstrip("%")) for hn in extract_numbers_and_years(hdr_t))
+                    )
                 ]
                 if not num_segs:
                     continue
@@ -762,7 +864,8 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
                     #  (2) Every segment carrying `c_num` explicitly names another competing entity, OR
                     #  (3) `ent` is already bound in another segment to a competing measurement of the
                     #      SAME unit (distinguishing swapped same-metric values like 83% vs 92% from
-                    #      a single entity's distinct attributes like 88.4% efficiency + 18 ms latency).
+                    #      a single entity's distinct attributes like 88.4% efficiency + 18 ms latency,
+                    #      or a companion benchmark year like 'ILSVRC 2015' next to '3.57%').
                     all_table_rows = all(seg_info[idx][1] for idx in num_segs)
                     all_have_competing_entity = all(
                         any(
@@ -771,13 +874,29 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
                         )
                         for idx in num_segs
                     )
-                    ent_bound_elsewhere = any(
-                        idx not in num_segs
-                        and bool(seg_info[idx][3])
-                        and _entity_matches_text(ent, seg_info[idx][0])
-                        and (not c_units or not seg_info[idx][5] or bool(c_units & seg_info[idx][5]))
-                        for idx in range(len(seg_info))
-                    )
+                    ent_bound_elsewhere = False
+                    for idx in range(len(seg_info)):
+                        if idx in num_segs or not _entity_matches_text(ent, seg_info[idx][0]):
+                            continue
+                        seg_nums_other = seg_info[idx][3]
+                        if c_is_year:
+                            seg_nums_other = [sn for sn in seg_nums_other if _is_bare_year_tok(sn)]
+                        else:
+                            seg_nums_other = [sn for sn in seg_nums_other if not _is_bare_year_tok(sn)]
+                        if not seg_nums_other:
+                            continue
+                        seg_u_other = seg_info[idx][5]
+                        if c_units:
+                            # When the claimed value has an explicit metric unit (e.g. '%', 'ms'),
+                            # only treat another segment as a competing measurement if it shares
+                            # that unit (or also has bare non-year metric numbers with no conflicting unit).
+                            if bool(c_units & seg_u_other):
+                                ent_bound_elsewhere = True
+                                break
+                        else:
+                            if not seg_u_other:
+                                ent_bound_elsewhere = True
+                                break
                     if all_table_rows or all_have_competing_entity or ent_bound_elsewhere:
                         return False, [ent]
 
@@ -999,14 +1118,30 @@ def _extract_markdown_table_cell_units(ctx_text: str) -> list[tuple[str, str, in
     return out
 
 
+_PDF_FLATTENED_SCI_RE = re.compile(
+    r"(?<!\d)(\d+(?:[.,]\d+)?)\s*(?:\\cdot|\\times|[×·⋅*])\s*10(?:\s*\^\s*\{?\s*([+-]?\d{1,2})\s*\}?|(\d{1,2}))(?!\d)",
+    re.IGNORECASE,
+)
+
+
 def _extract_context_matches(full_context_text: str) -> list[tuple[str, str, int]]:
-    """Extracts all (normalized_number, canonical_unit, char_index) occurrences in context, including table column-header units."""
+    """Extracts all (normalized_number, canonical_unit, char_index) occurrences in context, including table column-header units and PDF-flattened scientific notation."""
     ctx = _expand_unicode_math_digits(full_context_text or "")
     out: list[tuple[str, str, int]] = []
     for m in _UNIT_PATTERN.finditer(ctx):
         norm_num = m.group(1).replace(",", ".")
         canon_unit = _canonicalize_unit(m.group(2))
         out.append((norm_num, canon_unit, m.start()))
+    # Support PDF-flattened scientific notation (e.g., `2.3 · 1019` <-> `2.3 * 10^19`, `3.8×109` <-> `3.8 * 10^9`)
+    # strictly when preceded by a mantissa + explicit multiplication operator so bare integers like `1019` never match.
+    for sm in _PDF_FLATTENED_SCI_RE.finditer(ctx):
+        mantissa = sm.group(1).replace(",", ".")
+        exp = (sm.group(2) or sm.group(3) or "").lstrip("+")
+        if exp:
+            pos = sm.start()
+            out.append((mantissa, "", pos))
+            out.append(("10", "", pos))
+            out.append((exp, "", pos))
     out.extend(_extract_markdown_table_cell_units(ctx))
     for wm in _WORD_NUM_PATTERN.finditer(ctx):
         digit = _WORD_TO_DIGIT_MAP.get(wm.group(1).lower())
@@ -1098,7 +1233,10 @@ def check_numerical_and_date_consistency(claim_text: str, full_context_text: str
 
         found = False
         if unit_matched_positions:
-            if not local_anchors or len(ctx_text) <= 360:
+            # In Markdown pipe tables, column metric names (`BLEU`, `Accuracy`, `Latency`) live once in
+            # the header row and may be > 240 chars above bottom data rows; column binding is verified
+            # separately by `check_table_cell_binding()`.
+            if not local_anchors or len(ctx_text) <= 360 or _is_structured_table_evidence(ctx_text):
                 found = True
             else:
                 for pos in unit_matched_positions:
@@ -2127,7 +2265,7 @@ def review_claims(state, reviewer: Optional[Callable] = None):
                     from core.claim_semantics import _split_source_sentences
 
                     guard_context = str(source)
-                    if isinstance(quote, str) and quote.strip():
+                    if isinstance(quote, str) and quote.strip() and not _is_structured_table_evidence(str(source)):
                         src_sents = _split_source_sentences(str(source))
                         q_clean = " ".join(quote.split()).lower()
                         matched_src_sents = [
@@ -2149,10 +2287,28 @@ def review_claims(state, reviewer: Optional[Callable] = None):
                     elif not check_table_cell_binding(claim["text"], [unit] if unit else units)[0]:
                         status = "CONTRADICT"
                         reason = "Cổng đối chiếu ô bảng bác bỏ kết quả NLI (lệch hàng/cột)."
-                    elif not all(check_numerical_and_date_consistency(claim["text"], quote)[:2]):
-                        status = "NOT_ENOUGH_INFO"
-                    elif not check_entity_value_binding(claim["text"], quote)[0]:
-                        status = "NOT_ENOUGH_INFO"
+                    else:
+                        full_unit_text = str(unit.get("text") or unit.get("content") or "") if isinstance(unit, dict) else str(source)
+                        has_anaphora = bool(re.search(r"\b(?:this\s+(?:model|network|method|result|architecture)|the\s+(?:model|network|method)|it)\b", str(quote or ""), re.IGNORECASE))
+                        num_ok_q, date_ok_q, miss_q = check_numerical_and_date_consistency(claim["text"], quote)
+                        if not (num_ok_q and date_ok_q):
+                            num_ok_g, date_ok_g, miss_g = check_numerical_and_date_consistency(claim["text"], guard_context)
+                            if not (num_ok_g and date_ok_g) and has_anaphora and full_unit_text:
+                                num_ok_g, date_ok_g, miss_g = check_numerical_and_date_consistency(claim["text"], full_unit_text)
+                            if not (num_ok_g and date_ok_g):
+                                status = "NOT_ENOUGH_INFO"
+                                bad_nums = ", ".join(miss_g or miss_q) or "không khớp"
+                                reason = f"Cổng kiểm tra số liệu/ngày tháng không xác nhận được trong đoạn nguồn ({bad_nums})."
+                        if status == "SUPPORT":
+                            evb_ok_q, evb_miss_q = check_entity_value_binding(claim["text"], quote)
+                            if not evb_ok_q:
+                                evb_ok_g, evb_miss_g = check_entity_value_binding(claim["text"], guard_context)
+                                if not evb_ok_g and has_anaphora and full_unit_text:
+                                    evb_ok_g, evb_miss_g = check_entity_value_binding(claim["text"], full_unit_text)
+                                if not evb_ok_g:
+                                    status = "NOT_ENOUGH_INFO"
+                                    bad_ents = ", ".join(evb_miss_g or evb_miss_q) or "không khớp"
+                                    reason = f"Cổng gắn kết thực thể–giá trị không khớp trong đoạn nguồn ({bad_ents})."
                 elif status == "NOT_ENOUGH_INFO":
                     # Catch deterministic math/script/sign contradictions (e.g., x^2 vs x_2) that encoder NLI marked NEI.
                     math_ok_nei, math_reason_nei = check_math_and_domain_consistency(claim["text"], str(source))

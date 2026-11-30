@@ -393,7 +393,24 @@ def extract_page_equations_2d(
         return []
 
     line_items.sort(key=lambda item: (round(item["bbox"][1], 1), item["bbox"][0]))
-    bars = _extract_horizontal_fraction_bars(page, derot)
+    raw_bars = _extract_horizontal_fraction_bars(page, derot)
+    # Exclude booktabs / table horizontal rules: clusters of 2+ wide bars (>= 70pt) sharing aligned x0..x1.
+    table_rule_idxs: set[int] = set()
+    for i, (ax0, _ay0, ax1, _ay1) in enumerate(raw_bars):
+        if (ax1 - ax0) < 70.0:
+            continue
+        aligned = [
+            j for j, (bx0, _by0, bx1, _by1) in enumerate(raw_bars)
+            if (bx1 - bx0) >= 70.0 and abs(ax0 - bx0) <= 10.0 and abs(ax1 - bx1) <= 10.0
+        ]
+        if len(aligned) >= 2:
+            table_rule_idxs.update(aligned)
+    bars = [b for i, b in enumerate(raw_bars) if i not in table_rule_idxs]
+
+    _TABLE_OR_PROSE_BAR_RE = re.compile(
+        r"(?:\[\d+\]|\b(?:Table|Tab\.|Figure|Fig\.|Model|Method|BLEU|Training\s+Cost|top-\d|err\.|iter\.|validation|test\s+set|architecture|ImageNet|CIFAR)\b)",
+        re.IGNORECASE,
+    )
 
     consumed_indices: set[int] = set()
     eq_chunks: list[dict[str, Any]] = []
@@ -401,20 +418,22 @@ def extract_page_equations_2d(
 
     # --- Pass 1: Reconstruct Stacked Fractions anchored on horizontal fraction bars ---
     for bx0, by0, bx1, by1 in bars:
+        bar_w = bx1 - bx0
         bar_mid_y = 0.5 * (by0 + by1)
+        top_min_gap = -4.5 if bar_w <= 80.0 else -2.0
         num_idxs = [
             idx for idx, it in enumerate(line_items)
             if idx not in consumed_indices
-            and -2.0 <= (by0 - it["bbox"][3]) <= 18.0
+            and top_min_gap <= (by0 - it["bbox"][3]) <= 18.0
             and _horizontal_overlap(it["bbox"][0], it["bbox"][2], bx0 - 4.0, bx1 + 4.0) >= 2.0
-            and (it["bbox"][2] - it["bbox"][0]) <= (bx1 - bx0) + 40.0
+            and (it["bbox"][2] - it["bbox"][0]) <= bar_w + 40.0
         ]
         den_idxs = [
             idx for idx, it in enumerate(line_items)
             if idx not in consumed_indices
-            and -2.0 <= (it["bbox"][1] - by1) <= 18.0
+            and top_min_gap <= (it["bbox"][1] - by1) <= 18.0
             and _horizontal_overlap(it["bbox"][0], it["bbox"][2], bx0 - 4.0, bx1 + 4.0) >= 2.0
-            and (it["bbox"][2] - it["bbox"][0]) <= (bx1 - bx0) + 40.0
+            and (it["bbox"][2] - it["bbox"][0]) <= bar_w + 40.0
         ]
         if not num_idxs or not den_idxs:
             continue
@@ -460,6 +479,15 @@ def extract_page_equations_2d(
         rhs_text = " ".join(rhs_parts).strip()
 
         if not num_text or not den_text:
+            continue
+        # Reject table headers/rows, figure axes, or footnote rules masquerading as fraction bars
+        if len(num_text) > 75 or len(den_text) > 75:
+            continue
+        if _TABLE_OR_PROSE_BAR_RE.search(num_text) or _TABLE_OR_PROSE_BAR_RE.search(den_text):
+            continue
+        if bar_w > 110.0 and not any(op in f"{lhs_text} {num_text} {den_text}" for op in ("=", "←", "≈", "√", "∑", "∏", "∫", "+", "−")):
+            continue
+        if (len(num_text.split()) >= 7 or len(den_text.split()) >= 7) and not any(op in f"{num_text} {den_text}" for op in ("=", "+", "−", "√", "∑", "∏")):
             continue
 
         # Verify numerator and denominator tokens match raw spans
@@ -1102,10 +1130,19 @@ def extract_page_tables_sharded(
         for b in page.get_text("blocks") or []:
             if len(b) >= 7 and int(b[6]) == 0:
                 rb = fitz.Rect(b[:4]) * derot
-                for sub_ln in str(b[4]).splitlines():
-                    txt = re.sub(r"[ \t]+", " ", sub_ln).strip()
+                sub_lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in str(b[4]).splitlines()]
+                for li, txt in enumerate(sub_lines):
                     if txt and _TABLE_CAPTION_RE.match(txt):
-                        caption_blocks.append((float(rb.x0), float(rb.y0), float(rb.x1), float(rb.y1), txt))
+                        # Include continuation lines belonging to the same multi-line table caption block
+                        cap_parts = [txt]
+                        for cont in sub_lines[li + 1 : li + 4]:
+                            if not cont or _TABLE_CAPTION_RE.match(cont) or cont.startswith("|"):
+                                break
+                            cap_parts.append(cont)
+                            if cont.endswith(".") and len(" ".join(cap_parts)) >= 40:
+                                break
+                        full_cap = " ".join(cap_parts)[:360]
+                        caption_blocks.append((float(rb.x0), float(rb.y0), float(rb.x1), float(rb.y1), full_cap))
     except Exception:
         caption_blocks = []
 

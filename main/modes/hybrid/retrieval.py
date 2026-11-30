@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Annotated, Any
 
 from pydantic import BaseModel, Field, StringConstraints
@@ -22,6 +23,7 @@ from agents.agent1_retrieval.tools.remote_dense import RemoteDenseRetriever
 from agents.agent1_retrieval.tools.semantic_pipeline import (
     _SHARED_DENSE_RETRIEVER,
     boost_entities_and_tables,
+    boost_entities_tables_and_equations,
     build_cached_pdf_lexical_pool,
     build_cross_lingual_subqueries,
     enhance_with_dense_and_rerank,
@@ -251,7 +253,7 @@ class HybridRetrievalAgent(BaseAgent):
         )
         raise_if_task_cancelled("hybrid_post_semantic")
 
-        # Priority reranking via required entities & intact tables (honor focused Reader handoff queries)
+        # Priority reranking via required entities, intact tables & equations (honor focused Reader handoff queries)
         focused = is_focused_retrieval(state)
         boost_q = " ".join(dict.fromkeys([*sub_queries[:2], effective_q])) if focused and sub_queries else effective_q
         seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
@@ -260,7 +262,34 @@ class HybridRetrievalAgent(BaseAgent):
             if targeted_tables:
                 target_ids = {t.get("id") for t in targeted_tables}
                 fused = [*targeted_tables, *(d for d in fused if d.get("id") not in target_ids)]
-        fused = boost_entities_and_tables(boost_q, fused, required_entities, top_k)
+        # When the query asks for mathematical formulas/equations, rescue matching equation chunks
+        # on the top retrieved pages (which `page_diverse=True` would otherwise drop in favor of prose).
+        is_math_q = bool(re.search(
+            r"(?:\b(?:equation|eq\.?|formula|formulas|latex|softmax|loss\s+function|objective\s+function)\b|"
+            r"công\s+thức|phương\s+trình|biểu\s+thức|hàm\s+mất\s+mát|p\s*\(\s*y\s*\|\s*x\s*\))",
+            boost_q,
+            re.IGNORECASE,
+        ))
+        if is_math_q and active_pool:
+            top_pages = {d.get("page_no") for d in fused[: max(top_k, 5)] if d.get("page_no") is not None}
+            # Include adjacent page (+1) for multi-page formula sections (e.g., Attention p.4 -> Multi-Head p.5)
+            expanded_pages = set(top_pages) | {p + 1 for p in top_pages if isinstance(p, int)}
+            q_terms = {w.lower() for w in re.findall(r"[A-Za-z0-9À-ỹ_]{3,}", boost_q)}
+            eq_cands: list[tuple[float, dict[str, Any]]] = []
+            fused_ids = {d.get("id") for d in fused}
+            for cand in active_pool:
+                if cand.get("unit_type") != "equation" or cand.get("id") in fused_ids or cand.get("id") in seen_ids:
+                    continue
+                c_txt_l = str(cand.get("text") or "").lower()
+                overlap = sum(1 for t in q_terms if t in c_txt_l)
+                on_top = 2.0 if cand.get("page_no") in top_pages else (1.0 if cand.get("page_no") in expanded_pages else 0.0)
+                if on_top > 0 or overlap >= 2:
+                    eq_cands.append((on_top * 2.0 + overlap, cand))
+            if eq_cands:
+                eq_cands.sort(key=lambda pair: pair[0], reverse=True)
+                rescued = [c for _, c in eq_cands[:3]]
+                fused = [*fused[:3], *rescued, *fused[3:]]
+        fused = boost_entities_tables_and_equations(boost_q, fused, required_entities, max(top_k, len(fused[: top_k + 3])))
 
         fresh_docs = [d for d in fused if d.get("id") not in seen_ids]
         no_new_evidence = len(fresh_docs) == 0 and retry_count > 0

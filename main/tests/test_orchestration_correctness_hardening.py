@@ -4076,6 +4076,280 @@ def test_wave8_item4_ndcg_at_k_uses_exact_cutoff_for_ideal_dcg():
     assert legacy["ndcg_at_10"] == 1.0
 
 
+# ===================== 14. LIVE HYBRID EVAL P0-P2 HARDENING (WAVE 9) =====================
+
+def test_wave9_item1_verifier_cross_lingual_scientific_table_and_reason_reporting():
+    """
+    Regression test for live Hybrid evaluation P0 findings:
+      - PDF-flattened scientific notation (`2.3 · 1019`) matches `$2.3 \\cdot 10^{19}$` while rejecting `10^{18}`.
+      - Multi-row Markdown table sub-headers (`|  | EN-DE EN-FR | EN-DE EN-FR |`) never trigger false row mismatch.
+      - Architectural depth aliases (`ResNet-152` <-> `152-layer ResNet`) match exact depth while rejecting wrong depth.
+      - Companion benchmark year (`ILSVRC 2015`) does not false-conflict with `%` metrics (`3.57%`).
+      - When deterministic guards reject an NLI `SUPPORT` verdict, `review_claims()` overwrites `reason` explicitly.
+    """
+    from core.verifier import (
+        check_entity_value_binding,
+        check_numerical_and_date_consistency,
+        check_table_cell_binding,
+        review_claims,
+    )
+
+    # 1. PDF-flattened scientific notation
+    ok_sci, _, _ = check_numerical_and_date_consistency(
+        r"Chi phí huấn luyện là $2.3 \cdot 10^{19}$ FLOPs.",
+        "Transformer (big) | 28.4 41.8 | 2.3 · 1019",
+    )
+    assert ok_sci is True
+    bad_sci, _, _ = check_numerical_and_date_consistency(
+        r"Chi phí huấn luyện là $2.3 \cdot 10^{18}$ FLOPs.",
+        "Transformer (big) | 28.4 41.8 | 2.3 · 1019",
+    )
+    assert bad_sci is False
+
+    # 2. Multi-row table sub-header + EN-DE / EN-FR shorthand + long (> 400 char) table where BLEU header is > 240 chars above bottom row
+    t2_md = (
+        "Table 2: WMT 2014 results.\n"
+        "| Model | BLEU | Training Cost (FLOPs) |\n"
+        "| --- | --- | --- |\n"
+        "|  | EN-DE EN-FR | EN-DE EN-FR |\n"
+        "| ByteNet [18] | 23.75 |  |\n"
+        "| Deep-Att + PosUnk [39] | 39.2 | 1.0 · 1020 |\n"
+        "| GNMT + RL [38] | 24.6 39.92 | 2.3 · 1019 1.4 · 1020 |\n"
+        "| ConvS2S [9] | 25.16 40.46 | 9.6 · 1018 1.5 · 1020 |\n"
+        "| MoE [32] | 26.03 40.56 | 2.0 · 1019 1.2 · 1020 |\n"
+        "| Deep-Att + PosUnk Ensemble [39] | 40.4 | 8.0 · 1020 |\n"
+        "| GNMT + RL Ensemble [38] | 26.30 41.16 | 1.8 · 1020 1.1 · 1021 |\n"
+        "| ConvS2S Ensemble [9] | 26.36 41.29 | 7.7 · 1019 1.2 · 1021 |\n"
+        "| Transformer (base model) | 27.3 38.1 | 3.3 · 1018 |\n"
+        "| Transformer (big) | 28.4 41.8 | 2.3 · 1019 |"
+    )
+    c1 = "Mô hình Transformer (big) đạt điểm BLEU là 28.4 trên tập WMT 2014 English-to-German và 41.8 trên tập English-to-French."
+    c2 = r"Chi phí huấn luyện của mô hình Transformer (big) là $2.3 \cdot 10^{19}$ FLOPs cho cặp English-to-German."
+    assert check_numerical_and_date_consistency(c1, t2_md)[0] is True
+    assert check_numerical_and_date_consistency(c2, t2_md)[0] is True
+    assert check_table_cell_binding(c1, [{"text": t2_md}])[0] is True
+    assert check_table_cell_binding(c2, [{"text": t2_md}])[0] is True
+    assert check_entity_value_binding(c1, t2_md)[0] is True
+    assert check_entity_value_binding(c2, t2_md)[0] is True
+
+    # 3. Architectural depth alias & ResNet <-> residual nets & bare year non-conflict
+    assert check_entity_value_binding(
+        "Mô hình ResNet-152 có độ phức tạp là 11.3 tỷ FLOPs.",
+        "The 152-layer ResNet has a complexity of 11.3 billion FLOPs.",
+    )[0] is True
+    assert check_entity_value_binding(
+        "Mô hình ResNet-50 có độ phức tạp là 11.3 tỷ FLOPs.",
+        "The 152-layer ResNet has a complexity of 11.3 billion FLOPs.",
+    )[0] is False
+    assert check_entity_value_binding(
+        "Mô hình ResNet đạt 3.57% top-5 error trên tập test ImageNet để vô địch ILSVRC 2015.",
+        "An ensemble of these residual nets achieves 3.57% top-5 error on the ImageNet test set. This result won the 1st place on the ILSVRC 2015 classification task.",
+    )[0] is True
+
+    # 4. Guard override always overwrites NLI SUPPORT reason
+    state = {
+        "query": "What accuracy did Alpha achieve?",
+        "answer": "Model Alpha achieved 92% accuracy.",
+        "claims": [{"id": "c1", "text": "Model Alpha achieved 92% accuracy.", "evidence_ids": ["u1"]}],
+        "source_units": [{"id": "u1", "doc_id": "d1", "page_no": 1, "text": "Model Alpha achieved 83% accuracy. Model Beta achieved 92% accuracy."}],
+        "evidence_spans": [{"id": "u1", "source_unit_id": "u1", "doc_id": "d1", "page_no": 1, "quote": "Model Alpha achieved 83% accuracy. Model Beta achieved 92% accuracy."}],
+    }
+    res = review_claims(
+        state,
+        reviewer=lambda pairs: [{
+            "claim_id": pairs[0]["claim_id"],
+            "status": "SUPPORT",
+            "quote": pairs[0]["evidence"],
+            "rationale": "Mock NLI: SUPPORT (p=0.95)",
+        }],
+    )
+    assert len(res["verified_claims"]) == 0
+    assert len(res["rejected_claims"]) == 1
+    assert "SUPPORT (p=0.95)" not in res["rejected_claims"][0]["reason"]
+    assert "Cổng gắn kết thực thể–giá trị" in res["rejected_claims"][0]["reason"]
+
+
+def test_wave9_item2_attached_pdf_document_scoped_abstention_and_clean_arxiv_query(tmp_path, monkeypatch):
+    """
+    Regression test for P0 Scout findings:
+      - `build_clean_arxiv_query()` never splits Vietnamese diacritics into single-letter fragments (`b i b o`).
+      - Document-scoped queries (`Trong bài báo...`) with an attached PDF do NOT hijack to external ArXiv discovery.
+    """
+    import fitz
+    from agents.agent0_scout.arxiv_client import build_clean_arxiv_query
+    from agents.agent0_scout.node import ScoutAgent
+    from core.config import RunConfig
+    from core.graph import build_research_rag_graph
+
+    vi_q = "Trong bài báo Attention Is All You Need, nhóm tác giả báo cáo độ chính xác của mô hình Transformer trên bộ dữ liệu ImageNet-1K và MMLU đạt bao nhiêu phần trăm?"
+    cleaned = build_clean_arxiv_query(vi_q)
+    assert "b i" not in cleaned
+    assert "Attention" in cleaned and "Transformer" in cleaned and "ImageNet-1K" in cleaned and "MMLU" in cleaned
+    assert build_clean_arxiv_query("Transformer") == "Transformer"
+
+    pdf_path = tmp_path / "vaswani_mini.pdf"
+    with fitz.open() as doc:
+        p = doc.new_page()
+        p.insert_text((72, 72), "Attention Is All You Need introduces the Transformer for WMT 2014 machine translation.")
+        doc.save(pdf_path)
+
+    scout_discoveries: list[str] = []
+    orig_run = ScoutAgent.run
+
+    def _spy_scout(self, state):
+        if not state.get("pdf_path") and not state.get("pdf_paths"):
+            scout_discoveries.append(str(state.get("query") or ""))
+            return {"scout_decision": "no_results", "pdf_paths": []}
+        return orig_run(self, state)
+
+    monkeypatch.setattr(ScoutAgent, "run", _spy_scout)
+    cfg = RunConfig.capture(corpus_path=str(tmp_path / "absent.jsonl"))
+    app = build_research_rag_graph("cpu_min", run_config=cfg, auto_scout=True)
+    out = app.invoke({
+        "query": vi_q,
+        "pdf_path": str(pdf_path),
+        "pdf_paths": [str(pdf_path)],
+        "max_reflection_loops": 1,
+    })
+    assert scout_discoveries == [], f"Attached document-scoped query hijacked to Scout: {scout_discoveries}"
+    assert out.get("answer_status") in {"INSUFFICIENT_EVIDENCE", "NOT_FOUND_IN_DOCUMENT", None}
+
+
+def test_wave9_item3_pdf_ingest_ignores_booktabs_table_rules_and_vision_latex_gate(tmp_path, monkeypatch):
+    """
+    Regression test for P1 Math/LaTeX fixes:
+      - Booktabs horizontal table rules (`\\toprule`/`\\midrule`/`\\bottomrule`) are NEVER misclassified as `\\frac`.
+      - `read_page_equations_latex()` respects mode isolation (zero calls in `cpu_min` or unset provider).
+    """
+    import fitz
+    from core import figure_reader
+    from core.pdf_ingest import extract_page_equations_2d
+
+    pdf_path = tmp_path / "booktabs_vs_frac.pdf"
+    with fitz.open() as doc:
+        page = doc.new_page(width=595, height=842)
+        # Booktabs table with 3 aligned horizontal rules (width 220 pt)
+        page.draw_line((60, 100), (280, 100), color=(0, 0, 0), width=1.0)
+        page.insert_text((65, 114), "Method     top-1 err.   top-5 err.")
+        page.draw_line((60, 120), (280, 120), color=(0, 0, 0), width=0.8)
+        page.insert_text((65, 134), "ResNet-50    22.85       6.71")
+        page.draw_line((60, 142), (280, 142), color=(0, 0, 0), width=1.0)
+
+        # Genuine stacked fraction `y = a / b` (narrow bar width 22 pt)
+        page.insert_text((100, 260), "y =")
+        page.insert_text((132, 250), "a")
+        page.draw_line((126, 256), (148, 256), color=(0, 0, 0), width=0.8)
+        page.insert_text((132, 268), "b")
+        doc.save(pdf_path)
+
+    with fitz.open(pdf_path) as doc:
+        eqs = extract_page_equations_2d(
+            doc[0],
+            doc_title="booktabs_vs_frac",
+            doc_sha256="deadbeef",
+            page_no=1,
+            resolved=str(pdf_path),
+            section_title="Results",
+        )
+    assert not any("ResNet-50" in str(e.get("latex") or "") or "Method" in str(e.get("latex") or "") for e in eqs)
+    assert any("\\frac{a}{b}" in str(e.get("latex") or "") for e in eqs)
+
+    # Strict mode isolation on `read_page_equations_latex`
+    with fitz.open(pdf_path) as doc:
+        png = doc[0].get_pixmap().tobytes("png")
+    monkeypatch.delenv("FIGURE_VISION_PROVIDER", raising=False)
+    assert figure_reader.read_page_equations_latex(png, "What is the formula?", "hybrid") == []
+    monkeypatch.setenv("FIGURE_VISION_PROVIDER", "gemini")
+    assert figure_reader.read_page_equations_latex(png, "What is the formula?", "cpu_min") == []
+
+
+def test_wave9_item4_figure_response_always_renders_references_and_figure_metadata():
+    """
+    Regression test for P1 `FIGURE_RESPONSE` formatting:
+      - Even when `answer` contains inline citations (`[1]`, `[1, 2]`), `write_visual_answer()` MUST render
+        `### Nguồn trích dẫn PDF` with real `document_id` and quote text (never `**document**` or empty `""`).
+      - Populates both `references` and `figures` in `written_report_data`.
+    """
+    from core.figure_qa import write_visual_answer
+
+    state = {
+        "query": "Mô tả Figure 1",
+        "answer_language": "vi",
+        "answer": "Encoder gồm 6 lớp giống hệt nhau [1]. Decoder nhận đầu ra từ Encoder [1, 2].",
+        "verified_claims": [
+            {"id": "c1", "text": "Encoder stack.", "evidence_ids": ["ev1"]},
+            {"id": "c2", "text": "Decoder stack.", "evidence_ids": ["ev2"]},
+        ],
+        "evidence_spans": [
+            {"id": "ev1", "doc_id": "vaswani2017_attention", "page_no": 3, "quote": "The encoder is composed of a stack of N = 6 identical layers."},
+            {"id": "ev2", "doc_id": "vaswani2017_attention", "page_no": 4, "quote": "The decoder inserts a third sub-layer over the output of the encoder stack."},
+        ],
+        "document_schema": {
+            "figure_evidence": {
+                "status": "matched",
+                "explicit": True,
+                "figures": [{
+                    "figure_id": "fig-abc-p3-f1",
+                    "label": "Figure 1",
+                    "doc_id": "vaswani2017_attention",
+                    "page_no": 3,
+                    "caption": "Figure 1: The Transformer - model architecture.",
+                    "source_path": "/tmp/vaswani.pdf",
+                    "reading": {"method": "vision", "text": "Encoder on left, Decoder on right."},
+                    "cross_check": {"status": "corroborated"},
+                }],
+            }
+        },
+    }
+    out = write_visual_answer(state)
+    rep = out["final_report"]
+    wd = out["written_report_data"]
+    assert "### Nguồn trích dẫn PDF" in rep
+    assert "**document**" not in rep
+    assert '*""*' not in rep
+    assert "**vaswani2017_attention** (Trang 3)" in rep
+    assert "The encoder is composed of a stack of N = 6 identical layers." in rep
+    assert "`vaswani2017_attention`" in rep and "`vaswani2017\\_attention`" not in rep
+    assert len(wd["references"]) == 2
+    assert len(wd["figures"]) == 1 and wd["figures"][0]["label"] == "Figure 1"
+
+
+def test_wave9_item5_writer_report_aesthetics_no_duplication_no_boilerplate_and_katex():
+    """
+    Regression test for P2 Writer aesthetics:
+      - No 100% duplicate Mục 1 vs Mục 2 narrative/findings copy-paste.
+      - No canned `OBSERVATION-01` boilerplate Research Gap Radar or empty statistical audit line.
+      - Audit Ledger starts cleanly at `## 1.` (not `## 4.`).
+      - Bare LaTeX equations are auto-wrapped into `$$...$$` display math blocks.
+    """
+    from agents.agent5_writer.components.report_builder import build_academic_report
+
+    claim_txt = r"Công thức Scaled Dot-Product Attention là \text{Attention}(Q, K, V) = \text{softmax}\left(\frac{QK^T}{\sqrt{d_k}}\right)V."
+    md, data = build_academic_report(
+        query="Công thức Attention là gì?",
+        verified_claims=[{"claim": claim_txt, "evidence_ids": ["e1"]}],
+        rejected_claims=[],
+        retrieved_docs=[{"doc_id": "vaswani2017_attention", "page_no": 4, "text": "Scaled Dot-Product Attention formula."}],
+        evidence_spans=[{"id": "e1", "doc_id": "vaswani2017_attention", "page_no": 4, "quote": "Scaled Dot-Product Attention formula."}],
+        answer_language="vi",
+    )
+    acad = data["academic_report"]
+    ledger = data["audit_ledger"]
+    # No duplicate section repeating every finding word-for-word
+    assert "## 1. Nội dung Trả lời & Luận điểm Đã Xác minh" in acad
+    assert "## 2. Kết quả Nghiên cứu & Luận điểm Đã Xác minh" not in acad
+    assert "OBSERVATION-01" not in acad
+    assert "## 2. Danh mục Tài liệu Trích dẫn" in acad
+    # Bare LaTeX auto-wrapped in display block
+    assert "$$\n\\text{Attention}(Q, K, V) = \\text{softmax}\\left(\\frac{QK^T}{\\sqrt{d_k}}\\right)V\n$$" in acad
+    # Clean Audit Ledger numbering & no empty statistical placeholder
+    assert "## 1. Ma trận Luận điểm Cốt lõi & Đối soát Bằng chứng" in ledger
+    assert "## 4. Ma trận" not in ledger
+    assert "Chưa có kết quả kiểm toán thống kê" not in ledger
+    assert "vaswani2017_attention" in ledger
+
+
+
 
 
 

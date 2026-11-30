@@ -3,6 +3,7 @@ from functools import partial
 import hashlib
 import inspect
 import os
+import re
 from pathlib import Path
 from typing import Any, Callable, Optional
 from langchain_core.runnables import RunnableLambda
@@ -32,7 +33,7 @@ from core.coordination import (
 )
 from core.evidence_store import EvidenceStore
 from core.figure_qa import (
-    add_figure_evidence, attach_answer_figures, check_visual_answer,
+    add_figure_evidence, add_vision_equation_evidence, attach_answer_figures, check_visual_answer,
     draft_visual_answer, figure_context, write_visual_answer,
 )
 from core.handoff_inputs import prepare_handoff_input
@@ -611,8 +612,36 @@ def build_research_rag_graph(
         run_agents = get_agent_runners(mode)
         reader_mode = normalize_mode(mode or run_config.get_agent_mode("reader") or run_config.EXECUTION_MODE)
         scout = ScoutAgent(auto_scout=auto_scout)
-        scout_handoff_allowed = bool(auto_scout) if allow_scout_handoff is None else bool(allow_scout_handoff)
         scout_mode = normalize_mode(mode or run_config.EXECUTION_MODE)
+
+        _DOC_SCOPED_QUERY_RE = re.compile(
+            r"(?:"
+            r"\b(?:in\s+(?:this|the)\s+(?:paper|document|article|study|pdf|report)|"
+            r"according\s+to\s+(?:this|the)\s+(?:paper|document|table|figure)|"
+            r"the\s+authors?\s+(?:report|state|claim|show))\b|"
+            r"(?:trong\s+(?:bài\s+báo|tài\s+liệu|nghiên\s+cứu|báo\s+cáo)|"
+            r"(?:bài\s+báo|tài\s+liệu|nghiên\s+cứu)\s+(?:này|trên|được\s+cung\s+cấp)|"
+            r"nhóm\s+tác\s+giả\s+(?:báo\s+cáo|trình\s+bày|nêu|đề\s+cập))"
+            r")",
+            re.IGNORECASE,
+        )
+
+        def _effective_scout_handoff_allowed(state_like: dict[str, Any]) -> bool:
+            if allow_scout_handoff is not None:
+                return bool(allow_scout_handoff)
+            if state_like.get("allow_scout_handoff") is not None:
+                return bool(state_like.get("allow_scout_handoff"))
+            if not auto_scout:
+                return False
+            # When the user explicitly scopes the question to the attached paper/document
+            # (e.g. "Trong bài báo X, nhóm tác giả báo cáo..." or "In this paper..."),
+            # keep evidence strictly scoped to the attached PDF(s) rather than fetching other papers.
+            attached = state_like.get("pdf_paths") or ([state_like.get("pdf_path")] if state_like.get("pdf_path") else [])
+            if any(isinstance(p, str) and p.strip() and os.path.isfile(p) for p in attached):
+                q_str = str(state_like.get("query") or "")
+                if _DOC_SCOPED_QUERY_RE.search(q_str):
+                    return False
+            return True
         agent_modes = resolve_agent_modes(run_config, mode)
         pilot_enabled = parallel_retrieval and agent_modes["retrieval"] == "cpu_min"
         is_cpu_min_team = set(agent_modes.values()) == {"cpu_min"}
@@ -691,6 +720,7 @@ def build_research_rag_graph(
             if budget:
                 budget.remaining()
             update = add_figure_evidence(inputs, update, reader_mode)
+            update = add_vision_equation_evidence(inputs, update, reader_mode)
         return update
 
     def _path_identity(raw_path: str) -> tuple[str, str | None]:
@@ -730,7 +760,7 @@ def build_research_rag_graph(
         """Wrap specialist update with mandatory `AgentDecision`, compact `AgentResult`, and blackboard message."""
         merged_for_decide = {
             **state,
-            "allow_scout_handoff": scout_handoff_allowed,
+            "allow_scout_handoff": _effective_scout_handoff_allowed(state),
             "enable_reader_handoff": False if (not enable_reader_handoff or state.get("enable_reader_handoff") is False) else True,
         }
         decision = (
@@ -822,7 +852,7 @@ def build_research_rag_graph(
         focus = [item for item in request.get("focus") or [] if isinstance(item, str) and item.strip()]
         discovery_query = focus[0] if focus else state.get("query", "")
         discovery_state = {**state, "query": discovery_query, "pdf_path": None, "pdf_paths": []}
-        active_scout = scout if (scout.auto_scout or not scout_handoff_allowed) else ScoutAgent(auto_scout=True)
+        active_scout = scout if (scout.auto_scout or not _effective_scout_handoff_allowed(state)) else ScoutAgent(auto_scout=True)
         update = active_scout.run(discovery_state)
         receipt = {
             "action": "agent_handoff_received",
@@ -1114,6 +1144,7 @@ def build_research_rag_graph(
 
         if role == "reader" and comparison is None:
             update = add_figure_evidence(inputs, update, reader_mode)
+            update = add_vision_equation_evidence(inputs, update, reader_mode)
         if role == "reader" and comparison is None and state.get("retry_count") and state.get("source_units"):
             # A corrective read supplements the evidence already gathered for this question.
             units = []
@@ -1217,7 +1248,7 @@ def build_research_rag_graph(
             **state,
             **update,
             "agent_decision": update.get("agent_decision"),
-            "allow_scout_handoff": scout_handoff_allowed,
+            "allow_scout_handoff": _effective_scout_handoff_allowed({**state, **update}),
             "enable_reader_handoff": False if (not enable_reader_handoff or state.get("enable_reader_handoff") is False) else True,
             "disabled_agent_handoffs": merged_disabled,
             "reasoning_trace": [*(state.get("reasoning_trace") or []), *trace],
@@ -1370,7 +1401,7 @@ def build_research_rag_graph(
                     **state,
                     **result,
                     "agent_decision": raw_proposal,
-                    "allow_scout_handoff": scout_handoff_allowed,
+                    "allow_scout_handoff": _effective_scout_handoff_allowed({**state, **result}),
                     "disabled_agent_handoffs": list(dict.fromkeys([
                         *graph_disabled_handoffs,
                         *(str(r).strip().lower() for r in (state.get("disabled_agent_handoffs") or []) if isinstance(r, str) and r.strip()),
@@ -1982,7 +2013,7 @@ def build_research_rag_graph(
             return supervisor_hub_step(
                 scoped,
                 comparison_plan=comparison_enabled,
-                allow_scout_handoff=scout_handoff_allowed,
+                allow_scout_handoff=_effective_scout_handoff_allowed(scoped),
                 parallel_retrieval=parallel_retrieval,
                 arbiter_llm_fn=arbiter_llm_fn,
                 execution_mode=mode,
