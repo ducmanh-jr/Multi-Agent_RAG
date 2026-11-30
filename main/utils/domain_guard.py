@@ -248,8 +248,8 @@ def _active_doc_cache_keys(source_units: list[dict[str, Any]]) -> tuple[set[str]
     return doc_ids, {s for s in stems if s}
 
 
-def _iter_active_cached_doc_texts(source_units: list[dict[str, Any]]) -> list[str]:
-    """Return full lowercase texts of cached PDFs belonging ONLY to the active `source_units`."""
+def _iter_active_cached_doc_texts(source_units: list[dict[str, Any]], *, lowercase: bool = True) -> list[str]:
+    """Return full texts of cached PDFs belonging ONLY to the active `source_units`."""
     try:
         from core.tools import _PDF_CHUNK_CACHE
     except Exception:
@@ -272,8 +272,207 @@ def _iter_active_cached_doc_texts(source_units: list[dict[str, Any]]) -> list[st
                         matched = True
                         break
         if matched:
-            texts.append(" ".join(str(c.get("text", "")) for c in chunks if isinstance(c, dict)).lower())
+            joined = " ".join(str(c.get("text", "")) for c in chunks if isinstance(c, dict))
+            texts.append(joined.lower() if lowercase else joined)
     return texts
+
+
+_FULL_LANGUAGE_NAME_TO_CODE: dict[str, str] = {
+    "english": "en",
+    "tiếng anh": "en",
+    "tieng anh": "en",
+    "anh": "en",
+    "japanese": "ja",
+    "tiếng nhật": "ja",
+    "tieng nhat": "ja",
+    "nhật": "ja",
+    "nhat": "ja",
+    "german": "de",
+    "tiếng đức": "de",
+    "tieng duc": "de",
+    "đức": "de",
+    "duc": "de",
+    "french": "fr",
+    "tiếng pháp": "fr",
+    "tieng phap": "fr",
+    "pháp": "fr",
+    "phap": "fr",
+    "chinese": "zh",
+    "mandarin": "zh",
+    "tiếng trung": "zh",
+    "tieng trung": "zh",
+    "trung": "zh",
+    "vietnamese": "vi",
+    "tiếng việt": "vi",
+    "tieng viet": "vi",
+    "việt": "vi",
+    "viet": "vi",
+    "korean": "ko",
+    "tiếng hàn": "ko",
+    "tieng han": "ko",
+    "hàn": "ko",
+    "han": "ko",
+    "spanish": "es",
+    "tiếng tây ban nha": "es",
+    "russian": "ru",
+    "tiếng nga": "ru",
+    "italian": "it",
+    "tiếng ý": "it",
+    "portuguese": "pt",
+    "arabic": "ar",
+    "czech": "cs",
+    "romanian": "ro",
+    "dutch": "nl",
+    "turkish": "tr",
+    "polish": "pl",
+    "hindi": "hi",
+    "thai": "th",
+    "ukrainian": "uk",
+}
+
+_ISO_LANG_CODE_MAP: dict[str, str] = {
+    "en": "en",
+    "ja": "ja",
+    "jp": "ja",
+    "de": "de",
+    "fr": "fr",
+    "zh": "zh",
+    "vi": "vi",
+    "vn": "vi",
+    "ko": "ko",
+    "kr": "ko",
+    "es": "es",
+    "ru": "ru",
+    "pt": "pt",
+    "ar": "ar",
+    "cs": "cs",
+    "ro": "ro",
+    "nl": "nl",
+    "tr": "tr",
+    "pl": "pl",
+    "hi": "hi",
+    "th": "th",
+    "uk": "uk",
+}
+
+_FULL_LANG_ALT = "|".join(
+    re.escape(k) for k in sorted(_FULL_LANGUAGE_NAME_TO_CODE.keys(), key=len, reverse=True)
+)
+_ISO_CODE_ALT = "|".join(sorted(_ISO_LANG_CODE_MAP.keys()))
+
+_DIRECTED_FULL_LANG_PAIR_RE = re.compile(
+    rf"(?<![A-Za-zÀ-ỹ0-9_])(?P<src>{_FULL_LANG_ALT})"
+    rf"(?:\s*-\s*to\s*-\s*|\s+to\s+|\s*(?:->|→|–|—|-)\s*|\s+(?:sang|qua)\s+)"
+    rf"(?P<dst>{_FULL_LANG_ALT})(?![A-Za-zÀ-ỹ0-9_])",
+    re.IGNORECASE,
+)
+_DIRECTED_ISO_ARROW_PAIR_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])(?P<src>{_ISO_CODE_ALT})"
+    rf"(?:\s*-\s*to\s*-\s*|\s*(?:->|→)\s*)"
+    rf"(?P<dst>{_ISO_CODE_ALT})(?![A-Za-z0-9_])",
+    re.IGNORECASE,
+)
+_DIRECTED_ISO_CASED_DASH_PAIR_RE = re.compile(
+    rf"(?<![A-Za-z0-9_])(?P<src>[A-Z][A-Za-z])"
+    rf"\s*(?:–|—|-)\s*"
+    rf"(?P<dst>[A-Z][A-Za-z])(?![A-Za-z0-9_])"
+)
+
+
+def extract_directed_language_pairs(text: str) -> list[tuple[str, str]]:
+    """
+    Extracts canonical directed translation language pairs `(src_iso, dst_iso)` such as
+    `English-to-Japanese`, `English to Japanese`, `EN-JA`, `EN→JA`, `Anh–Nhật` -> `[('en', 'ja')]`.
+    Preserves direction (`('en', 'ja') != ('ja', 'en')`) and ignores unlinked language mentions.
+    """
+    if not text:
+        return []
+    found: list[tuple[int, tuple[str, str]]] = []
+    # 1. Full EN/VI language names joined by explicit directional/translation connectors
+    for m in _DIRECTED_FULL_LANG_PAIR_RE.finditer(text):
+        raw_src = m.group("src").strip()
+        raw_dst = m.group("dst").strip()
+        src_l = raw_src.lower()
+        dst_l = raw_dst.lower()
+        # Guard bare unaccented Vietnamese words ("anh", "duc", "han") from accidental lowercase matches
+        if src_l in {"anh", "nhat", "duc", "phap", "trung", "viet", "han"} and raw_src.islower():
+            if not re.search(r"(?:->|→|sang|qua)", m.group(0), re.IGNORECASE):
+                continue
+        src = _FULL_LANGUAGE_NAME_TO_CODE.get(src_l)
+        dst = _FULL_LANGUAGE_NAME_TO_CODE.get(dst_l)
+        if src and dst and src != dst:
+            found.append((m.start(), (src, dst)))
+    # 2. ISO-2 code pairs with explicit arrow or `-to-` (e.g. EN→JA, en->de, en-to-ja)
+    for m in _DIRECTED_ISO_ARROW_PAIR_RE.finditer(text):
+        src = _ISO_LANG_CODE_MAP.get(m.group("src").lower())
+        dst = _ISO_LANG_CODE_MAP.get(m.group("dst").lower())
+        if src and dst and src != dst:
+            found.append((m.start(), (src, dst)))
+    # 3. Uppercase / Titlecase ISO-2 code pairs with hyphen/dash (e.g. EN-JA, EN-JP, En-De, EN–FR)
+    for m in _DIRECTED_ISO_CASED_DASH_PAIR_RE.finditer(text):
+        src = _ISO_LANG_CODE_MAP.get(m.group("src").lower())
+        dst = _ISO_LANG_CODE_MAP.get(m.group("dst").lower())
+        if src and dst and src != dst:
+            found.append((m.start(), (src, dst)))
+    found.sort(key=lambda item: item[0])
+    return list(dict.fromkeys(pair for _, pair in found))
+
+
+def _matches_controlled_tech_term(
+    term: str,
+    source_units: list[dict[str, Any]],
+    doc_l: str,
+    doc_unaccent: str,
+    query_has_accents: bool,
+    matched_lang_pairs: set[tuple[str, str]],
+) -> bool:
+    """
+    Matches a named technical term in `source_units` / cached active docs with narrow, controlled
+    extensions that NEVER weaken gating on fabricated/foreign entities (`QuantumFluxNet`, `Tokyo`, `NASDAQ`):
+      1. Exact phrase / title / cached doc match.
+      2. Canonical directed language pair match (e.g. `EN-JA` when doc has `English-to-Japanese`).
+      3. Strict English inflectional stem match ONLY for plain Title-Case alphabetic words >= 5 chars
+         (e.g. `Scaled` <-> `scaling`/`scale`), never acronyms or CamelCase identifiers.
+      4. Mathematical dot-product synonym (`Dot-Product` <-> `Q K^T` / `dot product` / `inner product`).
+    """
+    if _has_phrase_in_sources_or_docs(term, source_units, doc_l, doc_unaccent, query_has_accents):
+        return True
+    if matched_lang_pairs:
+        term_pairs = extract_directed_language_pairs(term)
+        if term_pairs and all(p in matched_lang_pairs for p in term_pairs):
+            return True
+    all_lower = [doc_l, *_iter_active_cached_doc_texts(source_units, lowercase=True)]
+    tl = term.lower()
+    if tl in {"dot-product", "dot_product"}:
+        dot_pat = re.compile(r"\b(?:dot[\s-]*product|inner[\s-]*product)\b|q\s*k\s*\^\s*t|q\s*[·⋅]\s*k", re.IGNORECASE)
+        if any(dot_pat.search(txt) for txt in all_lower):
+            return True
+    if term.isalpha() and len(term) >= 5 and term[0].isupper() and term[1:].islower():
+        stems: set[str] = set()
+        if tl.endswith("ed") and len(tl) >= 5:
+            base = tl[:-2]
+            if len(base) >= 4:
+                stems.add(base)
+            if len(tl[:-1]) >= 4:
+                stems.add(tl[:-1])
+        elif tl.endswith("ing") and len(tl) >= 6:
+            base = tl[:-3]
+            if len(base) >= 4:
+                stems.add(base)
+                stems.add(base + "e")
+        elif tl.endswith("es") and len(tl) >= 5:
+            stems.add(tl[:-2])
+            stems.add(tl[:-1])
+        elif tl.endswith("s") and len(tl) >= 5:
+            stems.add(tl[:-1])
+        for stem in stems:
+            root = stem[:-1] if stem.endswith("e") and len(stem) >= 5 else stem
+            if len(root) < 4:
+                continue
+            morph = re.compile(rf"(?<![a-z0-9]){re.escape(root)}(?:e|es|ed|ing|s)?(?![a-z0-9])")
+            if any(morph.search(txt) for txt in all_lower):
+                return True
+    return False
 
 
 def _matches_loanword_in_doc(
@@ -514,6 +713,18 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
     if is_general_summary:
         return False, "summary_overview"
 
+    # 2b. Check directed translation language pairs (e.g. English-to-Japanese != English-to-German & != Japanese-to-English)
+    q_lang_pairs = extract_directed_language_pairs(clean_q)
+    matched_lang_pairs: set[tuple[str, str]] = set()
+    if q_lang_pairs:
+        doc_lang_pairs: set[tuple[str, str]] = set(extract_directed_language_pairs(raw_doc_text))
+        for raw_cached in _iter_active_cached_doc_texts(source_units, lowercase=False):
+            doc_lang_pairs.update(extract_directed_language_pairs(raw_cached))
+        missing_lang_pairs = [p for p in q_lang_pairs if p not in doc_lang_pairs]
+        if missing_lang_pairs:
+            return True, f"directed_language_pair_absent: {missing_lang_pairs}"
+        matched_lang_pairs = set(q_lang_pairs)
+
     # Identify synthetic machine document IDs/hashes (to prevent random hash tokens from matching as subjects)
     doc_id_tokens = set()
     for u in source_units:
@@ -549,7 +760,9 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
     if tech_named:
         missing_tech = [
             t for t in tech_named
-            if not _has_phrase_in_sources_or_docs(t, source_units, doc_l, doc_unaccent, query_has_accents)
+            if not _matches_controlled_tech_term(
+                t, source_units, doc_l, doc_unaccent, query_has_accents, matched_lang_pairs
+            )
         ]
         min_missing = len(tech_named) if is_cross_lingual else max(1, int(len(tech_named) * 0.5))
         if len(missing_tech) >= min_missing:

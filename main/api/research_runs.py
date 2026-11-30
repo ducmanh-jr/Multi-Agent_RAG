@@ -82,6 +82,8 @@ CHECKPOINT_STATE_KEYS = (
     "rejected_claims",
     "evidence_gaps",
     "fact_check_label",
+    "generator_model_family",
+    "verifier_model_family",
     "answer_status",
     "confidence",
     "final_report",

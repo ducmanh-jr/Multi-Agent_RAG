@@ -50,11 +50,71 @@ def _tokens(text: str) -> set[str]:
     return base
 
 
+_VI_VISUAL_PREFIX_END = re.compile(
+    r"\b(?:trong|trên|xem|hiển\s+thị|cho\s+xem|trích\s+xuất|mô\s+tả|nhìn\s+vào|quan\s+sát|phóng\s+to|cắt)\s*$"
+)
+_VI_VISUAL_SUFFIX_START = re.compile(
+    r"^(?:này|đó|kia|nào|trên|dưới|bên\s+dưới|bên\s+trên|bên\s+trái|bên\s+phải|minh\s+họa|số\s*\d+|(?:ở\s+)?trang\s+\d+)\b"
+)
+_VI_IMAGING_DOMAIN_RAW = re.compile(
+    r"\b(?:"
+    r"(?:sàng\s+lọc|phân\s+loại|nhận\s+dạng|nhận\s+diện|phân\s+đoạn|xử\s+lý|chẩn\s+đoán|tái\s+tạo|tổng\s+hợp|"
+    r"nén|phục\s+hồi|tăng\s+cường|truy\s+xuất|phân\s+tích|dữ\s+liệu|bộ\s+dữ\s+liệu|tập\s+dữ\s+liệu)"
+    r"\s+(?:hình\s+)?ảnh"
+    r"(?:\s+(?:y\s+khoa|y\s+tế|viễn\s+thám|vệ\s+tinh|x-quang|ct|mri|siêu\s+âm|kỹ\s+thuật\s+số|số|đa\s+phương\s+thức|3d|2d))*"
+    r"|(?:hình\s+)?ảnh\s+(?:y\s+khoa|y\s+tế|viễn\s+thám|vệ\s+tinh|kỹ\s+thuật\s+số)"
+    r"(?:\s+(?:đa\s+phương\s+thức|3d|2d))*"
+    r")\b"
+)
+
+_FOLDED_VISUAL_PREFIX_END = re.compile(
+    r"\b(?:trong|tren|xem|hien\s+thi|cho\s+xem|trich\s+xuat|mo\s+ta|nhin\s+vao|quan\s+sat|phong\s+to|cat)\s*$"
+)
+_FOLDED_VISUAL_SUFFIX_START = re.compile(
+    r"^(?:nay|do|kia|nao|tren|duoi|ben\s+duoi|ben\s+tren|ben\s+trai|ben\s+phai|minh\s+hoa|so\s*\d+|(?:o\s+)?trang\s+\d+)\b"
+)
+_FOLDED_VI_IMAGING_DOMAIN = re.compile(
+    r"\b(?:"
+    r"(?:sang\s+loc|phan\s+loai|nhan\s+dang|nhan\s+dien|phan\s+doan|xu\s+ly|chan\s+doan|tai\s+tao|tong\s+hop|"
+    r"nen|phuc\s+hoi|tang\s+cuong|truy\s+xuat|phan\s+tich|du\s+lieu|bo\s+du\s+lieu|tap\s+du\s+lieu)"
+    r"\s+(?:hinh\s+)?anh"
+    r"(?:\s+(?:y\s+khoa|y\s+te|vien\s+tham|ve\s+tinh|x-quang|ct|mri|sieu\s+am|ky\s+thuat\s+so|so|da\s+phuong\s+thuc|3d|2d))*"
+    r"|(?:hinh\s+)?anh\s+(?:y\s+khoa|y\s+te|vien\s+tham|ve\s+tinh|ky\s+thuat\s+so)"
+    r"(?:\s+(?:da\s+phuong\s+thuc|3d|2d))*"
+    r")\b"
+)
+
+
+def _strip_nonvisual_imaging_phrases(
+    text: str,
+    domain_re: re.Pattern,
+    prefix_re: re.Pattern,
+    suffix_re: re.Pattern,
+) -> str:
+    """Strips imaging-domain noun phrases unless anchored by a visual inspection prefix or deictic suffix."""
+    def _replace(match: re.Match) -> str:
+        before = text[:match.start()].rstrip()
+        after = text[match.end():].lstrip()
+        if prefix_re.search(before) or suffix_re.match(after):
+            return match.group(0)
+        return " "
+
+    return domain_re.sub(_replace, text)
+
+
 def _select(query: str, catalog: list[dict]) -> dict:
     normalized = _fold(query)
     # These common Vietnamese phrases contain "hình" but also occur in ordinary text questions.
     visual_query = re.sub(r"\b(?:mo|tinh|dien|loai|doi|tao|cau) hinh\b", " ", normalized)
-    visual_query = re.sub(r"\b(?:graph neural networks?|graph theory|image (?:classification|recognition|enhancement|processing)|xu ly hinh anh)\b", " ", visual_query)
+    visual_query = re.sub(
+        r"\b(?:graph neural networks?|graph theory|"
+        r"(?:medical\s+)?images?\s+(?:classification|recognition|enhancement|processing|segmentation|screening|diagnosis|retrieval|generation|captioning|synthesis|analysis|restoration|compression))\b",
+        " ",
+        visual_query,
+    )
+    visual_query = _strip_nonvisual_imaging_phrases(
+        visual_query, _FOLDED_VI_IMAGING_DOMAIN, _FOLDED_VISUAL_PREFIX_END, _FOLDED_VISUAL_SUFFIX_START
+    )
     numbers = []
     for match in _NUMBERED.finditer(visual_query):
         numbers.append(match[1])
@@ -63,7 +123,10 @@ def _select(query: str, catalog: list[dict]) -> dict:
             numbers.append(more[1])
             rest = rest[more.end():]
     numbers = list(dict.fromkeys(numbers))
-    photo = re.search(r"\bảnh\b(?!\s+hưởng)", query.casefold()) and "xu ly hinh anh" not in normalized
+    vi_photo_query = _strip_nonvisual_imaging_phrases(
+        query.casefold(), _VI_IMAGING_DOMAIN_RAW, _VI_VISUAL_PREFIX_END, _VI_VISUAL_SUFFIX_START
+    )
+    photo = bool(re.search(r"\bảnh\b(?!\s+hưởng)", vi_photo_query))
     explicit = bool(numbers or photo or _VISUAL.search(visual_query))
     pages = {int(p) for p in re.findall(r"\b(?:page|trang)\s+(\d{1,5})\b", normalized)}
     if pages:

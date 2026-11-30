@@ -78,14 +78,52 @@ def assert_provider_allowed(provider: str, execution_mode: Optional[str], *, rol
         )
 
 
+_EXACT_MODEL_FAMILY_ALIASES: dict[str, str] = {
+    # Exact backend/adapter aliases -> canonical model family (never map generic "qlora" -> "qwen")
+    "gpu_finetune_dual_qlora": "qwen",
+    "gpu_finetune_qwen": "qwen",
+    "gpu_max": "qwen",
+    "gpu_max_32b": "qwen",
+    "gpu_max_32b_cot_judge": "qwen",
+    "kaggle_max": "qwen",
+    "gpu_finetune_bge_nli_head": "nli",
+    "bge_nli": "nli",
+    "local_minicheck_nli": "nli",
+    "local_cpu_minicheck_nli": "nli",
+    "cpu_max_deterministic_nli": "nli",
+    "cpu_max_minicheck": "nli",
+    "deterministic_guard": "local",
+    "deterministic_emergency": "local",
+    "gpu_finetune_cpu_fallback": "local",
+    "gpu_max_cpu_fallback": "local",
+    "cpu_min_extractive": "local",
+    "cpu_min_derived_calc": "local",
+    "cpu_min_task_engine": "local",
+    "cpu_max_academic_engine": "local",
+    "cpu_max_local": "local",
+    "cpu_max_emergency": "local",
+    "gemini_primary": "gemini",
+    "gemini_flash": "gemini",
+}
+
+_INDEPENDENT_NON_LLM_VERIFIER_BACKENDS: frozenset[str] = frozenset({"gpu_finetune", "cpu_max", "local"})
+
+
 def normalize_model_family(family: Optional[str]) -> str:
-    """Normalize a model/backend identifier into a coarse family token for cross-family verification checks."""
+    """
+    Normalize a model/backend identifier into a coarse canonical family token for
+    cross-family verification checks. Unrecognized identifiers return `"unknown"` so
+    cross-family guards fail safe instead of assuming independence.
+    """
     low = _clean(family)
     if not low or low == "unknown":
         return "unknown"
+    exact = _EXACT_MODEL_FAMILY_ALIASES.get(low)
+    if exact is not None:
+        return exact
     if "gemini" in low or "google" in low:
         return "gemini"
-    if "qwen" in low or "gpu_max" in low or "kaggle_max" in low:
+    if "qwen" in low:
         return "qwen"
     if "bge" in low or "nli" in low or "minicheck" in low or "deberta" in low:
         return "nli"
@@ -95,22 +133,27 @@ def normalize_model_family(family: Optional[str]) -> str:
         return "openai"
     if "cpu" in low or "local" in low or "extractive" in low or "ollama" in low:
         return "local"
-    return low
+    return "unknown"
 
 
 def is_cross_family_verifier(generator_family: Optional[str], verifier_backend: str) -> bool:
     """
     Ensures the fact-checker does not use the same LLM family that generated the draft.
-    Dedicated NLI / deterministic local verifiers (`gpu_finetune` BGE-reranker NLI, `cpu_max` MiniCheck/deterministic)
-    are always cross-family relative to generative LLMs (Gemini, Qwen, DeepSeek, OpenAI).
+    Dedicated NLI / deterministic local verifiers (`gpu_finetune` BGE/mDeBERTa NLI head,
+    `cpu_max` MiniCheck/deterministic) are always independent of generative LLMs.
+    Fail-safe: if `generator_family` is `"unknown"` (e.g., legacy checkpoint missing the key
+    or an unrecognized custom model), generative LLM verifiers (`gpu_max`, `gemini`) are blocked
+    and only known independent NLI/local verifiers are permitted.
     """
     gen_fam = normalize_model_family(generator_family)
     ver_key = _clean(verifier_backend)
-    if ver_key in {"gpu_finetune", "cpu_max", "local"}:
+    if ver_key in _INDEPENDENT_NON_LLM_VERIFIER_BACKENDS:
         return True
     ver_fam = normalize_model_family(ver_key)
+    if ver_fam == "nli":
+        return gen_fam != "nli"
     if gen_fam == "unknown" or ver_fam == "unknown":
-        return ver_fam != "gemini"
+        return False
     return gen_fam != ver_fam
 
 

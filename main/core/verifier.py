@@ -1742,7 +1742,12 @@ def review_abstention(state):
     )
     # A search over evidence can support an abstention, not an assertion about the entire PDF.
     explicit_identifier = why.startswith(
-        ("foreign_term_absent:", "quoted_entities_absent:", "cross_lingual_target_absent:")
+        (
+            "foreign_term_absent:",
+            "quoted_entities_absent:",
+            "cross_lingual_target_absent:",
+            "directed_language_pair_absent:",
+        )
     )
     justified = bool(
         units
