@@ -890,7 +890,7 @@ def run_gemini_pdf_direct_baseline(
         client = UnifiedLLMClient()
 
         def _default_gemini_call(prompt_text: str) -> str:
-            return str(client.generate_text(prompt_text, provider="gemini") or "")
+            return str(client._call_gemini(prompt_text, temperature=0.1, max_tokens=1500) or "")
 
         invoke_llm = _default_gemini_call
     else:
