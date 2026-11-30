@@ -35,7 +35,7 @@ def build_cross_paper_matrix(
     for d in docs:
         raw_title = d.get("title") or d.get("name") or d.get("doc_id") or "Tài liệu nguồn"
         clean_title = re.sub(r'^(?:gemini|doc)_[a-f0-9]+_', '', str(raw_title), flags=re.IGNORECASE)
-        clean_title = re.sub(r'\.(?:pdf|md|txt)$', '', clean_title).replace('_', ' ').strip()
+        clean_title = re.sub(r'\.(?:pdf|md|txt)$', '', clean_title).strip()
         clean_title = clean_title.replace("\n", " ").replace("|", "-")
         doc_map.setdefault(clean_title, []).append(d)
 
@@ -171,7 +171,8 @@ def detect_research_gaps_and_hypotheses(
             "title": f"Phạm vi Khảo sát của Tài liệu: {doc_label}",
             "gap": "Tài liệu hiện tại tập trung phản ánh các sự kiện, dữ liệu và luận điểm được ghi nhận trực tiếp; chưa công bố thêm các giới hạn kỹ thuật mở rộng.",
             "proposed_method": "Khuyến nghị thu thập thêm các bài báo bình luận hoặc công trình khảo sát mở rộng.",
-            "validation_protocol": "Đối soát chéo với các nguồn học thuật bổ sung."
+            "validation_protocol": "Đối soát chéo với các nguồn học thuật bổ sung.",
+            "is_boilerplate": True,
         })
 
     logger.info(f"[Research Gap Radar] Identified {len(gaps)} novel research hypotheses for: '{query}'")

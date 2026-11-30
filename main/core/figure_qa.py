@@ -10,7 +10,7 @@ from core.claim_semantics import (
     extract_directed_entity_pairs,
     extract_entity_quantity_bindings,
 )
-from core.figure_reader import read_figure
+from core.figure_reader import _resolve_vision_provider, read_figure, read_page_equations_latex
 from core.pdf_figures import extract_pdf_figures, figure_reference, render_pdf_figure
 from core.pdf_ingest import compute_file_sha256, get_cached_page_ocr
 from core.state import AgentState, AtomicClaim, EvidenceSpan, SourceUnit
@@ -625,11 +625,79 @@ def check_visual_answer(state: AgentState) -> dict:
 
 def write_visual_answer(state: AgentState) -> dict:
     linked = {eid for claim in state.get("verified_claims") or [] for eid in claim.get("evidence_ids", [])}
-    refs = build_citation_references([s for s in state.get("evidence_spans") or [] if s["id"] in linked])
+    linked_spans = [s for s in state.get("evidence_spans") or [] if isinstance(s, dict) and s.get("id") in linked]
+    spans_by_id = {s["id"]: s for s in linked_spans if s.get("id")}
+    refs = build_citation_references(linked_spans)
     answer_body = state["answer"]
-    report = answer_body
-    if refs and not re.search(r"(?<!\\)\[\d+\]", answer_body):
-        report += "\n\nNguồn PDF · " + " · ".join(f'[{r["ref_id"]}] (Trang {r["page"]})' for r in refs)
+    ans_lang = str(state.get("answer_language") or "vi").strip().lower()
+    is_en = ans_lang.startswith("en")
+    context = figure_context(state) or {}
+    figures_meta: list[dict] = []
+    for f in context.get("figures") or []:
+        if not isinstance(f, dict):
+            continue
+        reading = f.get("reading") if isinstance(f.get("reading"), dict) else {}
+        cc = f.get("cross_check") if isinstance(f.get("cross_check"), dict) else {}
+        figures_meta.append({
+            "figure_id": f.get("figure_id"),
+            "label": f.get("label") or ("Scanned page" if is_en else "Hình trong PDF"),
+            "doc_id": f.get("doc_id") or "",
+            "page_no": f.get("page_no"),
+            "caption": str(f.get("caption") or "").strip()[:240],
+            "source_path": f.get("source_path") or "",
+            "reading_method": reading.get("method") or "pdf_text",
+            "cross_check": cc.get("status") or "not_applicable",
+        })
+
+    parts: list[str] = []
+    if figures_meta and context.get("status") == "matched" and not answer_body.lstrip().startswith("**"):
+        banner_lines: list[str] = []
+        for fm in figures_meta:
+            lbl = _plain(str(fm.get("label") or "Figure"))
+            doc_name = str(fm.get("doc_id") or "").replace("`", "").strip()
+            pno = fm.get("page_no")
+            cap = _plain(str(fm.get("caption") or ""))
+            if cap and cap.lower().startswith(lbl.lower()):
+                cap = cap[len(lbl):].lstrip(":. -–—").strip()
+            page_txt = f"Page {pno}" if is_en else f"Trang {pno}"
+            prefix_txt = "Extracted Figure" if is_en else "Hình ảnh trích xuất"
+            line = f"> **{prefix_txt}:** {lbl} ({page_txt}, `{doc_name}`)"
+            if cap:
+                line += f" — *{cap[:180]}*"
+            banner_lines.append(line)
+        if banner_lines:
+            parts.append("\n".join(banner_lines))
+
+    parts.append(answer_body)
+
+    if refs:
+        inline_ids: set[int] = set()
+        for grp in re.findall(r"(?<!\\)\[(\d+(?:\s*,\s*\d+)*)\](?!\()", answer_body):
+            for num_s in grp.split(","):
+                if num_s.strip().isdigit():
+                    inline_ids.add(int(num_s.strip()))
+        shown_refs = [r for r in refs if r.get("ref_id") in inline_ids] if inline_ids else list(refs)
+        if not shown_refs:
+            shown_refs = list(refs)
+        ref_heading = "### PDF Evidence References" if is_en else "### Nguồn trích dẫn PDF"
+        ref_lines = [ref_heading]
+        for r in shown_refs:
+            rid = r.get("ref_id")
+            ev_span = spans_by_id.get(r.get("evidence_id") or "", {})
+            rdoc = str(r.get("document_id") or r.get("doc_id") or ev_span.get("doc_id") or "document").strip()
+            rpage = r.get("page") or ev_span.get("page_no") or 1
+            raw_quote = str(r.get("quote") or ev_span.get("quote") or ev_span.get("text") or "").strip()
+            rquote = _plain(raw_quote)[:180]
+            if len(raw_quote) > 180:
+                rquote = rquote.rstrip(" .,;") + "..."
+            page_lbl = f"Page {rpage}" if is_en else f"Trang {rpage}"
+            if rquote:
+                ref_lines.append(f'[{rid}] **{rdoc}** ({page_lbl}). *"{rquote}"*')
+            else:
+                ref_lines.append(f"[{rid}] **{rdoc}** ({page_lbl}).")
+        parts.append("\n".join(ref_lines))
+
+    report = "\n\n".join(p for p in parts if p)
     # A verified caption does not establish the accuracy of a pixel interpretation.
     return {
         "answer": answer_body,
@@ -641,6 +709,8 @@ def write_visual_answer(state: AgentState) -> dict:
             "short_answer": answer_body,
             "citation_renderer": "figure_report",
             "citation_references": refs,
+            "references": refs,
+            "figures": figures_meta,
         },
     }
 
@@ -682,3 +752,156 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
     attachments = [{key: f[key] for key in ("figure_id", "source_path", "page_no", "caption", "label")} for f in figures]
     return {**result, "reasoning_trace": [*(result.get("reasoning_trace") or []),
                                           {"node": "writer_node", "action": "answer_figures", "figures": attachments}]}
+
+
+_MATH_EQUATION_QUERY_RE = re.compile(
+    r"(?:\b(?:equation|equations|eq\.?|formula|formulas|latex|loss\s+function|objective\s+function|mathematical\s+expression)\b|"
+    r"công\s+thức|phương\s+trình|biểu\s+thức|hàm\s+mất\s+mát|p\s*\(\s*y\s*\|\s*x\s*\))",
+    re.IGNORECASE,
+)
+
+
+def is_math_equation_query(query: str) -> bool:
+    return bool(_MATH_EQUATION_QUERY_RE.search(query or ""))
+
+
+def add_vision_equation_evidence(state: AgentState, update: dict, mode: str) -> dict:
+    """
+    When a math/equation query runs in a Vision-enabled mode (e.g., Hybrid with Gemini Vision),
+    transcribes the exact typeset LaTeX equations from up to 2 relevant PDF pages into grounded
+    `SourceUnit`s so broken PyMuPDF math glyphs (missing \\sum, \\prod, fraction bars) never
+    corrupt mathematical answers. Strictly a no-op in local-only/offline modes.
+    """
+    from core.config import get_run_settings
+
+    query = str(state.get("query") or "")
+    if not is_math_equation_query(query):
+        return update
+    if _resolve_vision_provider(get_run_settings().FIGURE_VISION_PROVIDER, mode) != "gemini":
+        return update
+
+    schema = dict(update.get("document_schema") or state.get("document_schema") or {})
+    if schema.get("vision_equations_done"):
+        return update
+
+    paths = state.get("pdf_paths") or ([state.get("pdf_path")] if state.get("pdf_path") else [])
+    valid_paths = [str(p) for p in paths if isinstance(p, str) and p.strip() and Path(p).suffix.lower() == ".pdf" and Path(p).is_file()]
+    if not valid_paths:
+        return update
+
+    # Map doc_id -> path and pick up to 2 most relevant equation pages from current source_units
+    path_by_stem = {Path(p).stem: p for p in valid_paths}
+    units = list(update.get("source_units") or state.get("source_units") or [])
+    page_scores: dict[tuple[str, str, int], float] = {}
+    q_terms = {w.lower() for w in re.findall(r"[A-Za-z0-9À-ỹ_]{3,}", query)}
+    for rank, u in enumerate(units):
+        if not isinstance(u, dict):
+            continue
+        pno = u.get("page_no")
+        if type(pno) is not int or pno < 1:
+            continue
+        spath = str(u.get("source_path") or "")
+        doc_id = str(u.get("doc_id") or "")
+        if not spath or not Path(spath).is_file():
+            spath = path_by_stem.get(doc_id) or valid_paths[0]
+        if not doc_id:
+            doc_id = Path(spath).stem
+        utxt = str(u.get("text") or "").lower()
+        overlap = sum(1 for t in q_terms if t in utxt)
+        eq_bonus = 4.0 if u.get("unit_type") == "equation" else (1.5 if any(sym in utxt for sym in ("=", "softmax", "√", "≈", "∝")) else 0.0)
+        score = max(1.0, 6.0 - rank * 0.4) + overlap + eq_bonus
+        key = (spath, doc_id, pno)
+        page_scores[key] = max(page_scores.get(key, 0.0), score)
+
+    if not page_scores:
+        return update
+
+    ranked_pages = sorted(page_scores.items(), key=lambda kv: kv[1], reverse=True)
+    target_pages: list[tuple[str, str, int]] = [kv[0] for kv in ranked_pages[:2]]
+
+    import fitz
+
+    # If both top hits are on the same page (len == 1) or second page is far away, also consider
+    # immediately following page (p+1) if it visibly contains equation cues (e.g., Attention p.4 -> MultiHead p.5).
+    if len(target_pages) == 1:
+        sp0, d0, p0 = target_pages[0]
+        try:
+            with fitz.open(sp0) as _doc:
+                if p0 < len(_doc):
+                    nxt_txt = _doc[p0].get_text("text") or ""
+                    if any(k in nxt_txt for k in ("=", "≈", "MultiHead", "softmax", "pη", "pθ")):
+                        target_pages.append((sp0, d0, p0 + 1))
+        except Exception:
+            pass
+    elif len(target_pages) == 2 and target_pages[0][0] == target_pages[1][0]:
+        sp0, d0, p0 = target_pages[0]
+        p1 = target_pages[1][2]
+        if abs(p1 - p0) > 1:
+            # Check if p0+1 has strong query overlap (multi-page equation section)
+            try:
+                with fitz.open(sp0) as _doc:
+                    if p0 < len(_doc):
+                        nxt_txt_l = (_doc[p0].get_text("text") or "").lower()
+                        if sum(1 for t in q_terms if t in nxt_txt_l) >= 2 and ("=" in nxt_txt_l or "≈" in nxt_txt_l):
+                            target_pages[1] = (sp0, d0, p0 + 1)
+            except Exception:
+                pass
+
+    new_units: list[dict] = []
+    scanned_pages: list[int] = []
+    for spath, doc_id, pno in target_pages[:2]:
+        try:
+            with fitz.open(spath) as doc:
+                if pno < 1 or pno > len(doc):
+                    continue
+                page = doc[pno - 1]
+                png = page.get_pixmap(dpi=150).tobytes("png")
+            eqs = read_page_equations_latex(png, query, mode)
+            scanned_pages.append(pno)
+            for idx, eq in enumerate(eqs, 1):
+                ltx = eq["latex"]
+                name = eq.get("name") or f"Equation {idx}"
+                eq_num = eq.get("equation_number") or ""
+                symbols = eq.get("symbols") or ""
+                header = f"{name} {eq_num}".strip()
+                eq_text = f"{header}: $${ltx}$$"
+                if symbols:
+                    eq_text += f" ({symbols})"
+                su = SourceUnit(
+                    id=f"vis_eq_{doc_id}_p{pno}_{idx}",
+                    text=eq_text,
+                    doc_id=doc_id,
+                    page_no=pno,
+                    unit_type="equation",
+                    source_path=spath,
+                    metadata={
+                        "latex": ltx,
+                        "equation_number": eq_num,
+                        "equation_name": name,
+                        "extraction_method": "vision_latex",
+                        "engine": eq.get("engine", ""),
+                    },
+                )
+                new_units.append(su.to_dict())
+        except Exception as exc:
+            logger.warning("Vision equation transcription skipped for p%s (%s)", pno, type(exc).__name__)
+
+    schema["vision_equations_done"] = True
+    schema["vision_equations_pages"] = scanned_pages
+    if not new_units:
+        return {**update, "document_schema": schema}
+
+    return {
+        **update,
+        "document_schema": schema,
+        "source_units": [*new_units, *units],
+        "reasoning_trace": [
+            *(update.get("reasoning_trace") or []),
+            {
+                "agent": "reader",
+                "action": "vision_equation_reading",
+                "pages": scanned_pages,
+                "equations_extracted": len(new_units),
+            },
+        ],
+    }

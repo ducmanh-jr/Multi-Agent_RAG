@@ -92,10 +92,18 @@ def _strip_inline_math_dollars(text: str) -> str:
     return out
 
 
-def _numeric_literals(text: str) -> set[str]:
+_PDF_SCI_SOURCE_RE = re.compile(
+    r"(?<!\d)(\d+(?:[.,]\d+)?)\s*(?:\\cdot|\\times|[×·⋅*])\s*10(?:\s*\^\s*\{?\s*([+-]?\d{1,2})\s*\}?|(\d{1,2}))(?!\d)",
+    re.IGNORECASE,
+)
+
+
+def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
     """
     Extracts numeric literals, dates, percentages, and explicit superscript (`^2`) vs subscript (`_2`)
     numeric indices so `x_2 = 4` is never accepted against `x^2 = 4`, while `x²` matches `x^2`.
+    When `for_source=True`, also recognizes PDF-flattened scientific notation (`2.3 · 1019` -> `2.3`, `10`, `^19`)
+    and benchmark-attached years (`newstest2014` -> `2014`).
     """
     cleaned = _LOCATOR.sub(" ", _strip_inline_math_dollars(text or ""))
     cleaned = expand_unicode_scripts_preserving_role(cleaned)
@@ -108,6 +116,17 @@ def _numeric_literals(text: str) -> set[str]:
         re.sub(r"\s+", "", value).replace("−", "-").replace(",", ".")
         for value in _NUMBER.findall(without_scripts)
     }
+    if for_source:
+        for sm in _PDF_SCI_SOURCE_RE.finditer(cleaned):
+            mantissa = sm.group(1).replace(",", ".")
+            exp = (sm.group(2) or sm.group(3) or "").lstrip("+")
+            if exp:
+                plain_tokens.add(mantissa)
+                plain_tokens.add("10")
+                plain_tokens.add(exp)
+                script_tokens.add(f"^{exp}")
+        for yr in re.findall(r"(?<=[A-Za-z])((?:19|20)\d{2})(?!\d)", cleaned):
+            plain_tokens.add(yr)
     return plain_tokens | script_tokens
 
 
@@ -165,7 +184,9 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
     check sentence-level polarity / comparative direction, and deterministically validate
     `derived_claim` calculations (`92% - 81% = 11 pp`).
     """
-    checked = {span["id"]: span for span, _ in _span_source_matches(state)}
+    span_matches = list(_span_source_matches(state))
+    checked = {span["id"]: span for span, _ in span_matches}
+    units_by_span = {span["id"]: matched_units for span, matched_units in span_matches}
     unverified_count = len(state.get("evidence_spans") or []) - len(checked)
     by_unit = defaultdict(list)
     for evidence_id, span in checked.items():
@@ -241,7 +262,21 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
         cited_spans = [checked[eid] for eid in evidence_ids if eid in checked]
         combined_quotes = "\n".join(evidence_quote(sp) for sp in cited_spans)
 
-        quoted_values = set().union(*(_numeric_literals(evidence_quote(sp)) for sp in cited_spans)) if cited_spans else set()
+        quoted_values = (
+            set().union(*(_numeric_literals(evidence_quote(sp), for_source=True) for sp in cited_spans))
+            if cited_spans
+            else set()
+        )
+        # Allow bare 4-digit benchmark years from the same SourceUnit's table caption (e.g. `Table 2: ... newstest2014`)
+        for eid in evidence_ids:
+            for src_u in units_by_span.get(eid) or []:
+                u_txt = evidence_quote(src_u)
+                if "|" in u_txt:
+                    for ln in u_txt.splitlines()[:3]:
+                        if re.match(r"^\s*(?:Table|Tab\.|Bảng)\s*[A-Z]?\d+", ln, re.IGNORECASE):
+                            for tok in _numeric_literals(ln, for_source=True):
+                                if re.match(r"^(?:19|20)\d{2}$", tok):
+                                    quoted_values.add(tok)
         missing_values = sorted(_numeric_literals(text) - quoted_values) if evidence_ids else []
 
         derivation_spec = (

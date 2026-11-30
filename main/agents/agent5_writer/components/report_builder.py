@@ -349,7 +349,33 @@ def build_academic_report(
 
     status_tag = f"[`{status_label}`]"
 
-    # 3.1 Peer review & statistical audit block construction
+    # Format display math blocks `$$...$$` cleanly on their own lines for KaTeX aesthetics
+    # and auto-wrap unwrapped bare LaTeX equations (e.g. `\text{Attention}(Q,K,V) = \text{softmax}\left(\frac{...}\right)V`)
+    def _polish_display_math(md_text: str) -> str:
+        out = md_text
+        if "$$" in out:
+            out = re.sub(r"[ \t]*\$\$\s*([\s\S]*?)\s*\$\$[ \t]*", lambda m: f"\n\n$$\n{m.group(1).strip()}\n$$\n\n", out)
+        # Wrap bare LaTeX equations containing commands like \frac, \sum, \prod, \sqrt, \text{...} outside $...$
+        if re.search(r"\\(?:frac|sqrt|sum|prod|left|text)\b", out):
+            def _wrap_line(ln: str) -> str:
+                if "$" in ln or ln.lstrip().startswith(("#", "|", ">", "```")):
+                    return ln
+                m_eq = re.search(
+                    r"((?:\\text\{[^}]+\}|[A-Za-z_\\][A-Za-z0-9_{}^\\()|,.\s]{0,40})\s*(?:=|\\approx|\\propto)\s*[^\n]+?)(?=\s*\[\d+\]|\.\s*\[\d+\]|\.$|$)",
+                    ln,
+                )
+                if m_eq and re.search(r"\\(?:frac|sqrt|sum|prod|left|text)\b", m_eq.group(1)):
+                    eq_s = m_eq.group(1).strip().rstrip(".")
+                    prefix = ln[: m_eq.start(1)].rstrip()
+                    suffix = ln[m_eq.end(1) :].lstrip()
+                    if suffix.startswith("."):
+                        suffix = suffix[1:].lstrip()
+                    return f"{prefix}\n\n$$\n{eq_s}\n$$\n\n{suffix}".strip()
+                return ln
+            out = "\n".join(_wrap_line(ln) for ln in out.splitlines())
+        return out
+
+    # 3.1 Peer review & statistical audit block construction (omit when empty)
     audit_lines = []
     if statistical_audit:
         score = statistical_audit.get("score", 7.0)
@@ -360,12 +386,6 @@ def build_academic_report(
             audit_lines.append(f"- **Điểm Liêm chính Thống kê (Statistical Rigor Score):** `{score}/10.0` — *{rating}*")
         for finding in statistical_audit.get("findings", []):
             audit_lines.append(f"  - {finding}")
-    else:
-        audit_lines.append(
-            "- **Methodology Audit:** No statistical audit available."
-            if lang == "en"
-            else "- **Kiểm toán phương pháp:** Chưa có kết quả kiểm toán thống kê."
-        )
 
     if code_verification and code_verification.get("status") == "PASS":
         if lang == "en":
@@ -380,7 +400,7 @@ def build_academic_report(
 
     peer_review_body = "\n".join(audit_lines)
 
-    # 3.2 Cross-Paper Benchmark Matrix & Research Gap Radar Synthesis
+    # 3.2 Cross-Paper Benchmark Matrix & Genuine Research Gap Radar Synthesis
     unique_doc_titles = {
         re.sub(r"^(?:gemini|doc)_[a-f0-9]+_", "", str(d.get("title") or d.get("name") or d.get("doc_id") or "")).strip().lower()
         for d in (retrieved_docs or [])
@@ -388,93 +408,68 @@ def build_academic_report(
     }
     if lang == "en":
         matrix_section_title = (
-            "## 4. Cross-Paper Benchmark Matrix"
+            "## 1. Cross-Paper Benchmark Matrix"
             if len(unique_doc_titles) >= 2
-            else "## 4. Core Claims & Evidence Verification Matrix"
+            else "## 1. Core Claims & Evidence Verification Matrix"
         )
     else:
         matrix_section_title = (
-            "## 4. Ma trận So sánh Đa bài báo (Cross-Paper Benchmark Matrix)"
+            "## 1. Ma trận So sánh Đa bài báo (Cross-Paper Benchmark Matrix)"
             if len(unique_doc_titles) >= 2
-            else "## 4. Ma trận Luận điểm Cốt lõi & Đối soát Bằng chứng (Core Claims & Evidence Verification Matrix)"
+            else "## 1. Ma trận Luận điểm Cốt lõi & Đối soát Bằng chứng"
         )
     cited_docs = [{**span, "text": evidence_quote(span)} for span in spans_by_id.values()]
     matrix_md = build_cross_paper_matrix(query, cited_docs, verified_claims) if verified_claims else findings_str
-    gaps = detect_research_gaps_and_hypotheses(query, verified_claims, cited_docs) if cited_docs else []
-    if gaps:
-        gaps_md = format_gap_radar_markdown(gaps)
-    else:
-        gaps_md = (
-            "Insufficient grounded evidence to assess research gaps."
-            if lang == "en"
-            else "Chưa có bằng chứng để đánh giá khoảng trống nghiên cứu."
-        )
+    raw_gaps = detect_research_gaps_and_hypotheses(query, verified_claims, cited_docs) if cited_docs else []
+    substantive_gaps = [g for g in raw_gaps if not g.get("is_boilerplate") and g.get("hypothesis_id") != "OBSERVATION-01"]
+    gaps_md = format_gap_radar_markdown(substantive_gaps) if substantive_gaps else ""
+
+    display_summary = re.sub(r"\n{3,}", "\n\n", _polish_display_math(summary_narrative)).strip()
 
     if lang == "en":
-        academic_report_md = f"""# {_escape_raw_citations(title)}
+        sec_idx = 1
+        report_sections = [
+            f"# {_escape_raw_citations(title)}\n\n> **Verification Status:** {status_tag}\n\n---",
+            f"## {sec_idx}. Verified Answer & Key Findings\n{display_summary}",
+        ]
+        if gaps_md:
+            sec_idx += 1
+            report_sections.append(f"## {sec_idx}. Research Limitations & Frontier Gaps\n{_escape_raw_citations(gaps_md)}")
+        sec_idx += 1
+        report_sections.append(f"## {sec_idx}. Evidence References\n{bib_str}")
+        academic_report_md = "\n\n".join(report_sections) + "\n"
 
-> **Verification Status:** {status_tag}
-
----
-
-## 1. Executive Summary
-{summary_narrative}
-
-## 2. Verified Findings
-{findings_str}
-
-## 3. Research Gap Radar
-{_escape_raw_citations(gaps_md)}
-
-## 4. Evidence References
-{bib_str}
-"""
-        audit_ledger_md = f"""# Audit & Verification Ledger
-
-> **Verification Status:** {status_tag} | {len(verified_claims)} independently verified findings
-
----
-
-{matrix_section_title}
-{_escape_raw_citations(matrix_md)}
-
-## Senior Peer-Review Audit
-{_escape_raw_citations(peer_review_body)}
-{_escape_raw_citations(disclaimer_block)}
-"""
+        ledger_sections = [
+            f"# Audit & Verification Ledger\n\n> **Verification Status:** {status_tag} | {len(verified_claims)} independently verified findings\n\n---",
+            f"{matrix_section_title}\n{_escape_raw_citations(matrix_md)}",
+        ]
+        if peer_review_body:
+            ledger_sections.append(f"## 2. Methodology & Code Verification Audit\n{_escape_raw_citations(peer_review_body)}")
+        if disclaimer_block.strip():
+            ledger_sections.append(_escape_raw_citations(disclaimer_block.strip()))
+        audit_ledger_md = "\n\n".join(ledger_sections) + "\n"
     else:
-        academic_report_md = f"""# {_escape_raw_citations(title)}
+        sec_idx = 1
+        report_sections = [
+            f"# {_escape_raw_citations(title)}\n\n> **Trạng thái Thẩm định:** {status_tag}\n\n---",
+            f"## {sec_idx}. Nội dung Trả lời & Luận điểm Đã Xác minh\n{display_summary}",
+        ]
+        if gaps_md:
+            sec_idx += 1
+            report_sections.append(f"## {sec_idx}. Hạn chế & Khoảng trống Nghiên cứu\n{_escape_raw_citations(gaps_md)}")
+        sec_idx += 1
+        report_sections.append(f"## {sec_idx}. Danh mục Tài liệu Trích dẫn\n{bib_str}")
+        academic_report_md = "\n\n".join(report_sections) + "\n"
 
-> **Trạng thái Thẩm định:** {status_tag}
-
----
-
-## 1. Tóm tắt Tổng quan (Executive Summary)
-{summary_narrative}
-
-## 2. Kết quả Nghiên cứu & Luận điểm Đã Xác minh (Verified Findings)
-{findings_str}
-
-## 3. Radar Khoảng trống & Giả thuyết Nghiên cứu (Research Gap Radar)
-{_escape_raw_citations(gaps_md)}
-
-## 4. Danh mục Tài liệu Trích dẫn (Evidence References)
-{bib_str}
-"""
-
-        audit_ledger_md = f"""# Sổ cái Thẩm định & Đối soát Bằng chứng (Audit & Verification Ledger)
-
-> **Trạng thái Xác thực:** {status_tag} | {len(verified_claims)} luận điểm đã đối soát độc lập
-
----
-
-{matrix_section_title}
-{_escape_raw_citations(matrix_md)}
-
-## Đánh giá Bình duyệt Chuyên sâu & Kiểm toán Phương pháp (Senior Peer-Review Audit)
-{_escape_raw_citations(peer_review_body)}
-{_escape_raw_citations(disclaimer_block)}
-"""
+        ledger_sections = [
+            f"# Sổ cái Thẩm định & Đối soát Bằng chứng\n\n> **Trạng thái Xác thực:** {status_tag} | {len(verified_claims)} luận điểm đã đối soát độc lập\n\n---",
+            f"{matrix_section_title}\n{_escape_raw_citations(matrix_md)}",
+        ]
+        if peer_review_body:
+            ledger_sections.append(f"## 2. Kiểm toán Thống kê & Thực thi Mã nguồn\n{_escape_raw_citations(peer_review_body)}")
+        if disclaimer_block.strip():
+            ledger_sections.append(_escape_raw_citations(disclaimer_block.strip()))
+        audit_ledger_md = "\n\n".join(ledger_sections) + "\n"
 
     markdown = f"""{academic_report_md.strip()}
 
