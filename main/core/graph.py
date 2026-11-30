@@ -220,7 +220,7 @@ def orchestrator_router_node(
 
             def _planner_llm(prompt: str) -> Any:
                 with agent_inference_mode("gemini"):
-                    return llm_client.generate_json(prompt, agent="retrieval")
+                    return llm_client.generate_json(prompt, temperature=0.0, agent="retrieval")
 
             refined = supervisor_planner.plan_query_with_llm(
                 query=resolved_query,
@@ -275,6 +275,9 @@ def orchestrator_router_node(
     existing_schema = dict(state.get("document_schema") or {})
     existing_schema["research_dag"] = dag_manifest
     existing_schema["planner_source"] = planning_source
+    req_fig_flag = getattr(plan, "requires_figure_inspection", None)
+    if req_fig_flag is not None:
+        existing_schema["planner_requires_figure"] = req_fig_flag
 
     logger.info(
         f"[Supervisor Planner] Query='{query[:70]}' | Intent={plan.intent} | "

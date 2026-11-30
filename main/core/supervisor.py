@@ -192,7 +192,9 @@ class AgenticSupervisorPlanner:
             "Return ONLY a JSON object with keys: intent (compare|results|methodology|limitation|summarize|academic_research), "
             "complexity (LOW|MEDIUM|HIGH), sub_queries (1 to 4 concise focused search strings preserving exact entities/numbers), "
             "required_entities (array of up to 8 key terms/models/datasets), is_comparative_query (boolean), "
-            "is_numeric_query (boolean), alpha (float 0.0..1.0), top_k (int 4..10).\n"
+            "is_numeric_query (boolean), requires_figure_inspection (boolean: true ONLY if the user wants to inspect, describe, "
+            "compare, or read a visual figure/chart/plot/diagram/heatmap/image inside the PDF; false if the query merely mentions "
+            "an imaging domain/dataset/task or asks for text/table numbers), alpha (float 0.0..1.0), top_k (int 4..10).\n"
             f"Query: {query[:600]}"
         )
         try:
@@ -229,6 +231,8 @@ class AgenticSupervisorPlanner:
             except (TypeError, ValueError):
                 top_k = base.top_k
 
+            raw_req_fig = parsed.get("requires_figure_inspection")
+            req_fig = raw_req_fig if isinstance(raw_req_fig, bool) else None
             return RouterPlanOutput(
                 intent=intent,
                 complexity=complexity,  # type: ignore[arg-type]
@@ -236,6 +240,7 @@ class AgenticSupervisorPlanner:
                 required_entities=merged_ents,
                 is_numeric_query=is_num,
                 is_comparative_query=is_comp,
+                requires_figure_inspection=req_fig,
                 alpha=alpha,
                 top_k=top_k,
                 reasoning=f"LLM-Refined Supervisor: Intent={intent}, Complexity={complexity}, SubQueries={len(merged_subs)}",
