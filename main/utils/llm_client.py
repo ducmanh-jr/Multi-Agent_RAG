@@ -49,6 +49,101 @@ class UnifiedLLMClient:
     def settings(self):
         return get_run_settings()
 
+    def _build_cache_key(
+        self,
+        *,
+        target_mode: str,
+        agent: Optional[str],
+        prompt: str,
+        system_instruction: Optional[str],
+        json_mode: bool,
+        temperature: float,
+        max_tokens: int,
+    ) -> str:
+        """
+        Builds a deterministic SHA-256 SQLite cache key scoped ONLY to parameters that affect
+        the active backend. Crucially, `REMOTE_INFERENCE_URL` is only hashed for remote Kaggle
+        modes so rotating Cloudflare tunnels never invalidates Gemini Cloud cache entries.
+        """
+        config = self.settings
+        mode_norm = (target_mode or "cpu_max").lower()
+        key_parts: list[Any] = [
+            mode_norm, agent, prompt, system_instruction, json_mode, temperature, max_tokens,
+        ]
+        if mode_norm in {"cpu", "cpu_min", "cpu_max", "local_cpu"}:
+            key_parts.extend([config.LOCAL_CPU_URL, config.LOCAL_CPU_MODEL])
+        elif mode_norm in _REMOTE_MODES:
+            key_parts.append(config.REMOTE_INFERENCE_URL)
+        else:
+            key_parts.extend([
+                config.DEFAULT_LLM_MODEL,
+                config.FALLBACK_LLM_MODEL,
+                config.GEMINI_API_KEY,
+                config.DEEPSEEK_API_KEY,
+                config.OPENAI_API_KEY,
+            ])
+        cache_key_str = json.dumps(key_parts, ensure_ascii=False)
+        return hashlib.sha256(cache_key_str.encode("utf-8")).hexdigest()
+
+    def call_gemini_cached(
+        self,
+        *,
+        prompt: str,
+        system_instruction: Optional[str] = None,
+        temperature: float = 0.0,
+        max_tokens: int = 4096,
+        json_mode: bool = False,
+        agent: str = "summarizer",
+    ) -> str:
+        """
+        Calls `_call_gemini(...)` backed by SQLite `llm_cache` when caching is enabled and
+        `_call_gemini` is not monkeypatched in tests. Guarantees identical repeated outputs
+        and avoids burning redundant Gemini quota on identical (prompt, source_units) calls.
+        """
+        config = self.settings
+        cache_enabled = bool(getattr(config, "LLM_CACHE_ENABLED", True))
+        is_real_method = getattr(self._call_gemini, "__func__", None) is UnifiedLLMClient._call_gemini
+        if not (cache_enabled and is_real_method):
+            return self._call_gemini(
+                prompt=prompt,
+                system_instruction=system_instruction,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                json_mode=json_mode,
+            )
+
+        cache_key = self._build_cache_key(
+            target_mode="gemini",
+            agent=agent,
+            prompt=prompt,
+            system_instruction=system_instruction,
+            json_mode=json_mode,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        cached = get_cached_llm(cache_key)
+        if cached:
+            logger.info(f"LLM Semantic Cache Hit [{cache_key[:8]}] (gemini:{agent}). Saved 1 Gemini API call.")
+            record_provider_observation(
+                provider="gemini",
+                operation="generateContent",
+                status="cache_hit",
+                requested_model=config.DEFAULT_LLM_MODEL,
+                agent=agent,
+            )
+            return cached
+
+        response_text = self._call_gemini(
+            prompt=prompt,
+            system_instruction=system_instruction,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            json_mode=json_mode,
+        )
+        if response_text:
+            set_cached_llm(cache_key, prompt, response_text)
+        return response_text
+
     def generate(
         self,
         prompt: str,
@@ -64,13 +159,15 @@ class UnifiedLLMClient:
         target_mode = (target_mode or "cpu_max").lower()
 
         cache_enabled = bool(getattr(config, "LLM_CACHE_ENABLED", True))
-        cache_key_str = json.dumps([
-            target_mode, agent, prompt, system_instruction, json_mode, temperature, max_tokens,
-            config.LOCAL_CPU_URL, config.LOCAL_CPU_MODEL, config.REMOTE_INFERENCE_URL,
-            config.DEFAULT_LLM_MODEL, config.FALLBACK_LLM_MODEL,
-            config.GEMINI_API_KEY, config.DEEPSEEK_API_KEY, config.OPENAI_API_KEY,
-        ], ensure_ascii=False)
-        cache_key = hashlib.sha256(cache_key_str.encode("utf-8")).hexdigest()
+        cache_key = self._build_cache_key(
+            target_mode=target_mode,
+            agent=agent,
+            prompt=prompt,
+            system_instruction=system_instruction,
+            json_mode=json_mode,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
         cached = get_cached_llm(cache_key) if cache_enabled else None
         if cached:
             logger.info(f"LLM Semantic Cache Hit [{cache_key[:8]}]. Saved 1 external API/GPU call.")
@@ -512,17 +609,25 @@ class UnifiedLLMClient:
                 self._no_thinking_budget_models = no_thinking_models
             use_thinking_budget = bool(json_mode) and (model not in no_thinking_models)
 
+            no_seed_models = getattr(self, "_no_seed_models", None)
+            if no_seed_models is None:
+                no_seed_models = set()
+                self._no_seed_models = no_seed_models
+            use_seed = (temperature == 0 or temperature == 0.0) and (model not in no_seed_models)
+
             headers = {
                 "Content-Type": "application/json",
                 "x-goog-api-key": self.settings.GEMINI_API_KEY or "",
             }
-            # Bounded retries for transient 429/503, unsupported thinkingConfig (400), or MAX_TOKENS truncation
+            # Bounded retries for transient 429/503, unsupported thinkingConfig/seed (400), or MAX_TOKENS truncation
             max_tokens_retried = False
-            for attempt in range(3):
+            for attempt in range(4):
                 generation_config: dict[str, Any] = {
                     "temperature": temperature,
                     "maxOutputTokens": effective_max_tokens,
                 }
+                if use_seed:
+                    generation_config["seed"] = 42
                 if json_mode:
                     generation_config["responseMimeType"] = "application/json"
                     if use_thinking_budget:
@@ -607,14 +712,24 @@ class UnifiedLLMClient:
                         cascade_reasons.append(f"{model}:empty_candidates")
                         logger.warning(f"Gemini response has no text parts: {data}")
                         break
-                    elif resp.status_code == 400 and use_thinking_budget:
-                        use_thinking_budget = False
-                        no_thinking_models.add(model)
-                        logger.info(
-                            "Gemini model %s returned HTTP 400 with thinkingConfig; caching model and retrying without thinkingConfig.",
-                            model,
-                        )
-                        continue
+                    elif resp.status_code == 400 and (use_thinking_budget or use_seed):
+                        body_low_400 = (resp.text or "").lower()
+                        if use_seed and ("seed" in body_low_400 or not use_thinking_budget):
+                            use_seed = False
+                            no_seed_models.add(model)
+                            logger.info(
+                                "Gemini model %s returned HTTP 400 with seed; caching model and retrying without seed.",
+                                model,
+                            )
+                            continue
+                        if use_thinking_budget:
+                            use_thinking_budget = False
+                            no_thinking_models.add(model)
+                            logger.info(
+                                "Gemini model %s returned HTTP 400 with thinkingConfig; caching model and retrying without thinkingConfig.",
+                                model,
+                            )
+                            continue
                     elif resp.status_code == 404:
                         # Cache 404 retired model IDs (e.g. gemini-2.5-flash) for 1 hour so they are skipped immediately
                         cooldowns[model] = time.monotonic() + 3600.0
