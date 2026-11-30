@@ -762,12 +762,75 @@ def run():
         print(f"    (Thông tin VRAM chi tiết: {e})")
 
     # -------------------------------------------------------------------------
-    # 5. Open Cloudflare Tunnel
+    # 5. Open Cloudflare Tunnel (with automatic --protocol http2 fallback for UDP-blocked Kaggle VMs)
     # -------------------------------------------------------------------------
     print("\n🌐 Đang mở đường hầm bảo mật Cloudflare Tunnel...")
-    from pycloudflared import try_cloudflare
-    tunnel = try_cloudflare(port=8000)
-    tunnel_url = tunnel.tunnel.rstrip("/")
+    tunnel = None
+    tunnel_proc = None
+    tunnel_url = ""
+    try:
+        from pycloudflared import try_cloudflare
+        tunnel = try_cloudflare(port=8000)
+        tunnel_url = tunnel.tunnel.rstrip("/")
+    except Exception as cf_exc:
+        print(f"    ⚠️ pycloudflared (QUIC/UDP) thất bại ({cf_exc}); tự động chuyển sang cloudflared --protocol http2...")
+        import glob
+        import re as _re
+        import shutil
+
+        candidates = [
+            shutil.which("cloudflared"),
+            "/tmp/cloudflared",
+            *glob.glob("/usr/local/lib/python*/dist-packages/pycloudflared/**/cloudflared*", recursive=True),
+            *glob.glob("/root/.cache/pycloudflared/**/cloudflared*", recursive=True),
+        ]
+        cf_bin = next((c for c in candidates if c and os.path.isfile(c)), "")
+        if not cf_bin:
+            cf_bin = "/tmp/cloudflared"
+            urllib.request.urlretrieve(
+                "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+                cf_bin,
+            )
+            os.chmod(cf_bin, 0o755)
+        elif not os.access(cf_bin, os.X_OK):
+            os.chmod(cf_bin, 0o755)
+
+        url_re = _re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
+        last_err = ""
+        for attempt in range(1, 4):
+            proc = subprocess.Popen(
+                [cf_bin, "tunnel", "--url", "http://127.0.0.1:8000", "--protocol", "http2", "--no-autoupdate"],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+            )
+            deadline = time.time() + 30.0
+            found = ""
+            while time.time() < deadline:
+                if proc.poll() is not None:
+                    break
+                line = proc.stdout.readline() if proc.stdout else ""
+                if not line:
+                    time.sleep(0.2)
+                    continue
+                m_url = url_re.search(line)
+                if m_url:
+                    found = m_url.group(0).rstrip("/")
+                    break
+                last_err = line.strip()
+            if found:
+                tunnel_url = found
+                tunnel_proc = proc
+                print(f"    ✔ Đã mở Cloudflare Tunnel qua HTTP/2 (lần thử {attempt}/3)!")
+                break
+            try:
+                proc.terminate()
+            except Exception:
+                pass
+            time.sleep(2.0)
+        if not tunnel_url:
+            raise RuntimeError(f"Cloudflared HTTP/2 fallback failed after 3 attempts (last: {last_err})")
 
     active_git_sha = (os.environ.get("ACTIVE_GIT_COMMIT_SHA") or os.environ.get("GIT_COMMIT_SHA") or "unpinned").strip()
     reg_result = register_tunnel_with_backend(
