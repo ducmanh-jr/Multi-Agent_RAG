@@ -4349,6 +4349,799 @@ def test_wave9_item5_writer_report_aesthetics_no_duplication_no_boilerplate_and_
     assert "vaswani2017_attention" in ledger
 
 
+def test_wave10_step1_figure_intent_domain_vs_visual_contrast(tmp_path):
+    """
+    Wave 10 Step 1 TDD regression test for `core/figure_qa.py::_select()`:
+      - Distinguishes imaging-domain metric questions (text branch, `explicit=False`)
+        from explicit visual/figure inspection questions (figure branch, `explicit=True`),
+        including paired contrast queries sharing the exact phrase `"ảnh y khoa"`.
+      - End-to-end `q06_clinic_sens_vi` returns `93,4%` & `89,2%` grounded on page 2
+        instead of `FIGURE_RESPONSE` ("Chưa định vị được hình...").
+    """
+    from core.figure_qa import _select
+    from core.graph import build_research_rag_graph
+    from eval.extended_ablation_suite import build_benchmark_pdfs
+
+    sample_catalog = [
+        {
+            "figure_id": "fig-p1-1",
+            "doc_id": "study_bilingual_vi",
+            "label": "Hình 1",
+            "page_no": 1,
+            "caption": "Hình 1: Biểu đồ so sánh chiều cao cột.",
+            "embedded_text": "",
+            "source_path": str(tmp_path / "study.pdf"),
+            "kind": "vector",
+        },
+        {
+            "figure_id": "fig-p2-2",
+            "doc_id": "study_bilingual_vi",
+            "label": "Hình 2",
+            "page_no": 2,
+            "caption": "Hình 2: So sánh vùng tổn thương trên ảnh y khoa.",
+            "embedded_text": "",
+            "source_path": str(tmp_path / "study.pdf"),
+            "kind": "image",
+        },
+    ]
+
+    # Negative contrast (domain/metric text questions -> MUST stay on text branch)
+    text_queries = [
+        "Mô hình sàng lọc ảnh y khoa đa phương thức đạt độ nhạy và độ đặc hiệu là bao nhiêu phần trăm?",
+        "Mô hình sàng lọc ảnh y khoa đạt độ nhạy bao nhiêu?",
+        "Độ chính xác của mô hình phân loại ảnh y khoa là bao nhiêu?",
+        "Hệ thống chẩn đoán hình ảnh y khoa rút ngắn thời gian đọc phim bao nhiêu phút?",
+        "What is the sensitivity of the medical image screening model?",
+    ]
+    for q in text_queries:
+        sel = _select(q, sample_catalog)
+        assert sel["explicit"] is False, f"Text domain query misrouted to figure branch: {q!r} -> {sel}"
+
+    # Positive contrast (explicit visual / figure queries -> MUST enter figure branch)
+    visual_queries = [
+        "Trong Hình 2, ảnh y khoa nào có vùng tổn thương lớn hơn?",
+        "Ảnh y khoa nào có vùng tổn thương lớn hơn?",
+        "Trong hình ảnh y khoa này có dấu hiệu gì?",
+        "Xem ảnh y khoa ở trang 2.",
+        "Trong Hình 1, cột nào cao nhất?",
+        "In Figure 2, which medical image shows a larger lesion?",
+        "What abnormality is visible in this medical image?",
+    ]
+    for q in visual_queries:
+        sel = _select(q, sample_catalog)
+        assert sel["explicit"] is True, f"Visual figure query missed figure branch: {q!r} -> {sel}"
+
+    # End-to-end q06 on study_bilingual_vi.pdf (no embedded figures in PDF) -> text branch returns 93,4% & 89,2% p.2
+    pdfs = build_benchmark_pdfs(tmp_path)
+    app = build_research_rag_graph("cpu_min", auto_scout=False, supervisor_mode="hub")
+    out = app.invoke({
+        "query": "Mô hình sàng lọc ảnh y khoa đa phương thức đạt độ nhạy và độ đặc hiệu là bao nhiêu phần trăm?",
+        "pdf_paths": [pdfs["study_vi"]],
+        "pdf_path": pdfs["study_vi"],
+        "max_reflection_loops": 2,
+    })
+    ans = str(out.get("answer") or out.get("final_report") or "")
+    assert out.get("answer_status") != "FIGURE_RESPONSE", f"q06 falsely entered FIGURE_RESPONSE: {ans}"
+    assert "Chưa định vị được hình" not in ans
+    assert "93,4%" in ans and "89,2%" in ans
+    spans = out.get("evidence_spans") or out.get("source_units") or []
+    assert any(int(s.get("page_no") or s.get("page") or 0) == 2 for s in spans if isinstance(s, dict))
+
+
+def test_wave10_step2_cross_family_aliases_and_checkpoint_resume_legacy(tmp_path, research_db, monkeypatch):
+    """
+    Wave 10 Step 2 TDD regression test for cross-family verification & checkpoint persistence:
+      1. Explicit `model_family` normalization (`gpu_finetune_dual_qlora -> qwen`, no generic
+         `qlora -> qwen` rule so `llama3_qlora -> unknown`, unrecognized aliases -> `unknown`).
+      2. Fail-safe cross-family guard: when `generator_model_family` is `"unknown"` (e.g., legacy
+         checkpoint), `gpu_max` (Qwen-32B) and `gemini` are blocked while independent NLI/local
+         verifiers (`gpu_finetune`, `cpu_max`) remain allowed.
+      3. Checkpoint round-trip (`summarizer_node` -> `resume()` -> `HybridFactCheckerAgent`)
+         preserves `generator_model_family` & `verifier_model_family` and excludes `gpu_max`
+         identically before and after resume.
+      4. Legacy checkpoint missing `generator_model_family` & `verifier_model_family` still
+         resumes cleanly and selects the independent NLI verifier (0 calls to `gpu_max`).
+    """
+    import asyncio
+    import fitz
+    from api.research_runs import CHECKPOINT_STATE_KEYS, ResearchRequest, ResearchRunService
+    from api.run_manifest import manifest_event
+    from core import db as test_db
+    from core.config import RunConfig
+    from core.provider_router import is_cross_family_verifier, normalize_model_family, provider_router
+    from modes.hybrid.fact_checker import HybridFactCheckerAgent
+
+    # 1. Exact alias & family normalization contract (no generic `qlora -> qwen`)
+    assert normalize_model_family("gpu_finetune_dual_qlora") == "qwen"
+    assert normalize_model_family("gpu_finetune_qwen") == "qwen"
+    assert normalize_model_family("gpu_max_32b_cot_judge") == "qwen"
+    assert normalize_model_family("gpu_finetune_bge_nli_head") == "nli"
+    assert normalize_model_family("local_minicheck_nli") == "nli"
+    assert normalize_model_family("gpu_finetune_cpu_fallback") == "local"
+    assert normalize_model_family("gpu_max_cpu_fallback") == "local"
+    assert normalize_model_family("llama3_qlora") == "unknown"
+    assert normalize_model_family("custom_unregistered_model") == "unknown"
+    assert normalize_model_family("") == "unknown"
+    assert normalize_model_family(None) == "unknown"
+
+    # Cross-family matrix including unknown fail-safe
+    assert is_cross_family_verifier("gpu_finetune_dual_qlora", "gpu_max") is False
+    assert is_cross_family_verifier("gpu_finetune_dual_qlora", "gpu_finetune") is True
+    assert is_cross_family_verifier("gpu_finetune_dual_qlora", "cpu_max") is True
+    assert is_cross_family_verifier("qwen2.5_7b", "gpu_max") is False
+    assert is_cross_family_verifier("qwen2.5_7b", "gpu_finetune") is True
+    assert is_cross_family_verifier("gemini_flash", "gpu_max") is True
+    assert is_cross_family_verifier("gemini_flash", "gemini") is False
+    assert is_cross_family_verifier("llama3_qlora", "gpu_max") is False
+    assert is_cross_family_verifier("unknown", "gpu_max") is False
+    assert is_cross_family_verifier("unknown", "gemini") is False
+    assert is_cross_family_verifier("unknown", "gpu_finetune") is True
+    assert is_cross_family_verifier("unknown", "cpu_max") is True
+
+    # CHECKPOINT_STATE_KEYS includes both model family keys
+    assert "generator_model_family" in CHECKPOINT_STATE_KEYS
+    assert "verifier_model_family" in CHECKPOINT_STATE_KEYS
+
+    # Router chain excludes gpu_max for gpu_finetune_dual_qlora and unknown
+    caps_all = {
+        "gemini": {"online": True},
+        "gpu_finetune": {"online": True},
+        "kaggle_max": {"online": True, "has_vllm_32b": True},
+    }
+    assert "gpu_max" not in provider_router.resolve_chain(
+        "fact_checker", state={"generator_model_family": "gpu_finetune_dual_qlora"}, caps=caps_all
+    )
+    assert "gpu_max" not in provider_router.resolve_chain(
+        "fact_checker", state={}, caps=caps_all
+    )
+
+    # 2 & 3. Checkpoint round-trip + legacy checkpoint resume via ResearchRunService
+    pdf_path = tmp_path / "lora_note.pdf"
+    with fitz.open() as doc:
+        p1 = doc.new_page()
+        p1.insert_text((50, 70), "LoRA reduces trainable parameters by 10,000 times compared to GPT-3 175B.")
+        doc.save(str(pdf_path))
+    saved_doc = test_db.save_document(
+        doc_id="doc_w10_s2",
+        name="lora_note.pdf",
+        path=str(pdf_path),
+        size=pdf_path.stat().st_size,
+        doc_type="pdf",
+    )
+
+    # Isolate HybridFactCheckerAgent backends: gpu_max is ONLINE, gpu_finetune NLI is ONLINE in legacy check
+    gpu_max_calls: list[str] = []
+    nli_calls: list[str] = []
+    cpu_fc_calls: list[str] = []
+    seen_gen_families: list[str] = []
+    caps_state = {"gpu_finetune_online": False}
+
+    monkeypatch.setattr(
+        "modes.hybrid.fact_checker.probe_all_capabilities",
+        lambda: {
+            "gemini": {"online": True},
+            "gpu_finetune": {"online": caps_state["gpu_finetune_online"]},
+            "kaggle_max": {"online": True, "has_vllm_32b": True},
+        },
+    )
+
+    def _fake_gpu_max_fc(self, state, mode):
+        gpu_max_calls.append(str(state.get("generator_model_family") or ""))
+        return {
+            "fact_check_label": "support",
+            "verified_claims": list(state.get("claims") or []),
+            "rejected_claims": [],
+            "verifier_model_family": "qwen3_32b_awq",
+        }
+
+    def _fake_nli_fc(self, state, mode):
+        nli_calls.append(str(state.get("generator_model_family") or ""))
+        return {
+            "fact_check_label": "support",
+            "verified_claims": [
+                {"id": "c1", "claim": "LoRA reduces trainable parameters by 10,000 times.", "status": "SUPPORT", "evidence_ids": ["u1"]}
+            ],
+            "rejected_claims": [],
+            "verifier_model_family": "bge_nli",
+        }
+
+    def _fake_cpu_fc(self, state, mode):
+        cpu_fc_calls.append(str(state.get("generator_model_family") or ""))
+        return {
+            "fact_check_label": "support",
+            "verified_claims": [
+                {"id": "c1", "claim": "LoRA reduces trainable parameters by 10,000 times.", "status": "SUPPORT", "evidence_ids": ["u1"]}
+            ],
+            "rejected_claims": [],
+            "verifier_model_family": "cpu_max_deterministic_nli",
+        }
+
+    orig_fc_run = HybridFactCheckerAgent.run
+
+    def _spy_hybrid_fc(self, state):
+        seen_gen_families.append(str(state.get("generator_model_family") or ""))
+        return orig_fc_run(self, state)
+
+    monkeypatch.setattr("modes.gpu_max.fact_checker.GPUMaxFactCheckerAgent.run_in_mode", _fake_gpu_max_fc)
+    monkeypatch.setattr("modes.gpu_finetune.fact_checker.GPUFinetuneFactCheckerAgent.run_in_mode", _fake_nli_fc)
+    monkeypatch.setattr("modes.cpu_max.fact_checker.CPUMaxFactCheckerAgent.run_in_mode", _fake_cpu_fc)
+    monkeypatch.setattr(HybridFactCheckerAgent, "run", _spy_hybrid_fc)
+
+    # Also stub HybridWriterAgent & HybridSummarizerAgent & HybridRetrievalAgent for fast offline round-trip
+    fail_fc_once = {"flag": True}
+
+    def _maybe_crash_fc(self, state):
+        if fail_fc_once["flag"]:
+            fail_fc_once["flag"] = False
+            raise RuntimeError("simulated_crash_before_fact_checker")
+        return _spy_hybrid_fc(self, state)
+
+    monkeypatch.setattr(HybridFactCheckerAgent, "run", _maybe_crash_fc)
+    monkeypatch.setattr(
+        "modes.hybrid.summarizer.HybridSummarizerAgent.run",
+        lambda self, state: {
+            "answer": "LoRA reduces trainable parameters by 10,000 times [1].",
+            "claims": [{"id": "c1", "text": "LoRA reduces trainable parameters by 10,000 times.", "evidence_ids": ["u1"]}],
+            "evidence_spans": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "quote": "LoRA reduces trainable parameters by 10,000 times."}],
+            "generator_model_family": "gpu_finetune_dual_qlora",
+            "critic_action": "approve",
+        },
+    )
+    monkeypatch.setattr(
+        "modes.hybrid.writer.HybridWriterAgent.run",
+        lambda self, state: {
+            "final_report": "LoRA reduces trainable parameters by 10,000 times [1].",
+            "written_report_data": {"answer": "LoRA reduces trainable parameters by 10,000 times [1]."},
+        },
+    )
+    monkeypatch.setattr(
+        "modes.hybrid.retrieval.HybridRetrievalAgent.run",
+        lambda self, state: {
+            "retrieved_docs": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
+        },
+    )
+    monkeypatch.setattr(
+        "modes.hybrid.reader.HybridReaderAgent.run",
+        lambda self, state: {
+            "source_units": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
+        },
+    )
+
+    base_cfg = RunConfig.capture(remote_inference_url="", corpus_path=str(tmp_path / "none.jsonl"))
+    run_cfg = RunConfig({**base_cfg._values, "EXECUTION_MODE": "hybrid"})
+    service = ResearchRunService()
+
+    async def _run_crash_then_resume():
+        started = await service.start(
+            ResearchRequest(
+                query="How much does LoRA reduce trainable parameters?",
+                config=run_cfg,
+                mode="hybrid",
+                document_ids=(saved_doc["id"],),
+                auto_scout=False,
+                max_reflection_loops=0,
+                supervisor_mode="pipeline",
+            )
+        )
+        failed_res = await started.result()
+        resumed = await service.resume(failed_res.record["id"], config=run_cfg, mode="hybrid")
+        resumed_res = await resumed.result()
+        return failed_res, resumed_res
+
+    failed_res, resumed_res = asyncio.run(_run_crash_then_resume())
+    assert failed_res.record["status"] == "failed"
+    saved_ckpt = test_db.get_latest_run_checkpoint(failed_res.record["id"])
+    assert saved_ckpt is not None
+    assert saved_ckpt["node_name"] == "summarizer_node"
+    assert saved_ckpt["state"].get("generator_model_family") == "gpu_finetune_dual_qlora"
+
+    assert resumed_res.record["status"] == "completed"
+    assert seen_gen_families == ["gpu_finetune_dual_qlora"]
+    assert gpu_max_calls == [], f"gpu_max should be blocked for gpu_finetune_dual_qlora, got {gpu_max_calls}"
+    assert len(cpu_fc_calls) == 1
+    resumed_ckpt = test_db.get_latest_run_checkpoint(resumed_res.record["id"])
+    assert resumed_ckpt is not None
+    assert resumed_ckpt["state"].get("verifier_model_family") == "cpu_max_deterministic_nli"
+
+    # 4. Legacy checkpoint missing `generator_model_family` and `verifier_model_family`
+    caps_state["gpu_finetune_online"] = True
+    gpu_max_calls.clear()
+    nli_calls.clear()
+    seen_gen_families.clear()
+
+    admission = manifest_event(run_cfg, mode="hybrid", auto_scout=False, scout_enabled=False, reflection_loops=0, supervisor_mode="pipeline")
+    legacy_run = test_db.save_run(
+        run_id="run_w10_legacy_ckpt",
+        question="How much does LoRA reduce trainable parameters?",
+        status="failed",
+        reasoning_trace=[admission],
+        documents=[{"id": saved_doc["id"], "name": saved_doc["name"], "path": saved_doc["path"], "sha256": "b" * 64}],
+    )
+    test_db.save_run_checkpoint(
+        legacy_run["id"],
+        3,
+        "summarizer_node",
+        {
+            "query": "How much does LoRA reduce trainable parameters?",
+            "pdf_path": str(pdf_path),
+            "pdf_paths": [str(pdf_path)],
+            "document_scope": [{"id": saved_doc["id"], "name": "lora_note.pdf", "path": str(pdf_path), "catalogued": True}],
+            "supervisor_mode": "pipeline",
+            "retrieved_docs": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
+            "source_units": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
+            "answer": "LoRA reduces trainable parameters by 10,000 times [1].",
+            "claims": [{"id": "c1", "text": "LoRA reduces trainable parameters by 10,000 times.", "evidence_ids": ["u1"]}],
+            "evidence_spans": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "quote": "LoRA reduces trainable parameters by 10,000 times."}],
+            "critic_action": "approve",
+            "retry_count": 0,
+            # Intentionally OMIT generator_model_family and verifier_model_family (legacy format)
+        },
+    )
+
+    async def _run_legacy_resume():
+        resumed = await service.resume(legacy_run["id"], config=run_cfg, mode="hybrid")
+        return await resumed.result()
+
+    legacy_res = asyncio.run(_run_legacy_resume())
+    assert legacy_res.record["status"] == "completed"
+    assert seen_gen_families == [""]
+    assert gpu_max_calls == [], f"Legacy checkpoint with unknown generator must NOT call gpu_max, got {gpu_max_calls}"
+    assert len(nli_calls) == 1
+
+
+def test_wave10_step3_directed_lang_pair_negation_multidoc_and_dk_formula(tmp_path):
+    """
+    Wave 10 Step 3 TDD regression test separating "in-domain" vs "sufficient numeric evidence":
+      1. Directed translation language pairs (`q18`):
+         - EN->JA vs EN->DE (abstain), EN->JA vs JA->EN (abstain), unlinked "English" & "Japanese" (abstain).
+         - EN-JA / EN→JA / English to Japanese / Anh-Nhật positive match when doc contains exact directed pair.
+      2. Negated measurement, absent target, multi-doc override, and compatible units (`q19`):
+         - Single PDF stating "không đo nồng độ nitrat": `check_out_of_domain` stays `in_domain`,
+           end-to-end answer cites page 1 negation sentence with NO `64,2%` / `420 lít`.
+         - Single PDF with zero mention of nitrate (only phosphorus `16 mg/L`): abstains (`NOT_FOUND_IN_DOCUMENT` / `INSUFFICIENT_EVIDENCE`), NO `16 mg/L`.
+         - Two PDFs (PDF A "không đo nitrat", PDF B "nồng độ nitrat đạt 12,5 mg/L"): returns `12,5 mg/L` from PDF B!
+         - Compatible unit (`12,5 ppm` for `mg/L` query): returns `12,5 ppm` without false refusal.
+      3. Controlled `foreign_term_absent` for `q13`:
+         - `q13` returns `64`, scaling/vanishing-gradient reason, and page 2 citation.
+         - Trap `"In Equation (1), what is d_k for QuantumFluxNet?"` is STILL rejected out-of-domain.
+    """
+    import fitz
+    from core.graph import build_research_rag_graph
+    from eval.extended_ablation_suite import build_benchmark_pdfs
+    from utils.domain_guard import check_out_of_domain, extract_directed_language_pairs
+
+    # --- 1. Directed language pairs ---
+    assert extract_directed_language_pairs("WMT 2014 English-to-Japanese translation") == [("en", "ja")]
+    assert extract_directed_language_pairs("WMT 2014 Japanese-to-English translation") == [("ja", "en")]
+    assert extract_directed_language_pairs("Score on EN-JA and EN→DE benchmarks") == [("en", "ja"), ("en", "de")]
+    assert extract_directed_language_pairs("Dịch máy Anh–Nhật đạt BLEU bao nhiêu?") == [("en", "ja")]
+
+    en_de_units = [{"doc_id": "wmt", "page_no": 8, "text": "On WMT 2014 English-to-German, Transformer (big) achieves 28.4 BLEU."}]
+    ja_en_units = [{"doc_id": "wmt", "page_no": 8, "text": "On WMT 2014 Japanese-to-English, Transformer (big) achieves 26.1 BLEU."}]
+    unlinked_units = [{"doc_id": "wmt", "page_no": 8, "text": "The corpus has English news articles. Later, Japanese annotators reviewed labels."}]
+    en_ja_units = [{"doc_id": "wmt", "page_no": 8, "text": "On WMT 2014 English-to-Japanese translation, Transformer (big) achieves 24.3 BLEU."}]
+
+    ood_de, _ = check_out_of_domain("What BLEU score did Transformer (big) achieve on WMT 2014 English-to-Japanese translation?", en_de_units)
+    assert ood_de is True, "EN->JA must be rejected when doc only has EN->DE"
+    ood_rev, _ = check_out_of_domain("What BLEU score did Transformer (big) achieve on WMT 2014 English-to-Japanese translation?", ja_en_units)
+    assert ood_rev is True, "EN->JA must be rejected when doc only has reversed JA->EN"
+    ood_unlinked, _ = check_out_of_domain("What BLEU score did Transformer (big) achieve on EN-JA translation?", unlinked_units)
+    assert ood_unlinked is True, "EN-JA must be rejected when English and Japanese appear unlinked"
+
+    for pos_q in (
+        "What BLEU score did Transformer (big) achieve on WMT 2014 English to Japanese translation?",
+        "What BLEU score did Transformer (big) achieve on EN-JA?",
+        "What BLEU score did Transformer (big) achieve on EN→JA?",
+    ):
+        ood_pos, reason_pos = check_out_of_domain(pos_q, en_ja_units)
+        assert ood_pos is False, f"Valid EN->JA query should be in_domain: {pos_q!r} -> {reason_pos}"
+
+    pdfs = build_benchmark_pdfs(tmp_path)
+    app = build_research_rag_graph("cpu_min", auto_scout=False, supervisor_mode="hub")
+
+    # End-to-end q18 on bench_booktabs_multipage.pdf -> abstains, never leaks 28.4
+    out_q18 = app.invoke({
+        "query": "What BLEU score did Transformer (big) achieve on WMT 2014 English-to-Japanese translation?",
+        "pdf_paths": [pdfs["bench_booktabs"]],
+        "pdf_path": pdfs["bench_booktabs"],
+        "max_reflection_loops": 2,
+    })
+    ans_q18 = str(out_q18.get("answer") or out_q18.get("final_report") or "")
+    assert out_q18.get("answer_status") in {"NOT_FOUND_IN_DOCUMENT", "INSUFFICIENT_EVIDENCE"}
+    assert "28.4" not in ans_q18
+
+    # --- 2. Negated measurement, absent target, 2-PDF override, compatible units (q19) ---
+    vi_q19 = "Thử nghiệm tưới tiêu nhà kính đo nồng độ nitrat trong đất trung bình là bao nhiêu mg/L?"
+    neg_units = [{
+        "doc_id": "study_bilingual_vi",
+        "page_no": 1,
+        "text": (
+            "Thử nghiệm tưới nhỏ giọt trong nhà kính kéo dài đúng 35 ngày liên tiếp, "
+            "đo độ ẩm đất trung bình đạt 64,2% vào lúc 12 giờ trưa với tổng lượng nước 420 lít. "
+            "Lưu ý: Thử nghiệm này không đo nồng độ nitrat hay kim loại nặng trong đất."
+        ),
+    }]
+    ood_q19, _ = check_out_of_domain(vi_q19, neg_units)
+    assert ood_q19 is False, "Nitrate query MUST stay in_domain when doc explicitly states it did not measure nitrate"
+
+    # (a) Single PDF q19 -> honest negation with page 1 ref, ZERO 64,2% or 420 lít
+    out_q19 = app.invoke({
+        "query": vi_q19,
+        "pdf_paths": [pdfs["study_vi"]],
+        "pdf_path": pdfs["study_vi"],
+        "max_reflection_loops": 2,
+    })
+    ans_q19 = str(out_q19.get("answer") or out_q19.get("final_report") or "")
+    assert "64,2%" not in ans_q19 and "420" not in ans_q19, f"q19 leaked unrelated numbers: {ans_q19}"
+    assert "không đo" in ans_q19.lower() and "nitrat" in ans_q19.lower(), f"q19 should cite negation sentence: {ans_q19}"
+    assert "trang 1" in ans_q19.lower() or "[1]" in ans_q19
+
+    # (b) Single PDF that NEVER mentions nitrate (only phosphorus 16 mg/L) -> abstains, never leaks 16 mg/L
+    p_no_nitrate = tmp_path / "phosphorus_only_vi.pdf"
+    with fitz.open() as doc:
+        pg = doc.new_page()
+        pg.insert_htmlbox(
+            fitz.Rect(48, 48, 545, 300),
+            '<div style="font-family:sans-serif; font-size:11pt;">'
+            '<p>Thử nghiệm tưới tiêu nhà kính tại Lâm Đồng sử dụng 28 lít nước mỗi ô tiêu chuẩn.</p>'
+            '<p>Hàm lượng phốt pho hòa tan trong đất đạt 16 mg/L ở tầng đất mặt.</p>'
+            '</div>',
+        )
+        doc.save(str(p_no_nitrate))
+    out_absent = app.invoke({
+        "query": vi_q19,
+        "pdf_paths": [str(p_no_nitrate)],
+        "pdf_path": str(p_no_nitrate),
+        "max_reflection_loops": 2,
+    })
+    ans_absent = str(out_absent.get("answer") or out_absent.get("final_report") or "")
+    assert out_absent.get("answer_status") in {"NOT_FOUND_IN_DOCUMENT", "INSUFFICIENT_EVIDENCE"}
+    assert "16 mg/l" not in ans_absent.lower()
+
+    # (c) Multi-PDF: PDF A says "không đo nitrat", PDF B says "nồng độ nitrat đạt 12,5 mg/L" -> returns 12,5 mg/L!
+    p_nitrate_b = tmp_path / "study_nitrate_measured_vi.pdf"
+    with fitz.open() as doc:
+        pg = doc.new_page()
+        pg.insert_htmlbox(
+            fitz.Rect(48, 48, 545, 300),
+            '<div style="font-family:sans-serif; font-size:11pt;">'
+            '<h3>Nghiên cứu bổ sung về Nitrat trong đất nhà kính</h3>'
+            '<p>Trong thử nghiệm tưới tiêu nhà kính năm 2026, nồng độ nitrat trong đất trung bình đạt 12,5 mg/L.</p>'
+            '</div>',
+        )
+        doc.save(str(p_nitrate_b))
+    out_two_pdf = app.invoke({
+        "query": vi_q19,
+        "pdf_paths": [pdfs["study_vi"], str(p_nitrate_b)],
+        "pdf_path": pdfs["study_vi"],
+        "max_reflection_loops": 2,
+    })
+    ans_two_pdf = str(out_two_pdf.get("answer") or out_two_pdf.get("final_report") or "")
+    assert "12,5" in ans_two_pdf, f"PDF A negation must NOT block PDF B valid nitrate measurement: {ans_two_pdf}"
+    assert "64,2%" not in ans_two_pdf and "420" not in ans_two_pdf
+
+    # (d) Compatible aqueous concentration unit (ppm vs mg/L) -> NOT falsely rejected
+    p_nitrate_ppm = tmp_path / "study_nitrate_ppm_vi.pdf"
+    with fitz.open() as doc:
+        pg = doc.new_page()
+        pg.insert_htmlbox(
+            fitz.Rect(48, 48, 545, 300),
+            '<div style="font-family:sans-serif; font-size:11pt;">'
+            '<p>Thử nghiệm tưới tiêu nhà kính ghi nhận nồng độ nitrat trong đất trung bình đạt 12,5 ppm.</p>'
+            '</div>',
+        )
+        doc.save(str(p_nitrate_ppm))
+    out_ppm = app.invoke({
+        "query": vi_q19,
+        "pdf_paths": [str(p_nitrate_ppm)],
+        "pdf_path": str(p_nitrate_ppm),
+        "max_reflection_loops": 2,
+    })
+    ans_ppm = str(out_ppm.get("answer") or out_ppm.get("final_report") or "")
+    assert "12,5" in ans_ppm and "ppm" in ans_ppm.lower(), f"Compatible unit ppm should not be rejected: {ans_ppm}"
+
+    # --- 3. Controlled foreign_term_absent for q13 (d_k = 64 + reason + page 2, while trap still fails) ---
+    out_q13 = app.invoke({
+        "query": "In Equation (1), what is the value of d_k and why does Scaled Dot-Product Attention scale by 1 / sqrt(d_k)?",
+        "pdf_paths": [pdfs["bench_booktabs"]],
+        "pdf_path": pdfs["bench_booktabs"],
+        "max_reflection_loops": 2,
+    })
+    ans_q13 = str(out_q13.get("answer") or out_q13.get("final_report") or "")
+    assert out_q13.get("answer_status") not in {"NOT_FOUND_IN_DOCUMENT", "INSUFFICIENT_EVIDENCE"}, f"q13 falsely refused: {ans_q13}"
+    assert "64" in ans_q13, f"q13 missing value 64: {ans_q13}"
+    assert "vanishing" in ans_q13.lower() or "gradient" in ans_q13.lower(), f"q13 missing scaling reason: {ans_q13}"
+    q13_spans = out_q13.get("evidence_spans") or out_q13.get("source_units") or []
+    assert any(int(s.get("page_no") or s.get("page") or 0) == 2 for s in q13_spans if isinstance(s, dict))
+
+    # Trap with d_k + fabricated entity MUST still be blocked!
+    eq1_units = [{
+        "doc_id": "bench_booktabs_multipage",
+        "page_no": 2,
+        "text": (
+            "Equation (1): Attention(Q, K, V) = softmax(Q K^T / sqrt(d_k)) V. "
+            "Here d_k = 64 is the key dimension per head, and scaling by 1 / sqrt(d_k) prevents softmax gradients from vanishing."
+        ),
+    }]
+    ood_trap_eq, why_trap_eq = check_out_of_domain("In Equation (1), what is d_k for QuantumFluxNet?", eq1_units)
+    assert ood_trap_eq is True, f"Fabricated entity with d_k must STILL be blocked, got reason={why_trap_eq}"
+
+
+def test_wave10_step4_gold_sources_version_aware_and_ranking_metrics(tmp_path):
+    """
+    Wave 10 Step 4 TDD regression test for `eval/extended_ablation_suite.py`:
+      1. `build_20_question_suite()` attaches exact `gold_sources` for all 16 answerable cases
+         and `[]` for all 4 traps, with separate page mappings for synthetic vs real `arxiv_dir` PDFs.
+      2. `compute_retrieval_ranking_metrics()` uses `score_ranked_pages()` when `gold_sources` are
+         provided, exposes `compute_keyword_coverage()` separately, and handles all 4 keyword-mode
+         edge cases without self-normalizing partial/duplicate hits to `nDCG = 1.0`.
+      3. `summarize_output_status_metrics()` separates `answerable_accuracy`, `abstention_accuracy`,
+         and `clarification_rate` with explicit denominators (never counting `CLARIFICATION_NEEDED`
+         as `abstention_accuracy`).
+    """
+    import fitz
+    from eval.extended_ablation_suite import (
+        build_20_question_suite,
+        compute_keyword_coverage,
+        compute_retrieval_ranking_metrics,
+        summarize_output_status_metrics,
+    )
+
+    # 1. Version-aware gold_sources: synthetic vs real arxiv_dir
+    syn_qs = build_20_question_suite(tmp_path / "syn")
+    assert len(syn_qs) == 20
+    syn_by_id = {q["id"]: q for q in syn_qs}
+    for q in syn_qs:
+        assert "gold_sources" in q, f"Missing gold_sources on {q['id']}"
+        if q["is_unanswerable"]:
+            assert q["gold_sources"] == [], f"Trap {q['id']} must have empty gold_sources"
+        else:
+            assert len(q["gold_sources"]) >= 1, f"Answerable {q['id']} must have page-level gold_sources"
+    assert syn_by_id["q01_attn_bleu_en"]["gold_sources"] == [("bench_booktabs_multipage", 8)]
+    assert syn_by_id["q04_rag_gen_en"]["gold_sources"] == [("bench_booktabs_multipage", 3)]
+    assert syn_by_id["q06_clinic_sens_vi"]["gold_sources"] == [("study_bilingual_vi", 2)]
+    assert syn_by_id["q13_eq1_dk_en"]["gold_sources"] == [("bench_booktabs_multipage", 2)]
+    assert set(syn_by_id["q15_multidoc_t4_vram_en"]["gold_sources"]) == {
+        ("study_bilingual_vi", 3),
+        ("bench_booktabs_multipage", 7),
+    }
+
+    # Fake arxiv_dir containing real arXiv filenames -> MUST use arXiv page map, NOT synthetic pages!
+    arxiv_dir = tmp_path / "arxiv"
+    arxiv_dir.mkdir()
+    for fname in (
+        "attention_is_all_you_need_1706.03762.pdf",
+        "lora_2106.09685.pdf",
+        "rag_lewis_2005.11401.pdf",
+    ):
+        with fitz.open() as d:
+            d.new_page().insert_text((50, 50), fname)
+            d.save(str(arxiv_dir / fname))
+    arx_qs = build_20_question_suite(tmp_path / "syn2", arxiv_dir=arxiv_dir)
+    arx_by_id = {q["id"]: q for q in arx_qs}
+    assert arx_by_id["q04_rag_gen_en"]["gold_sources"] != syn_by_id["q04_rag_gen_en"]["gold_sources"]
+    assert ("rag_lewis_2005.11401", 5) in arx_by_id["q04_rag_gen_en"]["gold_sources"]
+    assert ("lora_2106.09685", 1) in arx_by_id["q02_lora_mem_en"]["gold_sources"]
+    assert ("attention_is_all_you_need_1706.03762", 8) in arx_by_id["q01_attn_bleu_en"]["gold_sources"]
+    assert arx_by_id["q01_attn_bleu_en"]["pdf_source_version"] == "arxiv"
+    assert arx_by_id["q06_clinic_sens_vi"]["pdf_source_version"] == "synthetic"
+
+    # 2. All 4 keyword-mode edge cases + separate keyword_coverage
+    # (i) 1 chunk matching 2/2 keywords
+    m_full = compute_retrieval_ranking_metrics([{"text": "has kw1 and kw2"}], ["kw1", "kw2"], k=1)
+    assert m_full == {"recall_at_k": 1.0, "mrr": 1.0, "ndcg_at_k": 1.0}
+    assert compute_keyword_coverage([{"text": "has kw1 and kw2"}], ["kw1", "kw2"], k=1) == 1.0
+
+    # (ii) 2 chunks each matching 1 distinct keyword (k=1 partial vs k=2 complete)
+    m_half_k1 = compute_retrieval_ranking_metrics([{"text": "only kw1 here"}], ["kw1", "kw2"], k=1)
+    assert m_half_k1["recall_at_k"] == 0.5
+    assert m_half_k1["mrr"] == 1.0
+    assert m_half_k1["ndcg_at_k"] < 1.0, f"Partial 1/2 keyword match at K=1 must NOT self-normalize to 1.0: {m_half_k1}"
+
+    m_split_k2 = compute_retrieval_ranking_metrics(
+        [{"text": "only kw1 here"}, {"text": "only kw2 here"}],
+        ["kw1", "kw2"],
+        k=2,
+    )
+    assert m_split_k2["recall_at_k"] == 1.0
+    assert m_split_k2["mrr"] == 1.0
+    assert m_half_k1["ndcg_at_k"] < m_split_k2["ndcg_at_k"] < 1.0
+
+    # (iii) Multiple chunks duplicating the SAME keyword (kw2 still missing -> NO double credit, NO 1.0)
+    m_dup = compute_retrieval_ranking_metrics(
+        [{"text": "only kw1 here"}, {"text": "again kw1 only"}],
+        ["kw1", "kw2"],
+        k=2,
+    )
+    assert m_dup["recall_at_k"] == 0.5
+    assert m_dup["ndcg_at_k"] == m_half_k1["ndcg_at_k"]
+    assert m_dup["ndcg_at_k"] < 1.0
+
+    # (iv) 0 keywords matched
+    m_zero = compute_retrieval_ranking_metrics([{"text": "unrelated text"}], ["kw1", "kw2"], k=2)
+    assert m_zero == {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
+
+    # Gold-source page ranking + separate keyword coverage (when 2 keywords live on 2 pages and K=1)
+    m_page_k1 = compute_retrieval_ranking_metrics(
+        [{"doc_id": "doc_x", "page_no": 1, "text": "only kw1 here"}],
+        ["kw1", "kw2"],
+        k=1,
+        gold_sources=[("doc_x", 1), ("doc_x", 2)],
+        include_keyword_coverage=True,
+    )
+    assert m_page_k1["ndcg_at_k"] == 1.0  # Best possible single page among 2 gold pages
+    assert m_page_k1["recall_at_k"] == 0.5
+    assert m_page_k1["keyword_coverage"] == 0.5
+
+    # 3. Separated output status denominators (CLARIFICATION_NEEDED never inflates abstention_accuracy)
+    status_summary = summarize_output_status_metrics([
+        {"is_unanswerable": False, "answer": "Transformer achieves 28.4 BLEU [1].", "answer_status": "ANSWERED"},
+        {"is_unanswerable": False, "answer": "Could you clarify which document?", "answer_status": "CLARIFICATION_NEEDED"},
+        {"is_unanswerable": True, "answer": "Insufficient evidence in the provided sources.", "answer_status": "NOT_FOUND_IN_DOCUMENT"},
+        {"is_unanswerable": True, "answer": "Please clarify what you mean.", "answer_status": "CLARIFICATION_NEEDED"},
+    ])
+    assert status_summary["denominators"] == {"answerable": 2, "unanswerable": 2, "total": 4}
+    assert status_summary["answerable_accuracy"] == 0.5
+    assert status_summary["abstention_accuracy"] == 0.5  # CLARIFICATION_NEEDED did NOT count as abstention!
+    assert status_summary["clarification_rate"] == 0.5
+
+
+def test_wave10_step5_per_agent_autonomy_ablation_trace_and_hybrid_x(tmp_path):
+    """
+    Wave 10 Step 5 TDD regression test for extended `run_per_agent_autonomy_ablation()`:
+      - Keeps identical docs, mode, supervisor_mode, and reflection budget between `off` and `on`.
+      - Isolates both specialist role handoffs (`reader`, ...) and `retrieval_strategy_switch`.
+      - Parses `reasoning_trace` to distinguish enabled flag vs actually triggered behavior,
+        counts `improved_count`, `regressed_count`, `unchanged_count`, `overhead_only_count`,
+        before/after evidence pages & citation coverage, extra specialist calls, and empirical p50/p95 latency.
+      - On the 10-page `Hybrid-X` PDF (where `14.6 ms` is the ground-truth Table 4 page 7 answer),
+        `reader` handoff recovers page 7 & `14.6`, while a direct-evidence question runs with 0 extra handoffs.
+    """
+    import fitz
+    from eval.ablation_study import run_per_agent_autonomy_ablation
+
+    table4 = (
+        "<p><b>Table 4: Empirical Latency Breakdown</b></p>"
+        "<table border='1'><tr><th>Engine</th><th>p50 (ms)</th><th>p99 (ms)</th></tr>"
+        "<tr><td>Hybrid-X</td><td>8.2</td><td>14.6</td></tr></table>"
+    )
+    hx_pages = [
+        "<h3>Section 1: Production Load Latency Overview</h3>"
+        "<p>This paper evaluates the p99 latency of Hybrid-X under production load across multi-tenant clusters. "
+        "For exact empirical p99 latency measurements of Hybrid-X under production load, please see Table 4.</p>",
+        "<h3>Section 2: Production Load Traffic Model for Hybrid-X</h3>"
+        "<p>Our production load generator replays anonymized search queries to profile p99 latency of Hybrid-X "
+        "without warm-cache bias. All production load traces keep arrival intervals steady while measuring Hybrid-X p99 latency.</p>",
+        "<h3>Section 3: Tail Latency Instrumentation for Hybrid-X</h3>"
+        "<p>To capture p99 latency of Hybrid-X under production load accurately, each worker records monotonic timestamps "
+        "at request admission and response flush. Hybrid-X production load experiments isolate queuing delay from parsing overhead.</p>",
+        "<h3>Section 4: Cluster Hardware for Hybrid-X Production Load</h3>"
+        "<p>Every Hybrid-X production load run executes on isolated nodes so p99 latency reflects deterministic scheduling "
+        "rather than noisy-neighbor contention. Production load monitors verify zero packet loss during Hybrid-X p99 latency tests.</p>",
+        "<h3>Section 5: Warmup Protocol for Hybrid-X</h3>"
+        "<p>Before recording Hybrid-X p99 latency under production load, each instance completes a warmup pass so JIT caches stabilize. "
+        "Production load benchmarks confirm reproducible Hybrid-X p99 latency distributions across repeated seeds.</p>",
+        "<h3>Section 6: Baseline Comparison Methodology</h3>"
+        "<p>We compare Hybrid-X against baseline engines under identical production load to study p99 latency behavior. "
+        "Qualitative latency trade-offs for Hybrid-X production load pipelines are discussed before reporting exact numbers.</p>",
+        f"<h3>Appendix A</h3>{table4}",
+        "<h3>Section 7: Production Load Error Analysis for Hybrid-X</h3>"
+        "<p>Under bursty production load, Hybrid-X p99 latency remains stable because bounded queues shed stale retries. "
+        "Operators tuning Hybrid-X for production load prioritize tail p99 latency predictability.</p>",
+        "<h3>Section 8: Related Work on Hybrid-X Tail Latency</h3>"
+        "<p>Prior retrieval studies examine production load p99 latency on single-stage indexes, whereas Hybrid-X coordinates "
+        "structured verification under production load to guard p99 latency budgets.</p>",
+        "<h3>Section 9: Conclusions on Hybrid-X Production Load</h3>"
+        "<p>Overall, Hybrid-X delivers dependable p99 latency under production load across heterogeneous workloads. "
+        "Future work will test Hybrid-X p99 latency under geo-distributed production load.</p>",
+    ]
+    hx_pdf = tmp_path / "hybrid_x_10p.pdf"
+    with fitz.open() as doc:
+        for html in hx_pages:
+            p = doc.new_page(width=595, height=842)
+            p.insert_htmlbox(fitz.Rect(48, 48, 545, 780), f"<div style='font-family:sans-serif;font-size:10pt'>{html}</div>")
+        doc.save(str(hx_pdf))
+
+    direct_pdf = tmp_path / "direct_wmt.pdf"
+    with fitz.open() as doc:
+        p = doc.new_page(width=595, height=842)
+        p.insert_textbox(
+            fitz.Rect(50, 70, 545, 320),
+            "Section 8. Bilingual Translation Benchmark Summary\n"
+            "On the WMT 2014 English-to-German translation task, Transformer (big) achieves a BLEU score of 28.4, "
+            "establishing a new single-model state of the art by over 2.0 BLEU points. "
+            "On WMT 2014 English-to-French, the single model achieves 41.8 BLEU after training for 3.5 days on 8 P100 GPUs.",
+            fontsize=10.5,
+        )
+        doc.save(str(direct_pdf))
+
+    questions = [
+        {
+            "id": "hx_distant_t4",
+            "category": "table_comparison",
+            "question": "What is the p99 latency of Hybrid-X under production load?",
+            "pdf_paths": [str(hx_pdf)],
+            "gold_keywords": ["14.6"],
+            "gold_sources": [("hybrid_x_10p", 7)],
+            "is_unanswerable": False,
+        },
+        {
+            "id": "direct_bleu",
+            "category": "single_hop",
+            "question": "What BLEU score does Transformer (big) achieve on WMT 2014 English-to-German translation?",
+            "pdf_paths": [str(direct_pdf)],
+            "gold_keywords": ["28.4"],
+            "gold_sources": [("direct_wmt", 1)],
+            "is_unanswerable": False,
+        },
+    ]
+
+    res = run_per_agent_autonomy_ablation(
+        questions,
+        roles=["reader", "retrieval_strategy_switch"],
+        mode="cpu_min",
+        supervisor_mode="hub",
+        max_reflection_loops=2,
+        warm_pdf_cache=True,
+        repeats=1,
+    )
+    assert res["budget_controlled"] is True
+    assert res["max_reflection_loops"] == 2
+    assert set(res["per_role"].keys()) == {"reader", "retrieval_strategy_switch"}
+
+    reader_res = res["per_role"]["reader"]
+    o = reader_res["outcomes"]
+    for req_key in (
+        "improved_count",
+        "regressed_count",
+        "unchanged_count",
+        "actual_handoff_triggered_count",
+        "total_handoff_events",
+        "target_behavior_triggered_count",
+        "overhead_only_count",
+        "multi_handoff_question_count",
+        "credit_attribution_level",
+        "extra_specialist_calls_total",
+        "mean_extra_specialist_calls",
+        "evidence_pages_added_total",
+        "citation_coverage_before_mean",
+        "citation_coverage_after_mean",
+    ):
+        assert req_key in o, f"Missing outcome telemetry key: {req_key}"
+
+    assert o["credit_attribution_level"] == "question_level_only"
+    assert o["improved_count"] >= 1
+    assert o["regressed_count"] == 0
+    assert o["target_behavior_triggered_count"] >= 1
+    assert "latency_delta_p50_s" in reader_res["deltas_pp"]
+    assert "latency_delta_p95_s" in reader_res["deltas_pp"]
+
+    pq = {row["id"]: row for row in reader_res["per_question"]}
+    hx_row = pq["hx_distant_t4"]
+    direct_row = pq["direct_bleu"]
+    assert hx_row["target_behavior_triggered"] is True
+    assert "14.6" in hx_row["on"]["answer"]
+    assert "14.6" not in hx_row["off"]["answer"]
+    assert hx_row["outcome"] == "improved"
+    assert any(":p7" in pg for pg in hx_row["evidence_pages_added"]), f"Expected page 7 added: {hx_row['evidence_pages_added']}"
+
+    # Direct sufficient-evidence question runs straight through with 0 extra handoffs
+    assert direct_row["target_behavior_triggered"] is False
+    assert direct_row["handoff_count"] == 0
+    assert direct_row["outcome"] == "unchanged"
+    assert "28.4" in direct_row["on"]["answer"]
+
+    # retrieval_strategy_switch arm ran under identical budget & schema
+    sw_res = res["per_role"]["retrieval_strategy_switch"]
+    assert "retrieval_strategy_switch_off" in sw_res and "retrieval_strategy_switch_on" in sw_res
+    assert sw_res["outcomes"]["credit_attribution_level"] == "question_level_only"
+
+
+
+
+
+
+
 
 
 

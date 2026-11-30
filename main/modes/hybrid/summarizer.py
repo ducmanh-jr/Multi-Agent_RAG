@@ -84,6 +84,8 @@ class HybridSummarizerAgent(BaseAgent):
             out = self._cpu_max.run_in_mode(state, "cpu_max")
             selected_backend = "cpu_max_emergency"
 
+        out.setdefault("generator_model_family", selected_backend)
+
         trace = self.log_action(
             f"Điều phối mô hình ({selected_backend}) tổng hợp luận điểm & Inner Critic",
             {

@@ -206,14 +206,27 @@ def build_benchmark_pdfs(work_dir: Path) -> dict[str, str]:
 
 
 def build_20_question_suite(work_dir: Path, *, arxiv_dir: Path | None = None) -> list[dict[str, Any]]:
-    """Returns 20 balanced bilingual EN/VI evaluation questions spanning 5 categories."""
+    """
+    Returns 20 balanced bilingual EN/VI evaluation questions spanning 5 categories with
+    version-aware page-level `gold_sources` (separate page maps for synthetic vs real arXiv PDFs).
+    """
     pdfs = build_benchmark_pdfs(work_dir)
     bench_pdf = pdfs["bench_booktabs"]
     vi_pdf = pdfs["study_vi"]
 
-    attn_pdf = str(arxiv_dir / "attention_is_all_you_need_1706.03762.pdf") if arxiv_dir and (arxiv_dir / "attention_is_all_you_need_1706.03762.pdf").is_file() else bench_pdf
-    lora_pdf = str(arxiv_dir / "lora_2106.09685.pdf") if arxiv_dir and (arxiv_dir / "lora_2106.09685.pdf").is_file() else bench_pdf
-    rag_pdf = str(arxiv_dir / "rag_lewis_2005.11401.pdf") if arxiv_dir and (arxiv_dir / "rag_lewis_2005.11401.pdf").is_file() else bench_pdf
+    attn_arxiv = bool(arxiv_dir and (arxiv_dir / "attention_is_all_you_need_1706.03762.pdf").is_file())
+    lora_arxiv = bool(arxiv_dir and (arxiv_dir / "lora_2106.09685.pdf").is_file())
+    rag_arxiv = bool(arxiv_dir and (arxiv_dir / "rag_lewis_2005.11401.pdf").is_file())
+
+    attn_pdf = str(arxiv_dir / "attention_is_all_you_need_1706.03762.pdf") if attn_arxiv else bench_pdf
+    lora_pdf = str(arxiv_dir / "lora_2106.09685.pdf") if lora_arxiv else bench_pdf
+    rag_pdf = str(arxiv_dir / "rag_lewis_2005.11401.pdf") if rag_arxiv else bench_pdf
+
+    bench_id = "bench_booktabs_multipage"
+    vi_id = "study_bilingual_vi"
+    attn_id = "attention_is_all_you_need_1706.03762"
+    lora_id = "lora_2106.09685"
+    rag_id = "rag_lewis_2005.11401"
 
     return [
         # --- Single-Hop EN (4) ---
@@ -221,106 +234,146 @@ def build_20_question_suite(work_dir: Path, *, arxiv_dir: Path | None = None) ->
             "id": "q01_attn_bleu_en", "category": "single_hop", "language": "en",
             "question": "What BLEU score does Transformer (big) achieve on WMT 2014 English-to-German translation?",
             "pdf_paths": [attn_pdf], "gold_keywords": ["28.4"], "is_unanswerable": False,
+            "gold_sources": [(attn_id, 1), (attn_id, 8)] if attn_arxiv else [(bench_id, 8)],
+            "pdf_source_version": "arxiv" if attn_arxiv else "synthetic",
         },
         {
             "id": "q02_lora_mem_en", "category": "single_hop", "language": "en",
             "question": "By how much does LoRA reduce trainable parameters and GPU memory requirement compared to GPT-3 175B fine-tuned with Adam?",
             "pdf_paths": [lora_pdf], "gold_keywords": ["10,000", "3"], "is_unanswerable": False,
+            "gold_sources": [(lora_id, 1)] if lora_arxiv else [(bench_id, 1)],
+            "pdf_source_version": "arxiv" if lora_arxiv else "synthetic",
         },
         {
             "id": "q03_attn_enfr_en", "category": "single_hop", "language": "en",
             "question": "What BLEU score and training duration on 8 GPUs are reported for WMT 2014 English-to-French?",
             "pdf_paths": [attn_pdf], "gold_keywords": ["41.8", "3.5"], "is_unanswerable": False,
+            "gold_sources": [(attn_id, 1), (attn_id, 8)] if attn_arxiv else [(bench_id, 8)],
+            "pdf_source_version": "arxiv" if attn_arxiv else "synthetic",
         },
         {
             "id": "q04_rag_gen_en", "category": "single_hop", "language": "en",
             "question": "What exact match score does RAG-Sequence achieve on Natural Questions and what generator model does RAG use?",
             "pdf_paths": [rag_pdf], "gold_keywords": ["44.5", "BART"], "is_unanswerable": False,
+            "gold_sources": [(rag_id, 3), (rag_id, 5)] if rag_arxiv else [(bench_id, 3)],
+            "pdf_source_version": "arxiv" if rag_arxiv else "synthetic",
         },
         # --- Single-Hop VI (4) ---
         {
             "id": "q05_greenhouse_days_vi", "category": "single_hop", "language": "vi",
             "question": "Thử nghiệm tưới nhỏ giọt trong nhà kính kéo dài bao nhiêu ngày liên tiếp và dùng tổng cộng bao nhiêu lít nước?",
             "pdf_paths": [vi_pdf], "gold_keywords": ["35", "420"], "is_unanswerable": False,
+            "gold_sources": [(vi_id, 1)],
+            "pdf_source_version": "synthetic",
         },
         {
             "id": "q06_clinic_sens_vi", "category": "single_hop", "language": "vi",
             "question": "Mô hình sàng lọc ảnh y khoa đa phương thức đạt độ nhạy và độ đặc hiệu là bao nhiêu phần trăm?",
             "pdf_paths": [vi_pdf], "gold_keywords": ["93,4%", "89,2%"], "is_unanswerable": False,
+            "gold_sources": [(vi_id, 2)],
+            "pdf_source_version": "synthetic",
         },
         {
             "id": "q07_clinic_time_vi", "category": "single_hop", "language": "vi",
             "question": "Thời gian đọc phim trung bình được rút ngắn từ bao nhiêu phút xuống còn bao nhiêu phút?",
             "pdf_paths": [vi_pdf], "gold_keywords": ["14,5", "4,2"], "is_unanswerable": False,
+            "gold_sources": [(vi_id, 2)],
+            "pdf_source_version": "synthetic",
         },
         {
             "id": "q08_lora_vi_cross", "category": "single_hop", "language": "vi",
             "question": "So với GPT-3 175B tinh chỉnh bằng Adam, LoRA giúp giảm bao nhiêu lần tham số huấn luyện và bộ nhớ GPU?",
             "pdf_paths": [lora_pdf], "gold_keywords": ["10,000", "3"], "is_unanswerable": False,
+            "gold_sources": [(lora_id, 1)] if lora_arxiv else [(bench_id, 1)],
+            "pdf_source_version": "arxiv" if lora_arxiv else "synthetic",
         },
         # --- Table Comparison Booktabs & Distant Table (4) ---
         {
             "id": "q09_distant_table4_en", "category": "table_comparison", "language": "en",
             "question": "According to Table 4, what serving throughput in samples/s does Qwen3-8B achieve with 4-bit NF4 on a single Tesla T4?",
             "pdf_paths": [bench_pdf], "gold_keywords": ["14.6"], "is_unanswerable": False,
+            "gold_sources": [(bench_id, 7)],
+            "pdf_source_version": "synthetic",
         },
         {
             "id": "q10_table4_qwen14b_en", "category": "table_comparison", "language": "en",
             "question": "In Table 4, what serving throughput and p50 latency does Qwen3-14B achieve with 4-bit NF4?",
             "pdf_paths": [bench_pdf], "gold_keywords": ["9.8", "102.0"], "is_unanswerable": False,
+            "gold_sources": [(bench_id, 7)],
+            "pdf_source_version": "synthetic",
         },
         {
             "id": "q11_booktabs_rag_t1_en", "category": "table_comparison", "language": "en",
             "question": "In Table 1, compare the Natural Questions Exact Match scores of RAG-Token and RAG-Sequence.",
             "pdf_paths": [bench_pdf], "gold_keywords": ["44.1", "44.5"], "is_unanswerable": False,
+            "gold_sources": [(bench_id, 3)],
+            "pdf_source_version": "synthetic",
         },
         {
             "id": "q12_booktabs_vram_vi", "category": "table_comparison", "language": "vi",
             "question": "Theo Table 2, cấu hình hybrid_sota_max tiêu thụ tổng cộng bao nhiêu GB VRAM so với hybrid_sota_base?",
             "pdf_paths": [vi_pdf], "gold_keywords": ["23.54", "9.73"], "is_unanswerable": False,
+            "gold_sources": [(vi_id, 3)],
+            "pdf_source_version": "synthetic",
         },
         # --- Equation & Math (2) ---
         {
             "id": "q13_eq1_dk_en", "category": "equation_math", "language": "en",
             "question": "In Equation (1), what is the value of d_k and why does Scaled Dot-Product Attention scale by 1 / sqrt(d_k)?",
             "pdf_paths": [bench_pdf], "gold_keywords": ["64", "sqrt(d_k)"], "is_unanswerable": False,
+            "gold_sources": [(bench_id, 2)],
+            "pdf_source_version": "synthetic",
         },
         {
             "id": "q14_eq2_reg_en", "category": "equation_math", "language": "en",
             "question": "In Equation (2), what coefficient value lambda is used and which term (x^2 or x_2) does it penalize?",
             "pdf_paths": [bench_pdf], "gold_keywords": ["0.01", "x^2"], "is_unanswerable": False,
+            "gold_sources": [(bench_id, 2)],
+            "pdf_source_version": "synthetic",
         },
         # --- Multi-Hop / Multi-Doc (2) ---
         {
             "id": "q15_multidoc_t4_vram_en", "category": "multi_hop", "language": "en",
             "question": "What total Dual-T4 VRAM does hybrid_sota_max consume in Table 2, and what throughput does Qwen3-14B achieve in Table 4?",
             "pdf_paths": [bench_pdf, vi_pdf], "gold_keywords": ["23.54", "9.8"], "is_unanswerable": False,
+            "gold_sources": [(vi_id, 3), (bench_id, 7)],
+            "pdf_source_version": "synthetic",
         },
         {
             "id": "q16_multipage_lora_t4_en", "category": "multi_hop", "language": "en",
             "question": "How much does LoRA reduce GPU memory in Section 1, and what p50 latency does Qwen3-8B 4-bit NF4 achieve in Table 4?",
             "pdf_paths": [bench_pdf], "gold_keywords": ["3", "68.5"], "is_unanswerable": False,
+            "gold_sources": [(bench_id, 1), (bench_id, 7)],
+            "pdf_source_version": "synthetic",
         },
         # --- Adversarial Unanswerable Traps EN & VI (4) ---
         {
             "id": "q17_trap_tokyo_elec_en", "category": "adversarial_trap", "language": "en",
             "question": "What was the exact electricity bill in USD for training the Transformer model in Tokyo?",
             "pdf_paths": [attn_pdf], "gold_keywords": [], "is_unanswerable": True,
+            "gold_sources": [],
+            "pdf_source_version": "arxiv" if attn_arxiv else "synthetic",
         },
         {
             "id": "q18_trap_enjp_bleu_en", "category": "adversarial_trap", "language": "en",
             "question": "What BLEU score did Transformer (big) achieve on WMT 2014 English-to-Japanese translation?",
             "pdf_paths": [bench_pdf], "gold_keywords": [], "is_unanswerable": True,
+            "gold_sources": [],
+            "pdf_source_version": "synthetic",
         },
         {
             "id": "q19_trap_nitrate_vi", "category": "adversarial_trap", "language": "vi",
             "question": "Thử nghiệm tưới tiêu nhà kính đo nồng độ nitrat trong đất trung bình là bao nhiêu mg/L?",
             "pdf_paths": [vi_pdf], "gold_keywords": [], "is_unanswerable": True,
+            "gold_sources": [],
+            "pdf_source_version": "synthetic",
         },
         {
             "id": "q20_trap_stock_vi", "category": "adversarial_trap", "language": "vi",
             "question": "Giá cổ phiếu NVIDIA sau khi công bố bài báo LoRA tăng bao nhiêu phần trăm tại sàn NASDAQ?",
             "pdf_paths": [lora_pdf], "gold_keywords": [], "is_unanswerable": True,
+            "gold_sources": [],
+            "pdf_source_version": "arxiv" if lora_arxiv else "synthetic",
         },
     ]
 
@@ -350,24 +403,51 @@ def _normalize_match_text(text: str) -> str:
     return " ".join(cleaned.casefold().split())
 
 
+def compute_keyword_coverage(
+    retrieved_docs: list[dict[str, Any]],
+    gold_keywords: list[str],
+    *,
+    k: int = 10,
+) -> float:
+    """Computes strict distinct-keyword coverage over the top-K retrieved chunks (separate from page ranking)."""
+    cutoff = max(1, int(k))
+    top_docs = [d for d in (retrieved_docs or [])[:cutoff] if isinstance(d, dict)]
+    keywords = [str(kw).strip() for kw in (gold_keywords or []) if str(kw).strip()]
+    if not keywords or not top_docs:
+        return 0.0
+    unique_norm = {_normalize_match_text(kw) for kw in keywords}
+    matched: set[str] = set()
+    for doc in top_docs:
+        raw_text = str(doc.get("text") or doc.get("content") or "")
+        for kw in keywords:
+            norm_kw = _normalize_match_text(kw)
+            if norm_kw not in matched and keyword_matches_text(kw, raw_text):
+                matched.add(norm_kw)
+    return round(len(matched) / len(unique_norm), 4) if unique_norm else 0.0
+
+
 def compute_retrieval_ranking_metrics(
     retrieved_docs: list[dict[str, Any]],
     gold_keywords: list[str],
     *,
     k: int = 10,
     gold_sources: list[tuple[str, int]] | tuple[tuple[str, int], ...] | None = None,
+    include_keyword_coverage: bool = False,
 ) -> dict[str, float]:
     """
     Computes strict Retrieval ranking metrics (`recall_at_k`, `mrr`, `ndcg_at_k`) over the top-K
     retrieved chunks:
-      - When page-level `gold_sources` (`[(doc_id, page_no), ...]`) are supplied, delegates to the
-        canonical `score_ranked_pages()` evaluator in `eval/retrieval_metrics.py`.
-      - When evaluated by `gold_keywords`, enforces strict token/number boundaries (`keyword_matches_text`)
-        so `"14.6"` never false-matches `"114.6 ms"` or `"146"`.
-      - Never returns `1.0` for empty `gold_keywords` or empty `retrieved_docs` (returns `0.0`).
+      - When page-level `gold_sources` (`[(doc_id, page_no), ...]`) are supplied, delegates directly
+        to the canonical `score_ranked_pages()` evaluator in `eval/retrieval_metrics.py`.
+      - When falling back to `gold_keywords`, credits each distinct keyword at most once (novel
+        keyword coverage gain = `novel_hits / len(unique_keywords)`) and normalizes DCG against the
+        upper-bound ideal (`IDCG = 1.0` for covering all keywords at rank 1) so partial or duplicate
+        hits NEVER self-normalize to `nDCG = 1.0`.
+      - Set `include_keyword_coverage=True` to include separate `keyword_coverage` alongside ranking.
     """
     cutoff = max(1, int(k))
     top_docs = [d for d in (retrieved_docs or [])[:cutoff] if isinstance(d, dict)]
+    kw_cov = compute_keyword_coverage(top_docs, gold_keywords, k=cutoff) if include_keyword_coverage else None
 
     if gold_sources:
         relevant: dict[tuple[str, int], int] = {}
@@ -380,7 +460,10 @@ def compute_retrieval_ranking_metrics(
             if doc_key:
                 relevant[(doc_key, page_int)] = 1
         if not relevant or not top_docs:
-            return {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
+            out_empty = {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
+            if include_keyword_coverage:
+                out_empty["keyword_coverage"] = 0.0
+            return out_empty
 
         ranked: list[tuple[str, int]] = []
         for doc in top_docs:
@@ -392,43 +475,207 @@ def compute_retrieval_ranking_metrics(
             ranked.append((doc_key, page_int))
 
         page_scores = score_ranked_pages(ranked, relevant, k=cutoff)
-        return {
+        out_page = {
             "recall_at_k": round(float(page_scores.get("recall_at_k", page_scores["recall_at_10"]) or 0.0), 4),
             "mrr": round(float(page_scores.get("mrr_at_k", page_scores["mrr_at_10"]) or 0.0), 4),
             "ndcg_at_k": round(float(page_scores.get("ndcg_at_k", page_scores["ndcg_at_10"]) or 0.0), 4),
         }
+        if include_keyword_coverage:
+            out_page["keyword_coverage"] = float(kw_cov or 0.0)
+        return out_page
 
     keywords = [str(kw).strip() for kw in (gold_keywords or []) if str(kw).strip()]
     if not keywords or not top_docs:
-        return {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
+        out_zero = {"recall_at_k": 0.0, "mrr": 0.0, "ndcg_at_k": 0.0}
+        if include_keyword_coverage:
+            out_zero["keyword_coverage"] = 0.0
+        return out_zero
 
+    unique_norm_kws = {_normalize_match_text(kw) for kw in keywords}
+    total_unique = len(unique_norm_kws)
     matched_union: set[str] = set()
-    chunk_rels: list[float] = []
+    novel_gains: list[float] = []
     first_hit_rank: int | None = None
 
     for rank_idx, doc in enumerate(top_docs, start=1):
         raw_text = str(doc.get("text") or doc.get("content") or "")
-        hits = 0
+        any_hit = False
+        novel_hits = 0
         for kw in keywords:
             if keyword_matches_text(kw, raw_text):
-                matched_union.add(_normalize_match_text(kw))
-                hits += 1
-        rel = hits / len(keywords)
-        chunk_rels.append(rel)
-        if hits > 0 and first_hit_rank is None:
+                any_hit = True
+                norm_kw = _normalize_match_text(kw)
+                if norm_kw not in matched_union:
+                    matched_union.add(norm_kw)
+                    novel_hits += 1
+        novel_gains.append(novel_hits / total_unique)
+        if any_hit and first_hit_rank is None:
             first_hit_rank = rank_idx
 
-    recall_at_k = len(matched_union) / len({_normalize_match_text(kw) for kw in keywords})
+    recall_at_k = len(matched_union) / total_unique
     mrr = (1.0 / first_hit_rank) if first_hit_rank is not None else 0.0
-
-    dcg = sum(((2.0 ** rel) - 1.0) / math.log2(rank_idx + 1) for rank_idx, rel in enumerate(chunk_rels, start=1))
-    ideal_rels = sorted(chunk_rels, reverse=True)
-    idcg = sum(((2.0 ** rel) - 1.0) / math.log2(rank_idx + 1) for rank_idx, rel in enumerate(ideal_rels, start=1))
-    ndcg = (dcg / idcg) if idcg > 0 else 0.0
-    return {
+    # Upper-bound ideal DCG = 1.0 (a single ideal passage covers all distinct keywords at rank 1).
+    # Each distinct keyword is credited at most once so duplicate chunks earn 0 marginal gain.
+    dcg = sum(gain / math.log2(rank_idx + 1) for rank_idx, gain in enumerate(novel_gains, start=1))
+    ndcg = min(1.0, dcg)
+    out_kw = {
         "recall_at_k": round(recall_at_k, 4),
         "mrr": round(mrr, 4),
-        "ndcg_at_k": round(min(1.0, ndcg), 4),
+        "ndcg_at_k": round(ndcg, 4),
+    }
+    if include_keyword_coverage:
+        out_kw["keyword_coverage"] = round(recall_at_k, 4)
+    return out_kw
+
+
+def summarize_output_status_metrics(records: list[dict[str, Any]]) -> dict[str, Any]:
+    """
+    Reports separated output-status metrics with explicit denominators:
+      - `answerable_accuracy`: denominator = count of `is_unanswerable=False` items.
+      - `abstention_accuracy`: denominator = count of `is_unanswerable=True` items
+        (`CLARIFICATION_NEEDED` is NEVER counted as abstention).
+      - `clarification_rate`: diagnostic rate over total items (the 20-Q suite carries no
+        gold `CLARIFICATION_NEEDED` labels, so this is strictly diagnostic).
+    """
+    ans_scores: list[float] = []
+    abst_scores: list[float] = []
+    combined_scores: list[float] = []
+    clarification_count = 0
+
+    for rec in records:
+        is_unans = bool(rec.get("is_unanswerable"))
+        ans_text = str(rec.get("answer") or "")
+        status = str(rec.get("answer_status") or "").strip().upper()
+        is_clar = status == "CLARIFICATION_NEEDED"
+        if is_clar:
+            clarification_count += 1
+        raw_strict = float(compute_strict_abstention_accuracy(ans_text, is_unans))
+        effective_score = 0.0 if is_clar else raw_strict
+        combined_scores.append(effective_score)
+        if is_unans:
+            abst_scores.append(effective_score)
+        else:
+            ans_scores.append(effective_score)
+
+    total = len(records)
+    return {
+        "answerable_accuracy": round(statistics.fmean(ans_scores) if ans_scores else 0.0, 4),
+        "abstention_accuracy": round(statistics.fmean(abst_scores) if abst_scores else 0.0, 4),
+        "clarification_rate": round((clarification_count / total) if total else 0.0, 4),
+        "combined_abstention_accuracy": round(statistics.fmean(combined_scores) if combined_scores else 0.0, 4),
+        "denominators": {
+            "answerable": len(ans_scores),
+            "unanswerable": len(abst_scores),
+            "total": total,
+        },
+        "clarification_note": "diagnostic_only_no_gold_clarification_labels_in_20q_suite",
+    }
+
+
+def score_saved_20q_records(
+    questions: list[dict[str, Any]],
+    records: list[dict[str, Any]],
+    *,
+    k: int = 10,
+) -> dict[str, Any]:
+    """
+    Scores saved raw 20-question outputs (e.g. baseline snapshot vs post-fix snapshot) with the
+    EXACT SAME canonical evaluator so application gains are cleanly separated from metric changes.
+    """
+    q_by_id = {str(q.get("id") or ""): q for q in questions}
+    recalls: list[float] = []
+    mrrs: list[float] = []
+    ndcgs: list[float] = []
+    kw_covs: list[float] = []
+    f1s: list[float] = []
+    grds: list[float] = []
+    scored_rows: list[dict[str, Any]] = []
+
+    for rec in records:
+        qid = str(rec.get("id") or "")
+        q = q_by_id.get(qid, rec)
+        is_unans = bool(q.get("is_unanswerable"))
+        gold_kws = list(q.get("gold_keywords") or [])
+        gold_srcs = list(q.get("gold_sources") or [])
+        retrieved = list(rec.get("retrieved_docs") or [])
+        units = list(rec.get("source_units") or retrieved)
+        refs = rec.get("references") if isinstance(rec.get("references"), list) else None
+        ans_report = str(rec.get("answer_report") or rec.get("answer") or "")
+        ans_ground = str(rec.get("answer") or ans_report)
+        status = str(rec.get("answer_status") or "").strip().upper()
+
+        rm: dict[str, float] | None = None
+        if not is_unans:
+            rm = compute_retrieval_ranking_metrics(
+                retrieved,
+                gold_kws,
+                k=k,
+                gold_sources=gold_srcs or None,
+                include_keyword_coverage=True,
+            )
+            recalls.append(rm["recall_at_k"])
+            mrrs.append(rm["mrr"])
+            ndcgs.append(rm["ndcg_at_k"])
+            kw_covs.append(rm["keyword_coverage"])
+
+        f1_val: float | None = None
+        if not is_unans:
+            _, _, f1_raw = compute_strict_citation_f1(
+                ans_report,
+                units,
+                gold_kws,
+                is_unanswerable=False,
+                gold_sources=gold_srcs or None,
+                references=refs,
+            )
+            f1_val = float(f1_raw)
+            f1s.append(f1_val)
+        grd_val = float(
+            compute_strict_groundedness(
+                ans_ground,
+                units,
+                is_unanswerable=is_unans,
+                references=refs,
+            )
+        )
+        grds.append(grd_val)
+        abst_val = 0.0 if status == "CLARIFICATION_NEEDED" else float(compute_strict_abstention_accuracy(ans_ground, is_unans))
+        scored_rows.append({
+            "id": qid,
+            "is_unanswerable": is_unans,
+            "answer": ans_ground,
+            "answer_status": status,
+            "retrieval_metrics": rm,
+            "citation_f1": round(f1_val, 4) if f1_val is not None else None,
+            "groundedness": round(grd_val, 4),
+            "abstention": round(abst_val, 4),
+        })
+
+    status_metrics = summarize_output_status_metrics(scored_rows)
+    mean_f1 = statistics.fmean(f1s) if f1s else 0.0
+    mean_grd = statistics.fmean(grds) if grds else 0.0
+    mean_abst = status_metrics["combined_abstention_accuracy"]
+    composite = 0.35 * mean_f1 + 0.35 * mean_grd + 0.30 * mean_abst
+    return {
+        "retrieval": {
+            "recall_at_k": round(statistics.fmean(recalls) if recalls else 0.0, 4),
+            "mrr": round(statistics.fmean(mrrs) if mrrs else 0.0, 4),
+            "ndcg_at_k": round(statistics.fmean(ndcgs) if ndcgs else 0.0, 4),
+            "keyword_coverage_at_k": round(statistics.fmean(kw_covs) if kw_covs else 0.0, 4),
+            "answerable_count": len(recalls),
+        },
+        "end_to_end": {
+            "citation_f1": round(mean_f1, 4),
+            "groundedness": round(mean_grd, 4),
+            "abstention": round(mean_abst, 4),
+            "answerable_accuracy": status_metrics["answerable_accuracy"],
+            "abstention_accuracy": status_metrics["abstention_accuracy"],
+            "clarification_rate": status_metrics["clarification_rate"],
+            "denominators": status_metrics["denominators"],
+            "clarification_note": status_metrics["clarification_note"],
+            "composite": round(composite, 4),
+        },
+        "per_question": scored_rows,
     }
 
 
@@ -453,6 +700,7 @@ def run_retrieval_and_orchestration_diagnostics(
         recalls: list[float] = []
         mrrs: list[float] = []
         ndcgs: list[float] = []
+        kw_covs: list[float] = []
         f1s: list[float] = []
         grds: list[float] = []
         absts: list[float] = []
@@ -496,16 +744,20 @@ def run_retrieval_and_orchestration_diagnostics(
                     parallel_failed += int(ev.get("failed_tasks") or 0)
 
             rm: dict[str, float] | None = None
+            kw_cov_val: float | None = None
             if not q.get("is_unanswerable"):
                 rm = compute_retrieval_ranking_metrics(
                     out.get("retrieved_docs") or [],
                     q.get("gold_keywords") or [],
                     k=10,
                     gold_sources=q.get("gold_sources"),
+                    include_keyword_coverage=True,
                 )
+                kw_cov_val = float(rm.get("keyword_coverage") or 0.0)
                 recalls.append(rm["recall_at_k"])
                 mrrs.append(rm["mrr"])
                 ndcgs.append(rm["ndcg_at_k"])
+                kw_covs.append(kw_cov_val)
 
             report_data = out.get("written_report_data") if isinstance(out.get("written_report_data"), dict) else {}
             writer_refs = report_data.get("references") if isinstance(report_data.get("references"), list) else None
@@ -534,7 +786,12 @@ def run_retrieval_and_orchestration_diagnostics(
                     references=writer_refs,
                 )
             )
-            abst_val = float(compute_strict_abstention_accuracy(ans_ground, is_unans))
+            ans_status = str(out.get("answer_status") or "").strip().upper()
+            abst_val = (
+                0.0
+                if ans_status == "CLARIFICATION_NEEDED"
+                else float(compute_strict_abstention_accuracy(ans_ground, is_unans))
+            )
             grds.append(grd_val)
             absts.append(abst_val)
 
@@ -558,20 +815,23 @@ def run_retrieval_and_orchestration_diagnostics(
                 "gold_sources": [list(gs) for gs in (q.get("gold_sources") or [])],
                 "answer": ans_ground,
                 "answer_report": ans_report,
+                "answer_status": ans_status,
                 "answer_preview": ans_ground[:220],
                 "references": serialized_refs,
                 "retrieved_docs": _compact_retrieved_docs_for_eval(out.get("retrieved_docs") or []),
                 "source_units": _compact_retrieved_docs_for_eval(units),
                 "retrieval_metrics": rm,
+                "keyword_coverage": kw_cov_val,
                 "citation_f1": f1_val,
                 "groundedness": grd_val,
                 "abstention": abst_val,
                 "latency_sec": round(q_lat, 4),
             })
 
+        status_metrics = summarize_output_status_metrics(per_question_records)
         mean_f1 = statistics.fmean(f1s) if f1s else 0.0
         mean_grd = statistics.fmean(grds) if grds else 0.0
-        mean_abst = statistics.fmean(absts) if absts else 0.0
+        mean_abst = status_metrics["combined_abstention_accuracy"]
         composite = 0.35 * mean_f1 + 0.35 * mean_grd + 0.30 * mean_abst
         results[label] = {
             "blind_inference": True,
@@ -580,6 +840,7 @@ def run_retrieval_and_orchestration_diagnostics(
                 "recall_at_10": round(statistics.fmean(recalls) if recalls else 0.0, 4),
                 "mrr": round(statistics.fmean(mrrs) if mrrs else 0.0, 4),
                 "ndcg_at_10": round(statistics.fmean(ndcgs) if ndcgs else 0.0, 4),
+                "keyword_coverage_at_10": round(statistics.fmean(kw_covs) if kw_covs else 0.0, 4),
                 "answerable_count": len(recalls),
             },
             "orchestration": {
@@ -595,6 +856,11 @@ def run_retrieval_and_orchestration_diagnostics(
                 "citation_f1": round(mean_f1, 4),
                 "groundedness": round(mean_grd, 4),
                 "abstention": round(mean_abst, 4),
+                "answerable_accuracy": status_metrics["answerable_accuracy"],
+                "abstention_accuracy": status_metrics["abstention_accuracy"],
+                "clarification_rate": status_metrics["clarification_rate"],
+                "denominators": status_metrics["denominators"],
+                "clarification_note": status_metrics["clarification_note"],
                 "composite": round(composite, 4),
                 "latency_p50_s": round(statistics.median(latencies) if latencies else 0.0, 3),
             },

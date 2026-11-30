@@ -567,6 +567,201 @@ def extract_task_allocation_table(
     return None, [], []
 
 
+_UNIT_DIM_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    (
+        "concentration",
+        re.compile(
+            r"(?<!\w)(?:mg\s*/\s*l|g\s*/\s*l|µg\s*/\s*l|ug\s*/\s*l|mg\s*/\s*kg|mmol\s*/\s*l|mol\s*/\s*l|ppm|ppb)(?!\w)",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "percent",
+        re.compile(r"(?:\d\s*%|(?<!\w)(?:phần\s+trăm|phan\s+tram|percent|percentage)(?!\w))", re.IGNORECASE),
+    ),
+    (
+        "volume",
+        re.compile(
+            r"(?<!\w)(?:lít|liters?|litres?|ml|m3|cm3|gallons?)(?!\w)|\b\d+(?:[.,]\d+)?\s*l\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "time",
+        re.compile(
+            r"(?<!\w)(?:ms|msec|sec|secs|seconds?|giây|mins?|minutes?|phút|hrs?|hours?|giờ|days?|ngày|months?|tháng|years?|năm)(?!\w)"
+            r"|\b\d+(?:[.,]\d+)?\s*s\b",
+            re.IGNORECASE,
+        ),
+    ),
+    (
+        "memory",
+        re.compile(r"(?<!\w)(?:kb|mb|gb|tb|kib|mib|gib|tib|bytes?)(?!\w)", re.IGNORECASE),
+    ),
+    (
+        "speed",
+        re.compile(r"(?<!\w)(?:km\s*/\s*h|m\s*/\s*s|m\s*/\s*h|mph)(?!\w)", re.IGNORECASE),
+    ),
+    (
+        "temperature",
+        re.compile(r"(?:°\s*[cf]|(?<!\w)(?:celsius|fahrenheit|kelvin|độ\s*c|do\s*c)(?!\w))", re.IGNORECASE),
+    ),
+    (
+        "currency",
+        re.compile(r"(?:(?<!\w)(?:usd|vnd|eur|dollars?|đồng)(?!\w)|\$\s*\d)", re.IGNORECASE),
+    ),
+    (
+        "voltage",
+        re.compile(r"(?<!\w)(?:mv|kv|volts?)(?!\w)|\b\d+(?:[.,]\d+)?\s*v\b", re.IGNORECASE),
+    ),
+    (
+        "throughput",
+        re.compile(
+            r"(?<!\w)(?:samples?\s*/\s*s|tokens?\s*/\s*s|req\s*/\s*s|qps|fps|khz|mhz|ghz|hz)(?!\w)",
+            re.IGNORECASE,
+        ),
+    ),
+)
+
+_MEASUREMENT_TARGET_CONCEPTS: dict[str, tuple[tuple[str, ...], tuple[str, ...]]] = {
+    "nitrate": (("nitrat", "nitrate", "nitrates", "no3"), ("nitrat", "nitrate", "nitrates", "no3")),
+    "phosphate": (
+        ("photphat", "phốt pho", "phosphate", "phosphates", "phosphorus", "po4"),
+        ("photphat", "phốt pho", "phosphate", "phosphates", "phosphorus", "po4"),
+    ),
+    "heavy_metal": (
+        ("kim loại nặng", "heavy metal", "heavy metals"),
+        ("kim loại nặng", "heavy metal", "heavy metals"),
+    ),
+    "ammonia": (
+        ("amoni", "amoniac", "ammonia", "ammonium", "nh3", "nh4"),
+        ("amoni", "amoniac", "ammonia", "ammonium", "nh3", "nh4"),
+    ),
+    "salinity": (("độ mặn", "salinity"), ("độ mặn", "mặn", "salinity", "saline")),
+    "dissolved_oxygen": (
+        ("oxy hòa tan", "dissolved oxygen"),
+        ("oxy hòa tan", "dissolved oxygen", "oxygen"),
+    ),
+    "moisture": (("độ ẩm", "moisture", "humidity"), ("độ ẩm", "moisture", "humidity", "humid")),
+    "temperature": (
+        ("nhiệt độ", "temperature"),
+        ("nhiệt độ", "temperature", "celsius", "kelvin", "fahrenheit", "°c", "°f"),
+    ),
+    "pesticide": (("thuốc trừ sâu", "pesticide", "pesticides"), ("thuốc trừ sâu", "pesticide", "pesticides")),
+    "glucose": (("glucose", "đường huyết"), ("glucose", "đường huyết")),
+    "cholesterol": (("cholesterol",), ("cholesterol",)),
+    "arsenic": (("asen", "arsenic"), ("asen", "arsenic")),
+    "mercury": (("thủy ngân", "mercury"), ("thủy ngân", "mercury")),
+    "cadmium": (("cadimi", "cadmium"), ("cadimi", "cadmium")),
+}
+
+_MEASUREMENT_NEGATION_RE = re.compile(
+    r"(?:"
+    r"(?:không|chưa|chẳng)\s+(?:đo\s+lường|đo|kiểm\s+tra|đánh\s+giá|xác\s+định|ghi\s+nhận|báo\s+cáo|khảo\s+sát|thu\s+thập|phân\s+tích|thống\s+kê)\s+(?P<vi_obj>[^.;!?]+)"
+    r"|(?:did\s+not|does\s+not|do\s+not|never)\s+(?:measure|record|report|evaluate|assess|test|collect|quantify|monitor)\s+(?P<en_obj>[^.;!?]+)"
+    r"|(?P<en_subj>[^.;!?]{2,90}?)\s+(?:was|were)\s+not\s+(?:measured|recorded|reported|evaluated|assessed|tested|collected|quantified|monitored)"
+    r"|no\s+(?:measurements?|data)\s+(?:of|for|on)\s+(?P<en_no_obj>[^.;!?]+)"
+    r")",
+    re.IGNORECASE,
+)
+
+_NEGATED_LOC_SUFFIX_RE = re.compile(
+    r"\b(?:trong\s+(?:đất|nước|không\s+khí|thử\s+nghiệm|nghiên\s+cứu|nhà\s+kính|bài\s+báo)|"
+    r"in\s+(?:soil|water|air|the\s+soil|the\s+study|this\s+study|the\s+trial|this\s+experiment))\b.*$",
+    re.IGNORECASE,
+)
+
+_DYNAMIC_CONCENTRATION_RE = re.compile(
+    r"\b(?:nồng\s+độ|hàm\s+lượng|concentration\s+of|level\s+of)\s+"
+    r"([a-zà-ỹ0-9_-]+(?:\s+[a-zà-ỹ0-9_-]+)?)",
+    re.IGNORECASE,
+)
+_TARGET_STOP_WORDS = frozenset({
+    "trong", "của", "trung", "bình", "ở", "tại", "là", "bao", "nhiêu", "đất", "nước", "nhà", "kính",
+    "in", "of", "the", "average", "mean", "soil", "water", "is", "was", "what", "how", "much", "hay", "và", "and", "or",
+})
+
+
+def _extract_unit_dimensions(text: str) -> set[str]:
+    if not text:
+        return set()
+    dims: set[str] = set()
+    for dim, pat in _UNIT_DIM_PATTERNS:
+        if pat.search(text):
+            dims.add(dim)
+    return dims
+
+
+def _extract_query_measurement_targets(clean_q: str) -> list[tuple[str, tuple[str, ...]]]:
+    q_low = (clean_q or "").lower()
+    q_unacc = strip_accents(q_low)
+    targets: list[tuple[str, tuple[str, ...]]] = []
+    seen_ids: set[str] = set()
+    for cid, (triggers, ev_terms) in _MEASUREMENT_TARGET_CONCEPTS.items():
+        if any(_has_phrase(tr, q_low, q_unacc, has_vietnamese_diacritics(tr)) for tr in triggers):
+            targets.append((cid, ev_terms))
+            seen_ids.add(cid)
+    # Also extract dynamic analyte right after "nồng độ <X>" / "hàm lượng <X>" / "concentration of <X>"
+    if not targets:
+        m_dyn = _DYNAMIC_CONCENTRATION_RE.search(clean_q or "")
+        if m_dyn:
+            raw_tokens = [
+                tok.strip(".,;:?!")
+                for tok in m_dyn.group(1).split()
+                if tok.strip(".,;:?!").lower() not in _TARGET_STOP_WORDS and len(tok.strip(".,;:?!")) >= 3
+            ]
+            if raw_tokens:
+                phrase = " ".join(raw_tokens[:2]).lower()
+                targets.append((f"dyn:{phrase}", (phrase, raw_tokens[0].lower())))
+    return targets
+
+
+def _sentence_matches_any_target(sent: str, targets: list[tuple[str, tuple[str, ...]]]) -> bool:
+    s_low = (sent or "").lower()
+    s_unacc = strip_accents(s_low)
+    for _, ev_terms in targets:
+        if any(_has_phrase(ev, s_low, s_unacc, has_vietnamese_diacritics(ev)) for ev in ev_terms):
+            return True
+    return False
+
+
+def _extract_negated_target_clause(sent: str) -> str:
+    m = _MEASUREMENT_NEGATION_RE.search(sent or "")
+    if not m:
+        return ""
+    raw_obj = m.group("vi_obj") or m.group("en_obj") or m.group("en_subj") or m.group("en_no_obj") or ""
+    cleaned = _NEGATED_LOC_SUFFIX_RE.sub("", raw_obj).strip(" ,;:-")
+    return cleaned
+
+
+def _sentence_negates_query_target(
+    sent: str,
+    targets: list[tuple[str, tuple[str, ...]]],
+    clean_q: str,
+) -> bool:
+    neg_obj = _extract_negated_target_clause(sent)
+    if not neg_obj:
+        return False
+    if targets and _sentence_matches_any_target(neg_obj, targets):
+        return True
+    # Generic fallback when query asks about a specific metric not in the static analyte table
+    # (e.g. "độ pH" or "F1 score on CoNLL-2003") and doc explicitly says "không đo <that metric>"
+    if not targets:
+        neg_toks = {
+            w for w in re.findall(r"[a-zA-ZÀ-ỹ0-9_-]{3,}", neg_obj.lower())
+            if w not in _TARGET_STOP_WORDS
+            and w not in {"nồng", "hàm", "lượng", "loại", "kim", "nặng", "measurement", "metric", "value", "score", "data"}
+        }
+        q_toks = {
+            w for w in re.findall(r"[a-zA-ZÀ-ỹ0-9_-]{3,}", (clean_q or "").lower())
+            if w not in _TARGET_STOP_WORDS
+        }
+        overlap = neg_toks & q_toks
+        if overlap and any(len(w) >= 4 or any(c.isdigit() for c in w) for w in overlap):
+            return True
+    return False
+
+
 class CPUMinSummarizerAgent(BaseAgent):
     """Agentic Summarizer for CPU Min & CPU Max: Complete, comprehensive multi-aspect synthesis + Zero Hallucination."""
 
@@ -1305,6 +1500,175 @@ class CPUMinSummarizerAgent(BaseAgent):
                     )
 
         all_candidates.sort(key=lambda x: x["score"], reverse=True)
+
+        # Measurement Evidence & Negation Discipline (separates "in-domain" from "sufficient numeric evidence"):
+        # Handles 3 cases cleanly across single-doc and multi-doc inputs:
+        #   (A) At least one non-negated sentence provides a numeric measurement matching the target & compatible unit
+        #       (e.g., PDF B has `12,5 mg/L` or `12,5 ppm` while PDF A says `không đo nitrat`) -> prioritize positive measurement!
+        #   (B) Zero positive measurements exist, but a document explicitly states it did NOT measure the target ->
+        #       return an honest grounded negation answer citing that exact sentence & page (never unrelated numbers!).
+        #   (C) An explicitly queried analyte/substance is completely absent from all source units -> abstain cleanly!
+        query_targets = _extract_query_measurement_targets(clean_q)
+        query_unit_dims = _extract_unit_dimensions(clean_q)
+        asks_measurement_value = bool(
+            is_quantity_q
+            or query_unit_dims
+            or re.search(
+                r"\b(?:bao\s+nhiêu|how\s+much|how\s+many|what\s+(?:is|was)\s+the\b|nồng\s+độ|hàm\s+lượng|concentration)\b",
+                clean_q,
+                re.IGNORECASE,
+            )
+        )
+        if asks_measurement_value and not is_general_summary:
+            cand_by_pos = {(c["unit_idx"], c["sent_idx"]): c for c in all_candidates}
+            positive_target_cands: list[dict[str, Any]] = []
+            negated_target_cands: list[dict[str, Any]] = []
+            any_target_mention = False
+
+            for u_idx, u in enumerate(source_units):
+                u_sents = extract_clean_sentences(str(u.get("text", "")))
+                for idx_s, s_raw in enumerate(u_sents):
+                    if query_targets and _sentence_matches_any_target(s_raw, query_targets):
+                        any_target_mention = True
+                    if _sentence_negates_query_target(s_raw, query_targets, clean_q):
+                        any_target_mention = True
+                        neg_cand = {
+                            "sentence": s_raw,
+                            "core_sentence": s_raw,
+                            "passage": s_raw,
+                            "verbatim_quote": s_raw,
+                            "consumed_indices": [idx_s],
+                            "unit_idx": u_idx,
+                            "sent_idx": idx_s,
+                            "unit": u,
+                            "page_no": u.get("page_no", 1),
+                            "token_hits": 1,
+                            "ent_hits": 1,
+                            "has_date": False,
+                            "has_year": False,
+                            "has_list": False,
+                            "has_num": False,
+                            "is_pipe_row": False,
+                            "is_pure_table_cross_ref": False,
+                            "score": 50,
+                        }
+                        negated_target_cands.append(neg_cand)
+                        continue
+
+                    if not query_targets:
+                        continue
+                    if not _sentence_matches_any_target(s_raw, query_targets):
+                        continue
+                    s_has_num = bool(re.search(r"\b\d+(?:[.,]\d+)?%?\b", s_raw))
+                    if not s_has_num:
+                        continue
+                    s_unit_dims = _extract_unit_dimensions(s_raw)
+                    if query_unit_dims and s_unit_dims and not (s_unit_dims & query_unit_dims):
+                        continue
+                    existing_c = cand_by_pos.get((u_idx, idx_s))
+                    if existing_c is not None:
+                        pos_c = dict(existing_c)
+                        pos_c["passage"] = s_raw
+                        pos_c["verbatim_quote"] = s_raw
+                        pos_c["score"] = max(int(pos_c.get("score", 0)), 80) + 40
+                    else:
+                        pos_c = {
+                            "sentence": s_raw,
+                            "core_sentence": s_raw,
+                            "passage": s_raw,
+                            "verbatim_quote": s_raw,
+                            "consumed_indices": [idx_s],
+                            "unit_idx": u_idx,
+                            "sent_idx": idx_s,
+                            "unit": u,
+                            "page_no": u.get("page_no", 1),
+                            "token_hits": 2,
+                            "ent_hits": 2,
+                            "has_date": False,
+                            "has_year": False,
+                            "has_list": False,
+                            "has_num": True,
+                            "is_pipe_row": False,
+                            "is_pure_table_cross_ref": False,
+                            "score": 120,
+                        }
+                    positive_target_cands.append(pos_c)
+
+            if positive_target_cands:
+                # Case A: Valid measurement exists (possibly in PDF B while PDF A says "not measured").
+                # Keep positive measurements first and optionally attach standalone negation notes from OTHER docs,
+                # excluding unrelated sentences (e.g., humidity % or total water liters).
+                pos_doc_ids = {str(c["unit"].get("doc_id") or "") for c in positive_target_cands}
+                other_doc_negs = [
+                    nc for nc in negated_target_cands
+                    if str(nc["unit"].get("doc_id") or "") not in pos_doc_ids
+                ]
+                all_candidates = positive_target_cands + other_doc_negs
+                all_candidates.sort(key=lambda x: x["score"], reverse=True)
+            elif negated_target_cands:
+                # Case B: No document measured the target, and at least one explicitly states it was NOT measured.
+                neg_c = negated_target_cands[0]
+                neg_u = neg_c["unit"]
+                neg_sent = neg_c["sentence"].strip()
+                neg_page = neg_c.get("page_no", 1)
+                neg_doc_label = format_doc_title(str(neg_u.get("doc_id") or neg_u.get("title") or "Tài liệu"))
+                if ans_lang == "en":
+                    neg_msg = (
+                        f"Insufficient evidence to provide a numerical value because the document "
+                        f"(**{neg_doc_label}**, Page {neg_page}) explicitly states this was not measured or reported: "
+                        f"\"{neg_sent}\" [1]."
+                    )
+                else:
+                    neg_msg = (
+                        f"Chưa đủ bằng chứng để trả về số liệu cho câu hỏi này vì tài liệu "
+                        f"(**{neg_doc_label}**, Trang {neg_page}) nêu rõ không đo lường hoặc không cung cấp dữ liệu tương ứng: "
+                        f"\"{neg_sent}\" [1]."
+                    )
+                neg_claims = [
+                    AtomicClaim(
+                        id="claim_1",
+                        text=neg_sent,
+                        evidence_ids=[neg_u.get("id", "doc_1")],
+                    ).to_dict()
+                ]
+                neg_spans = [
+                    EvidenceSpan(
+                        id="ev_1",
+                        quote=neg_sent,
+                        source_unit_id=neg_u.get("id", "doc_1"),
+                        doc_id=neg_u.get("doc_id", "doc"),
+                        page_no=neg_page,
+                        bbox=neg_u.get("bbox"),
+                    ).to_dict()
+                ]
+                return {
+                    "answer": neg_msg,
+                    "short_answer": neg_msg,
+                    "answer_status": "INSUFFICIENT_EVIDENCE",
+                    "claims": neg_claims,
+                    "evidence_spans": neg_spans,
+                    "critic_action": "approve",
+                    "critic_feedback": {"action": "approve", "confidence": 1.0, "is_supported": True},
+                    "generator_model_family": "cpu_min_extractive",
+                    "answer_language": ans_lang,
+                    "reasoning_trace": [
+                        self.log_action(
+                            "cpu_min_summarization_completed",
+                            {"status": "explicit_source_negation", "page_no": neg_page},
+                        )
+                    ],
+                }
+            elif query_targets and not any_target_mention:
+                # Case C: Explicitly queried analyte/substance is completely absent from all source units.
+                res = build_out_of_domain_response(clean_q, model_family="cpu_min_guard", answer_language=ans_lang)
+                res["claims"] = []
+                res["reasoning_trace"] = [
+                    self.log_action(
+                        "cpu_min_summarization_completed",
+                        {"status": "absent_measurement_target", "targets": [t[0] for t in query_targets]},
+                    )
+                ]
+                return res
 
         # If a referenced table could NOT be found (or lacked the requested row/column/metric/unit)
         # anywhere in the corpus, abstain honestly instead of returning unrelated rows or wrong columns!

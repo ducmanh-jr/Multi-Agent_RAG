@@ -58,7 +58,10 @@ class HybridFactCheckerAgent(BaseAgent):
             if (
                 key == "cpu_max"
                 and getattr(self._cpu_max_fc.judge, "classifier", None) is None
-                and any(later == "gpu_max" for later in chain[idx + 1 :])
+                and any(
+                    later == "gpu_max" and is_cross_family_verifier(gen_family, later)
+                    for later in chain[idx + 1 :]
+                )
             ):
                 continue
             label, runner, inf_mode = entry

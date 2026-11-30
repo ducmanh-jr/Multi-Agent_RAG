@@ -276,17 +276,26 @@ def build_academic_report(
 
     verified_claims = supported
     if summary_lines:
-        status_label = "ANSWERED_DIRECT_QUOTE"
         dedup_summary = list(dict.fromkeys(summary_lines))
-        if has_cross_doc_conflict:
-            conflict_banner = (
-                "> **Cross-Document Discrepancy Notice:** Conflicting numeric values are reported across the selected documents; each source is attributed separately below."
+        if terminal == "INSUFFICIENT_EVIDENCE":
+            status_label = "INSUFFICIENT_EVIDENCE"
+            insuff_banner = (
+                "Insufficient numerical evidence in the selected documents; the source explicitly states:"
                 if lang == "en"
-                else "> **Lưu ý Sai khác Số liệu Giữa các Tài liệu:** Các tài liệu ghi nhận các giá trị khác nhau (có sự mâu thuẫn số liệu); kết quả từng tài liệu được tách riêng bên dưới."
+                else "Chưa đủ bằng chứng số liệu trong tài liệu được chọn; tài liệu nêu rõ:"
             )
-            summary_narrative = conflict_banner + "\n\n" + "\n\n".join(dedup_summary)
+            summary_narrative = insuff_banner + "\n\n" + "\n\n".join(dedup_summary)
         else:
-            summary_narrative = "\n\n".join(dedup_summary)
+            status_label = "ANSWERED_DIRECT_QUOTE"
+            if has_cross_doc_conflict:
+                conflict_banner = (
+                    "> **Cross-Document Discrepancy Notice:** Conflicting numeric values are reported across the selected documents; each source is attributed separately below."
+                    if lang == "en"
+                    else "> **Lưu ý Sai khác Số liệu Giữa các Tài liệu:** Các tài liệu ghi nhận các giá trị khác nhau (có sự mâu thuẫn số liệu); kết quả từng tài liệu được tách riêng bên dưới."
+                )
+                summary_narrative = conflict_banner + "\n\n" + "\n\n".join(dedup_summary)
+            else:
+                summary_narrative = "\n\n".join(dedup_summary)
     elif is_ood:
         status_label = "NOT_FOUND_IN_DOCUMENT"
         if answer and any(tok in answer.lower() for tok in ("table ", "bảng ", "unverified", "kiểm chứng")):

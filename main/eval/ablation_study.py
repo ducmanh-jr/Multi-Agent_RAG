@@ -269,6 +269,78 @@ def _compact_retrieved_docs_for_eval(docs: List[Dict[str, Any]], *, limit: int =
     return out
 
 
+_SPECIALIST_COMPLETION_ACTIONS = frozenset({
+    "cpu_min_agentic_retrieval_completed",
+    "cpu_max_retrieval_completed",
+    "gemini_retrieval_completed",
+    "gpu_finetune_retrieval_completed",
+    "gpu_max_retrieval_completed",
+    "hybrid_retrieval_completed",
+    "cpu_min_reading_completed",
+    "cpu_max_reading_completed",
+    "gemini_reading_completed",
+    "gpu_finetune_reading_completed",
+    "gpu_max_reading_completed",
+    "hybrid_reading_completed",
+    "cpu_min_summarization_completed",
+    "cpu_min_page_summary_completed",
+    "cpu_max_summarization_completed",
+    "gemini_summarization_completed",
+    "gpu_finetune_summarization_completed",
+    "gpu_max_summarization_completed",
+    "hybrid_summarization_completed",
+    "cpu_min_fact_check_completed",
+    "cpu_max_fact_check_completed",
+    "gemini_fact_check_completed",
+    "gpu_finetune_fact_check_completed",
+    "gpu_max_fact_check_completed",
+    "hybrid_fact_check_completed",
+    "cpu_min_report_written",
+    "cpu_max_report_written",
+    "gemini_report_written",
+    "gpu_finetune_report_written",
+    "gpu_max_report_written",
+    "hybrid_report_written",
+})
+
+
+def _extract_evidence_page_keys(docs: List[Dict[str, Any]]) -> List[str]:
+    pages: List[str] = []
+    seen: set[str] = set()
+    for d in docs or []:
+        if not isinstance(d, dict):
+            continue
+        doc_key = str(d.get("doc_id") or d.get("title") or d.get("source_path") or "doc").strip()
+        pno = d.get("page_no") if d.get("page_no") is not None else d.get("page", 1)
+        try:
+            pno_int = int(pno)
+        except (TypeError, ValueError):
+            pno_int = 1
+        tag = f"{doc_key}:p{pno_int}"
+        if tag not in seen:
+            seen.add(tag)
+            pages.append(tag)
+    return sorted(pages)
+
+
+def _count_specialist_calls(trace: List[Dict[str, Any]]) -> int:
+    hub_dispatches = [
+        e for e in trace
+        if e.get("action") == "supervisor_hub_dispatched"
+        and str(e.get("next_role") or "").strip().lower() in {"retrieval", "reader", "summarizer", "fact_checker", "writer", "scout"}
+    ]
+    if hub_dispatches:
+        return len(hub_dispatches)
+    return sum(
+        1 for e in trace
+        if str(e.get("action") or "") in _SPECIALIST_COMPLETION_ACTIONS
+        or (
+            str(e.get("agent") or "").endswith("Agent")
+            and str(e.get("action") or "").endswith(("_completed", "_written"))
+        )
+    )
+
+
 def _invoke_compiled_graph(
     app: Any,
     question: str,
@@ -278,6 +350,7 @@ def _invoke_compiled_graph(
     max_reflection_loops: int = 2,
     enable_reader_handoff: bool = True,
     disabled_agent_handoffs: List[str] | None = None,
+    enable_retrieval_strategy_switch: bool = False,
 ) -> Dict[str, Any]:
     """Invokes an ALREADY-COMPILED Research RAG graph and times ONLY execution (not graph build)."""
     state: Dict[str, Any] = {
@@ -292,6 +365,7 @@ def _invoke_compiled_graph(
         "max_reflection_loops": max(0, int(max_reflection_loops)),
         "enable_reader_handoff": bool(enable_reader_handoff),
         "disabled_agent_handoffs": list(disabled_agent_handoffs or []),
+        "enable_retrieval_strategy_switch": bool(enable_retrieval_strategy_switch),
     }
     t0 = time.perf_counter()
     final_state = app.invoke(state)
@@ -299,7 +373,20 @@ def _invoke_compiled_graph(
 
     trace = [e for e in (final_state.get("reasoning_trace") or []) if isinstance(e, dict)]
     handoffs = [e for e in trace if e.get("action") == "agent_handoff"]
-    reader_handoffs = [e for e in handoffs if e.get("sender") == "reader"]
+    reader_handoffs = [e for e in handoffs if str(e.get("sender") or "").strip().lower() == "reader"]
+    handoff_counts_by_role: Dict[str, int] = {}
+    for h in handoffs:
+        sender = str(h.get("sender") or "unknown").strip().lower()
+        handoff_counts_by_role[sender] = handoff_counts_by_role.get(sender, 0) + 1
+    strategy_switch_events = [
+        e for e in trace
+        if e.get("action") == "retrieval_strategy_switch_outcome"
+        or (
+            e.get("action") == "agent_handoff"
+            and str(e.get("sender") or "").strip().lower() == "retrieval"
+            and "strategy" in str(e.get("reason") or e.get("message") or "").lower()
+        )
+    ]
     report_data = final_state.get("written_report_data") if isinstance(final_state.get("written_report_data"), dict) else {}
     # Score the audited Executive Summary narrative (matching eval/metrics.py) rather than
     # speculative Research Gap Radar hypotheses and Audit Ledger Markdown boilerplate.
@@ -371,13 +458,18 @@ def _invoke_compiled_graph(
 
     return {
         "answer": answer,
+        "answer_status": str(final_state.get("answer_status") or ""),
         "retrieved_docs": evidence,
         "references": resolved_refs,
+        "evidence_pages": _extract_evidence_page_keys(raw_evidence),
         "latency_sec": latency,
         "critic_loops": int(final_state.get("critic_iterations", 0)),
         "outer_retries": int(final_state.get("retry_count", 0)),
         "handoff_count": len(handoffs),
         "reader_handoff_count": len(reader_handoffs),
+        "handoff_counts_by_role": handoff_counts_by_role,
+        "strategy_switch_count": len(strategy_switch_events),
+        "specialist_calls": _count_specialist_calls(trace),
         "handoff_pairs": [f"{h.get('sender')}->{h.get('recipient')}" for h in handoffs],
         "reasoning_trace": trace,
     }
@@ -429,6 +521,9 @@ def _run_paired_graph_ablation(
     supervisor_mode_on: str = "pipeline",
     disabled_handoffs_off: List[str] | None = None,
     disabled_handoffs_on: List[str] | None = None,
+    strategy_switch_off: bool = False,
+    strategy_switch_on: bool = False,
+    target_role: str | None = None,
     warm_pdf_cache: bool = True,
     repeats: int = 1,
 ) -> Dict[str, Any]:
@@ -440,7 +535,8 @@ def _run_paired_graph_ablation(
         to eliminate ordering and cache-warmup bias.
       - Excludes `is_unanswerable=True` questions from average Strict Citation F1 (scoring them
         strictly via Abstention Accuracy & Groundedness) and reports `citation_f1_scored_count`.
-      - Reports both overall `question_handoff_yield` and `reader_handoff_yield`.
+      - Reports trace-verified actual handoff firing, question-level credit attribution,
+        overhead-only triggers, before/after evidence pages & citation coverage, and empirical latency.
     """
     from core.graph import build_research_rag_graph
 
@@ -491,6 +587,14 @@ def _run_paired_graph_ablation(
     reader_handoff_triggered = 0
     reader_handoff_improved = 0
     reader_handoff_degraded = 0
+    total_handoff_events = 0
+    target_behavior_triggered_count = 0
+    target_behavior_events_total = 0
+    overhead_only_count = 0
+    multi_handoff_question_count = 0
+    extra_specialist_calls_total = 0
+    evidence_pages_added_total = 0
+    clean_target = str(target_role or "").strip().lower() or None
 
     for idx, q in enumerate(questions, 1):
         qid = str(q.get("id") or f"q_{idx}")
@@ -514,22 +618,26 @@ def _run_paired_graph_ablation(
                     app_on, prompt, pdf_paths, mode=mode,
                     max_reflection_loops=loops_on, enable_reader_handoff=reader_handoff_on,
                     disabled_agent_handoffs=disabled_handoffs_on,
+                    enable_retrieval_strategy_switch=strategy_switch_on,
                 )
                 r_off = _invoke_compiled_graph(
                     app_off, prompt, pdf_paths, mode=mode,
                     max_reflection_loops=loops_off, enable_reader_handoff=reader_handoff_off,
                     disabled_agent_handoffs=disabled_handoffs_off,
+                    enable_retrieval_strategy_switch=strategy_switch_off,
                 )
             else:
                 r_off = _invoke_compiled_graph(
                     app_off, prompt, pdf_paths, mode=mode,
                     max_reflection_loops=loops_off, enable_reader_handoff=reader_handoff_off,
                     disabled_agent_handoffs=disabled_handoffs_off,
+                    enable_retrieval_strategy_switch=strategy_switch_off,
                 )
                 r_on = _invoke_compiled_graph(
                     app_on, prompt, pdf_paths, mode=mode,
                     max_reflection_loops=loops_on, enable_reader_handoff=reader_handoff_on,
                     disabled_agent_handoffs=disabled_handoffs_on,
+                    enable_retrieval_strategy_switch=strategy_switch_on,
                 )
             off_lats.append(r_off["latency_sec"])
             on_lats.append(r_on["latency_sec"])
@@ -604,8 +712,35 @@ def _run_paired_graph_ablation(
             outcome = "unchanged"
             unchanged += 1
 
-        triggered = res_on["handoff_count"] > 0
-        reader_triggered = res_on["reader_handoff_count"] > 0
+        on_handoffs = int(res_on.get("handoff_count") or 0)
+        total_handoff_events += on_handoffs
+        if on_handoffs >= 2:
+            multi_handoff_question_count += 1
+
+        triggered = on_handoffs > 0
+        reader_triggered = int(res_on.get("reader_handoff_count") or 0) > 0
+        if clean_target == "retrieval_strategy_switch":
+            target_count = int(res_on.get("strategy_switch_count") or 0)
+        elif clean_target:
+            target_count = int((res_on.get("handoff_counts_by_role") or {}).get(clean_target, 0))
+        else:
+            target_count = on_handoffs
+        target_triggered = target_count > 0
+        if target_triggered:
+            target_behavior_triggered_count += 1
+            target_behavior_events_total += target_count
+        overhead_only = bool((target_triggered if clean_target else triggered) and outcome != "improved")
+        if overhead_only:
+            overhead_only_count += 1
+
+        extra_calls = int(res_on.get("specialist_calls") or 0) - int(res_off.get("specialist_calls") or 0)
+        extra_specialist_calls_total += extra_calls
+
+        pages_before = list(res_off.get("evidence_pages") or [])
+        pages_after = list(res_on.get("evidence_pages") or [])
+        pages_added = [pg for pg in pages_after if pg not in set(pages_before)]
+        evidence_pages_added_total += len(pages_added)
+
         if triggered:
             handoff_triggered += 1
             lat_on_with_handoff.append(med_on_lat)
@@ -637,13 +772,24 @@ def _run_paired_graph_ablation(
                 "composite_delta": delta,
                 "handoff_triggered": triggered,
                 "reader_handoff_triggered": reader_triggered,
-                "handoff_count": res_on["handoff_count"],
-                "reader_handoff_count": res_on["reader_handoff_count"],
-                "handoff_pairs": res_on["handoff_pairs"],
+                "target_behavior_triggered": target_triggered,
+                "target_behavior_count": target_count,
+                "overhead_only": overhead_only,
+                "handoff_count": on_handoffs,
+                "reader_handoff_count": int(res_on.get("reader_handoff_count") or 0),
+                "handoff_pairs": list(res_on.get("handoff_pairs") or []),
+                "extra_specialist_calls": extra_calls,
+                "evidence_pages_before": pages_before,
+                "evidence_pages_after": pages_after,
+                "evidence_pages_added": pages_added,
+                "citation_coverage_before": m_off.get("citation_recall"),
+                "citation_coverage_after": m_on.get("citation_recall"),
                 "off": {
                     **m_off,
                     "latency_sec": med_off_lat,
+                    "specialist_calls": int(res_off.get("specialist_calls") or 0),
                     "answer": res_off["answer"],
+                    "answer_status": res_off.get("answer_status", ""),
                     "answer_preview": res_off["answer"][:220],
                     "references": _serialize_references_for_eval(res_off.get("references") or []),
                     "retrieved_docs": _compact_retrieved_docs_for_eval(res_off.get("retrieved_docs") or []),
@@ -651,7 +797,11 @@ def _run_paired_graph_ablation(
                 "on": {
                     **m_on,
                     "latency_sec": med_on_lat,
+                    "specialist_calls": int(res_on.get("specialist_calls") or 0),
+                    "strategy_switch_count": int(res_on.get("strategy_switch_count") or 0),
+                    "handoff_counts_by_role": dict(res_on.get("handoff_counts_by_role") or {}),
                     "answer": res_on["answer"],
+                    "answer_status": res_on.get("answer_status", ""),
                     "answer_preview": res_on["answer"][:220],
                     "references": _serialize_references_for_eval(res_on.get("references") or []),
                     "retrieved_docs": _compact_retrieved_docs_for_eval(res_on.get("retrieved_docs") or []),
@@ -665,6 +815,8 @@ def _run_paired_graph_ablation(
 
     off_f1, f1_n = _avg_non_null(off_metrics, "citation_f1")
     on_f1, _ = _avg_non_null(on_metrics, "citation_f1")
+    off_cit_cov, _ = _avg_non_null(off_metrics, "citation_recall")
+    on_cit_cov, _ = _avg_non_null(on_metrics, "citation_recall")
     off_kw, kw_n = _avg_non_null(off_metrics, "keyword_recall")
     on_kw, _ = _avg_non_null(on_metrics, "keyword_recall")
     off_gr, _ = _avg_non_null(off_metrics, "groundedness")
@@ -673,6 +825,11 @@ def _run_paired_graph_ablation(
     on_ab, _ = _avg_non_null(on_metrics, "abstention")
     off_comp, _ = _avg_non_null(off_metrics, "composite")
     on_comp, _ = _avg_non_null(on_metrics, "composite")
+
+    lat_off_p50 = _percentile(lat_off_all, 50)
+    lat_off_p95 = _percentile(lat_off_all, 95)
+    lat_on_p50 = _percentile(lat_on_all, 50)
+    lat_on_p95 = _percentile(lat_on_all, 95)
 
     return {
         "experiment_type": experiment_type,
@@ -689,22 +846,24 @@ def _run_paired_graph_ablation(
         label_off: {
             "citation_f1": off_f1,
             "citation_f1_scored_count": f1_n,
+            "citation_coverage": off_cit_cov,
             "groundedness": off_gr,
             "abstention": off_ab,
             "keyword_recall": off_kw,
             "composite": off_comp,
-            "latency_p50_s": _percentile(lat_off_all, 50),
-            "latency_p95_s": _percentile(lat_off_all, 95),
+            "latency_p50_s": lat_off_p50,
+            "latency_p95_s": lat_off_p95,
         },
         label_on: {
             "citation_f1": on_f1,
             "citation_f1_scored_count": f1_n,
+            "citation_coverage": on_cit_cov,
             "groundedness": on_gr,
             "abstention": on_ab,
             "keyword_recall": on_kw,
             "composite": on_comp,
-            "latency_p50_s": _percentile(lat_on_all, 50),
-            "latency_p95_s": _percentile(lat_on_all, 95),
+            "latency_p50_s": lat_on_p50,
+            "latency_p95_s": lat_on_p95,
             "latency_no_handoff_p50_s": _percentile(lat_on_no_handoff, 50),
             "latency_no_handoff_p95_s": _percentile(lat_on_no_handoff, 95),
             "latency_with_handoff_p50_s": _percentile(lat_on_with_handoff, 50),
@@ -718,12 +877,29 @@ def _run_paired_graph_ablation(
             "abstention_pp": round((on_ab - off_ab) * 100.0, 2),
             "keyword_recall_pp": round((on_kw - off_kw) * 100.0, 2),
             "composite_delta": round(on_comp - off_comp, 4),
+            "latency_delta_p50_s": round(lat_on_p50 - lat_off_p50, 4),
+            "latency_delta_p95_s": round(lat_on_p95 - lat_off_p95, 4),
         },
         "outcomes": {
             "improved": improved,
             "degraded": degraded,
             "unchanged": unchanged,
+            "improved_count": improved,
+            "regressed_count": degraded,
+            "unchanged_count": unchanged,
             "handoff_triggered": handoff_triggered,
+            "actual_handoff_triggered_count": handoff_triggered,
+            "total_handoff_events": total_handoff_events,
+            "target_behavior_triggered_count": target_behavior_triggered_count,
+            "target_behavior_events_total": target_behavior_events_total,
+            "overhead_only_count": overhead_only_count,
+            "multi_handoff_question_count": multi_handoff_question_count,
+            "credit_attribution_level": "question_level_only",
+            "extra_specialist_calls_total": extra_specialist_calls_total,
+            "mean_extra_specialist_calls": round(extra_specialist_calls_total / len(questions), 3) if questions else 0.0,
+            "evidence_pages_added_total": evidence_pages_added_total,
+            "citation_coverage_before_mean": off_cit_cov,
+            "citation_coverage_after_mean": on_cit_cov,
             "handoff_improved": handoff_improved,
             "handoff_degraded": handoff_degraded,
             "handoff_yield": round(handoff_improved / handoff_triggered, 4) if handoff_triggered else 0.0,
@@ -853,35 +1029,65 @@ def run_per_agent_autonomy_ablation(
     repeats: int = 1,
 ) -> Dict[str, Any]:
     """
-    Phase 4 per-agent autonomy ablation: isolates each specialist's individual contribution by
-    comparing `disabled_agent_handoffs=[role]` (off) vs full autonomy `disabled_agent_handoffs=[]` (on)
-    under identical questions, PDFs, mode, budget, and `supervisor_mode`.
+    Per-agent autonomy ablation: isolates each specialist's individual behavior under identical
+    questions, PDFs, mode, `supervisor_mode`, and `max_reflection_loops`:
+      - Specialist roles (`reader`, `retrieval`, `summarizer`, `fact_checker`, `writer`):
+        toggles `disabled_agent_handoffs=[role]` (off) vs `disabled_agent_handoffs=[]` (on).
+      - `retrieval_strategy_switch`: toggles `enable_retrieval_strategy_switch=False` (off)
+        vs `True` (on) with all role handoffs kept identical.
     """
     target_roles = list(roles or ["reader", "retrieval", "summarizer", "fact_checker", "writer"])
     per_role: Dict[str, Any] = {}
     for role in target_roles:
         clean_role = str(role).strip().lower()
-        per_role[clean_role] = _run_paired_graph_ablation(
-            questions,
-            experiment_type=f"per_agent_autonomy_ablation:{clean_role}",
-            label_off=f"{clean_role}_handoff_off",
-            label_on=f"{clean_role}_handoff_on",
-            mode=mode,
-            pdf_root=pdf_root,
-            parallel_retrieval=parallel_retrieval,
-            loops_off=max_reflection_loops,
-            loops_on=max_reflection_loops,
-            reader_handoff_off=(clean_role != "reader"),
-            reader_handoff_on=True,
-            supervisor_mode_off=supervisor_mode,
-            supervisor_mode_on=supervisor_mode,
-            disabled_handoffs_off=[clean_role],
-            disabled_handoffs_on=[],
-            warm_pdf_cache=warm_pdf_cache,
-            repeats=repeats,
-        )
+        if clean_role == "retrieval_strategy_switch":
+            per_role[clean_role] = _run_paired_graph_ablation(
+                questions,
+                experiment_type="per_agent_autonomy_ablation:retrieval_strategy_switch",
+                label_off="retrieval_strategy_switch_off",
+                label_on="retrieval_strategy_switch_on",
+                mode=mode,
+                pdf_root=pdf_root,
+                parallel_retrieval=parallel_retrieval,
+                loops_off=max_reflection_loops,
+                loops_on=max_reflection_loops,
+                reader_handoff_off=True,
+                reader_handoff_on=True,
+                supervisor_mode_off=supervisor_mode,
+                supervisor_mode_on=supervisor_mode,
+                disabled_handoffs_off=[],
+                disabled_handoffs_on=[],
+                strategy_switch_off=False,
+                strategy_switch_on=True,
+                target_role="retrieval_strategy_switch",
+                warm_pdf_cache=warm_pdf_cache,
+                repeats=repeats,
+            )
+        else:
+            per_role[clean_role] = _run_paired_graph_ablation(
+                questions,
+                experiment_type=f"per_agent_autonomy_ablation:{clean_role}",
+                label_off=f"{clean_role}_handoff_off",
+                label_on=f"{clean_role}_handoff_on",
+                mode=mode,
+                pdf_root=pdf_root,
+                parallel_retrieval=parallel_retrieval,
+                loops_off=max_reflection_loops,
+                loops_on=max_reflection_loops,
+                reader_handoff_off=(clean_role != "reader"),
+                reader_handoff_on=True,
+                supervisor_mode_off=supervisor_mode,
+                supervisor_mode_on=supervisor_mode,
+                disabled_handoffs_off=[clean_role],
+                disabled_handoffs_on=[],
+                target_role=clean_role,
+                warm_pdf_cache=warm_pdf_cache,
+                repeats=repeats,
+            )
     return {
         "experiment_type": "per_agent_autonomy_ablation",
+        "budget_controlled": True,
+        "max_reflection_loops": max_reflection_loops,
         "mode": mode,
         "supervisor_mode": supervisor_mode,
         "sample_count": len(questions),
