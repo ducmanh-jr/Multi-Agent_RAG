@@ -459,9 +459,9 @@ def run():
     print("\n📌 HƯỚNG DẪN TIẾP THEO:")
     print(f"  1. Sao chép dòng: REMOTE_INFERENCE_URL={tunnel_url}")
     print(f"  2. Sao chép dòng: SUPERVISOR_ADMIN_TOKEN={admin_token}")
-    print(f"  3. Dán vào file .env trên máy của bạn (hoặc dán trực tiếp trên Web Demo2).")
+    print(f"  3. Dán vào file .env trên máy của bạn (hoặc dán trực tiếp trên Web).")
     print(f"  4. Cụm 7 Mô Hình SOTA đang trực tuyến và chạy trên Dual T4.")
-    print(f"  5. Muốn đổi sang Đại Mô Hình 32B AWQ: Chỉ cần 1-click trên Web Demo2!")
+    print(f"  5. Muốn đổi sang Đại Mô Hình 32B AWQ: Chỉ cần 1-click trên Web!")
     print("─" * 78)
     print("🟢 Máy chủ đang giữ kết nối... Vui lòng để ô code này tiếp tục chạy.\n")
 

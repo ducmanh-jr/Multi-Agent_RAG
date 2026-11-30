@@ -71,6 +71,8 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
         required_entities = list(state.get("required_entities") or local_plan.required_entities)
         alpha = float(state.get("alpha") or local_plan.alpha)
         top_k = int(state.get("top_k") or local_plan.top_k)
+        if state.get("document_id") or state.get("document_ids"):
+            top_k = max(top_k, 10)
         intent = local_plan.intent
 
         self.logger.info(f"[GPU Finetune Retrieval] Invoking Fine-Tuned Router for query: '{query[:65]}'")
@@ -81,7 +83,7 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                     endpoint="api/router",
                     payload={"query": query, "adapter": "router"},
                     fallback_prompt=query,
-                    fallback_system=ROUTER_TRAINING_SYSTEM_PROMPT,
+                    fallback_system="",
                     adapter="router",
                     timeout=20.0,
                 )

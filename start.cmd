@@ -31,7 +31,7 @@ echo ============================================================
 echo   MULTI-AGENT RESEARCH RAG - KHOI DONG HE THONG
 echo ============================================================
 echo   Python   : %PYTHON_EXE%
-echo   Web Demo 2 : http://localhost:8000 (tu dong mo /demo2/)
+echo   Web      : http://localhost:8000 (tu dong mo /web/)
 echo ============================================================
 echo.
 

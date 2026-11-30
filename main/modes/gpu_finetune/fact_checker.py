@@ -92,10 +92,29 @@ class GPUFinetuneFactCheckerAgent(BaseAgent):
         unverified_claims: list[dict[str, Any]] = []
         evidence_gaps: list[dict[str, Any]] = []
 
-        # 1. Deterministic Numerical & Date Guard (missing numbers -> NOT_ENOUGH_INFO, not CONTRADICT)
+        # 1. Deterministic Prompt-Leak & Numerical/Date Guard
         for c in claims:
             c_text = c.get("claim_text") or c.get("text") or c.get("claim") or str(c) if isinstance(c, dict) else str(c)
             c_id = c.get("id") or "claim" if isinstance(c, dict) else "claim"
+            low_c = c_text.lower()
+            if (
+                "đọc hiểu ngữ cảnh (context)" in low_c
+                or "trả lời câu hỏi (question)" in low_c
+                or "quy tắc bắt buộc" in low_c
+                or "academic rag summarizer" in low_c
+            ):
+                rejected.append(
+                    ClaimCheckResult(
+                        claim_id=c_id,
+                        claim_text=c_text,
+                        status="NOT_ENOUGH_INFO",
+                        reason="Phát hiện rò rỉ câu lệnh huấn luyện (prompt-leak), không phải nội dung từ tài liệu.",
+                        numerical_passed=False,
+                        dates_passed=False,
+                    ).to_dict()
+                )
+                evidence_gaps.append(EvidenceGap(missing_aspect=c_text[:100], suggested_query=query).to_dict())
+                continue
             num_ok, date_ok, missing_nums = check_numerical_and_date_consistency(c_text, full_context)
             if not (num_ok and date_ok):
                 rejected.append(
@@ -132,7 +151,7 @@ class GPUFinetuneFactCheckerAgent(BaseAgent):
                             "adapter": "factcheck",
                         },
                         fallback_prompt=f"Verify claim: {c_txt}",
-                        fallback_system=TRAINING_LAB_CRITIC_SYSTEM_PROMPT,
+                        fallback_system="",
                         adapter="critic",
                     )
                     evaluations.extend(fc_res.get("evaluations", []))

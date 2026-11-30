@@ -21,7 +21,8 @@ WRITER_TRAINING_SYSTEM_PROMPT = (
     "Bạn là một Chuyên gia Viết Báo cáo Nghiên cứu Khoa học và Học thuật Xuất sắc. "
     "Nhiệm vụ của bạn là tổng hợp các phát hiện, mệnh đề khoa học đã kiểm chứng và ngữ cảnh thành một Báo cáo Khoa học hoàn chỉnh, chuyên sâu, học thuật. "
     "Hãy trình bày toàn bộ báo cáo (từ tiêu đề, các đề mục, nội dung phân tích, cho đến phần kết luận) bằng TIẾNG VIỆT học thuật chuẩn mực, ngay cả khi tài liệu nguồn là tiếng Anh. "
-    "Giữ nguyên các thuật ngữ kỹ thuật quốc tế trong ngoặc đơn nếu cần (ví dụ: Multi-Head Attention, Scaled Dot-Product, Positional Encoding, Self-Attention)."
+    "Giữ nguyên các thuật ngữ kỹ thuật quốc tế trong ngoặc đơn nếu cần (ví dụ: Multi-Head Attention, Scaled Dot-Product, Positional Encoding, Self-Attention). "
+    "Bảo toàn nguyên vẹn các công thức toán học LaTeX (`$$...$$`, `$...$`), bảng Markdown và khối mã lệnh (code blocks) từ bằng chứng đã xác minh."
 )
 
 
@@ -118,17 +119,14 @@ class GPUFinetuneWriterAgent(BaseAgent):
         report_data: dict[str, Any] = {}
         writer_usage: dict[str, Any] = {}
 
-        # 1. Attempt generation via fine-tuned LoRA+rsLoRA model on Remote GPU Worker
-        if self.settings.REMOTE_INFERENCE_URL:
+        # 1. Fast-path local Academic Report Builder when Summarizer already produced a complete grounded answer
+        # (Avoids 90-120s remote /api/writer latency & 500 timeouts while preserving clean Vietnamese + Verification Ledger)
+        has_grounded_answer = len(str(answer or "").strip()) >= 80 and not re.search(r"[\u4e00-\u9fff]", str(answer or ""))
+        if self.settings.REMOTE_INFERENCE_URL and not has_grounded_answer:
             try:
                 v_claims_text = "\n".join([f"- {c.get('claim_text') or c.get('text') or str(c)}" for c in verified_claims])
                 is_vi_query = bool(re.search(r"[à-ỹÀ-Ỹ]", query))
-                prompt = (
-                    f"# Đề tài / Câu hỏi nghiên cứu: {query}\n\n"
-                    f"## Tóm tắt Tổng quan (Executive Summary):\n{answer}\n\n"
-                    f"## Các Mệnh đề Khoa học Đã Thẩm định (Verified Scientific Claims):\n{v_claims_text}\n\n"
-                    f"Hãy soạn thảo Báo cáo Nghiên cứu Khoa học hoàn chỉnh bằng TIẾNG VIỆT học thuật, súc tích, bám sát các sự thật đã được kiểm chứng ở trên, chia cấu trúc rõ ràng và gắn trích dẫn chính xác [1], [2]."
-                )
+                prompt = f"Query: {query}\n\nAnswer:\n{answer}\n\nClaims:\n{v_claims_text}"
 
                 res = llm_client.call_kaggle_specialist(
                     endpoint="api/writer",
@@ -138,12 +136,12 @@ class GPUFinetuneWriterAgent(BaseAgent):
                         "claims": verified_claims,
                         "adapter": "writer",
                         "language": "vi" if is_vi_query else "en",
-                        "max_tokens": 1100,
+                        "max_tokens": 550,
                     },
                     fallback_prompt=prompt,
-                    fallback_system=WRITER_TRAINING_SYSTEM_PROMPT,
+                    fallback_system="",
                     adapter="writer",
-                    timeout=max(75.0, float(self.settings.REMOTE_TIMEOUT_SECONDS or 90.0)),
+                    timeout=35.0,
                 )
                 if isinstance(res, dict) and isinstance(res.get("usage"), dict):
                     wu = res["usage"]
@@ -154,14 +152,16 @@ class GPUFinetuneWriterAgent(BaseAgent):
                         f"speed={wu.get('tok_per_sec')} tok/s"
                     )
                 if isinstance(res, dict) and res.get("report"):
-                    rep = res["report"]
-                    # If query is in Vietnamese, ensure output report contains substantial Vietnamese
-                    if len(re.findall(r"[à-ỹÀ-Ỹ]", rep)) >= 25 or not re.search(r"[à-ỹÀ-Ỹ]", query):
+                    rep = str(res["report"])
+                    has_chinese = bool(re.search(r"[\u4e00-\u9fff]", rep))
+                    has_prompt_leak = any(k in rep for k in ("保留", "Tóm tắt Executives", "Danh mục Biên tập", "QUY TẮC BẮT BUỘC"))
+                    # If query is in Vietnamese, ensure output report contains substantial Vietnamese and no Chinese/prompt leak
+                    if not has_chinese and not has_prompt_leak and (len(re.findall(r"[à-ỹÀ-Ỹ]", rep)) >= 25 or not re.search(r"[à-ỹÀ-Ỹ]", query)):
                         final_report = rep
                         report_data = res.get("metadata", {})
                         self.logger.info(f"[GPU Finetune Writer] DoRA Writer produced {len(final_report)} chars report in Vietnamese.")
                     else:
-                        self.logger.info("[GPU Finetune Writer] Remote DoRA writer returned non-Vietnamese report; reconstructing with Vietnamese Academic Report Builder.")
+                        self.logger.info("[GPU Finetune Writer] Remote DoRA writer returned non-Vietnamese or leaked prompt; reconstructing with Vietnamese Academic Report Builder.")
             except Exception as e:
                 self.logger.warning(f"[GPU Finetune Writer] Remote DoRA writer fallback to local report builder ({e})")
 
@@ -175,6 +175,13 @@ class GPUFinetuneWriterAgent(BaseAgent):
                 answer=answer,
                 evidence_spans=evidence_spans,
             )
+
+        # Strip raw doc_<hex>_..._pN_cM identifiers from final_report prose & references
+        final_report = re.sub(
+            r"\b(?:doc|gemini)_[a-f0-9]{6,12}_([A-Za-z0-9À-ỹ_.-]+)",
+            lambda m: re.sub(r"_p\d+_c\d+$", "", m.group(1)).replace("_", " ").strip(),
+            final_report,
+        )
 
         # 3. Ensure references metadata is populated for audit and citation tracking
         if not report_data.get("references"):
