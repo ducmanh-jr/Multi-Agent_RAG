@@ -71,6 +71,7 @@ class RouterPlanOutput:
     required_entities: list[str] = field(default_factory=list)
     is_numeric_query: bool = False
     is_comparative_query: bool = False
+    requires_figure_inspection: Optional[bool] = None
     alpha: float = 0.5
     top_k: int = 6
     reasoning: str = ""
@@ -102,6 +103,8 @@ class RouterPlanOutput:
         if complexity not in ("LOW", "MEDIUM", "HIGH"):
             complexity = "MEDIUM"
 
+        req_fig_raw = data.get("requires_figure_inspection")
+        req_fig = req_fig_raw if isinstance(req_fig_raw, bool) else None
         return cls(
             intent=str(data.get("intent", "academic_research")),
             complexity=complexity,  # type: ignore[arg-type]
@@ -109,6 +112,7 @@ class RouterPlanOutput:
             required_entities=[str(x) for x in (data.get("required_entities") or [])],
             is_numeric_query=bool(data.get("is_numeric_query", False)),
             is_comparative_query=bool(data.get("is_comparative_query", False)),
+            requires_figure_inspection=req_fig,
             alpha=alpha,
             top_k=top_k,
             reasoning=str(data.get("reasoning", "")),

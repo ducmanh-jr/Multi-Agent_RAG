@@ -1,6 +1,7 @@
 """Read pixels from one selected research figure. Return observations separate from PDF text."""
 
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from urllib.parse import urlsplit
 import httpx
 
 from core.config import get_run_settings
+from core.db import get_cached_llm, set_cached_llm
 from core.token_usage import metered_post
 from core.figure_geometry import read_bar_comparison
 from utils.json_repair import extract_and_parse_json
@@ -179,9 +181,34 @@ def _vision(png: bytes, question: str, provider: str) -> tuple[str, str] | tuple
         )
         if isinstance(m, str) and m.strip()
     ))
+    cache_enabled = bool(getattr(settings, "LLM_CACHE_ENABLED", True))
+    img_sha = hashlib.sha256(png).hexdigest()
+    vision_cache_key = hashlib.sha256(
+        json.dumps(["figure_vision", provider, img_sha, question[:800], candidate_models], ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    if cache_enabled:
+        cached_raw = get_cached_llm(vision_cache_key)
+        if cached_raw:
+            try:
+                cached_obj = json.loads(cached_raw)
+                if (
+                    isinstance(cached_obj, dict)
+                    and isinstance(cached_obj.get("engine"), str)
+                    and isinstance(cached_obj.get("text"), str)
+                    and isinstance(cached_obj.get("structured"), dict)
+                ):
+                    return cached_obj["engine"], cached_obj["text"], cached_obj["structured"]
+            except ValueError:
+                pass
     last_exc: Exception | None = None
     for model in candidate_models:
         try:
+            gen_cfg: dict = {
+                "temperature": 0,
+                "seed": 42,
+                "maxOutputTokens": 1536,
+                "responseMimeType": "application/json",
+            }
             response = metered_post(
                 httpx.post,
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -191,13 +218,23 @@ def _vision(png: bytes, question: str, provider: str) -> tuple[str, str] | tuple
                     "contents": [{"parts": [
                         {"inlineData": {"mimeType": "image/png", "data": image_data}}, {"text": prompt},
                     ]}],
-                    "generationConfig": {
-                        "temperature": 0,
-                        "maxOutputTokens": 1536,
-                        "responseMimeType": "application/json",
-                    },
+                    "generationConfig": gen_cfg,
                 },
             )
+            if response.status_code == 400 and "seed" in gen_cfg:
+                gen_cfg_noseed = {k: v for k, v in gen_cfg.items() if k != "seed"}
+                response = metered_post(
+                    httpx.post,
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    provider="gemini", operation="figure_vision", protocol="gemini",
+                    headers={"x-goog-api-key": settings.GEMINI_API_KEY}, timeout=40,
+                    json={
+                        "contents": [{"parts": [
+                            {"inlineData": {"mimeType": "image/png", "data": image_data}}, {"text": prompt},
+                        ]}],
+                        "generationConfig": gen_cfg_noseed,
+                    },
+                )
             if response.status_code in {404, 429, 503}:
                 last_exc = httpx.HTTPStatusError(
                     f"Gemini Vision HTTP {response.status_code} for {model}",
@@ -215,7 +252,14 @@ def _vision(png: bytes, question: str, provider: str) -> tuple[str, str] | tuple
                 continue
             text, structured = _parse_structured_vision(output)
             if text:
-                return f"{provider}/{model}", text, structured
+                engine_id = f"{provider}/{model}"
+                if cache_enabled:
+                    set_cached_llm(
+                        vision_cache_key,
+                        question[:800],
+                        json.dumps({"engine": engine_id, "text": text, "structured": structured}, ensure_ascii=False),
+                    )
+                return engine_id, text, structured
         except (httpx.HTTPError, ValueError, KeyError, AttributeError, IndexError, TypeError) as exc:
             last_exc = exc
             continue
@@ -323,11 +367,31 @@ def read_page_equations_latex(png: bytes, question: str, mode: str = "cpu_min") 
         )
         if isinstance(m, str) and m.strip()
     ))
+    cache_enabled = bool(getattr(settings, "LLM_CACHE_ENABLED", True))
+    img_sha = hashlib.sha256(png).hexdigest()
+    eq_cache_key = hashlib.sha256(
+        json.dumps(["equation_vision", img_sha, question[:400], candidate_models], ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    if cache_enabled:
+        cached_eq = get_cached_llm(eq_cache_key)
+        if cached_eq:
+            try:
+                parsed_cached = json.loads(cached_eq)
+                if isinstance(parsed_cached, list):
+                    return parsed_cached
+            except ValueError:
+                pass
     post_fn = make_cancellable_post(llm_client.http_client)
     for model in candidate_models:
         try:
             raise_if_task_cancelled("equation_vision_attempt")
             req_timeout = effective_http_timeout(35.0)
+            eq_gen_cfg: dict = {
+                "temperature": 0,
+                "seed": 42,
+                "maxOutputTokens": 2048,
+                "responseMimeType": "application/json",
+            }
             response = metered_post(
                 post_fn,
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
@@ -341,13 +405,27 @@ def read_page_equations_latex(png: bytes, question: str, mode: str = "cpu_min") 
                         {"inlineData": {"mimeType": "image/png", "data": image_data}},
                         {"text": prompt},
                     ]}],
-                    "generationConfig": {
-                        "temperature": 0,
-                        "maxOutputTokens": 2048,
-                        "responseMimeType": "application/json",
-                    },
+                    "generationConfig": eq_gen_cfg,
                 },
             )
+            if response.status_code == 400 and "seed" in eq_gen_cfg:
+                eq_gen_cfg_noseed = {k: v for k, v in eq_gen_cfg.items() if k != "seed"}
+                response = metered_post(
+                    post_fn,
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    provider="gemini",
+                    operation="equation_vision",
+                    protocol="gemini",
+                    headers={"x-goog-api-key": settings.GEMINI_API_KEY},
+                    timeout=req_timeout,
+                    json={
+                        "contents": [{"parts": [
+                            {"inlineData": {"mimeType": "image/png", "data": image_data}},
+                            {"text": prompt},
+                        ]}],
+                        "generationConfig": eq_gen_cfg_noseed,
+                    },
+                )
             if response.status_code in {404, 429, 503}:
                 continue
             response.raise_for_status()
@@ -384,6 +462,8 @@ def read_page_equations_latex(png: bytes, question: str, mode: str = "cpu_min") 
                     "symbols": str(item.get("symbols") or "").strip()[:300],
                     "engine": f"gemini/{model}",
                 })
+            if cache_enabled:
+                set_cached_llm(eq_cache_key, question[:400], json.dumps(cleaned, ensure_ascii=False))
             return cleaned
         except (httpx.HTTPError, ValueError, KeyError, AttributeError, IndexError, TypeError):
             continue

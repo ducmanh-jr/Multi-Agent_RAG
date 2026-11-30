@@ -26,9 +26,29 @@ def _fold(text: str) -> str:
 
 _FIG_NUM = r"[a-z]?\d+(?:[.-]\d+)*(?:[a-z])?"
 _NUMBERED = re.compile(rf"\b(?:fig(?:ure)?s?\.?|hinh|bieu do|so do)\s*(?:so\s*)?({_FIG_NUM})\b")
-_VISUAL = re.compile(
-    r"\b(?:figures?|fig\.|pictures?|images?|plots?|charts?|diagrams?|graphs?|photographs?|"
-    r"bieu do|do thi|so do|hinh|anh minh hoa|buc anh|hinh chup|cot nao|which (?:bar|column)|tallest bar|shortest bar|truc tung|truc hoanh)\b"
+_VISUAL_UNAMBIGUOUS = re.compile(
+    r"\b(?:figures?|fig\.|plots?|charts?|diagrams?|graphs?|photographs?|"
+    r"bieu do|do thi|so do|hinh|anh minh hoa|buc anh|hinh chup|"
+    r"cot nao|which (?:bar|column)|tallest bar|shortest bar|truc tung|truc hoanh)\b"
+)
+# Pure grammatical (domain-agnostic) visual anchoring for the ambiguous nouns `ảnh` (VI) and `image`/`picture` (EN):
+# triggers ONLY when anchored by a visual inspection verb or a deictic demonstrative / page-or-figure locator,
+# NEVER when `ảnh`/`image` merely appears inside an arbitrary domain noun phrase (e.g., medical imaging,
+# electron microscopy images, thermal infrared images, astronomical spectroscopy images, X-ray datasets).
+_VI_VISUAL_VERB_ANCHOR = re.compile(
+    r"\b(?:xem|hiển\s+thị|cho\s+xem|trích\s+xuất|mô\s+tả|nhìn\s+vào|quan\s+sát|phóng\s+to|cắt)"
+    r"(?:\s+(?:lại|kỹ|rõ|thử|các|những|tấm|bức))?\s+(?:hình\s+)?ảnh\b(?!\s+hưởng)"
+)
+_VI_IMAGE_DEICTIC_ANCHOR = re.compile(
+    r"\b(?:hình\s+)?ảnh\b(?!\s+hưởng)(?:\s+[^\s,.;:?!]+){0,6}\s+"
+    r"(?:này|đó|kia|nào|minh\s+họa|số\s*\d+|(?:ở\s+)?trang\s+\d+)\b"
+)
+_EN_VISUAL_IMAGE_ANCHOR = re.compile(
+    r"\b(?:show|display|describe|inspect|crop|extract|view|zoom(?:\s+in\s+on)?|look\s+at)"
+    r"(?:\s+(?:me|us|the|this|that|these))?(?:\s+[a-z0-9-]+){0,3}\s+(?:images?|pictures?)\b"
+    r"|\b(?:images?|pictures?)\s+(?:shown|above|below|(?:on\s+)?page\s+\d+|number\s*\d+)\b"
+    r"|\b(?:in|on)\s+(?:this|that|the)\s+(?:[a-z0-9-]+\s+){0,3}(?:image|picture)\b"
+    r"(?!\s+(?:classification|dataset|benchmark|processing|screening|recognition|segmentation|retrieval|compression|generation|synthesis|analysis|model|task))"
 )
 _GENERIC = set("""
     figure figures fig hinh anh minh hoa bieu do thi chart diagram image picture plot graph paper page trang
@@ -50,70 +70,20 @@ def _tokens(text: str) -> set[str]:
     return base
 
 
-_VI_VISUAL_PREFIX_END = re.compile(
-    r"\b(?:trong|trên|xem|hiển\s+thị|cho\s+xem|trích\s+xuất|mô\s+tả|nhìn\s+vào|quan\s+sát|phóng\s+to|cắt)\s*$"
-)
-_VI_VISUAL_SUFFIX_START = re.compile(
-    r"^(?:này|đó|kia|nào|trên|dưới|bên\s+dưới|bên\s+trên|bên\s+trái|bên\s+phải|minh\s+họa|số\s*\d+|(?:ở\s+)?trang\s+\d+)\b"
-)
-_VI_IMAGING_DOMAIN_RAW = re.compile(
-    r"\b(?:"
-    r"(?:sàng\s+lọc|phân\s+loại|nhận\s+dạng|nhận\s+diện|phân\s+đoạn|xử\s+lý|chẩn\s+đoán|tái\s+tạo|tổng\s+hợp|"
-    r"nén|phục\s+hồi|tăng\s+cường|truy\s+xuất|phân\s+tích|dữ\s+liệu|bộ\s+dữ\s+liệu|tập\s+dữ\s+liệu)"
-    r"\s+(?:hình\s+)?ảnh"
-    r"(?:\s+(?:y\s+khoa|y\s+tế|viễn\s+thám|vệ\s+tinh|x-quang|ct|mri|siêu\s+âm|kỹ\s+thuật\s+số|số|đa\s+phương\s+thức|3d|2d))*"
-    r"|(?:hình\s+)?ảnh\s+(?:y\s+khoa|y\s+tế|viễn\s+thám|vệ\s+tinh|kỹ\s+thuật\s+số)"
-    r"(?:\s+(?:đa\s+phương\s+thức|3d|2d))*"
-    r")\b"
-)
-
-_FOLDED_VISUAL_PREFIX_END = re.compile(
-    r"\b(?:trong|tren|xem|hien\s+thi|cho\s+xem|trich\s+xuat|mo\s+ta|nhin\s+vao|quan\s+sat|phong\s+to|cat)\s*$"
-)
-_FOLDED_VISUAL_SUFFIX_START = re.compile(
-    r"^(?:nay|do|kia|nao|tren|duoi|ben\s+duoi|ben\s+tren|ben\s+trai|ben\s+phai|minh\s+hoa|so\s*\d+|(?:o\s+)?trang\s+\d+)\b"
-)
-_FOLDED_VI_IMAGING_DOMAIN = re.compile(
-    r"\b(?:"
-    r"(?:sang\s+loc|phan\s+loai|nhan\s+dang|nhan\s+dien|phan\s+doan|xu\s+ly|chan\s+doan|tai\s+tao|tong\s+hop|"
-    r"nen|phuc\s+hoi|tang\s+cuong|truy\s+xuat|phan\s+tich|du\s+lieu|bo\s+du\s+lieu|tap\s+du\s+lieu)"
-    r"\s+(?:hinh\s+)?anh"
-    r"(?:\s+(?:y\s+khoa|y\s+te|vien\s+tham|ve\s+tinh|x-quang|ct|mri|sieu\s+am|ky\s+thuat\s+so|so|da\s+phuong\s+thuc|3d|2d))*"
-    r"|(?:hinh\s+)?anh\s+(?:y\s+khoa|y\s+te|vien\s+tham|ve\s+tinh|ky\s+thuat\s+so)"
-    r"(?:\s+(?:da\s+phuong\s+thuc|3d|2d))*"
-    r")\b"
-)
-
-
-def _strip_nonvisual_imaging_phrases(
-    text: str,
-    domain_re: re.Pattern,
-    prefix_re: re.Pattern,
-    suffix_re: re.Pattern,
-) -> str:
-    """Strips imaging-domain noun phrases unless anchored by a visual inspection prefix or deictic suffix."""
-    def _replace(match: re.Match) -> str:
-        before = text[:match.start()].rstrip()
-        after = text[match.end():].lstrip()
-        if prefix_re.search(before) or suffix_re.match(after):
-            return match.group(0)
-        return " "
-
-    return domain_re.sub(_replace, text)
-
-
-def _select(query: str, catalog: list[dict]) -> dict:
+def _select(query: str, catalog: list[dict], *, planner_requires_figure: bool | None = None) -> dict:
     normalized = _fold(query)
-    # These common Vietnamese phrases contain "hình" but also occur in ordinary text questions.
-    visual_query = re.sub(r"\b(?:mo|tinh|dien|loai|doi|tao|cau) hinh\b", " ", normalized)
+    # Strip common non-visual compound phrases containing "hình" / "graph" / "đồ thị"
+    # (note: `hinh anh` is stripped here so bare `hinh` does not fire on domain phrases like
+    # "chẩn đoán hình ảnh ..."; anchored `hình ảnh ... này / trang N` is still caught by `_VI_IMAGE_DEICTIC_ANCHOR`).
     visual_query = re.sub(
-        r"\b(?:graph neural networks?|graph theory|"
-        r"(?:medical\s+)?images?\s+(?:classification|recognition|enhancement|processing|segmentation|screening|diagnosis|retrieval|generation|captioning|synthesis|analysis|restoration|compression))\b",
+        r"\b(?:mo|tinh|dien|loai|doi|tao|cau|trinh)\s+hinh\b|\bhinh\s+anh\b",
+        " ",
+        normalized,
+    )
+    visual_query = re.sub(
+        r"\b(?:graph\s+neural\s+networks?|graph\s+theory|knowledge\s+graphs?|do\s+thi\s+tri\s+thuc)\b",
         " ",
         visual_query,
-    )
-    visual_query = _strip_nonvisual_imaging_phrases(
-        visual_query, _FOLDED_VI_IMAGING_DOMAIN, _FOLDED_VISUAL_PREFIX_END, _FOLDED_VISUAL_SUFFIX_START
     )
     numbers = []
     for match in _NUMBERED.finditer(visual_query):
@@ -123,11 +93,25 @@ def _select(query: str, catalog: list[dict]) -> dict:
             numbers.append(more[1])
             rest = rest[more.end():]
     numbers = list(dict.fromkeys(numbers))
-    vi_photo_query = _strip_nonvisual_imaging_phrases(
-        query.casefold(), _VI_IMAGING_DOMAIN_RAW, _VI_VISUAL_PREFIX_END, _VI_VISUAL_SUFFIX_START
-    )
-    photo = bool(re.search(r"\bảnh\b(?!\s+hưởng)", vi_photo_query))
-    explicit = bool(numbers or photo or _VISUAL.search(visual_query))
+
+    q_cf = (query or "").casefold()
+    anchored_image_vi = bool(_VI_VISUAL_VERB_ANCHOR.search(q_cf) or _VI_IMAGE_DEICTIC_ANCHOR.search(q_cf))
+    anchored_image_en = bool(_EN_VISUAL_IMAGE_ANCHOR.search(normalized))
+    has_unambiguous_visual = bool(_VISUAL_UNAMBIGUOUS.search(visual_query))
+    structural_explicit = bool(numbers or anchored_image_vi or anchored_image_en or has_unambiguous_visual)
+
+    # Combine domain-agnostic structural signal with Supervisor Planner LLM intent when available:
+    # - Explicit figure number (`Figure 2`, `Hình 1`) always takes precedence.
+    # - `planner_requires_figure=True` catches implicit visual requests in any domain/phrasing.
+    # - `planner_requires_figure=False` suppresses ambiguous noun triggers unless a numbered figure or visual verb is explicit.
+    if numbers:
+        explicit = True
+    elif planner_requires_figure is True:
+        explicit = True
+    elif planner_requires_figure is False:
+        explicit = bool(_VI_VISUAL_VERB_ANCHOR.search(q_cf) or anchored_image_en)
+    else:
+        explicit = structural_explicit
     pages = {int(p) for p in re.findall(r"\b(?:page|trang)\s+(\d{1,5})\b", normalized)}
     if pages:
         catalog = [f for f in catalog if f["page_no"] in pages]
@@ -332,7 +316,12 @@ def add_figure_evidence(state: AgentState, update: dict, mode: str) -> dict:
                 catalog.extend(extract_pdf_figures(path))
             except (OSError, ValueError, RuntimeError) as exc:
                 logger.warning("Figure index unavailable for %s (%s)", Path(path).name, type(exc).__name__)
-        context = _select(query, catalog)
+        planner_req_fig = (state.get("document_schema") or {}).get("planner_requires_figure")
+        context = _select(
+            query,
+            catalog,
+            planner_requires_figure=planner_req_fig if isinstance(planner_req_fig, bool) else None,
+        )
         for fig in context["figures"]:
             # Text-only agent citations identify the PDF by title. Duplicate titles need an exact figure-unit link.
             fig["unique_title"] = len({f["source_path"] for f in catalog if f["doc_id"] == fig["doc_id"]}) == 1
@@ -504,7 +493,7 @@ def _synthesize_natural_visual_answer(
         raw = llm_client.generate(
             prompt=prompt,
             system_instruction=system_instruction,
-            temperature=0.1,
+            temperature=0.0,
             max_tokens=1400,
             json_mode=False,
             agent="summarizer",
@@ -734,17 +723,43 @@ def write_visual_answer(state: AgentState) -> dict:
     parts.append(answer_body)
 
     if refs:
-        inline_ids: set[int] = set()
+        inline_ids_order: list[int] = []
         for grp in re.findall(r"(?<!\\)\[(\d+(?:\s*,\s*\d+)*)\](?!\()", answer_body):
             for num_s in grp.split(","):
                 if num_s.strip().isdigit():
-                    inline_ids.add(int(num_s.strip()))
+                    num_i = int(num_s.strip())
+                    if num_i not in inline_ids_order:
+                        inline_ids_order.append(num_i)
+        inline_ids = set(inline_ids_order)
         shown_refs = [r for r in refs if r.get("ref_id") in inline_ids] if inline_ids else list(refs)
         if not shown_refs:
             shown_refs = list(refs)
+
+        # Renumber displayed figure references sequentially ([1], [2], ...) so users never see gaps like `[2], [3]` or `[7]`.
+        id_remap: dict[int, int] = {}
+        renumbered_refs: list[dict] = []
+        for new_idx, r in enumerate(shown_refs, start=1):
+            old_id = r.get("ref_id")
+            if isinstance(old_id, int):
+                id_remap[old_id] = new_idx
+            r_copy = dict(r)
+            r_copy["ref_id"] = new_idx
+            renumbered_refs.append(r_copy)
+
+        if id_remap and any(old != new for old, new in id_remap.items()):
+            def _remap_group(m: re.Match) -> str:
+                nums = [int(s.strip()) for s in m.group(1).split(",") if s.strip().isdigit()]
+                mapped = [str(id_remap.get(n, n)) for n in nums]
+                deduped = list(dict.fromkeys(mapped))
+                return "[" + ", ".join(deduped) + "]"
+
+            answer_body = re.sub(r"(?<!\\)\[(\d+(?:\s*,\s*\d+)*)\](?!\()", _remap_group, answer_body)
+            parts[-1] = answer_body
+
+        refs = renumbered_refs
         ref_heading = "### PDF Evidence References" if is_en else "### Nguồn trích dẫn PDF"
         ref_lines = [ref_heading]
-        for r in shown_refs:
+        for r in renumbered_refs:
             rid = r.get("ref_id")
             ev_span = spans_by_id.get(r.get("evidence_id") or "", {})
             rdoc = str(r.get("document_id") or r.get("doc_id") or ev_span.get("doc_id") or "document").strip()
@@ -852,11 +867,24 @@ def add_vision_equation_evidence(state: AgentState, update: dict, mode: str) -> 
     if not valid_paths:
         return update
 
-    # Map doc_id -> path and pick up to 2 most relevant equation pages from current source_units
+    # Map doc_id -> path and select up to 3 most relevant equation pages, guaranteeing per-clause
+    # coverage when the query asks for multiple distinct formulas on different pages
+    # (e.g., `q(x_t | x_{t-1})` on page 2 AND `L_simple(theta)` on page 5).
     path_by_stem = {Path(p).stem: p for p in valid_paths}
     units = list(update.get("source_units") or state.get("source_units") or [])
     page_scores: dict[tuple[str, str, int], float] = {}
+    page_texts: dict[tuple[str, str, int], str] = {}
     q_terms = {w.lower() for w in re.findall(r"[A-Za-z0-9À-ỹ_]{3,}", query)}
+    # Extract explicit math-symbol cues (including short variable/subscript names like `q(x_t`, `L_simple`, `alpha_N`)
+    math_cues = [
+        tok.lower()
+        for tok in re.findall(r"[A-Za-z](?:_[A-Za-z0-9{}]+|\([A-Za-z0-9_{}|,\s\\-]{1,24}\))", query)
+    ]
+    clause_chunks = [
+        c.strip()
+        for c in re.split(r"\b(?:và|and|đồng thời|cũng như|as well as)\b|[;,]", query, flags=re.IGNORECASE)
+        if len(c.strip()) >= 8
+    ]
     for rank, u in enumerate(units):
         if not isinstance(u, dict):
             continue
@@ -871,48 +899,69 @@ def add_vision_equation_evidence(state: AgentState, update: dict, mode: str) -> 
             doc_id = Path(spath).stem
         utxt = str(u.get("text") or "").lower()
         overlap = sum(1 for t in q_terms if t in utxt)
-        eq_bonus = 4.0 if u.get("unit_type") == "equation" else (1.5 if any(sym in utxt for sym in ("=", "softmax", "√", "≈", "∝")) else 0.0)
-        score = max(1.0, 6.0 - rank * 0.4) + overlap + eq_bonus
+        cue_hits = sum(2.5 for mc in math_cues if mc.split("(")[0].replace("{", "").replace("}", "") in utxt)
+        eq_bonus = 4.0 if u.get("unit_type") == "equation" else (1.5 if any(sym in utxt for sym in ("=", "softmax", "√", "≈", "∝", "∇", "∂")) else 0.0)
+        score = max(1.0, 6.0 - rank * 0.4) + overlap + cue_hits + eq_bonus
         key = (spath, doc_id, pno)
         page_scores[key] = max(page_scores.get(key, 0.0), score)
+        page_texts[key] = (page_texts.get(key, "") + "\n" + utxt).strip()
 
     if not page_scores:
         return update
 
     ranked_pages = sorted(page_scores.items(), key=lambda kv: kv[1], reverse=True)
-    target_pages: list[tuple[str, str, int]] = [kv[0] for kv in ranked_pages[:2]]
+    target_pages: list[tuple[str, str, int]] = []
+    if ranked_pages:
+        target_pages.append(ranked_pages[0][0])
+
+    # Per-clause coverage: pick the best matching page for each distinct query clause (up to 3 total)
+    if len(clause_chunks) >= 2 and len(ranked_pages) >= 2:
+        for cl in clause_chunks:
+            cl_terms = {w.lower() for w in re.findall(r"[A-Za-z0-9À-ỹ_]{3,}", cl)}
+            cl_math = [tok.lower().replace("{", "").replace("}", "") for tok in re.findall(r"[A-Za-z]_[A-Za-z0-9{}]+", cl)]
+            if not (cl_terms or cl_math):
+                continue
+            best_cl_key = None
+            best_cl_score = 0.0
+            for key, ptxt in page_texts.items():
+                s_cl = sum(1.0 for t in cl_terms if t in ptxt) + sum(3.0 for m in cl_math if m in ptxt or m.replace("_", "") in ptxt)
+                if s_cl > best_cl_score and any(sym in ptxt for sym in ("=", "≈", "∝", "√", "∂", "∇", "equation", "eq.")):
+                    best_cl_score = s_cl
+                    best_cl_key = key
+            if best_cl_key and best_cl_key not in target_pages and len(target_pages) < 3:
+                target_pages.append(best_cl_key)
+
+    for key, _ in ranked_pages:
+        if len(target_pages) >= 3:
+            break
+        if key not in target_pages:
+            target_pages.append(key)
 
     import fitz
 
-    # If both top hits are on the same page (len == 1) or second page is far away, also consider
-    # immediately following page (p+1) if it visibly contains equation cues (e.g., Attention p.4 -> MultiHead p.5).
-    if len(target_pages) == 1:
+    # If fewer than 3 target pages are selected, check whether the immediately adjacent page
+    # (p0 - 1 or p0 + 1) of the top equation hit also contains explicit equation cues (multi-page derivations).
+    if len(target_pages) < 3 and target_pages:
         sp0, d0, p0 = target_pages[0]
         try:
             with fitz.open(sp0) as _doc:
-                if p0 < len(_doc):
-                    nxt_txt = _doc[p0].get_text("text") or ""
-                    if any(k in nxt_txt for k in ("=", "≈", "MultiHead", "softmax", "pη", "pθ")):
-                        target_pages.append((sp0, d0, p0 + 1))
+                for neighbor in (p0 + 1, p0 - 1):
+                    if len(target_pages) >= 3:
+                        break
+                    if 1 <= neighbor <= len(_doc) and (sp0, d0, neighbor) not in target_pages:
+                        nxt_txt = (_doc[neighbor - 1].get_text("text") or "")
+                        nxt_l = nxt_txt.lower()
+                        if (
+                            any(k in nxt_txt for k in ("=", "≈", "∝", "MultiHead", "softmax", "Lsimple", "∂", "∇"))
+                            and (len(target_pages) == 1 or sum(1 for t in q_terms if t in nxt_l) >= 2)
+                        ):
+                            target_pages.append((sp0, d0, neighbor))
         except Exception:
             pass
-    elif len(target_pages) == 2 and target_pages[0][0] == target_pages[1][0]:
-        sp0, d0, p0 = target_pages[0]
-        p1 = target_pages[1][2]
-        if abs(p1 - p0) > 1:
-            # Check if p0+1 has strong query overlap (multi-page equation section)
-            try:
-                with fitz.open(sp0) as _doc:
-                    if p0 < len(_doc):
-                        nxt_txt_l = (_doc[p0].get_text("text") or "").lower()
-                        if sum(1 for t in q_terms if t in nxt_txt_l) >= 2 and ("=" in nxt_txt_l or "≈" in nxt_txt_l):
-                            target_pages[1] = (sp0, d0, p0 + 1)
-            except Exception:
-                pass
 
     new_units: list[dict] = []
     scanned_pages: list[int] = []
-    for spath, doc_id, pno in target_pages[:2]:
+    for spath, doc_id, pno in target_pages[:3]:
         try:
             with fitz.open(spath) as doc:
                 if pno < 1 or pno > len(doc):
