@@ -3622,7 +3622,7 @@ document.addEventListener("DOMContentLoaded", () => {
     text = text.replace(/```([a-z0-9_-]*)\n([\s\S]*?)```/gim, (match, lang, code) => {
       const idx = codeBlocks.length;
       codeBlocks.push(`<pre class="code-block"><code class="language-${lang}">${escapeHtml(code.trim())}</code></pre>`);
-      return `__CODE_BLOCK_${idx}__`;
+      return `@@CODEBLOCK${idx}@@`;
     });
 
     const mathBlocks = [];
@@ -3666,8 +3666,9 @@ document.addEventListener("DOMContentLoaded", () => {
           ? `<div class="math-block">${escapeHtml(expr)}</div>`
           : `<code class="mono-code math-inline">${escapeHtml(expr)}</code>`;
       }
-      mathBlocks.push(rendered);
-      return `__MATH_BLOCK_${idx}__`;
+      const token = displayMode ? `@@MATHBLOCKD${idx}@@` : `@@MATHBLOCKI${idx}@@`;
+      mathBlocks.push({ token, html: rendered });
+      return token;
     };
     text = text.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (m, d1, d2) => {
       if (d2 !== undefined) {
@@ -3688,9 +3689,9 @@ document.addEventListener("DOMContentLoaded", () => {
     // 2. Escape HTML
     let html = escapeHtml(text);
 
-    // Restore code blocks
+    // Restore code blocks using callback so `$&` / `$$` inside code snippets are never mangled
     codeBlocks.forEach((cb, idx) => {
-      html = html.replace(`__CODE_BLOCK_${idx}__`, cb);
+      html = html.replace(`@@CODEBLOCK${idx}@@`, () => cb);
     });
 
     // 3. Inline code
@@ -3707,17 +3708,32 @@ document.addEventListener("DOMContentLoaded", () => {
     html = html.replace(/\*\*(.*?)\*\*/gim, '<strong>$1</strong>');
     html = html.replace(/\*(.*?)\*/gim, '<em>$1</em>');
 
-    // 5.5 Markdown Tables
+    // 5.5 Markdown Tables (with GFM column alignment & escaped-pipe tolerance)
     html = html.replace(/(?:^|\n)((?:\|[^\r\n]+\|\r?\n?)+)/g, (match, tableBlock) => {
       const rows = tableBlock.trim().split(/\r?\n/).map(r => r.trim()).filter(Boolean);
       if (rows.length < 2) return match;
+      const splitCells = (row) => row.replace(/\\\|/g, "&#124;").split('|').slice(1, -1).map(c => c.trim());
+      const hasSeparator = /^\|[\s|:\-]+\|$/.test(rows[1]);
+      const aligns = hasSeparator
+        ? splitCells(rows[1]).map(sep => {
+            const left = sep.startsWith(':');
+            const right = sep.endsWith(':');
+            if (left && right) return 'center';
+            if (right) return 'right';
+            return 'left';
+          })
+        : [];
       const parseRow = (row, isHeader = false) => {
-        const cells = row.split('|').slice(1, -1).map(c => c.trim());
+        const cells = splitCells(row);
         const tag = isHeader ? 'th' : 'td';
-        return '<tr>' + cells.map(c => `<${tag}>${c}</${tag}>`).join('') + '</tr>';
+        return '<tr>' + cells.map((c, idx) => {
+          const align = aligns[idx] ? ` style="text-align:${aligns[idx]}"` : '';
+          return `<${tag}${align}>${c}</${tag}>`;
+        }).join('') + '</tr>';
       };
       const thead = '<thead>' + parseRow(rows[0], true) + '</thead>';
-      const tbody = '<tbody>' + rows.slice(2).map(r => parseRow(r, false)).join('') + '</tbody>';
+      const dataRows = hasSeparator ? rows.slice(2) : rows.slice(1);
+      const tbody = '<tbody>' + dataRows.map(r => parseRow(r, false)).join('') + '</tbody>';
       return `\n<div class="chat-table-wrapper"><table class="chat-table">${thead}${tbody}</table></div>\n`;
     });
 
@@ -3794,7 +3810,7 @@ document.addEventListener("DOMContentLoaded", () => {
         closeCurrentList();
         if (line.startsWith('&gt; ')) {
           processedLines.push(`<blockquote class="chat-blockquote">${line.slice(5)}</blockquote>`);
-        } else if (!line.startsWith('<h1') && !line.startsWith('<h2') && !line.startsWith('<h3') && !line.startsWith('<pre') && !line.startsWith('<div')) {
+        } else if (!line.startsWith('<h1') && !line.startsWith('<h2') && !line.startsWith('<h3') && !line.startsWith('<h4') && !line.startsWith('<pre') && !line.startsWith('<div') && !/^@@MATHBLOCKD\d+@@$/.test(line.trim())) {
           processedLines.push(`<p class="chat-paragraph">${line}</p>`);
         } else {
           processedLines.push(line);
@@ -3803,13 +3819,9 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     closeCurrentList();
 
-    // Restore protected math blocks after bold/italic/list parsing so '*' and '_' inside formulas are never mangled
+    // Replace citation markers & unescape Markdown punctuation BEFORE restoring KaTeX HTML so
+    // LaTeX `\\` matrix line-breaks, `\_`, `\|`, and `[1]` inside `<annotation>` are NEVER corrupted.
     let finalHtml = processedLines.join("\n");
-    mathBlocks.forEach((mb, idx) => {
-      finalHtml = finalHtml.replace(`__MATH_BLOCK_${idx}__`, mb);
-    });
-
-    // Replace markers after Markdown rendering so citation metadata stays intact, then unescape Markdown punctuation outside code blocks.
     const withCitations = finalHtml.replace(
       /<code\b[^>]*>[\s\S]*?<\/code>|(\\?)\[(u?\d+(?:[ \t]*,[ \t]*u?\d+)*)\](?:[ \t]*(?:<em>)?\([ \t]*Trang[ \t]*(\d+)[ \t]*\)(?:<\/em>)?)?/gi,
       (match, escaped, markers, statedPage) => {
@@ -3826,10 +3838,16 @@ document.addEventListener("DOMContentLoaded", () => {
         }).join(" ");
       }
     );
-    return withCitations.replace(
+    let unescapedHtml = withCitations.replace(
       /(<(?:code|pre)\b[^>]*>[\s\S]*?<\/(?:code|pre)>)|\\([_*#|<>!~[\]\\`])/gi,
       (m, codeSpan, ch) => codeSpan ? codeSpan : ch
     );
+
+    // Restore protected KaTeX math blocks LAST using callback `() => html` so `$$` / `$&` in annotations stay intact
+    mathBlocks.forEach(({ token, html: mb }) => {
+      unescapedHtml = unescapedHtml.replace(token, () => mb);
+    });
+    return unescapedHtml;
   }
 
   document.addEventListener("keydown", (e) => {
