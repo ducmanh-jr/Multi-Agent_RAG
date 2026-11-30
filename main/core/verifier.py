@@ -210,25 +210,52 @@ def extract_salient_entities(text: str) -> list[str]:
     candidates: list[str] = []
     covered_tails: set[str] = set()
 
-    # 1. Explicit "Model/Method/System/Group/Variant + Identifier" pairs
-    #    (e.g. "Model A", "Model Alpha", "Group B", "Config D", "Mô hình Beta")
+    # 1. Explicit "Model/Method/System/Group/Variant + Generic Role Identifier" pairs
+    #    (e.g. "Model A", "Model Alpha", "Group B", "Config D", "Mô hình Beta", "Nhóm 2").
+    #    When the tail is ALREADY a self-identifying proper/alphanumeric model name (e.g. "StyleGAN2",
+    #    "BigGAN", "CheXNet", "ResNet-50", "AlphaFold2"), let Pass 2 extract the proper name directly
+    #    instead of binding it to a Vietnamese/English prefix ("Mô hình StyleGAN2") absent from English tables.
+    _GENERIC_ROLE_TAILS = frozenset({
+        "alpha", "beta", "gamma", "delta", "epsilon", "theta", "omega",
+        "one", "two", "three", "four", "base", "large", "small", "tiny", "big",
+        "mini", "lite", "pro", "plus", "full", "baseline", "proposed", "ours",
+        "i", "ii", "iii", "iv", "v",
+    })
     for m in re.finditer(
         r"\b(?:Model|Method|System|Group|Config|Variant|Baseline|Dataset|Agent|Worker|Engine|Profile|Nhóm|Mô hình|Hệ thống|Phương pháp)\s+"
         r"([A-Z][A-Za-z0-9._-]{0,23}|[0-9]+)\b",
         clean,
     ):
         tail = m.group(1).strip(".,;:()")
-        if tail.lower() in _ENTITY_STOPWORDS:
+        tail_l = tail.lower()
+        if tail_l in _ENTITY_STOPWORDS:
+            continue
+        is_generic_role_tail = (
+            len(tail) <= 2
+            or tail.isdigit()
+            or tail_l in _GENERIC_ROLE_TAILS
+            or bool(re.match(r"^[vV]\d+(?:\.\d+)?$", tail))
+        )
+        if not is_generic_role_tail:
+            # Self-identifying proper name (e.g. `Mô hình StyleGAN2`, `Hệ thống AlphaFold2`):
+            # extract the bare proper name in Pass 2/3 rather than requiring the literal `Model ` prefix.
             continue
         phrase = " ".join(m.group(0).split()).strip(".,;:()")
         if phrase not in candidates:
             candidates.append(phrase)
-            covered_tails.add(tail.lower())
+            covered_tails.add(tail_l)
 
-    # 2. Alphanumeric model/metric identifiers, hyphenated model tags, or uppercase acronyms
-    #    (e.g., Qwen2.5, BGE-M3, ResNet-50, Hybrid-X, RAG-Sequence, RAG-Seq., MethodR01_BaselineConfig)
+    # 2. Alphanumeric model/metric identifiers, CamelCase model names, technical hyphenated tags, or ALL-CAPS acronyms
+    #    (e.g., Qwen2.5, BGE-M3, ResNet-50, Hybrid-X, U-Net, RAG-Sequence, BigGAN, CheXNet, AlphaFold2, BlackRockAlpha).
+    #    Hyphenated words require either >=2 leading caps, a digit, or an uppercase letter after a hyphen,
+    #    naturally excluding common hyphenated words/loanwords across ALL languages (e.g., X-quang, A-xít, Vắc-xin, Real-time).
     for m in re.finditer(
-        r"\b(?:[A-Z]{2,}[A-Za-z0-9._-]*|[A-Z][a-zA-Z]*[-_]?\d+(?:[.\-_]\w+)*|[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9.]+)+)\b",
+        r"\b(?:"
+        r"[A-Z]{2,}[A-Za-z0-9._-]*"
+        r"|[A-Z][a-zA-Z]*[-_]?\d+(?:[.\-_]\w+)*"
+        r"|[A-Z][A-Za-z0-9]*(?:-[A-Za-z0-9.]+)*-[A-Za-z0-9.]*[A-Z0-9][A-Za-z0-9.]*"
+        r"|[A-Z][a-z]+[A-Z][A-Za-z0-9]*"
+        r")\b",
         clean,
     ):
         tok = m.group(0).strip(",;:()")
@@ -248,7 +275,7 @@ def extract_salient_entities(text: str) -> list[str]:
             and tok_l not in covered_tails
             and tok not in candidates
             and not any(
-                c.lower().startswith(tok_l + "-") or c.lower().endswith("-" + tok_l)
+                c.lower() == tok_l or c.lower().startswith(tok_l + "-") or c.lower().endswith("-" + tok_l)
                 for c in candidates
             )
         ):
@@ -301,6 +328,16 @@ def _entity_matches_text(ent: str, target_lower: str) -> bool:
         search_targets.append(joined_hyphen)
 
     variants = [ent_l]
+    # Symmetrical optional hyphen/space before trailing digits (domain-agnostic):
+    # `CIFAR-10` <-> `CIFAR10` <-> `CIFAR 10`, `ChestX-ray14` <-> `ChestX-ray 14`, `S&P-500` <-> `S&P500`.
+    m_hyph_num = re.match(r"^([a-z][a-z0-9&._-]{1,}?)-(\d+)$", ent_l)
+    if m_hyph_num:
+        variants.append(f"{m_hyph_num.group(1)}{m_hyph_num.group(2)}")
+        variants.append(f"{m_hyph_num.group(1)} {m_hyph_num.group(2)}")
+    m_trail_num = re.match(r"^([a-z][a-z0-9&._-]{1,}?[a-z])(\d+)$", ent_l)
+    if m_trail_num:
+        variants.append(f"{m_trail_num.group(1)}-{m_trail_num.group(2)}")
+        variants.append(f"{m_trail_num.group(1)} {m_trail_num.group(2)}")
     if ent_l.startswith("mô hình "):
         variants.append("model " + ent_l[len("mô hình "):])
     elif ent_l.startswith("nhóm "):
@@ -543,11 +580,16 @@ def check_table_cell_binding(
                 and (not headers[0] or headers[0].lower().startswith("col_"))
                 and any(k in headers[1].lower() for k in ("model", "method", "system", "profile", "task", "name", "dataset"))
             )
+            active_section = ""
             for r_ln in pipe_lines[2:]:
                 if re.match(r"^[\s|:\-]+$", r_ln):
                     continue
                 cols = [c.strip() for c in r_ln.strip("|").split("|")]
                 if len(cols) >= 2:
+                    if cols[0] and all(not c for c in cols[1:]):
+                        # Section divider row (e.g. `| Unconditional |  |  |  |`): scope subsequent rows, never emit empty cells
+                        active_section = cols[0]
+                        continue
                     if has_group_col and len(cols) >= 3:
                         row_hdr = cols[1] or cols[0]
                         val_start = 2
@@ -560,10 +602,11 @@ def check_table_cell_binding(
                     else:
                         row_hdr = cols[0]
                         val_start = 1
+                    scoped_row_hdr = f"{row_hdr} ({active_section})".strip() if active_section else row_hdr
                     for ci in range(val_start, min(len(cols), len(headers))):
                         cells.append({
                             "unit_id": u_id,
-                            "row_header": row_hdr,
+                            "row_header": scoped_row_hdr,
                             "col_header": headers[ci],
                             "value": cols[ci],
                             "unit": col_units[ci] if ci < len(col_units) else "",
@@ -625,6 +668,7 @@ def check_table_cell_binding(
 
 
 _CONTRASTIVE_CLAUSE_SPLIT_RE = re.compile(
+    r"(?<!\bal\.)(?<!\bFig\.)(?<!\bTab\.)(?<!\bEq\.)(?<!\bSec\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<!\bvs\.)(?<!\bDr\.)(?<!\bNo\.)"
     r"(?<=[.!?])\s+|\n+|;\s+|,\s+(?=(?:whereas|while|but|trong khi|còn)\b)",
     re.IGNORECASE,
 )
@@ -647,6 +691,58 @@ def _split_evidence_segments(evidence_text: str) -> list[tuple[str, bool, str]]:
             return
         joined = "\n".join(prose_buf)
         prose_buf.clear()
+        # Structural vertical `booktabs` table grouping (domain-agnostic):
+        # PyMuPDF extracts borderless LaTeX tables as one cell per line (`Model\nIS\nFID\nBigGAN [3]\n9.22\n14.73`).
+        # Unwrapping `\n` on digits would glue row N's numbers onto row N+1's entity name!
+        # Instead, group each row label with its immediately following numeric cell lines and attach the table header.
+        if _is_structured_table_evidence(joined):
+            raw_lines = [ln.strip() for ln in joined.splitlines() if ln.strip()]
+            first_row_idx = None
+            for idx_ln in range(len(raw_lines) - 1):
+                if (
+                    not _BOOKTABS_NUM_CELL_RE.match(raw_lines[idx_ln])
+                    and _BOOKTABS_NUM_CELL_RE.match(raw_lines[idx_ln + 1])
+                ):
+                    first_row_idx = idx_ln
+                    break
+            if first_row_idx is not None:
+                header_text = " ".join(raw_lines[:first_row_idx]).strip()
+                tail_prose_lines: list[str] = []
+                k = first_row_idx
+                while k < len(raw_lines):
+                    cur = raw_lines[k]
+                    if (
+                        not _BOOKTABS_NUM_CELL_RE.match(cur)
+                        and k + 1 < len(raw_lines)
+                        and _BOOKTABS_NUM_CELL_RE.match(raw_lines[k + 1])
+                    ):
+                        if tail_prose_lines:
+                            tp_joined = re.sub(r"(?<=[a-zà-ỹ0-9,])\n(?!\s*\n)", " ", "\n".join(tail_prose_lines))
+                            for seg in _CONTRASTIVE_CLAUSE_SPLIT_RE.split(tp_joined):
+                                s = seg.strip()
+                                if len(s) >= 4:
+                                    segments.append((s, False, ""))
+                            tail_prose_lines.clear()
+                        row_parts = [cur]
+                        k += 1
+                        while k < len(raw_lines) and _BOOKTABS_NUM_CELL_RE.match(raw_lines[k]):
+                            row_parts.append(raw_lines[k])
+                            k += 1
+                        segments.append((" ".join(row_parts), True, header_text))
+                    else:
+                        if not tail_prose_lines and not _BOOKTABS_NUM_CELL_RE.match(cur) and len(cur) <= 45 and not cur.endswith("."):
+                            # Section sub-header inside table (e.g. `Unconditional`, `Conditional`)
+                            header_text = f"{header_text} {cur}".strip()
+                        else:
+                            tail_prose_lines.append(cur)
+                        k += 1
+                if tail_prose_lines:
+                    tp_joined = re.sub(r"(?<=[a-zà-ỹ0-9,])\n(?!\s*\n)", " ", "\n".join(tail_prose_lines))
+                    for seg in _CONTRASTIVE_CLAUSE_SPLIT_RE.split(tp_joined):
+                        s = seg.strip()
+                        if len(s) >= 4:
+                            segments.append((s, False, ""))
+                return
         # Unwrap soft PDF line-breaks mid-sentence (e.g., "...a gain\nof 15 percentage points."
         # or "...for 3.5 days on 8\nP100 GPUs.") while preserving hard paragraph breaks and
         # sentence-final newlines.
@@ -695,15 +791,28 @@ def _split_evidence_segments(evidence_text: str) -> list[tuple[str, bool, str]]:
                         data_start += 1
                         continue
                     break
+                current_header = header_line
                 for row in block[data_start:]:
-                    if not re.match(r"^[\s|:\-]+$", row):
-                        segments.append((row, True, header_line))
+                    if re.match(r"^[\s|:\-]+$", row):
+                        continue
+                    row_cols = [c.strip() for c in row.strip("|").split("|")]
+                    if len(row_cols) >= 2 and row_cols[0] and all(not c for c in row_cols[1:]):
+                        # Section sub-header divider row inside a pipe table (e.g. `| Unconditional |  |  |  |`)
+                        current_header = f"{header_line} {row_cols[0]}".strip()
+                        continue
+                    segments.append((row, True, current_header))
             elif len(block) >= 2:
                 # Headerless separator-free Markdown tables (common in PDF extraction): row 0 is header
                 header_line = f"{table_caption_scope} {block[0]}".strip() if table_caption_scope else block[0]
+                current_header = header_line
                 for row in block[1:]:
-                    if not re.match(r"^[\s|:\-]+$", row):
-                        segments.append((row, True, header_line))
+                    if re.match(r"^[\s|:\-]+$", row):
+                        continue
+                    row_cols = [c.strip() for c in row.strip("|").split("|")]
+                    if len(row_cols) >= 2 and row_cols[0] and all(not c for c in row_cols[1:]):
+                        current_header = f"{header_line} {row_cols[0]}".strip()
+                        continue
+                    segments.append((row, True, current_header))
             else:
                 for row in block:
                     if not re.match(r"^[\s|:\-]+$", row):
@@ -787,19 +896,63 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
                         return False, sub_missing
             return True, []
 
+    # Structural initialism expansion (domain-agnostic, zero metric wordlist):
+    # Maps consecutive Title-Case multi-word terms in the claim (e.g., `Sharpe Ratio` -> `sr`,
+    # `Inception Score` -> `is`, `Dice Similarity Coefficient` -> `dsc`, excluding role labels
+    # like `Model Alpha` / `Group Beta`) to their acronym if that exact acronym appears in the evidence.
+    initialism_map: dict[str, str] = {}
+    for m_init in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,3})\b", claim_text or ""):
+        phrase_str = m_init.group(1)
+        if _ENTITY_ROLE_PREFIX_RE.match(phrase_str):
+            continue
+        words_p = phrase_str.split()
+        acronym = "".join(w[0].lower() for w in words_p)
+        if 2 <= len(acronym) <= 4 and re.search(rf"(?<![a-z0-9]){re.escape(acronym)}(?![a-z0-9])", ev_lower):
+            for w in words_p:
+                initialism_map[w.lower()] = acronym
+
     missing = []
     for ent in entities:
-        if not _entity_matches_text(ent, ev_lower):
+        if not _entity_matches_text(ent, ev_lower) and ent.lower() not in initialism_map:
             missing.append(ent)
 
-    # Reject if NONE of the claimed entities appear in the evidence passage, OR if an explicit
-    # paired label like "Model A" / "Model Alpha" / "Group B" is completely missing from the passage.
+    # Reject if:
+    #  - An explicit paired label like "Model A" / "Model Alpha" / "Group B" is missing, OR
+    #  - NONE of the claimed entities match at all, OR
+    #  - All non-metric subject entities (e.g. fabricated `DeepSeekFund`, `BioNet-7B`) are missing
+    #    even if a generic metric acronym (`SR`, `DSC`, `IS`) happened to match a table header.
     explicit_pair_missing = [
         ent for ent in missing
         if _ENTITY_ROLE_PREFIX_RE.match(ent)
     ]
-    if explicit_pair_missing or len(missing) == len(entities):
-        return False, explicit_pair_missing or missing
+    non_metric_entities = [
+        ent for ent in entities
+        if ent.lower() not in initialism_map and ent.lower().rstrip(".") not in _METRIC_ENTITY_SKIP
+    ]
+    all_subjects_missing = bool(non_metric_entities) and all(ent in missing for ent in non_metric_entities)
+    if (len(missing) == len(entities) or all_subjects_missing) and not explicit_pair_missing:
+        # Academic tables universally label the paper's own method row `Ours` / `Proposed`
+        # instead of repeating the model's acronym (e.g., `Ours (Lsimple)` in DDPM Table 1).
+        # Defer to NLI only when a table row carrying the claimed number(s) explicitly uses `Ours`/`Proposed`.
+        _segs_ours = _split_evidence_segments(evidence_text)
+        _ent_stripped_pre = claim_text
+        for _e in entities:
+            _ent_stripped_pre = re.sub(re.escape(_e), " ", _ent_stripped_pre, flags=re.IGNORECASE)
+        _probe_nums = [n.rstrip("%") for n in (extract_numbers_and_years(_ent_stripped_pre) or claim_nums)]
+        if any(
+            is_r
+            and re.search(r"\b(?:ours|proposed)\b", seg_t, re.IGNORECASE)
+            and all(
+                any(_numeric_tokens_match(pn, sn.rstrip("%")) for sn in extract_numbers_and_years(seg_t))
+                for pn in _probe_nums
+            )
+            for seg_t, is_r, _ in _segs_ours
+        ):
+            all_subjects_missing = False
+            if len(missing) == len(entities):
+                missing = []
+    if explicit_pair_missing or len(missing) == len(entities) or all_subjects_missing:
+        return False, explicit_pair_missing or [e for e in non_metric_entities if e in missing] or missing
 
     # Table-level row/column/unit guard when evidence contains a Markdown pipe table
     pipe_lines = [ln.strip() for ln in (evidence_text or "").splitlines() if ln.strip().startswith("|") and ln.strip().endswith("|")]
@@ -813,7 +966,9 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
     if len(segments) >= 2:
         present_entities = [
             e for e in entities
-            if _entity_matches_text(e, ev_lower) and e.lower().rstrip(".") not in _METRIC_ENTITY_SKIP
+            if _entity_matches_text(e, ev_lower)
+            and e.lower().rstrip(".") not in _METRIC_ENTITY_SKIP
+            and e.lower() not in initialism_map
         ]
         if present_entities:
             seg_info: list[tuple[str, bool, str, list[str], list[str], set[str]]] = []
@@ -834,8 +989,17 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
             def _is_bare_year_tok(tok: str) -> bool:
                 return bool(re.match(r"^(?:19\d\d|20\d\d)$", tok))
 
+            # Skip digits that only occur inside an entity identifier name (e.g. `10` in `CIFAR-10`,
+            # `50` in `ResNet-50`) when the claim has standalone numeric measurements to bind.
+            ent_stripped_claim = claim_text
+            for _e in entities:
+                ent_stripped_claim = re.sub(re.escape(_e), " ", ent_stripped_claim, flags=re.IGNORECASE)
+            standalone_claim_nums = {n.rstrip("%") for n in extract_numbers_and_years(ent_stripped_claim)}
+
             for c_num in claim_nums:
                 c_core = c_num.rstrip("%")
+                if standalone_claim_nums and c_core not in standalone_claim_nums:
+                    continue
                 c_is_year = _is_bare_year_tok(c_core)
                 c_units = claim_num_units.get(c_core, set())
                 num_segs = [
@@ -855,6 +1019,20 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
                     if any(
                         _entity_matches_text(ent, seg_info[idx][0])
                         or (seg_info[idx][1] and _entity_in_table_header(ent, seg_info[idx][2]))
+                        for idx in num_segs
+                    ):
+                        continue
+                    # First-person paper-author co-reference: when `c_num` is in a prose sentence written
+                    # with `we`/`our` AND another `present_entity` from the claim (e.g., dataset `ChestX-ray14`)
+                    # already co-occurs with `c_num` in that sentence, the paper's named model (`CheXNet`)
+                    # co-refers with `we`/`our` rather than representing a swapped competitor.
+                    if any(
+                        not seg_info[idx][1]
+                        and re.search(r"\b(?:we|our)\b", seg_info[idx][0])
+                        and any(
+                            pe != ent and _entity_matches_text(pe, seg_info[idx][0])
+                            for pe in present_entities
+                        )
                         for idx in num_segs
                     ):
                         continue
@@ -1809,13 +1987,31 @@ def _is_cross_lingual_or_symbolic_math(claim: str, evidence: str) -> bool:
     return False
 
 
+_BOOKTABS_NUM_CELL_RE = re.compile(
+    r"^\s*[≤≥<>±~−\-]?\d+(?:[.,]\d+)?(?:\s*[±]\s*\d+(?:[.,]\d+)?)?(?:\s*%)?(?:\s*\([^)]{1,24}\))?\s*$"
+)
+
+
 def _is_structured_table_evidence(evidence: str) -> bool:
-    """Detects Markdown/pipe-delimited table evidence where 278M NLI encoders under-entail valid row claims."""
+    """
+    Detects both pipe-delimited Markdown tables AND PyMuPDF-flattened LaTeX `booktabs` tables
+    (e.g., DDPM Table 1 / CheXNet Table 2 where each cell is extracted on its own short line)
+    where 278M NLI encoders under-entail valid row claims.
+    """
     e_str = str(evidence or "")
     if " | " in e_str:
         return True
     if e_str.count("|") >= 4 and "\n" in e_str:
         return True
+    lines = [ln.strip() for ln in e_str.splitlines() if ln.strip()]
+    if len(lines) >= 8:
+        short_lines = [ln for ln in lines if len(ln) <= 45]
+        num_cell_lines = [ln for ln in short_lines if _BOOKTABS_NUM_CELL_RE.match(ln)]
+        has_table_marker = bool(re.search(r"\b(?:Table|Tab\.|Bảng)\s*[A-Z]?\d+[:.\s]", e_str, re.IGNORECASE))
+        if has_table_marker and len(num_cell_lines) >= 4:
+            return True
+        if len(num_cell_lines) >= 6 and len(short_lines) / len(lines) >= 0.6:
+            return True
     return False
 
 
@@ -1937,14 +2133,22 @@ def specialist_nli(pairs, client, *, finetuned):
             "rationale": reason,
         }
         results.append(entry)
-        # Small encoder NLI (mDeBERTa/BGE 278M) struggles on EN<->VI translation, symbolic math, and pipe tables.
-        # Escalate qualifying non-SUPPORT (cross-lingual/math) or NOT_ENOUGH_INFO (structured tables) pairs to Qwen3-8B on GPU 0.
+        # Small encoder NLI (mDeBERTa/BGE 278M) struggles on EN<->VI translation, symbolic math, pipe/booktabs tables,
+        # and entity/dataset paraphrases (`CIFAR10` vs `CIFAR-10`) even when all claim numbers appear in evidence.
+        # Escalate qualifying non-SUPPORT (cross-lingual/math) or NOT_ENOUGH_INFO (tables / numeric-matched prose)
+        # pairs to Qwen3 on GPU 0 (still cross-family independent from Gemini).
+        has_num_match_nei = (
+            verdict == "NOT_ENOUGH_INFO"
+            and bool(extract_numbers_and_years(pair["claim"]))
+            and check_numerical_and_date_consistency(pair["claim"], pair["evidence"])[0]
+        )
         should_escalate = (
             finetuned
             and valid_conf
             and (
                 (verdict != "SUPPORT" and _is_cross_lingual_or_symbolic_math(pair["claim"], pair["evidence"]))
                 or (verdict == "NOT_ENOUGH_INFO" and _is_structured_table_evidence(pair["evidence"]))
+                or has_num_match_nei
             )
         )
         if should_escalate:
@@ -1982,15 +2186,41 @@ def _extract_focused_evidence_window(claim_text: str, full_evidence: str, max_ch
     if pos < 0 and len(lower_claim) >= 30:
         pos = lower_text.find(lower_claim[:40])
     if pos < 0:
-        # Try matching normalized whitespace/hyphenation snippets
-        words = [w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", lower_claim) if len(w) >= 4]
-        if words:
+        # Score sliding windows prioritizing exact numeric tokens (+6.0) and salient entities (+4.0)
+        # over generic prose words (+1.0), so pages containing both a table (with abbreviated headers
+        # like `IS`, `FID`, `SR`) and a prose discussion never slide away from the table rows.
+        c_nums = list(dict.fromkeys(n.rstrip("%") for n in extract_numbers_and_years(claim)))
+        c_ents = list(dict.fromkeys(extract_salient_entities(claim)))
+        words = sorted({
+            w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", lower_claim)
+            if len(w) >= 4 and w not in _MATCH_STOPWORDS
+        })
+        if c_nums or c_ents or words:
+            num_pats = [
+                re.compile(
+                    rf"(?<!\d)(?:{re.escape(n)}|{re.escape(n.replace('.', ','))})(?!\d)"
+                )
+                for n in c_nums
+            ]
             best_pos = 0
-            best_score = -1
-            step = max(120, max_chars // 4)
-            for start in range(0, max(1, len(text) - max_chars + step), step):
+            best_score = -1.0
+            step = max(80, max_chars // 6)
+            starts = list(range(0, max(1, len(text) - max_chars + 1), step))
+            tail_start = max(0, len(text) - max_chars)
+            if not starts or starts[-1] != tail_start:
+                starts.append(tail_start)
+            for start in starts:
                 window = lower_text[start:start + max_chars]
-                score = sum(1 for w in words if w in window)
+                score = 0.0
+                for npat in num_pats:
+                    if npat.search(window):
+                        score += 6.0
+                for ent in c_ents:
+                    if _entity_matches_text(ent, window):
+                        score += 4.0
+                for w in words:
+                    if w in window:
+                        score += 1.0
                 if score > best_score:
                     best_score = score
                     best_pos = start
@@ -2029,7 +2259,22 @@ def _extract_sentence_focused_premise(
     if len(text) <= max_chars:
         return text
     if _is_structured_table_evidence(text):
-        return _extract_focused_evidence_window(anchor_quote or claim_text, text, max_chars=900)
+        if len(text) <= 1200:
+            return text
+        tbl_anchor = claim_text
+        if anchor_quote and (
+            not extract_numbers_and_years(claim_text)
+            or check_numerical_and_date_consistency(claim_text, anchor_quote)[0]
+        ):
+            tbl_anchor = anchor_quote
+        focused = _extract_focused_evidence_window(tbl_anchor or claim_text, text, max_chars=960)
+        # Keep the leading table caption + column header lines attached so vertical booktabs/Markdown rows
+        # remain anchored to their metric columns (e.g., `Table 1: CIFAR10 results. Model IS FID`).
+        hdr_lines = [ln for ln in text.splitlines()[:6] if ln.strip()]
+        hdr_prefix = "\n".join(hdr_lines)[:260].strip()
+        if hdr_prefix and hdr_prefix[:40] not in focused:
+            return f"{hdr_prefix}\n...\n{focused}"
+        return focused
 
     # Build exact (start, end, sentence_str) spans preserving offsets inside `text`
     spans: list[tuple[int, int, str]] = []
@@ -2127,6 +2372,8 @@ def review_claims(state, reviewer: Optional[Callable] = None):
         claims = [{"id": "claim_1", "text": answer.strip()}]
     verified, rejected, gaps = [], [], []
     raw_spans = [s for s in state.get("evidence_spans") or [] if isinstance(s, dict)]
+    synthesized_spans: list[dict[str, Any]] = []
+    synth_covered_units: set[str] = set()
     valid_span_objs = {
         s.get("id"): s
         for s in raw_spans
@@ -2164,6 +2411,23 @@ def review_claims(state, reviewer: Optional[Callable] = None):
                 best_premise = linked[0]
             elif best_premise is None and units:
                 best_premise = find_best_supporting_unit(search_probe, units, min_overlap=0.05)
+            # If the Summarizer mis-linked a claim with specific numeric values to a chunk lacking those
+            # numbers (e.g., citing Algorithm 1 p.4 instead of Table 1 p.5), recover the true supporting unit
+            # from the full retrieved `units` pool so NLI checks the right table/passage!
+            if best_premise is not None and units and len(units) > 1:
+                c_nums_probe = extract_numbers_and_years(c["text"])
+                bp_txt = str(best_premise.get("text") or best_premise.get("content") or "")
+                bp_doc = best_premise.get("doc_id")
+                if c_nums_probe and not check_numerical_and_date_consistency(c["text"], bp_txt)[0]:
+                    num_exact_units = [
+                        u for u in units
+                        if (not bp_doc or u.get("doc_id") == bp_doc)
+                        and check_numerical_and_date_consistency(c["text"], str(u.get("text") or u.get("content") or ""))[0]
+                    ]
+                    if num_exact_units:
+                        recovered = find_best_supporting_unit(c["text"], num_exact_units, min_overlap=0.0) or num_exact_units[0]
+                        best_premise = recovered
+                        anchor_quote = ""
             premises.append(best_premise)
             anchors.append(anchor_quote or c["text"])
         pairs = [
@@ -2298,8 +2562,39 @@ def review_claims(state, reviewer: Optional[Callable] = None):
                         num_ok_q, date_ok_q, miss_q = check_numerical_and_date_consistency(claim["text"], quote)
                         if not (num_ok_q and date_ok_q):
                             num_ok_g, date_ok_g, miss_g = check_numerical_and_date_consistency(claim["text"], guard_context)
-                            if not (num_ok_g and date_ok_g) and has_anaphora and full_unit_text:
+                            if not (num_ok_g and date_ok_g) and full_unit_text and (
+                                has_anaphora
+                                or (isinstance(unit, dict) and str(unit.get("unit_type") or "").lower() == "table")
+                                or _is_structured_table_evidence(full_unit_text)
+                            ):
                                 num_ok_g, date_ok_g, miss_g = check_numerical_and_date_consistency(claim["text"], full_unit_text)
+                            if not (num_ok_g and date_ok_g) and isinstance(unit, dict) and (
+                                str(unit.get("unit_type") or "").lower() == "table"
+                                or _is_structured_table_evidence(full_unit_text)
+                            ):
+                                # Allow numbers from explicit `Table X` captions on the same (doc_id, page_no)
+                                u_doc = unit.get("doc_id")
+                                u_page = unit.get("page_no")
+                                if u_doc and type(u_page) is int:
+                                    same_page_caps = []
+                                    for other_u in units:
+                                        if (
+                                            isinstance(other_u, dict)
+                                            and other_u.get("doc_id") == u_doc
+                                            and other_u.get("page_no") == u_page
+                                        ):
+                                            o_txt = str(other_u.get("text") or other_u.get("content") or "")
+                                            for cm in re.finditer(
+                                                r"(?:^|\n)\s*(?:Table|Tab\.|Bảng)\s*[A-Z]?\d+[:.\s][^\n]{0,280}",
+                                                o_txt,
+                                                re.IGNORECASE,
+                                            ):
+                                                same_page_caps.append(cm.group(0))
+                                    if same_page_caps:
+                                        num_ok_g, date_ok_g, miss_g = check_numerical_and_date_consistency(
+                                            claim["text"],
+                                            full_unit_text + "\n" + "\n".join(same_page_caps),
+                                        )
                             if not (num_ok_g and date_ok_g):
                                 status = "NOT_ENOUGH_INFO"
                                 bad_nums = ", ".join(miss_g or miss_q) or "không khớp"
@@ -2335,6 +2630,59 @@ def review_claims(state, reviewer: Optional[Callable] = None):
                             bound_span_ids = quote_matched_sids
                     if not bound_span_ids and u_span_ids:
                         bound_span_ids = u_span_ids
+                    has_covering_span = bool(bound_span_ids) or (
+                        unit["id"] in synth_covered_units
+                        and any(
+                            sp.get("source_unit_id") == unit["id"]
+                            and check_numerical_and_date_consistency(claim["text"], str(sp.get("quote") or ""))[0]
+                            for sp in synthesized_spans
+                        )
+                    )
+                    if not has_covering_span:
+                        # Check whether an existing valid span on this verified unit already covers the claim's numbers
+                        existing_for_unit = [
+                            sid for sid, uid_val in spans.items()
+                            if uid_val == unit["id"]
+                            and check_numerical_and_date_consistency(claim["text"], span_quotes.get(sid, ""))[0]
+                        ]
+                        if existing_for_unit:
+                            has_covering_span = True
+                    if not has_covering_span and unit.get("doc_id") and type(unit.get("page_no")) is int:
+                        # Synthesize a deterministic verbatim EvidenceSpan from the verified SourceUnit
+                        # so `audit_claim_citations` never discards a verified table/equation claim as unlinked.
+                        raw_u_text = str(unit.get("text") or unit.get("content") or "").strip()
+                        if raw_u_text:
+                            is_tbl_u = (
+                                str(unit.get("unit_type") or "").lower() == "table"
+                                or _is_structured_table_evidence(raw_u_text)
+                            )
+                            if is_tbl_u and len(raw_u_text) <= 1800:
+                                synth_quote = raw_u_text
+                            else:
+                                synth_quote = _extract_focused_evidence_window(
+                                    (quote if isinstance(quote, str) and quote.strip() else claim["text"]),
+                                    raw_u_text,
+                                    max_chars=900 if is_tbl_u else 650,
+                                )
+                            if synth_quote:
+                                from core.state import EvidenceSpan
+
+                                used_sids = set(valid_span_objs) | {sp["id"] for sp in synthesized_spans}
+                                new_sid = f"ev_fc_{len(raw_spans) + len(synthesized_spans) + 1}"
+                                while new_sid in used_sids:
+                                    new_sid = f"{new_sid}_x"
+                                new_sp = EvidenceSpan(
+                                    id=new_sid,
+                                    quote=synth_quote,
+                                    source_unit_id=unit["id"],
+                                    doc_id=unit["doc_id"],
+                                    page_no=unit["page_no"],
+                                    bbox=unit.get("bbox"),
+                                ).to_dict()
+                                synthesized_spans.append(new_sp)
+                                synth_covered_units.add(unit["id"])
+                                # Keep bound_span_ids=None so `_result()` preserves `[unit["id"]]` contract
+                                # (audit_claim_citations resolves `unit["id"]` via `by_unit` to `new_sid`).
                 checked = _result(claim, status, str(reason), unit, evidence_ids=bound_span_ids)
             if checked["status"] == "SUPPORT":
                 verified.append(checked)
@@ -2344,7 +2692,15 @@ def review_claims(state, reviewer: Optional[Callable] = None):
     label = "support" if verified and not rejected else "not_enough_info"
     if any(r["status"] == "CONTRADICT" for r in rejected):
         label = "contradict"
-    return {"fact_check_label": label, "verified_claims": verified, "rejected_claims": rejected, "evidence_gaps": gaps}
+    out_res: dict[str, Any] = {
+        "fact_check_label": label,
+        "verified_claims": verified,
+        "rejected_claims": rejected,
+        "evidence_gaps": gaps,
+    }
+    if synthesized_spans:
+        out_res["evidence_spans"] = [*raw_spans, *synthesized_spans]
+    return out_res
 
 
 def evaluate_inner_critic_fast(

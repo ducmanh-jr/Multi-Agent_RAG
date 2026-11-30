@@ -127,6 +127,10 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
                 script_tokens.add(f"^{exp}")
         for yr in re.findall(r"(?<=[A-Za-z])((?:19|20)\d{2})(?!\d)", cleaned):
             plain_tokens.add(yr)
+        # Recognize alphanumeric-attached identifier/dataset digits (e.g. `CIFAR10` <-> `CIFAR-10`,
+        # `S&P500` <-> `S&P-500`, `ResNet50` <-> `ResNet-50`, `ChestX-ray14` <-> `ChestX-ray 14`).
+        for att in re.findall(r"(?<=[A-Za-z])(\d{1,4})(?!\d)", cleaned):
+            plain_tokens.add(att)
     return plain_tokens | script_tokens
 
 
@@ -267,16 +271,43 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
             if cited_spans
             else set()
         )
-        # Allow bare 4-digit benchmark years from the same SourceUnit's table caption (e.g. `Table 2: ... newstest2014`)
+        # Allow table header years/numbers (e.g. `Yao et al. (2017)`) and same-page `Table X` caption
+        # numbers (e.g. `Table 2. ... all 14 pathologies`, `Table 2: ... newstest2014`) when a claim
+        # cites a structured table SourceUnit, without relaxing verification on unrelated prose.
+        table_pages: set[tuple[str, int]] = set()
         for eid in evidence_ids:
             for src_u in units_by_span.get(eid) or []:
                 u_txt = evidence_quote(src_u)
-                if "|" in u_txt:
-                    for ln in u_txt.splitlines()[:3]:
-                        if re.match(r"^\s*(?:Table|Tab\.|Bảng)\s*[A-Z]?\d+", ln, re.IGNORECASE):
-                            for tok in _numeric_literals(ln, for_source=True):
-                                if re.match(r"^(?:19|20)\d{2}$", tok):
-                                    quoted_values.add(tok)
+                is_tbl_u = (
+                    str(src_u.get("unit_type") or "").lower() == "table"
+                    or "|" in u_txt
+                    or bool(re.search(r"(?m)^\s*(?:Table|Tab\.|Bảng)\s*[A-Z]?\d+[:.\s]", u_txt, re.IGNORECASE))
+                )
+                if not is_tbl_u:
+                    continue
+                loc_u = citation_location(src_u)
+                if loc_u:
+                    table_pages.add(loc_u)
+                for ln in u_txt.splitlines()[:4]:
+                    if "|" in ln or re.match(r"^\s*(?:Table|Tab\.|Bảng)\s*[A-Z]?\d+", ln, re.IGNORECASE):
+                        for tok in _numeric_literals(ln, for_source=True):
+                            if re.match(r"^(?:19|20)\d{2}$", tok):
+                                quoted_values.add(tok)
+        if table_pages:
+            for su in state.get("source_units") or []:
+                if not isinstance(su, dict):
+                    continue
+                if citation_location(su) not in table_pages:
+                    continue
+                su_txt = evidence_quote(su)
+                for cap_m in re.finditer(
+                    r"(?:^|\n)\s*(?:Table|Tab\.|Bảng)\s*[A-Z]?\d+[:.\s][^\n]{0,280}",
+                    su_txt,
+                    re.IGNORECASE,
+                ):
+                    for tok in _numeric_literals(cap_m.group(0), for_source=True):
+                        if not tok.startswith(("^", "_")):
+                            quoted_values.add(tok)
         missing_values = sorted(_numeric_literals(text) - quoted_values) if evidence_ids else []
 
         derivation_spec = (

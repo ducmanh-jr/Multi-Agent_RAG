@@ -553,12 +553,34 @@ def _check_cross_lingual_target_absence(
 
     # 2. For Vietnamese queries over English docs, verify embedded scientific/chemical loanwords
     if query_is_vietnamese and not doc_is_vietnamese:
+        # Domain-agnostic multi-word initialism resolution (e.g., `Sharpe Ratio` -> `SR`,
+        # `Dice Similarity Coefficient` -> `DSC`, `Inception Score` -> `IS`): zero wordlist!
+        initialism_covered: set[str] = set()
+        for m_init in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,3})\b", clean_q):
+            words_p = m_init.group(1).split()
+            acronym = "".join(w[0].lower() for w in words_p)
+            if 2 <= len(acronym) <= 4 and any(
+                re.search(rf"(?<![a-z0-9]){re.escape(acronym)}(?![a-z0-9])", dl)
+                for dl in all_doc_lower
+            ):
+                initialism_covered.update(w.lower() for w in words_p)
+
         for term in foreign_terms:
             if not _is_non_vietnamese_loanword(term):
                 continue
-            if not _matches_loanword_in_doc(term, source_units, doc_l, doc_unaccent, query_has_accents):
-                if term.lower() not in missing:
-                    missing.append(term.lower())
+            t_low = term.lower()
+            if t_low in initialism_covered:
+                continue
+            if _matches_loanword_in_doc(term, source_units, doc_l, doc_unaccent, query_has_accents):
+                continue
+            # Pure morphological derivation check (e.g. `virus` <-> `viral`, `nucleus` <-> `nuclear`, `fungus` <-> `fungal`)
+            stem = re.sub(r"(?:us|is|um|on|a|e)$", "", t_low)
+            if len(t_low) >= 5 and len(stem) >= 3 and stem != t_low:
+                morph_re = re.compile(rf"(?<![a-z0-9]){re.escape(stem)}(?:al|ic|ar|ous|es|s|ity|ing|ed)(?![a-z0-9])")
+                if any(morph_re.search(dl) for dl in all_doc_lower):
+                    continue
+            if t_low not in missing:
+                missing.append(t_low)
 
     return missing
 
