@@ -5137,6 +5137,889 @@ def test_wave10_step5_per_agent_autonomy_ablation_trace_and_hybrid_x(tmp_path):
     assert sw_res["outcomes"]["credit_attribution_level"] == "question_level_only"
 
 
+def test_wave11_p0_table_span_linkage_and_caption_audit():
+    """
+    Wave 11 P0 (H03):
+      1. When FactChecker verifies claims against a Markdown table SourceUnit whose id wasn't covered
+         in `evidence_spans`, `verify_claims_nli` synthesizes a grounded verbatim EvidenceSpan so
+         `audit_claim_citations` never drops verified table claims into `unresolved_evidence`.
+      2. Table header years (`Yao et al. (2017)`) and same-page `Table X` caption numbers (`14 pathologies`)
+         are recognized during `audit_claim_citations` without allowing fabricated numbers (`99%`).
+    """
+    from core.citation_audit import audit_claim_citations
+    from core.verifier import review_claims
+
+    table_md = (
+        "| Pathology | Wang et al. (2017) | Yao et al. (2017) | CheXNet (ours) |\n"
+        "| --- | --- | --- | --- |\n"
+        "| Atelectasis | 0.716 | 0.772 | 0.8094 |\n"
+        "| Cardiomegaly | 0.807 | 0.904 | 0.9248 |\n"
+        "| Effusion | 0.784 | 0.859 | 0.8638 |\n"
+        "| Infiltration | 0.609 | 0.695 | 0.7345 |\n"
+        "| Mass | 0.706 | 0.792 | 0.8676 |\n"
+        "| Nodule | 0.671 | 0.717 | 0.7802 |\n"
+        "| Pneumonia | 0.633 | 0.713 | 0.7680 |\n"
+        "| Pneumothorax | 0.806 | 0.841 | 0.8887 |\n"
+        "| Consolidation | 0.708 | 0.788 | 0.7901 |\n"
+        "| Edema | 0.835 | 0.882 | 0.8878 |\n"
+        "| Emphysema | 0.815 | 0.829 | 0.9371 |\n"
+        "| Fibrosis | 0.769 | 0.767 | 0.8047 |\n"
+        "| Pleural Thickening | 0.708 | 0.765 | 0.8062 |\n"
+        "| Hernia | 0.767 | 0.914 | 0.9164 |"
+    )
+    caption_text = (
+        "Table 2. CheXNet outperforms the best published results on all 14 pathologies in the ChestX-ray14 dataset."
+    )
+    tbl_unit = {
+        "id": "chexnet_p3_t1",
+        "doc_id": "rajpurkar2017_chexnet",
+        "page_no": 3,
+        "unit_type": "table",
+        "text": table_md,
+    }
+    cap_unit = {
+        "id": "chexnet_p3_cap",
+        "doc_id": "rajpurkar2017_chexnet",
+        "page_no": 3,
+        "unit_type": "text",
+        "text": caption_text,
+    }
+    state = {
+        "query": "Điểm AUROC của CheXNet cho Cardiomegaly và Atelectasis so với Yao et al. (2017)?",
+        "answer": (
+            "Trong bảng so sánh 14 bệnh lý, CheXNet đạt điểm AUROC là 0.9248 cho bệnh Cardiomegaly và Yao et al. (2017) đạt 0.904. "
+            "Đối với bệnh Atelectasis, CheXNet đạt 0.8094 so với Yao et al. (2017) là 0.772."
+        ),
+        "source_units": [tbl_unit, cap_unit],
+        "evidence_spans": [],  # Intentionally missing span for table unit!
+        "claims": [
+            {
+                "id": "c1",
+                "text": "Trong bảng so sánh 14 bệnh lý, CheXNet đạt điểm AUROC là 0.9248 cho bệnh Cardiomegaly và Yao et al. (2017) đạt 0.904.",
+                "evidence_ids": ["chexnet_p3_t1"],
+            },
+            {
+                "id": "c2",
+                "text": "Đối với bệnh Atelectasis, CheXNet đạt 0.8094 so với Yao et al. (2017) là 0.772.",
+                "evidence_ids": ["chexnet_p3_t1"],
+            },
+        ],
+    }
+
+    def _fake_nli(pairs):
+        return [
+            {"claim_id": p["claim_id"], "status": "SUPPORT", "quote": p["evidence"], "rationale": "ok"}
+            for p in pairs
+        ]
+
+    fc_out = review_claims(state, reviewer=_fake_nli)
+    assert len(fc_out["verified_claims"]) == 2
+    merged_state = {**state, **fc_out}
+    audit = audit_claim_citations(merged_state)
+    assert audit["claims"]["c1"]["status"] == "verified", f"c1 failed audit: {audit['claims']['c1']}"
+    assert audit["claims"]["c2"]["status"] == "verified", f"c2 failed audit: {audit['claims']['c2']}"
+    assert audit["claims"]["c1"]["evidence_ids"]
+    assert audit["claims"]["c2"]["evidence_ids"]
+
+    # Negative check: a fabricated number (99%) must STILL be rejected by audit_claim_citations!
+    bad_state = {
+        **merged_state,
+        "verified_claims": [
+            {
+                "claim_id": "c_bad",
+                "claim_text": "Trong bảng so sánh 14 bệnh lý, CheXNet đạt 99% cho Cardiomegaly.",
+                "status": "SUPPORT",
+                "evidence_ids": audit["claims"]["c1"]["evidence_ids"],
+            }
+        ],
+    }
+    bad_audit = audit_claim_citations(bad_state)
+    assert bad_audit["claims"]["c_bad"]["status"] == "missing_numeric_evidence"
+    assert "99%" in bad_audit["claims"]["c_bad"]["missing_values"]
+
+
+def test_wave11_p0_booktabs_table_nli_escalation():
+    """
+    Wave 11 P0 (H05):
+      PyMuPDF-flattened LaTeX `booktabs` tables (one cell per line, NO `|` pipe characters, e.g. DDPM Table 1)
+      must be detected by `_is_structured_table_evidence()` and preserve table headers + target rows in
+      `_extract_sentence_focused_premise()` so `specialist_nli` escalates `NOT_ENOUGH_INFO` pairs to Qwen3.
+    """
+    from core.verifier import (
+        _extract_sentence_focused_premise,
+        _is_structured_table_evidence,
+        specialist_nli,
+    )
+
+    ddpm_table1 = (
+        "Table 1: CIFAR10 results. NLL measured in bits/dim.\n"
+        "Model\nIS\nFID\nNLL Test (Train)\n"
+        "Conditional\n"
+        "EBM [11]\n8.30\n37.9\n"
+        "JEM [17]\n8.76\n38.4\n"
+        "BigGAN [3]\n9.22\n14.73\n"
+        "StyleGAN2 + ADA (v1) [29]\n10.06\n2.67\n"
+        "Unconditional\n"
+        "Gated PixelCNN [59]\n4.60\n65.93\n3.03 (2.90)\n"
+        "EBM [11]\n6.78\n38.2\n"
+        "NCSN [55]\n8.87±0.12\n25.32\n"
+        "SNGAN [39]\n8.22±0.05\n21.7\n"
+        "StyleGAN2 + ADA (v1) [29]\n9.74 ± 0.05\n3.26\n"
+        "Ours (L, fixed isotropic Σ)\n7.67±0.13\n13.51\n≤3.70 (3.69)\n"
+        "Ours (Lsimple)\n9.46±0.11\n3.17\n≤3.75 (3.72)\n"
+    )
+    assert _is_structured_table_evidence(ddpm_table1) is True
+    # Ordinary prose must NOT be classified as a structured table
+    prose = "The Transformer uses multi-head self-attention with 8 heads and d_model = 512. Training took 3.5 days."
+    assert _is_structured_table_evidence(prose) is False
+
+    # Premise extraction on booktabs table must keep BOTH table header AND Ours (Lsimple) row
+    claim_ddpm = "The unconditional DDPM (Ours (Lsimple)) achieves an Inception Score of 9.46±0.11 and an FID score of 3.17 on CIFAR-10."
+    premise = _extract_sentence_focused_premise(claim_ddpm, "", ddpm_table1)
+    assert "Table 1" in premise and "9.46" in premise and "3.17" in premise
+
+    # Verify specialist_nli escalates NOT_ENOUGH_INFO on booktabs table to Qwen3 batch endpoint
+    escalated_calls = []
+
+    class _FakeClient:
+        class _Settings:
+            REMOTE_INFERENCE_URL = "http://fake-kaggle"
+            REMOTE_TIMEOUT_SECONDS = 30.0
+
+        settings = _Settings()
+
+        def call_kaggle_specialist(self, **kwargs):
+            claim = kwargs["payload"]["claims"][0]
+            return {
+                "evaluations": [
+                    {"claim": claim, "verdict": "NOT_ENOUGH_INFO", "confidence": 0.54, "reason": "BGE NLI Head: NOT_ENOUGH_INFO (p=0.54)"}
+                ]
+            }
+
+        def _post_worker(self, base_url, endpoint, payload, timeout=30.0, adapter="none"):
+            escalated_calls.append((base_url, endpoint, payload))
+
+            class _Resp:
+                status_code = 200
+
+                def json(self):
+                    return {
+                        "text": '{"evaluations": [{"claim_id": "c1", "verdict": "SUPPORT", "confidence": 0.96, "reason": "Row Ours (Lsimple) lists IS 9.46±0.11 and FID 3.17."}]}'
+                    }
+
+            return _Resp()
+
+    res = specialist_nli([{"claim_id": "c1", "claim": claim_ddpm, "evidence": premise}], _FakeClient(), finetuned=True)
+    assert len(escalated_calls) == 1, "Expected booktabs table NOT_ENOUGH_INFO to escalate to Qwen3"
+    assert res[0]["status"] == "SUPPORT"
+
+    # Metric name `Inception Score` in claim must NOT fail entity-binding against table header `IS`
+    from core.verifier import check_entity_value_binding
+
+    biggan_claim = "Table 1 reports that BigGAN achieves an Inception Score of 9.22 and an FID score of 14.73."
+    assert check_entity_value_binding(biggan_claim, ddpm_table1)[0] is True
+
+
+def test_wave11_p0_latex_display_and_inline_wrapping():
+    """
+    Wave 11 P0 (H09, H04, H08):
+      1. Long LHS LaTeX equations (`\\frac{\\partial}{\\partial \\mathbf{x}}...`) must NEVER be sliced mid-command
+         like `\\mat\\n$$\\nhbf{x}}`.
+      2. Bare LaTeX equations with `\\mathcal`, `\\mathbf`, `\\tilde`, `\\boldsymbol` (`H04`) and bare inline LaTeX
+         symbols (`\\alpha_N = 0.076`, `\\epsilon_theta`, `\\epsilon`) (`H08`, `H04`) must be cleanly wrapped for KaTeX.
+    """
+    from agents.agent5_writer.components.report_builder import build_academic_report
+
+    claims = [
+        {
+            "claim": r"Quy tắc dây chuyền vector tổng quát được định nghĩa bằng công thức nhân ma trận Jacobian: \frac{\partial}{\partial \mathbf{x}}\mathbf{f}(\mathbf{g}(\mathbf{x})) = \frac{\partial \mathbf{f}}{\partial \mathbf{g}} \frac{\partial \mathbf{g}}{\partial \mathbf{x}}.",
+            "evidence_ids": ["e1"],
+        },
+        {
+            "claim": r"Quá trình khuếch tán thuận có điều kiện q(x_{t-1} | x_t, x_0) được định nghĩa là một phân phối chuẩn q(mathbf{x}_{t-1}|\mathbf{x}_{t},\mathbf{x}_{0}) = \mathcal{N}(\mathbf{x}_{t-1}; \tilde{\boldsymbol{\mu}}_{t}(\mathbf{x}_{t}, \mathbf{x}_{0}), \tilde{\beta}_{t}\mathbf{I}).",
+            "evidence_ids": ["e2"],
+        },
+        {
+            "claim": r"Số mũ power-law cho kích thước mô hình N có giá trị \alpha_N = 0.076 và mạng \epsilon_theta dự đoán nhiễu \epsilon.",
+            "evidence_ids": ["e3"],
+        },
+    ]
+    spans = [
+        {"id": "e1", "doc_id": "matcalc", "page_no": 23, "quote": "Vector chain rule"},
+        {"id": "e2", "doc_id": "ddpm", "page_no": 3, "quote": "Forward process posterior"},
+        {"id": "e3", "doc_id": "scaling", "page_no": 10, "quote": "alpha_N = 0.076"},
+    ]
+    md, data = build_academic_report(
+        query="Công thức Jacobian, DDPM và Scaling Laws?",
+        verified_claims=claims,
+        rejected_claims=[],
+        retrieved_docs=[],
+        evidence_spans=spans,
+        answer_language="vi",
+    )
+    ans = data["academic_report"]
+    # 1. Must NOT split \mathbf{x} into \mat + hbf{x}
+    assert r"\mat\n" not in ans and "\nhbf{x}" not in ans, f"Broken LaTeX split detected:\n{ans}"
+    assert r"\frac{\partial}{\partial \mathbf{x}}\mathbf{f}(\mathbf{g}(\mathbf{x})) = \frac{\partial \mathbf{f}}{\partial \mathbf{g}} \frac{\partial \mathbf{g}}{\partial \mathbf{x}}" in ans
+    # 2. H04 equation must be wrapped in $$...$$ and fix bare `mathbf{` -> `\mathbf{`
+    assert "$$" in ans and r"q(\mathbf{x}_{t-1}|\mathbf{x}_{t},\mathbf{x}_{0}) = \mathcal{N}" in ans, f"H04 math not properly wrapped:\n{ans}"
+    # 3. H08/H04 inline symbols must be wrapped in $...$ and fix `\epsilon_theta` -> `\epsilon_\theta`
+    assert r"$\alpha_N = 0.076$" in ans or r"$\alpha_N$" in ans, f"Inline alpha_N not wrapped:\n{ans}"
+    assert r"$\epsilon_\theta$" in ans, f"Inline epsilon_theta not fixed/wrapped:\n{ans}"
+    assert r"$\epsilon$" in ans, f"Inline epsilon not wrapped:\n{ans}"
+
+
+def test_wave11_p1_nonvisual_dataset_imaging_prefix_guard():
+    """
+    Wave 11 P1 (H12):
+      Prepositions like `trên` / `trong` before a dataset/task imaging phrase
+      (`huấn luyện trên bộ dữ liệu ảnh X-quang phổi ChestX-ray14`) modify the DATASET, NOT a PDF figure,
+      so `figure_qa._select` must keep `explicit=False`, while true visual queries (`Trên ảnh X-quang ở Figure 2...`,
+      `Mô tả ảnh X-quang ngực này`) MUST remain `explicit=True`.
+    """
+    from core.figure_qa import _select
+
+    catalog = [
+        {"figure_id": "fig9", "label": "Figure 9", "doc_id": "ho2020_ddpm", "page_no": 16, "caption": "Figure 9: Coarse-to-fine interpolations."},
+        {"figure_id": "fig2", "label": "Figure 2", "doc_id": "rajpurkar2017_chexnet", "page_no": 4, "caption": "Figure 2: Chest X-ray CAM heatmaps."},
+    ]
+    non_visual_queries = [
+        "Bài báo DDPM có báo cáo kết quả huấn luyện trên bộ dữ liệu ảnh X-quang phổi ChestX-ray14 và điểm F1 so với bác sĩ X-quang không?",
+        "Độ chính xác trong phân loại ảnh y khoa trên tập dữ liệu ảnh CT là bao nhiêu?",
+        "Mô hình đạt điểm F1 bao nhiêu trên bộ dữ liệu hình ảnh vệ tinh?",
+    ]
+    for q in non_visual_queries:
+        sel = _select(q, catalog)
+        assert sel["explicit"] is False, f"False positive FIGURE_RESPONSE on non-visual query: {q!r} -> {sel}"
+
+    visual_queries = [
+        "Trong Figure 2, ảnh X-quang ngực hiển thị bản đồ nhiệt ở vùng nào?",
+        "Mô tả ảnh X-quang ngực này.",
+        "Trên ảnh y khoa này có vùng tổn thương nào nổi bật?",
+        "Xem ảnh y khoa ở trang 4.",
+    ]
+    for q in visual_queries:
+        sel = _select(q, catalog)
+        assert sel["explicit"] is True, f"Missed true visual query: {q!r} -> {sel}"
+
+
+def test_wave11_p1_bilingual_entity_binding_and_et_al_split():
+    """
+    Wave 11 P1 (H11):
+      1. `_entity_matches_text` matches Vietnamese `X-quang` against English `X-ray` / `X-rays`, and allows
+         optional space before trailing digits (`ChestX-ray14` <-> `ChestX-ray 14`).
+      2. `_split_evidence_segments` never splits a sentence on academic abbreviations like `et al.`
+         (`Wang et al. (2017) which contains 112,120...`), so all 3 real CheXNet claims pass binding.
+    """
+    from core.verifier import check_entity_value_binding
+
+    p1 = (
+        "Our model, CheXNet, is a 121-layer convolutional neural network that inputs a chest X-ray image "
+        "and outputs the probability of pneumonia along with a heatmap localizing the areas of the image."
+    )
+    p2 = (
+        "We use the ChestX-ray14 dataset released by Wang et al. (2017) which contains 112,120 frontal-view "
+        "X-ray images of 30,805 unique patients.\n"
+        "CheXNet achieves an F1 score of 0.435 (95% CI 0.387, 0.481), higher than the radiologist average "
+        "of 0.387 (95% CI 0.330, 0.442)."
+    )
+    c1 = "CheXNet là mạng neural tích chập 121 lớp (DenseNet) nhận ảnh X-quang ngực làm đầu vào để dự đoán xác suất bệnh lý."
+    c2 = "CheXNet được huấn luyện trên bộ dữ liệu ChestX-ray14 chứa 112.120 ảnh X-quang ngực góc nhìn thẳng của 30.805 bệnh nhân duy nhất."
+    c3 = "CheXNet đạt điểm số F1 là 0.435, vượt qua mức trung bình của các bác sĩ X-quang là 0.387 trên tập dữ liệu đánh giá."
+
+    assert check_entity_value_binding(c1, p1)[0] is True, f"c1 failed: {check_entity_value_binding(c1, p1)}"
+    assert check_entity_value_binding(c2, p2)[0] is True, f"c2 failed: {check_entity_value_binding(c2, p2)}"
+    assert check_entity_value_binding(c3, p2)[0] is True, f"c3 failed: {check_entity_value_binding(c3, p2)}"
+
+    # Negative check: genuinely absent entity (`MRI-3T`) must STILL fail!
+    c_bad = "Mô hình MRI-3T đạt điểm F1 là 0.435."
+    assert check_entity_value_binding(c_bad, p2)[0] is False
+
+    # Compound `ChestX-ray 14` on CheXNet p2 must satisfy `X-quang` without requiring standalone `x-ray`
+    p2_densenet = "CheXNet is a 121-layer Dense Convolutional Network (DenseNet) (Huang et al., 2016) trained on the ChestX-ray 14 dataset."
+    c_densenet = "CheXNet sử dụng kiến trúc mạng thần kinh tích chập 121 lớp (DenseNet) để dự đoán xác suất bệnh lý từ ảnh X-quang ngực."
+    assert check_entity_value_binding(c_densenet, p2_densenet)[0] is True
+
+    # Mis-linked numeric table claim (Summarizer cites Algorithm 1 instead of Table 1) must recover Table 1 unit
+    from core.verifier import review_claims
+
+    seen_evidences = []
+    mislinked_state = {
+        "query": "What IS and FID does unconditional DDPM achieve on CIFAR-10 in Table 1?",
+        "answer": "Unconditional DDPM achieves IS 9.46±0.11 and FID 3.17 on CIFAR-10.",
+        "source_units": [
+            {"id": "ddpm_p4_alg", "doc_id": "ho2020_ddpm", "page_no": 4, "text": "Algorithm 1 Training: take gradient descent step on Lsimple."},
+            {"id": "ddpm_p5_tbl", "doc_id": "ho2020_ddpm", "page_no": 5, "text": "Table 1: CIFAR10 results.\nModel\nIS\nFID\nOurs (Lsimple)\n9.46±0.11\n3.17"},
+        ],
+        "evidence_spans": [
+            {"id": "ev_wrong", "source_unit_id": "ddpm_p4_alg", "doc_id": "ho2020_ddpm", "page_no": 4, "quote": "Algorithm 1 Training: take gradient descent step on Lsimple."}
+        ],
+        "claims": [
+            {"id": "c_ddpm", "text": "Unconditional DDPM achieves IS 9.46±0.11 and FID 3.17 on CIFAR-10.", "evidence_ids": ["ev_wrong"]}
+        ],
+    }
+
+    def _capture_nli(pairs):
+        seen_evidences.extend(p["evidence"] for p in pairs)
+        return [{"claim_id": p["claim_id"], "status": "SUPPORT", "quote": p["evidence"], "rationale": "ok"} for p in pairs]
+
+    rec_out = review_claims(mislinked_state, reviewer=_capture_nli)
+    assert len(rec_out["verified_claims"]) == 1
+    assert any("9.46" in ev and "3.17" in ev for ev in seen_evidences), f"Did not recover Table 1 unit: {seen_evidences}"
+
+
+def test_wave11_p2_figure_citation_sequential_renumbering():
+    """
+    Wave 11 P2 (H06, H07):
+      When `write_visual_answer` filters references to those actually cited in `answer_body` (e.g., `[2]` and `[3]`),
+      it must re-index them sequentially to `[1]` and `[2]` in both the answer body and the PDF references section.
+    """
+    from core.figure_qa import write_visual_answer
+
+    state = {
+        "query": "Mô tả Figure 1?",
+        "answer": "Trục hoành là Compute [2], xu hướng Test Loss giảm dần [3] và có quan hệ power-law [2, 3].",
+        "answer_language": "vi",
+        "verified_claims": [{"claim_id": "c1", "text": "x", "evidence_ids": ["e1", "e2", "e3"]}],
+        "evidence_spans": [
+            {"id": "e1", "doc_id": "scaling", "page_no": 1, "quote": "Abstract text unused"},
+            {"id": "e2", "doc_id": "scaling", "page_no": 3, "quote": "Compute PF-days Test Loss"},
+            {"id": "e3", "doc_id": "scaling", "page_no": 4, "quote": "power-law reduction in test loss"},
+        ],
+        "document_schema": {
+            "figure_evidence": {
+                "explicit": True,
+                "status": "matched",
+                "figures": [{"figure_id": "fig1", "label": "Figure 1", "doc_id": "scaling", "page_no": 3, "caption": "Figure 1"}],
+            }
+        },
+    }
+    out = write_visual_answer(state)
+    rep = out["final_report"]
+    assert "[1]" in out["answer"] and "[2]" in out["answer"]
+    assert "[1, 2]" in out["answer"]
+    assert "[3]" not in out["answer"]
+    assert "\n[1] **scaling** (Trang 3)." in rep
+    assert "\n[2] **scaling** (Trang 4)." in rep
+    assert "\n[3] " not in rep
+
+
+def test_wave11_p2_oneshot_eval_and_kaggle_http2_fallback():
+    """
+    Wave 11 P2:
+      1. `extended_ablation_suite.run_gemini_pdf_direct_baseline` default caller invokes an existing
+         `UnifiedLLMClient` method (not nonexistent `generate_text`).
+      2. `kaggle/run_kaggle.py` exposes an HTTP/2 cloudflared fallback helper so UDP-blocked Kaggle VMs
+         recover automatically when `pycloudflared` raises `RuntimeError`.
+    """
+    import inspect
+    from pathlib import Path
+    from eval import extended_ablation_suite
+
+    src = inspect.getsource(extended_ablation_suite.run_gemini_pdf_direct_baseline)
+    assert "generate_text(" not in src, "Nonexistent client.generate_text() still referenced"
+
+    kaggle_src = Path(__file__).resolve().parents[2] / "kaggle" / "run_kaggle.py"
+    txt = kaggle_src.read_text(encoding="utf-8")
+    assert "--protocol" in txt and "http2" in txt, "Missing HTTP/2 fallback in kaggle/run_kaggle.py"
+
+
+def test_wave11_domain_agnostic_figure_routing_no_domain_wordlist():
+    """
+    Domain-agnostic refactor A:
+      1. `figure_qa.py` must NOT rely on hardcoded imaging-domain wordlists (`viễn thám`, `siêu âm`, `vệ tinh`, `x-quang`).
+      2. Unseen scientific domains (electron microscopy, thermal infrared, astronomical spectroscopy,
+         knowledge graphs) asking for text/table metrics must keep `explicit=False`, while visual queries
+         in those exact unseen domains (inspection verb / deictic / numbered figure) keep `explicit=True`.
+      3. `SupervisorPlanner.plan_query_with_llm` parses `requires_figure_inspection` and `_select` honors it.
+    """
+    import inspect
+    from core import figure_qa
+    from core.supervisor import AgenticSupervisorPlanner
+
+    src = inspect.getsource(figure_qa)
+    for forbidden_dict_word in ("viễn\\s+thám", "siêu\\s+âm", "vệ\\s+tinh", "_VI_IMAGING_DOMAIN_RAW"):
+        assert forbidden_dict_word not in src, f"Hardcoded domain dictionary still present in figure_qa.py: {forbidden_dict_word}"
+
+    catalog = [
+        {"figure_id": "f1", "label": "Figure 1", "doc_id": "microscopy_2025", "page_no": 4, "caption": "Figure 1: Electron microscopy images of cell membranes."},
+        {"figure_id": "f2", "label": "Figure 2", "doc_id": "astro_2025", "page_no": 6, "caption": "Figure 2: Astronomical spectroscopy emission lines."},
+    ]
+    unseen_non_visual = [
+        "Mô hình phân tích ảnh kính hiển vi điện tử đạt độ phân giải bao nhiêu nm?",
+        "Thuật toán nén ảnh nhiệt hồng ngoại giảm dung lượng bao nhiêu phần trăm?",
+        "Phân loại ảnh quang phổ thiên văn đạt F1 bao nhiêu trên bộ dữ liệu ảnh thiên văn?",
+        "Hiệu năng của đồ thị tri thức (knowledge graph) đạt MRR là bao nhiêu?",
+        "Bài báo DDPM có báo cáo kết quả huấn luyện trên bộ dữ liệu ảnh X-quang phổi ChestX-ray14 không?",
+    ]
+    for q in unseen_non_visual:
+        sel = figure_qa._select(q, catalog)
+        assert sel["explicit"] is False, f"False visual routing on unseen domain text query: {q!r} -> {sel}"
+
+    unseen_visual = [
+        "Mô tả ảnh kính hiển vi điện tử này.",
+        "Trong ảnh quang phổ thiên văn ở trang 6, đỉnh phát xạ nằm ở bước sóng nào?",
+        "Trong Figure 1, ảnh kính hiển vi nào có màng tế bào dày hơn?",
+        "Xem ảnh nhiệt hồng ngoại ở trang 4.",
+    ]
+    for q in unseen_visual:
+        sel = figure_qa._select(q, catalog)
+        assert sel["explicit"] is True, f"Missed unseen domain visual query: {q!r} -> {sel}"
+
+    # Verify AgenticSupervisorPlanner parses `requires_figure_inspection` and `_select` respects LLM intent override
+    planner = AgenticSupervisorPlanner()
+    plan_false = planner.plan_query_with_llm(
+        "What accuracy does the thermal imaging classifier achieve?",
+        llm_fn=lambda _p: {
+            "intent": "results",
+            "complexity": "LOW",
+            "sub_queries": ["thermal imaging classifier accuracy"],
+            "requires_figure_inspection": False,
+        },
+    )
+    assert plan_false.requires_figure_inspection is False
+    plan_true = planner.plan_query_with_llm(
+        "Compare the visual contrast between the left and right panels of the microscope scan.",
+        llm_fn=lambda _p: {
+            "intent": "compare",
+            "complexity": "MEDIUM",
+            "sub_queries": ["microscope scan left right panels"],
+            "requires_figure_inspection": True,
+        },
+    )
+    assert plan_true.requires_figure_inspection is True
+    sel_by_planner = figure_qa._select(
+        "Compare the visual contrast between the left and right panels of the scan.",
+        catalog,
+        planner_requires_figure=plan_true.requires_figure_inspection,
+    )
+    assert sel_by_planner["explicit"] is True
+
+
+def test_wave11_domain_agnostic_entity_binding_and_booktabs_rows():
+    """
+    Domain-agnostic refactor B:
+      1. `verifier.py` must NOT rely on hardcoded bilingual alias dicts (`x-quang`, `nơ-ron`, `ct-scan`)
+         or per-domain metric lists (`inception`, `auroc`, `fid`, `psnr`, `ssim`).
+      2. Unseen domains (Finance `Sharpe Ratio` <-> `SR`, `Vanguard` vs `BlackRock` vertical booktabs table;
+         Biology `Vắc-xin` / `A-xít` Vietnamese loanwords + `Dice Similarity Coefficient` <-> `DSC` + `AlphaFold2`)
+         pass valid claims cleanly while STILL catching row swaps (`Vanguard` given `BlackRock`'s 1.85!)
+         and fabricated model IDs (`MRI-3T`, `DeepSeek` absent from source)!
+    """
+    import inspect
+    from core import verifier
+
+    src = inspect.getsource(verifier._entity_matches_text)
+    assert "_bilingual_entity_aliases" not in src, "Hardcoded bilingual entity alias dict still present in verifier.py"
+    for domain_metric in ("auroc", "psnr", "ssim"):
+        assert domain_metric not in verifier._METRIC_ENTITY_SKIP, f"Hardcoded domain metric {domain_metric!r} still in _METRIC_ENTITY_SKIP"
+    assert "inception" not in verifier._ENTITY_STOPWORDS
+
+    # 1. Finance unseen vertical booktabs table: Sharpe Ratio <-> SR, BlackRock vs Vanguard
+    finance_booktabs = (
+        "Table 1: Annualized Portfolio Risk-Adjusted Metrics (2024).\n"
+        "Fund\nSR\nMDD\n"
+        "VanguardCore [1]\n1.42\n12.5%\n"
+        "BlackRockAlpha [2]\n1.85\n8.3%\n"
+    )
+    # Valid claim spelling out "Sharpe Ratio" against abbreviated header "SR" -> PASS
+    assert verifier.check_entity_value_binding(
+        "Table 1 reports that BlackRockAlpha achieves a Sharpe Ratio of 1.85 and MDD of 8.3%.",
+        finance_booktabs,
+    )[0] is True
+    # Row swap: attributing BlackRockAlpha's 1.85 to VanguardCore -> MUST REJECT!
+    assert verifier.check_entity_value_binding(
+        "VanguardCore achieves a Sharpe Ratio of 1.85.",
+        finance_booktabs,
+    )[0] is False
+    # Fabricated CamelCase entity absent from table -> MUST REJECT!
+    assert verifier.check_entity_value_binding(
+        "DeepSeekFund achieves a Sharpe Ratio of 1.85.",
+        finance_booktabs,
+    )[0] is False
+
+    # 2. Biology/Chemistry unseen Vietnamese loanwords (`A-xít`, `Vắc-xin`) + `Dice Similarity Coefficient` <-> `DSC`
+    bio_en = (
+        "Table 2: Segmentation & Assay Results.\n"
+        "| Method | DSC | Concentration |\n"
+        "| --- | --- | --- |\n"
+        "| AlphaFold2 | 0.914 | 15.2 mg/L |\n"
+        "The vaccine reduced viral load by 78.5% in acidic pH 4.2 conditions."
+    )
+    assert verifier.check_entity_value_binding(
+        "Vắc-xin làm giảm tải lượng virus 78.5% trong môi trường A-xít có độ pH 4.2.",
+        bio_en,
+    )[0] is True
+    assert verifier.check_entity_value_binding(
+        "AlphaFold2 đạt hệ số Dice Similarity Coefficient là 0.914.",
+        bio_en,
+    )[0] is True
+    # Fabricated alphanumeric model code (`COVID-99` or `BioNet-7B`) -> MUST REJECT!
+    assert verifier.check_entity_value_binding(
+        "BioNet-7B đạt hệ số Dice Similarity Coefficient là 0.914.",
+        bio_en,
+    )[0] is False
+
+    # 3. Mixed page: vertical booktabs table followed by wrapped prose paragraph on the SAME page
+    mixed_page = (
+        finance_booktabs
+        + "2. Electron Microscopy & Biochemical Assay\n"
+        "Furthermore, on membrane segmentation, AlphaFold2 achieved\n"
+        "a DSC of 0.914 across 500 cryogenic electron microscopy micrographs."
+    )
+    assert verifier.check_entity_value_binding(
+        "AlphaFold2 đạt hệ số Dice Similarity Coefficient (DSC) là 0,914 trên 500 ảnh vi điện tử cryo.",
+        mixed_page,
+    )[0] is True
+
+    # 4. Attached dataset digits (`CIFAR10` <-> `CIFAR-10`) in citation_audit numeric literal check
+    from core.citation_audit import _numeric_literals
+
+    assert "10" in _numeric_literals("Table 1: CIFAR10 results. FID 3.17", for_source=True)
+    assert _numeric_literals("DDPM achieves FID 3.17 on CIFAR-10.") <= _numeric_literals(
+        "Table 1: CIFAR10 results. FID 3.17", for_source=True
+    )
+
+    # 5. Long page with vertical booktabs Table + trailing prose discussion:
+    #    - Focused premise window must stay anchored on the table rows (numbers + entities), NOT slide onto prose.
+    #    - `Ours (Lsimple)` self-reference + `CIFAR-10` <-> `CIFAR10` pass, while row-swaps & fake entities fail.
+    long_table_and_prose = (
+        "Table 1: CIFAR10 results. NLL measured in bits/dim.\n"
+        "Model\nIS\nFID\nConditional\n"
+        "EBM [11]\n8.30\n37.9\n"
+        "BigGAN [3]\n9.22\n14.73\n"
+        "Unconditional\n"
+        "Ours (Lsimple)\n9.46±0.11\n3.17\n"
+        + ("Filler experimental details about noise schedules and β1 = 10−4 scaling. " * 22)
+        + "\n4.1 Sample quality\n"
+        "Table 1 shows Inception scores and FID scores on CIFAR10. With our FID score of 3.17, "
+        "our unconditional model achieves better sample quality than most models in the literature."
+    )
+    c_ours = "The unconditional DDPM model achieves an Inception Score of 9.46 ± 0.11 and an FID score of 3.17 on CIFAR-10."
+    c_biggan = "BigGAN achieves an Inception Score of 9.22 and an FID score of 14.73 on CIFAR-10."
+    p_ours = verifier._extract_sentence_focused_premise(c_ours, "Table 1 shows Inception scores", long_table_and_prose)
+    p_biggan = verifier._extract_sentence_focused_premise(c_biggan, "Table 1 shows Inception scores", long_table_and_prose)
+    assert "9.46" in p_ours and "3.17" in p_ours
+    assert "BigGAN" in p_biggan and "9.22" in p_biggan and "14.73" in p_biggan
+    assert verifier.check_entity_value_binding(c_ours, p_ours)[0] is True
+    assert verifier.check_entity_value_binding(c_biggan, long_table_and_prose)[0] is True
+    assert verifier.check_entity_value_binding(
+        "BigGAN achieves an Inception Score of 9.46 ± 0.11 and an FID score of 3.17 on CIFAR-10.",
+        p_biggan,
+    )[0] is False
+    assert verifier.check_entity_value_binding(
+        "DeepSeekModel achieves an Inception Score of 9.22 and an FID score of 14.73 on CIFAR-10.",
+        p_biggan,
+    )[0] is False
+
+
+def test_wave11_determinism_gemini_cache_seed_and_tunnel_isolation(monkeypatch):
+    """
+    Determinism & consistency guarantees:
+      1. Gemini Cloud cache keys stay identical when REMOTE_INFERENCE_URL rotates (tunnel isolation),
+         while remote Kaggle modes still scope their cache key by REMOTE_INFERENCE_URL.
+      2. `call_gemini_cached()` sends temperature=0.0 + seed=42 (with graceful 400 seed fallback)
+         and serves identical repeated GeminiSummarizerAgent calls from SQLite cache (1 HTTP call).
+      3. `figure_reader._vision()` caches identical (png, question) pairs so repeated visual
+         answers stay identical across runs.
+    """
+    import json
+    import httpx
+    from core import figure_reader
+    from core.config import RunConfig, settings, use_run_config
+    from modes.gemini.summarizer import GeminiSummarizerAgent
+    from utils import llm_client as llm_module
+
+    cache_store: dict[str, str] = {}
+    monkeypatch.setattr(llm_module, "get_cached_llm", cache_store.get)
+    monkeypatch.setattr(llm_module, "set_cached_llm", lambda k, p, r: cache_store.__setitem__(k, r))
+    monkeypatch.setattr(llm_module, "log_api_usage", lambda *a, **kw: None)
+    monkeypatch.setattr(figure_reader, "get_cached_llm", cache_store.get)
+    monkeypatch.setattr(figure_reader, "set_cached_llm", lambda k, p, r: cache_store.__setitem__(k, r))
+
+    client = llm_module.UnifiedLLMClient()
+
+    # 1. Tunnel isolation for Gemini cache keys vs remote Kaggle cache keys
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "DEFAULT_LLM_MODEL", "gemini-3.5-flash")
+    monkeypatch.setattr(settings, "FALLBACK_LLM_MODEL", "gemini-3.5-flash-lite")
+
+    monkeypatch.setattr(settings, "REMOTE_INFERENCE_URL", "https://tunnel-a.trycloudflare.com")
+    k_gem_a = client._build_cache_key(
+        target_mode="gemini", agent="summarizer", prompt="P", system_instruction="S",
+        json_mode=True, temperature=0.0, max_tokens=4096,
+    )
+    k_kag_a = client._build_cache_key(
+        target_mode="gpu_finetune", agent="summarizer", prompt="P", system_instruction="S",
+        json_mode=True, temperature=0.0, max_tokens=4096,
+    )
+    monkeypatch.setattr(settings, "REMOTE_INFERENCE_URL", "https://tunnel-b.trycloudflare.com")
+    k_gem_b = client._build_cache_key(
+        target_mode="gemini", agent="summarizer", prompt="P", system_instruction="S",
+        json_mode=True, temperature=0.0, max_tokens=4096,
+    )
+    k_kag_b = client._build_cache_key(
+        target_mode="gpu_finetune", agent="summarizer", prompt="P", system_instruction="S",
+        json_mode=True, temperature=0.0, max_tokens=4096,
+    )
+    assert k_gem_a == k_gem_b, "Rotating Kaggle tunnel URL must NOT invalidate Gemini Cloud cache!"
+    assert k_kag_a != k_kag_b, "Remote Kaggle mode must keep worker URL in its cache key!"
+
+    # 2. call_gemini_cached sends temperature=0.0 + seed=42, falls back cleanly on 400 seed error,
+    #    and hits cache on repeat call (total HTTP calls after first success = 0).
+    seen_payloads: list[dict] = []
+    good_json = json.dumps({
+        "answer_status": "ANSWERED",
+        "answer": "Quỹ BlackRockAlpha đạt Sharpe Ratio là 1.85.",
+        "claims": [{"text": "Quỹ BlackRockAlpha đạt Sharpe Ratio là 1.85.", "unit_id": "u_fin"}],
+        "evidence_spans": [{"quote": "BlackRockAlpha achieved SR 1.85.", "unit_id": "u_fin"}],
+        "is_supported": True,
+        "critic_action": "approve",
+        "missing_key_points": [],
+        "unsupported_claims": [],
+    }, ensure_ascii=False)
+
+    def mock_gemini_transport(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        seen_payloads.append(body)
+        # First call rejects `seed` with HTTP 400 -> must strip seed, cache model, and succeed on retry
+        if "seed" in body.get("generationConfig", {}):
+            return httpx.Response(400, json={"error": {"message": "Unknown name \"seed\" in generationConfig"}})
+        return httpx.Response(
+            200,
+            json={
+                "modelVersion": "gemini-3.5-flash",
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": good_json}]}}],
+            },
+        )
+
+    with httpx.Client(transport=httpx.MockTransport(mock_gemini_transport)) as http_c:
+        client.http_client = http_c
+        monkeypatch.setattr(llm_module, "llm_client", client)
+        import modes.gemini.summarizer as gem_sum_mod
+        monkeypatch.setattr(gem_sum_mod, "llm_client", client)
+
+        state = {
+            "query": "BlackRockAlpha đạt Sharpe Ratio bao nhiêu?",
+            "source_units": [{"id": "u_fin", "doc_id": "fin", "page_no": 1, "text": "BlackRockAlpha achieved SR 1.85."}],
+        }
+        with use_run_config(RunConfig.capture(llm_cache_enabled=True)):
+            r1 = GeminiSummarizerAgent().run(state)
+            calls_after_r1 = len(seen_payloads)
+            r2 = GeminiSummarizerAgent().run(state)
+            calls_after_r2 = len(seen_payloads)
+
+    assert calls_after_r1 == 2  # 1st attempt with seed=42 (400) + 2nd attempt without seed (200)
+    assert seen_payloads[0]["generationConfig"]["temperature"] == 0.0
+    assert seen_payloads[0]["generationConfig"]["seed"] == 42
+    assert "seed" not in seen_payloads[1]["generationConfig"]
+    assert calls_after_r2 == calls_after_r1, "Second identical Summarizer call MUST hit llm_cache!"
+    assert r1["answer"] == r2["answer"]
+    assert r1["claims"] == r2["claims"]
+
+    # 3. figure_reader._vision caches identical (png, question) pairs
+    vision_calls = 0
+
+    def fake_vision_post(post_fn, url, **kwargs):
+        nonlocal vision_calls
+        vision_calls += 1
+        return httpx.Response(
+            200,
+            request=httpx.Request("POST", url),
+            json={
+                "candidates": [{
+                    "content": {
+                        "parts": [{
+                            "text": json.dumps({
+                                "chart_type": "bar chart",
+                                "axes": "Detectors vs SNR",
+                                "legend": "Detector A/B/C",
+                                "printed_values": [],
+                                "axis_estimated_values": [],
+                                "trend_summary": "Detector B is tallest",
+                                "uncertainty": "",
+                                "observation": "Detector B is the tallest bar.",
+                            })
+                        }]
+                    }
+                }]
+            },
+        )
+
+    monkeypatch.setattr(figure_reader, "metered_post", fake_vision_post)
+    fake_png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+    with use_run_config(RunConfig.capture(llm_cache_enabled=True)):
+        v1 = figure_reader._vision(fake_png, "Which bar is tallest?", "gemini")
+        v2 = figure_reader._vision(fake_png, "Which bar is tallest?", "gemini")
+    assert vision_calls == 1, "Repeated identical _vision call MUST hit cache!"
+    assert v1 == v2
+
+
+def test_wave12_vietnamese_prefix_verified_table_display_latex_and_preview(monkeypatch):
+    """
+    Wave 12 polish guarantees:
+      1. Vietnamese 'Mô hình StyleGAN2' extracts bare proper name 'StyleGAN2' (no false rejection
+         against English tables lacking literal 'Model '), while generic pairs ('Model Alpha',
+         'Model A') and fabricated models ('Mô hình DeepSeekFake') stay strictly guarded.
+      2. Large inline `$...$` equations (matrices, multi-level fractions) auto-promote to centered
+         `$$\\n...\\n$$` display blocks while keeping short inline math (`$2^{-\\alpha_N} = 0.95$`) inline,
+         and bibliography previews NEVER slice mid-`$$...$$` or leave broken `\\mat...`.
+      3. GeminiWriterAgent compiles a zero-hallucination verified Markdown table when the user asks
+         to tabulate/compare, passing `write_with_citation_audit` without fallback, and rejects tables
+         with any fabricated number or out-of-range citation.
+    """
+    import json
+    from agents.agent5_writer.components.report_builder import _safe_bibliography_preview, build_academic_report
+    from core import verifier
+    from core.citation_audit import write_with_citation_audit
+    from core.config import RunConfig, settings, use_run_config
+    from modes.gemini.writer import GeminiWriterAgent
+    from utils import llm_client as llm_module
+
+    # 1. Vietnamese 'Mô hình <ProperName>' vs generic role pair vs fabricated entity
+    ddpm_tbl1 = (
+        "Table 1: CIFAR10 results. NLL measured in bits/dim.\n"
+        "Model\nIS\nFID\nConditional\n"
+        "BigGAN [3]\n9.22\n14.73\n"
+        "Unconditional\n"
+        "StyleGAN2 + ADA (v1) [29]\n9.74 ± 0.05\n3.26\n"
+        "Ours (Lsimple)\n9.46±0.11\n3.17\n"
+    )
+    assert verifier.check_entity_value_binding(
+        "Mô hình StyleGAN2 + ADA (Unconditional) đạt điểm Inception Score là 9.74 ± 0.05 và điểm FID là 3.26 trên tập CIFAR-10.",
+        ddpm_tbl1,
+    )[0] is True
+    # Pipe-table section divider row (`| Unconditional |  |  |  |`) must scope subsequent rows!
+    ddpm_pipe_tbl1 = (
+        "Table 1: CIFAR10 results.\n"
+        "| Model / Conditional | IS | FID | NLL |\n"
+        "| --- | --- | --- | --- |\n"
+        "| StyleGAN2 + ADA (v1) [29] | 10.06 | 2.67 |  |\n"
+        "| Unconditional |  |  |  |\n"
+        "| StyleGAN2 + ADA (v1) [29] | 9.74 ± 0.05 | 3.26 |  |\n"
+    )
+    assert verifier.check_entity_value_binding(
+        "Mô hình StyleGAN2 + ADA (Unconditional) đạt điểm Inception Score là 9.74 ± 0.05 và điểm FID là 3.26 trên tập CIFAR-10.",
+        ddpm_pipe_tbl1,
+    )[0] is True
+    assert verifier.check_entity_value_binding(
+        "Mô hình DeepSeekFake đạt điểm Inception Score là 9.74 ± 0.05 và điểm FID là 3.26 trên tập CIFAR-10.",
+        ddpm_tbl1,
+    )[0] is False
+    assert verifier.check_entity_value_binding(
+        "Model Alpha achieved 92% accuracy.",
+        "Model Alpha achieved 83% accuracy. Model Beta achieved 92% accuracy.",
+    )[0] is False
+
+    # 2. Safe bibliography preview (never slices mid-`$$...$$` or mid-`\mathbf`)
+    eq_quote = (
+        "Forward process posterior (6): "
+        "$$q(\\mathbf{x}_{t-1}|\\mathbf{x}_{t},\\mathbf{x}_{0})="
+        "\\mathcal{N}(\\mathbf{x}_{t-1};\\tilde{\\mu}_{t}(\\mathbf{x}_{t},\\mathbf{x}_{0}),\\tilde{\\beta}_{t}\\mathbf{I})$$"
+        " where trailing explanation continues far beyond one hundred eighty characters."
+    )
+    prev = _safe_bibliography_preview(eq_quote, max_len=140)
+    assert prev.count("$$") % 2 == 0, f"Unbalanced $$ in preview: {prev}"
+    assert "\\mathbf{I})$$" in prev and not prev.endswith("\\mat")
+
+    # 3. Auto-promote large inline `$...$` equations (matrices & complex fractions) to `$$...$$`,
+    #    keeping tiny inline assignments (`$2^{-\alpha_N} = 0.95$`) inline.
+    jacobian_claim = (
+        "Ma trận Jacobian đầy đủ là: "
+        "$\\frac{\\partial}{\\partial \\mathbf{x}} \\mathbf{f}(\\mathbf{g}(\\mathbf{x})) = "
+        "\\begin{bmatrix} a & b \\\\ c & d \\end{bmatrix}$. "
+        "Hệ số giảm loss là $2^{-\\alpha_N} = 0.95$."
+    )
+    md_math, _ = build_academic_report(
+        query="Nêu ma trận Jacobian?",
+        verified_claims=[{"id": "c1", "text": jacobian_claim, "status": "SUPPORT", "evidence_ids": ["ev1"]}],
+        rejected_claims=[],
+        retrieved_docs=[{"doc_id": "matcalc", "page_no": 10, "text": eq_quote}],
+        evidence_spans=[{"id": "ev1", "source_unit_id": "u1", "doc_id": "matcalc", "page_no": 10, "quote": eq_quote}],
+        answer_language="vi",
+    )
+    body_math = md_math.split("<!-- DUAL_REPORT_SPLIT -->")[0]
+    assert "$$\n\\frac{\\partial}{\\partial \\mathbf{x}}" in body_math
+    assert "$2^{-\\alpha_N} = 0.95$" in body_math
+    assert body_math.count("$$") % 2 == 0
+    assert "$$\n$$" not in body_math
+
+    # Existing `$$...$$` display math must NEVER get double-wrapped into `$$\n$$` or leave orphan `. [1]`
+    md_disp, _ = build_academic_report(
+        query="Quy tắc dây chuyền?",
+        verified_claims=[{
+            "id": "c1",
+            "text": "Công thức là $$\\frac{\\partial \\mathbf{f}}{\\partial \\mathbf{x}} = \\frac{\\partial \\mathbf{f}}{\\partial \\mathbf{g}} \\frac{\\partial \\mathbf{g}}{\\partial \\mathbf{x}}$$.",
+            "status": "SUPPORT",
+            "evidence_ids": ["ev1"],
+        }],
+        rejected_claims=[],
+        retrieved_docs=[{"doc_id": "matcalc", "page_no": 22, "text": eq_quote}],
+        evidence_spans=[{"id": "ev1", "source_unit_id": "u1", "doc_id": "matcalc", "page_no": 22, "quote": eq_quote}],
+        answer_language="vi",
+    )
+    body_disp = md_disp.split("<!-- DUAL_REPORT_SPLIT -->")[0]
+    assert "$$\n$$" not in body_disp
+    assert "\n. [1]" not in body_disp
+    assert body_disp.split("## 2.")[0].count("$$") == 2
+
+    # 4. Verified Markdown comparison table passes write_with_citation_audit cleanly,
+    #    and hallucinated numbers inside a table are rejected automatically.
+    monkeypatch.setattr(settings, "GEMINI_API_KEY", "test-key")
+    monkeypatch.setattr(settings, "EXECUTION_MODE", "gemini")
+    spans_tbl = [
+        {"id": "ev1", "source_unit_id": "u1", "doc_id": "ddpm", "page_no": 5, "quote": ddpm_tbl1},
+    ]
+    claims_tbl = [
+        {"id": "c1", "text": "Mô hình BigGAN đạt điểm IS là 9.22 và FID là 14.73 trên CIFAR-10.", "status": "SUPPORT", "evidence_ids": ["ev1"]},
+        {"id": "c2", "text": "Mô hình StyleGAN2 + ADA đạt điểm IS là 9.74 ± 0.05 và FID là 3.26 trên CIFAR-10.", "status": "SUPPORT", "evidence_ids": ["ev1"]},
+        {"id": "c3", "text": "Mô hình Ours (Lsimple) đạt điểm IS là 9.46 ± 0.11 và FID là 3.17 trên CIFAR-10.", "status": "SUPPORT", "evidence_ids": ["ev1"]},
+    ]
+    good_table_json = json.dumps({
+        "headers": ["Mô hình", "Inception Score (IS)", "FID", "Nguồn"],
+        "rows": [
+            ["BigGAN", "9.22", "14.73", "[1]"],
+            ["StyleGAN2 + ADA", "9.74 ± 0.05", "3.26", "[1]"],
+            ["Ours ($L_{\\text{simple}}$)", "9.46 ± 0.11", "3.17", "[1]"],
+        ],
+    }, ensure_ascii=False)
+    monkeypatch.setattr(llm_module.llm_client, "generate", lambda *a, **kw: '{"claim_order": [0, 1, 2]}')
+    monkeypatch.setattr(llm_module.llm_client, "call_gemini_cached", lambda **kw: good_table_json)
+
+    state_tbl = {
+        "query": "Hãy lập bảng so sánh điểm IS và FID của BigGAN, StyleGAN2 + ADA và Ours theo Table 1.",
+        "answer_language": "vi",
+        "source_units": [{"id": "u1", "doc_id": "ddpm", "page_no": 5, "text": ddpm_tbl1}],
+        "retrieved_docs": [{"id": "u1", "doc_id": "ddpm", "page_no": 5, "text": ddpm_tbl1}],
+        "evidence_spans": spans_tbl,
+        "claims": claims_tbl,
+        "verified_claims": claims_tbl,
+        "rejected_claims": [],
+    }
+    with use_run_config(RunConfig.capture()):
+        audited = write_with_citation_audit(state_tbl, lambda st: GeminiWriterAgent().run(st))
+    body_tbl = audited["final_report"].split("<!-- DUAL_REPORT_SPLIT -->")[0]
+    assert "| Mô hình | Inception Score (IS) | FID | Nguồn |" in body_tbl
+    assert "| StyleGAN2 + ADA | 9.74 ± 0.05 | 3.26 | [1] |" in body_tbl
+    assert audited["written_report_data"].get("has_verified_table") is True
+
+    # Hallucinated table number (99.99) MUST be discarded before publication!
+    bad_table_json = json.dumps({
+        "headers": ["Mô hình", "IS", "FID", "Nguồn"],
+        "rows": [
+            ["BigGAN", "99.99", "14.73", "[1]"],
+            ["Ours", "9.46 ± 0.11", "3.17", "[1]"],
+        ],
+    }, ensure_ascii=False)
+    monkeypatch.setattr(llm_module.llm_client, "call_gemini_cached", lambda **kw: bad_table_json)
+    with use_run_config(RunConfig.capture()):
+        audited_bad = write_with_citation_audit(state_tbl, lambda st: GeminiWriterAgent().run(st))
+    assert audited_bad["written_report_data"].get("has_verified_table") is False
+    assert "99.99" not in audited_bad["final_report"]
+
+
+
+
 
 
 
