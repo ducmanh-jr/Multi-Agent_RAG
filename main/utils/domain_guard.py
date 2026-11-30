@@ -197,7 +197,10 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
         for t in tech_named:
             if t.lower() in doc_filenames:
                 continue
-            if _has_phrase(t, doc_l, doc_unaccent, query_has_accents):
+            t_no_us = t.replace("_", "")
+            if len(t_no_us) <= 2:
+                continue
+            if _has_phrase(t, doc_l, doc_unaccent, query_has_accents) or _has_phrase(t_no_us, doc_l, doc_unaccent, query_has_accents):
                 continue
             sub_parts = [p for p in re.split(r"[._-]+", t) if len(p) >= 3 and not p.isdigit()]
             if sub_parts and all(_has_phrase(p, doc_l, doc_unaccent, query_has_accents) for p in sub_parts):

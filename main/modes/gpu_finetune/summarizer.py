@@ -24,8 +24,6 @@ from core.base_agent import BaseAgent
 from core.schemas import SummarizerCriticOutput, SummarizerGeneratorOutput
 from core.state import AgentState, EvidenceSpan
 from core.verifier import (
-    TRAINING_LAB_CRITIC_SYSTEM_PROMPT,
-    TRAINING_LAB_GENERATOR_SYSTEM_PROMPT,
     ensure_inline_citations,
     find_best_supporting_unit,
     split_answer_into_atomic_claims,
@@ -33,6 +31,270 @@ from core.verifier import (
 from utils.llm_client import llm_client
 from utils.domain_guard import check_out_of_domain, build_out_of_domain_response
 from modes.cpu_min.summarizer import CPUMinSummarizerAgent
+
+
+def _prioritize_units_for_query(query: str, source_units: list[Any]) -> list[Any]:
+    """Rank source_units so chunks matching technical query terms appear first and Task/Point tables go last,
+    while preserving natural page order for overview/preparation queries."""
+    if not source_units:
+        return source_units
+    low_q = (query or "").lower()
+    is_overview_q = any(
+        k in low_q
+        for k in (
+            "nội dung cần nghiên cứu",
+            "chuẩn bị",
+            "mục tiêu",
+            "tóm tắt",
+            "tổng quan",
+            "gồm những gì",
+            "nội dung chính",
+            "lộ trình",
+        )
+    )
+    q_tokens = [
+        t.lower() for t in re.findall(r"[A-Za-z0-9À-ỹ_]{3,}", query or "")
+        if t.lower() not in {"tóm", "tắt", "tổng", "quan", "nội", "dung", "cấu", "hình", "các", "bước", "chỉ", "thị", "tài", "liệu", "nghiên", "cứu", "giải", "thích", "viết", "công", "thức", "chuẩn", "bị"}
+    ]
+
+    def _score(unit: Any) -> tuple[int, int, int]:
+        txt = (unit.get("text") if isinstance(unit, dict) else getattr(unit, "text", "")) or ""
+        low = txt.lower()
+        page_no = int((unit.get("page_no") or unit.get("page") or 1) if isinstance(unit, dict) else 1)
+        is_task_table = 1 if ("ước lượng" in low and "point" in low and ("tv1" in low or "tv2" in low)) else 0
+        if is_overview_q:
+            # Keep natural reading order (page 1 -> N) while pushing task/point tables to the end
+            return (-is_task_table, 0, -page_no)
+        hits = sum(1 for tok in q_tokens if tok in low)
+        has_code_or_math = 1 if any(m in low for m in ("proxy_pass", "server_name", "upstream", "softmax", "attention(", "$$", "listen 80")) else 0
+        return (-is_task_table, hits * 3 + has_code_or_math * 2, -page_no)
+
+    return sorted(source_units, key=_score, reverse=True)
+
+
+def _format_clean_context(units: list[Any], max_chars: int = 4800) -> str:
+    """Format prioritized units cleanly as [1] (Trang X): ... with fair per-unit budget so all pages fit."""
+    valid_units = [u for u in units if ((u.get("text") if isinstance(u, dict) else getattr(u, "text", "")) or "").strip()]
+    if not valid_units:
+        return ""
+    per_unit_cap = max(700, (max_chars - 120 * len(valid_units)) // len(valid_units))
+    parts = []
+    total = 0
+    for idx, u in enumerate(valid_units, 1):
+        txt = (u.get("text") if isinstance(u, dict) else getattr(u, "text", "")) or ""
+        txt = re.sub(r"[ \t]+\n", "\n", txt)
+        txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
+        if len(txt) > per_unit_cap:
+            txt = txt[:per_unit_cap].rsplit(" ", 1)[0].strip() + "..."
+        page = (u.get("page_no") or u.get("page") or 1) if isinstance(u, dict) else 1
+        block = f"[{idx}] (Trang {page}):\n{txt}"
+        if total + len(block) > max_chars and parts:
+            break
+        parts.append(block)
+        total += len(block)
+    return "\n\n".join(parts)
+
+
+def _needs_completeness_enrichment(query: str, answer: str, source_units: list[Any]) -> bool:
+    """Only fall back to extractive synthesis if Qwen2.5-7B returned an empty/broken/non-Vietnamese answer."""
+    ans = (answer or "").strip()
+    if len(ans) < 100 and len(source_units) >= 3:
+        return True
+    if re.search(r"[à-ỹÀ-Ỹ]", query or "") and len(re.findall(r"[à-ỹÀ-Ỹ]", ans)) < 8:
+        return True
+    return False
+
+
+_PROMPT_LEAK_REGEXES = (
+    re.compile(r"[^\n]*(?:đọc hiểu ngữ cảnh\s*\(Context\)|trả lời câu hỏi\s*\(Question\)|chính xác,\s*khách quan\s*và\s*có căn cứ)[^\n]*\.?", re.IGNORECASE),
+    re.compile(r"[^\n]*Nhiệm vụ của\s+[^\n]{1,60}\s+là\s+đọc hiểu[^\n]*\.?", re.IGNORECASE),
+    re.compile(r"[^\n]*Nội dung phương pháp và kết quả chính tại trang\s*\d+[^\n]*", re.IGNORECASE),
+    re.compile(r"[^\n]*(?:QUY TẮC BẮT BUỘC|GIỮ NGUYÊN tiếng Anh|GIỮ NGUYÊN toàn bộ công thức|CHỈ sử dụng định dạng JSON|Bản dịch tiếng Việt học thuật:|Academic RAG Summarizer|Các lập trình viên chuyên nghiệp|Yêu cầu trình bày:)[^\n]*", re.IGNORECASE),
+)
+
+
+def _has_prompt_leak(text: str) -> bool:
+    """Detect whether generated prose contains leaked LoRA training prompt instructions."""
+    if not text:
+        return False
+    return any(rx.search(text) for rx in _PROMPT_LEAK_REGEXES)
+
+
+def _remove_orphaned_headings(text: str) -> str:
+    """Drop trailing or empty markdown/numbered headings whose body was completely stripped."""
+    lines = text.splitlines()
+    heading_rx = re.compile(r"^\s*(?:#{1,4}\s+\S|\d+\.\s+\S|\*\*\d+\.\s+[^*]+\*\*\s*$)")
+    kept: list[str] = []
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if heading_rx.match(ln):
+            j = i + 1
+            has_body = False
+            while j < len(lines):
+                nxt = lines[j].strip()
+                if not nxt:
+                    j += 1
+                    continue
+                if heading_rx.match(lines[j]):
+                    break
+                has_body = True
+                break
+            if not has_body:
+                i += 1
+                continue
+        kept.append(ln)
+        i += 1
+    return "\n".join(kept).strip()
+
+
+def _sanitize_answer_prose(text: str) -> str:
+    """Clean raw chunk/doc IDs and any leaked prompt instructions from generated prose."""
+    if not text:
+        return text
+
+    def _clean_doc_id(m: re.Match) -> str:
+        body = m.group(1)
+        body = re.sub(r"_p\d+_c\d+$", "", body)
+        return body.replace("_", " ").strip()
+
+    cleaned = re.sub(r"\b(?:doc|gemini)_[a-f0-9]{6,12}_([A-Za-z0-9À-ỹ_.-]+)", _clean_doc_id, text)
+    cleaned = re.sub(r"\b([A-Za-z0-9À-ỹ _.-]+?)_p\d+_c\d+\b", r"\1", cleaned)
+    for rx in _PROMPT_LEAK_REGEXES:
+        cleaned = rx.sub("", cleaned)
+
+    leak_lines = (
+        "Câu hỏi: Nội dung phương pháp và kết quả chính",
+        "保留",
+    )
+    filtered_lines = [
+        ln for ln in cleaned.splitlines()
+        if not any(tok in ln for tok in leak_lines)
+        and not re.match(r"^\s*\[?Unit ID\s*:", ln, re.I)
+    ]
+    res = "\n".join(filtered_lines).strip()
+    res = re.sub(r"\[Unit ID:[^\]]*\]\s*:?", "", res, flags=re.I)
+    # Strip any residual Chinese/CJK/Hangul characters or parenthesized pinyin
+    res = re.sub(r"（[a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ\s\-]+）", "", res)
+    res = re.sub(r"[\u4e00-\u9fff\u3002\u3000-\u303f\uac00-\ud7af]+", "", res)
+    # Truncate any n-gram repetition loop (e.g. "BẮT BUỘC BẮT BUỘC BẮT BUỘC...")
+    loop_m = re.search(r"(\b[\wÀ-ỹ]{2,}(?:\s+[\wÀ-ỹ]{2,}){0,3}\b)(?:\s+\1){3,}", res, re.IGNORECASE)
+    if loop_m:
+        cut_pos = loop_m.start()
+        prefix = res[:cut_pos].rstrip()
+        # Trim back to last complete line or sentence
+        last_nl = prefix.rfind("\n")
+        if last_nl > 80:
+            prefix = prefix[:last_nl].rstrip()
+        res = prefix
+    res = re.sub(r"[ \t]{2,}", " ", res)
+    res = re.sub(r"\n{3,}", "\n\n", res)
+    res = _remove_orphaned_headings(res)
+    return res.strip()
+
+
+def _has_repetition_loop(text: str) -> bool:
+    """Detect token/phrase repetition loops from LLM decoding."""
+    if not text:
+        return False
+    return bool(re.search(r"(\b[\wÀ-ỹ]{2,}(?:\s+[\wÀ-ỹ]{2,}){0,3}\b)(?:\s+\1){3,}", text, re.IGNORECASE))
+
+
+def _unwrap_pdf_lines(raw_txt: str) -> list[str]:
+    """Rejoin mid-sentence PDF line wraps while preserving headings, bullets, and Key: Value items."""
+    raw_lines = [ln.strip() for ln in raw_txt.splitlines() if ln.strip()]
+    merged: list[str] = []
+    heading_rx = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+[A-ZÀ-ỸĐ]|Mục tiêu|Nội dung cần nghiên cứu và chuẩn bị|Nội dung cần nghiên cứu|Khái niệm cơ bản)\b")
+    kv_rx = re.compile(r"^[A-ZÀ-ỸĐa-z0-9_/().\s-]{2,42}:\s+\S")
+    for ln in raw_lines:
+        if re.match(r"^\d{4}-\d{2}-\d{2}$", ln) or re.match(r"^Trang\s+\d+\s*/\s*\d+$", ln, re.I):
+            continue
+        is_new_block = (
+            ln.startswith(("•", "-", "*", "#"))
+            or bool(heading_rx.match(ln))
+            or bool(kv_rx.match(ln))
+        )
+        prev_is_heading = bool(merged and heading_rx.match(merged[-1]) and len(merged[-1]) < 95)
+        if not merged or is_new_block or prev_is_heading or merged[-1].endswith((".", ":", "?", "!", ";")):
+            merged.append(ln)
+        else:
+            merged[-1] = f"{merged[-1]} {ln}"
+    return merged
+
+
+def _synthesize_clean_structured_answer(query: str, units: list[Any]) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
+    """Build a clean, multi-page, hierarchical Vietnamese Markdown synthesis directly from SourceUnits
+    without prompt-leak, repetition loops, or technical mistranslation."""
+    if not units:
+        return "", [], []
+
+    sections: list[str] = []
+    spans: list[dict[str, Any]] = []
+    claims: list[dict[str, Any]] = []
+    seen_pages: set[int] = set()
+    seen_lines: set[str] = set()
+    heading_rx = re.compile(r"^(?:\d+(?:\.\d+)*\.?\s+[A-ZÀ-ỸĐ]|Mục tiêu|Nội dung cần nghiên cứu|Khái niệm cơ bản)$|^\d+(?:\.\d+)*\.?\s+[A-ZÀ-ỸĐ]")
+    kv_rx = re.compile(r"^([A-ZÀ-ỸĐa-z0-9_/().\s-]{2,42}):\s+(.+)$")
+
+    for idx, u in enumerate(units[:6], 1):
+        if not isinstance(u, dict):
+            continue
+        raw_txt = str(u.get("text") or "").strip()
+        if not raw_txt:
+            continue
+        p_no = int(u.get("page_no") or u.get("page") or 1)
+        d_id = str(u.get("doc_id") or u.get("document_id") or "doc_1")
+
+        if p_no not in seen_pages:
+            seen_pages.add(p_no)
+            spans.append(
+                {
+                    "id": f"ev_{len(spans)+1}",
+                    "unit_id": u.get("id", f"u_{idx}"),
+                    "doc_id": d_id,
+                    "document_id": u.get("document_id") or d_id,
+                    "filename": u.get("filename") or u.get("title") or "",
+                    "page_no": p_no,
+                    "quote": raw_txt[:320],
+                    "context_hash": u.get("context_hash") or "",
+                }
+            )
+
+        unit_lines: list[str] = []
+        for s in _unwrap_pdf_lines(raw_txt):
+            if len(s) < 4:
+                continue
+            norm_key = re.sub(r"\s+", " ", s.lower())
+            if norm_key in seen_lines:
+                continue
+            seen_lines.add(norm_key)
+
+            if heading_rx.match(s) and len(s) < 95:
+                unit_lines.append(f"\n### {s}")
+            elif s.startswith(("•", "-", "*")):
+                clean_b = s.lstrip("•-* ").strip()
+                unit_lines.append(f"- {clean_b}")
+                if len(claims) < 12 and len(clean_b) > 20:
+                    claims.append({"id": f"claim_{len(claims)+1}", "text": clean_b, "unit_id": u.get("id", f"u_{idx}")})
+            elif kv_rx.match(s):
+                m_kv = kv_rx.match(s)
+                k_part, v_part = m_kv.group(1).strip(), m_kv.group(2).strip()
+                unit_lines.append(f"- **{k_part}:** {v_part}")
+                if len(claims) < 12 and len(s) > 25:
+                    claims.append({"id": f"claim_{len(claims)+1}", "text": s, "unit_id": u.get("id", f"u_{idx}")})
+            else:
+                unit_lines.append(f"- {s}")
+                if len(claims) < 12 and len(s) > 25:
+                    claims.append({"id": f"claim_{len(claims)+1}", "text": s, "unit_id": u.get("id", f"u_{idx}")})
+
+            if len(unit_lines) >= 14:
+                break
+
+        if unit_lines:
+            unit_lines[-1] = f"{unit_lines[-1]} [{idx}]"
+            sections.append("\n".join(unit_lines).strip())
+
+    return "\n\n".join(sections).strip(), spans, claims
 
 
 def _robust_repair_critic_dict(critic_dict: dict[str, Any]) -> dict[str, Any]:
@@ -81,7 +343,7 @@ def _robust_repair_critic_dict(critic_dict: dict[str, Any]) -> dict[str, Any]:
 class GPUFinetuneSummarizerAgent(BaseAgent):
     """Summarizer Agent executing Fine-Tuned Generator + Critic Dual-QLoRA loop."""
 
-    def __init__(self, max_internal_retry: int = 1):
+    def __init__(self, max_internal_retry: int = 0):
         super().__init__(name="GPUFinetuneSummarizerAgent", max_internal_retry=max_internal_retry)
         self.cpu_engine = CPUMinSummarizerAgent()
 
@@ -138,7 +400,9 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                 res["reasoning_trace"] = [trace]
                 return res
 
-        context_str, _, context_coverage = pack_context_with_coverage(source_units, max_tokens=1150)
+        prioritized_units = _prioritize_units_for_query(clean_q, source_units)
+        _, _, context_coverage = pack_context_with_coverage(prioritized_units, max_tokens=2600)
+        context_str = _format_clean_context(prioritized_units, max_chars=4800)
 
         current_answer = ""
         current_claims: list[Any] = []
@@ -151,81 +415,84 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
         last_gen_usage: dict[str, Any] = {}
         is_vi_query = bool(re.search(r"[à-ỹÀ-Ỹ]", clean_q))
 
-        # Explicit Vietnamese Academic Language Directive
-        vn_lang_directive = (
-            "\n\n[YÊU CẦU NGÔN NGỮ]:\n"
-            "- Hãy viết câu trả lời 'answer' bằng TIẾNG VIỆT học thuật chuẩn xác, tự nhiên, chuyên sâu (ngay cả khi tài liệu ngữ cảnh là tiếng Anh).\n"
-            "- Các thuật ngữ kỹ thuật cốt lõi có thể mở ngoặc tiếng Anh nếu cần thiết.\n"
-        )
-
         while internal_attempts <= self.max_internal_retry:
             internal_attempts += 1
 
-            # 1. Generator Pass: Call Remote fine-tuned Generator LoRA
+            # 1. Generator Pass: Gemini-grade synthesis via Kaggle Qwen2.5-7B (100% Kaggle, 0% Gemini API)
+            is_config_q = any(k in clean_q.lower() for k in ("nginx", "proxy", "upstream", "server_name", "cấu hình", "docker"))
+            is_math_q = any(k in clean_q.lower() for k in ("công thức", "attention", "transformer", "encoder", "decoder", "phương trình", "toán"))
+
+            format_rules = [
+                "- Trả lời hoàn toàn bằng TIẾNG VIỆT học thuật chuẩn xác, mạch lạc, ĐÚNG VÀ ĐỦ trên tất cả các trang của Tài liệu nguồn (tuyệt đối không dùng tiếng Trung, không lặp lại chỉ dẫn hệ thống).",
+                "- Giữ nguyên thuật ngữ chuyên ngành tiếng Anh, tên chỉ thị và ký hiệu toán học.",
+                "- Giữ đúng cấu trúc phân cấp của tài liệu (không gộp các khái niệm ngang hàng như Reverse Proxy, IP, Domain, Port vào làm mục con của Web Server).",
+                "- Trình bày theo các mục đánh số rõ ràng (1., 2., 3., ...) và gạch đầu dòng trên từng dòng riêng; tổng hợp ngắn gọn, súc tích, không chép nguyên văn cả đoạn dài.",
+                "- Gắn trích dẫn [1], [2] ở cuối mỗi đoạn hoặc cuối mỗi mục theo đúng số đoạn nguồn; không lặp lại cùng một số [1] ở mọi gạch đầu dòng liên tiếp.",
+            ]
+            if is_config_q:
+                format_rules.append("- Trình bày đầy đủ các bước cấu hình và đặt các khối cấu hình kỹ thuật trong code block chuẩn (```nginx ... ```). Tuyệt đối KHÔNG dịch tên tham số cấu hình (weight, max_fails, fail_timeout, server, listen, server_name, proxy_pass, proxy_set_header).")
+            if is_math_q:
+                format_rules.append("- Viết đầy đủ công thức toán học bằng LaTeX chuẩn (`$$...$$` cho công thức khối, `$...$` cho ký hiệu) và giải thích rõ ý nghĩa từng thành phần.")
+
+            gen_system = (
+                "Bạn là Trợ lý AI Nghiên cứu Khoa học Cấp cao. "
+                "Hãy tổng hợp câu trả lời chi tiết, chính xác, trình bày đẹp như một chuyên gia dựa hoàn toàn trên Tài liệu nguồn."
+            )
             gen_prompt = (
-                f"Context:\n{context_str}\n\n"
-                f"User Question: {clean_q}\n"
-                f"{vn_lang_directive}"
+                f"Tài liệu nguồn:\n{context_str}\n\n"
+                f"Câu hỏi: {clean_q}\n\n"
+                "Yêu cầu trình bày:\n" + "\n".join(format_rules)
             )
             if last_critic_feedback:
-                gen_prompt += f"\n[Previous Critic Feedback to Address]:\n{last_critic_feedback}\n"
+                gen_prompt += f"\n\nGóp ý cần sửa: {last_critic_feedback}"
 
             generator_failed = False
             try:
-                gen_dict = llm_client.call_kaggle_specialist(
-                    endpoint="api/summarize/generator",
+                raw_gen = llm_client._call_remote_kaggle(
+                    task="generate",
                     payload={
-                        "query": clean_q,
-                        "context": context_str,
-                        "feedback": last_critic_feedback,
+                        "prompt": gen_prompt,
+                        "system_instruction": gen_system,
+                        "temperature": 0.2,
+                        "repetition_penalty": 1.15,
+                        "max_tokens": 650,
+                        "json_mode": False,
                         "adapter": "generator",
-                        "language": "vi" if is_vi_query else "en",
-                        "max_tokens": 600,
                     },
-                    fallback_prompt=gen_prompt,
-                    fallback_system=TRAINING_LAB_GENERATOR_SYSTEM_PROMPT,
-                    adapter="generator",
-                    timeout=float(self.settings.REMOTE_TIMEOUT_SECONDS or 90.0),
                 )
-                if isinstance(gen_dict, dict) and isinstance(gen_dict.get("usage"), dict):
-                    u = gen_dict["usage"]
-                    last_gen_usage = u
-                    self.logger.info(
-                        f"[GPU Finetune Generator] engine={u.get('engine')} "
-                        f"tokens={u.get('completion_tokens')} latency={u.get('latency_sec')}s "
-                        f"speed={u.get('tok_per_sec')} tok/s"
-                    )
+                gen_dict = {"answer": str(raw_gen or "").strip(), "claims": [], "evidence_spans": []}
                 gen_out = SummarizerGeneratorOutput.from_dict(gen_dict, default_query=clean_q)
-                current_answer = gen_out.answer
-                current_claims = gen_out.claims
-                current_spans_raw = gen_out.evidence_spans
+                had_leak = _has_prompt_leak(gen_out.answer)
+                had_loop = _has_repetition_loop(gen_out.answer)
+                current_answer = _sanitize_answer_prose(gen_out.answer)
+                if had_leak or had_loop:
+                    self.logger.warning(
+                        f"[GPU Finetune Summarizer] Detected generator defect (leak={had_leak}, loop={had_loop}); "
+                        "switching to clean multi-page structured synthesis."
+                    )
+                    syn_ans, syn_spans, syn_claims = _synthesize_clean_structured_answer(clean_q, prioritized_units)
+                    if syn_ans:
+                        current_answer = syn_ans
+                        current_spans_raw = syn_spans
+                        current_claims = syn_claims
+                else:
+                    current_claims = gen_out.claims
+                    current_spans_raw = gen_out.evidence_spans
 
-                # Enforce Vietnamese language if the query was in Vietnamese but generator returned pure English
-                if re.search(r"[à-ỹÀ-Ỹ]", clean_q) and len(re.findall(r"[à-ỹÀ-Ỹ]", current_answer)) < 15:
-                    self.logger.warning("[GPU Finetune Summarizer] Generator returned non-Vietnamese answer. Translating to Vietnamese academic answer...")
-                    try:
-                        trans_prompt = (
-                            f"Bạn là chuyên gia dịch thuật và tổng hợp học thuật. Hãy dịch và diễn giải bản tóm tắt sau sang TIẾNG VIỆT chuyên sâu, chuẩn xác, "
-                            f"giữ nguyên các trích dẫn [1], [2] và số liệu định lượng:\n\n{current_answer}\n\nBản dịch tiếng Việt học thuật:"
-                        )
-                        vi_ans = llm_client.generate(trans_prompt, agent="router", max_tokens=1024)
-                        if vi_ans and len(re.findall(r"[à-ỹÀ-Ỹ]", vi_ans)) >= 15:
-                            current_answer = vi_ans
-                        else:
-                            fb_ans, fb_spans, fb_cl = generate_summary_and_claims(clean_q, source_units, force_extractive=True)
-                            if len(re.findall(r"[à-ỹÀ-Ỹ]", fb_ans)) >= 15:
-                                current_answer = fb_ans
-                    except Exception as trans_exc:
-                        self.logger.warning(f"[GPU Finetune Summarizer] Translation fallback failed ({trans_exc}).")
-                        fb_ans, fb_spans, fb_cl = generate_summary_and_claims(clean_q, source_units, force_extractive=True)
-                        if len(re.findall(r"[à-ỹÀ-Ỹ]", fb_ans)) >= 15:
-                            current_answer = fb_ans
+                # Fallback to extractive synthesis only if fine-tuned generator returned almost no Vietnamese and no LaTeX
+                if re.search(r"[à-ỹÀ-Ỹ]", clean_q) and len(re.findall(r"[à-ỹÀ-Ỹ]", current_answer)) < 6 and "$$" not in current_answer:
+                    self.logger.warning("[GPU Finetune Summarizer] Generator returned non-Vietnamese answer; using extractive fallback.")
+                    fb_ans, fb_spans, fb_cl = generate_summary_and_claims(clean_q, prioritized_units, force_extractive=True)
+                    if len(re.findall(r"[à-ỹÀ-Ỹ]", fb_ans)) >= 15:
+                        current_answer = fb_ans
+                        if fb_spans:
+                            current_spans_raw = fb_spans
+                        if fb_cl:
+                            current_claims = fb_cl
             except Exception as e:
                 self.logger.warning(f"[GPU Finetune Summarizer] Remote generator fallback to local: {e}")
                 generator_failed = True
                 current_answer, fb_spans, fb_cl = generate_summary_and_claims(clean_q, source_units, force_extractive=True)
-                current_spans_raw = fb_spans
-                current_claims = fb_cl or split_answer_into_atomic_claims(current_answer, source_units)
                 current_spans_raw = fb_spans
                 current_claims = fb_cl or split_answer_into_atomic_claims(current_answer, source_units)
 
@@ -249,7 +516,7 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                             "max_tokens": 256,
                         },
                         fallback_prompt=f"Context:\n{context_str}\n\nQuestion: {clean_q}\nAnswer:\n{current_answer}\nClaims: {critic_claims}",
-                        fallback_system=TRAINING_LAB_CRITIC_SYSTEM_PROMPT,
+                        fallback_system="",
                         adapter="critic",
                         timeout=float(self.settings.REMOTE_TIMEOUT_SECONDS or 90.0),
                     )
@@ -324,6 +591,23 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                 critique_text = critic_res["critic_feedback"].get("critique_rationale", "")
                 break
 
+        # Enrich overly short, garbled, or incomplete Generator answers using multi-page extractive synthesis
+        if current_answer and _needs_completeness_enrichment(clean_q, current_answer, prioritized_units):
+            try:
+                ext_ans, ext_spans, ext_cl = generate_summary_and_claims(clean_q, prioritized_units, force_extractive=True)
+                if ext_ans and len(ext_ans.strip()) >= 120:
+                    self.logger.info(
+                        f"[GPU Finetune Summarizer] Enriching incomplete/garbled Generator answer ({len(current_answer)} chars) "
+                        f"with multi-page synthesis ({len(ext_ans)} chars)."
+                    )
+                    current_answer = ext_ans
+                    if ext_spans:
+                        current_spans_raw = ext_spans
+                    if ext_cl:
+                        current_claims = ext_cl
+            except Exception as enrich_exc:
+                self.logger.warning(f"[GPU Finetune Summarizer] Multi-page enrichment skipped: {enrich_exc}")
+
         # Fallback to CPU engine if generation was completely empty
         if not current_answer or len(current_answer.strip()) < 50:
             self.logger.warning("[GPU Finetune Summarizer] Output insufficient, running CPU Engine fallback.")
@@ -332,8 +616,33 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
             res.setdefault("context_coverage", context_coverage)
             return res
 
-        # Ensure inline citations
-        cited_answer = ensure_inline_citations(current_answer, source_units, current_spans_raw)
+        # Clean raw chunk/doc IDs and ensure inline citations
+        current_answer = _sanitize_answer_prose(current_answer)
+        if not current_spans_raw and prioritized_units:
+            seen_span_keys: set[tuple[str, int]] = set()
+            for idx, u in enumerate(prioritized_units):
+                if not isinstance(u, dict) or not str(u.get("text") or "").strip():
+                    continue
+                d_id = str(u.get("doc_id") or u.get("document_id") or "doc_1")
+                p_no = int(u.get("page_no") or u.get("page") or 1)
+                if (d_id, p_no) in seen_span_keys and len(seen_span_keys) < len(prioritized_units):
+                    continue
+                seen_span_keys.add((d_id, p_no))
+                current_spans_raw.append(
+                    {
+                        "id": f"ev_{len(current_spans_raw)+1}",
+                        "unit_id": u.get("id", f"u_{idx+1}"),
+                        "doc_id": d_id,
+                        "document_id": u.get("document_id") or d_id,
+                        "filename": u.get("filename") or u.get("title") or "",
+                        "page_no": p_no,
+                        "quote": str(u.get("text") or "")[:320].strip(),
+                        "context_hash": u.get("context_hash") or "",
+                    }
+                )
+                if len(current_spans_raw) >= 6:
+                    break
+        cited_answer = ensure_inline_citations(current_answer, prioritized_units, current_spans_raw)
         cited_answer = re.sub(r"[,;\s]*\[\s*$", "", cited_answer).strip()
         refined_spans = current_spans_raw
 

@@ -42,11 +42,11 @@ kaggle/
 
    ============================================================================
    ```
-3. Sao chép link `https://xxxx.trycloudflare.com` dán vào tệp `.env` hoặc dán trực tiếp trên giao diện **Web Demo2**.
+3. Sao chép link `https://xxxx.trycloudflare.com` dán vào tệp `.env` hoặc dán trực tiếp trên giao diện **Web**.
 
 ---
 
 ## 🔄 Chuyển Đổi Mô Hình Nóng (Hot-Swap Không Cần Chạy Lại Kaggle)
 - Khi khởi động: Mặc định nạp **Cụm 7 Mô Hình SOTA** trên Dual T4.
-- Khi muốn chuyển sang **GPU Max 32B AWQ**: Bấm chọn `[GPU Max]` trực tiếp trên giao diện **Web Demo2**. Hệ thống tự động thu hồi VRAM và nạp Qwen-32B qua vLLM. Các nút GPU còn lại trên Web tự động mờ đi và khóa lại để chống tràn bộ nhớ.
-- Khi muốn quay về: Bấm `[Đổi về 7 Mô Hình (SOTA)]` ngay trên thanh thông báo ở Web Demo2!
+- Khi muốn chuyển sang **GPU Max 32B AWQ**: Bấm chọn `[GPU Max]` trực tiếp trên giao diện **Web**. Hệ thống tự động thu hồi VRAM và nạp Qwen-32B qua vLLM. Các nút GPU còn lại trên Web tự động mờ đi và khóa lại để chống tràn bộ nhớ.
+- Khi muốn quay về: Bấm `[Đổi về 7 Mô Hình (SOTA)]` ngay trên thanh thông báo ở Web!

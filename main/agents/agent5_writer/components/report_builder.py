@@ -178,7 +178,7 @@ def build_academic_report(
         for orig, vi in claim_trans_map.items():
             if orig in answer:
                 answer = answer.replace(orig, vi)
-        answer = re.sub(r"Trọng tâm Phần (\d+): [A-Za-z0-9\s,\-\.]+", r"Nội dung trọng tâm Phần \1", answer)
+        answer = re.sub(r"Trọng tâm Phần (\d+):[^\n*]+", r"Nội dung trọng tâm Phần \1 ", answer)
 
     if answer and len(answer.strip()) > 30:
         clean_ans = answer.strip()

@@ -24,7 +24,7 @@
   --border-focus: #27272a;
 
   --sidebar-w: 260px;
-  --sidecar-w: 50vw;
+  --sidecar-w: clamp(360px, 42vw, 680px);
 
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
@@ -406,6 +406,11 @@ body {
   white-space: nowrap;
 }
 
+.doc-item.menu-open,
+.doc-item:has(.doc-dots-menu.open) {
+  z-index: 200;
+}
+
 .doc-item:hover {
   background-color: rgba(0, 0, 0, 0.035);
   color: var(--text-primary);
@@ -623,7 +628,7 @@ body {
 .message-feed {
   flex: 1;
   overflow-y: auto;
-  padding: 32px 24px 260px;
+  padding: 58px 24px 260px;
   scroll-padding-bottom: 220px;
   scroll-behavior: smooth;
   display: flex;
@@ -922,12 +927,13 @@ body {
 /* ================== 4. CAPSULE INPUT DOCK (MỀM MẠI, NỔI NHẸ) ================== */
 .input-dock-wrapper {
   position: absolute;
-  bottom: 22px;
+  bottom: 0;
   left: 0;
   right: 0;
   display: flex;
   justify-content: center;
-  padding: 0 20px;
+  padding: 20px 20px 22px;
+  background: linear-gradient(to top, #ffffff 78%, rgba(255, 255, 255, 0));
   pointer-events: none;
   z-index: 25;
 }
@@ -935,10 +941,8 @@ body {
 .input-dock-mono {
   width: 100%;
   max-width: 720px;
-  background: rgba(255, 255, 255, 0.92);
-  backdrop-filter: blur(16px);
-  -webkit-backdrop-filter: blur(16px);
-  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.09);
   border-radius: 24px;
   padding: 12px 16px 10px;
   box-shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.04), 0 2px 6px -1px rgba(0, 0, 0, 0.02);
@@ -984,12 +988,15 @@ body {
   display: flex;
   align-items: center;
   gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 
 .input-actions-right {
   display: flex;
   align-items: center;
   margin-left: auto;
+  flex-shrink: 0;
 }
 
 /* Nút Dấu Cộng & Pill Model Capsule */
@@ -1006,6 +1013,8 @@ body {
   font-weight: 500;
   color: var(--text-secondary);
   cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
   transition: all 0.15s cubic-bezier(0.16, 1, 0.3, 1);
 }
 
@@ -1041,6 +1050,11 @@ body {
   position: relative;
   padding: 0;
   flex-shrink: 0;
+}
+
+.send-btn-circle svg,
+.send-btn-circle span {
+  pointer-events: none;
 }
 
 .send-btn-circle .btn-icon-arrow {
@@ -1107,22 +1121,22 @@ body {
 
 .agent-matrix-popover {
   position: absolute;
-  bottom: calc(100% + 14px);
+  bottom: calc(100% + 76px);
   left: 0;
   width: 490px;
-  max-width: calc(100vw - 32px);
+  max-width: min(490px, calc(100vw - 48px));
+  max-height: calc(100vh - 205px);
+  overflow-y: auto;
   box-sizing: border-box;
-  background: rgba(255, 255, 255, 0.96);
-  backdrop-filter: blur(28px);
-  -webkit-backdrop-filter: blur(28px);
-  border: 1px solid rgba(0, 0, 0, 0.08);
+  background: #ffffff;
+  border: 1px solid rgba(0, 0, 0, 0.1);
   border-radius: 18px;
-  box-shadow: 0 20px 45px -10px rgba(0, 0, 0, 0.12), 0 0 1px rgba(0, 0, 0, 0.05);
+  box-shadow: 0 20px 45px -10px rgba(0, 0, 0, 0.16), 0 0 1px rgba(0, 0, 0, 0.08);
   padding: 14px 16px;
   display: none;
   flex-direction: column;
   gap: 12px;
-  z-index: 100;
+  z-index: 200;
   transform-origin: bottom left;
   animation: popoverSpring 0.2s cubic-bezier(0.16, 1, 0.3, 1);
 }
@@ -1485,7 +1499,7 @@ body {
 /* ================== 6. RIGHT SIDECAR ================== */
 .sidecar-panel {
   width: var(--sidecar-w);
-  min-width: 460px;
+  min-width: 360px;
   max-width: 65vw;
   height: 100%;
   background-color: #ffffff;
@@ -1494,6 +1508,8 @@ body {
   flex-direction: column;
   flex-shrink: 0;
   overflow: hidden;
+  isolation: isolate;
+  contain: layout paint;
   transition: margin-right 0.25s cubic-bezier(0.16, 1, 0.3, 1), opacity 0.2s ease;
   z-index: 20;
 }
@@ -1564,10 +1580,17 @@ body {
 }
 
 .sidecar-panel.collapsed {
-  margin-right: calc(-1 * var(--sidecar-w));
+  display: none;
+  width: 0;
+  min-width: 0;
+  margin-right: 0;
   opacity: 0;
   visibility: hidden;
   pointer-events: none;
+}
+
+.sidecar-panel.collapsed iframe {
+  display: none;
 }
 
 .sidecar-header {
@@ -1714,7 +1737,16 @@ body {
 }
 
 /* ================== ACADEMIC MARKDOWN & CODE BLOCKS ================== */
-.report-markdown-view .code-block {
+.report-markdown-view .agent-output-block {
+  min-width: 0;
+  max-width: 100%;
+}
+
+.code-block {
+  max-width: 100%;
+  overflow-x: auto;
+  white-space: pre;
+}
   background: #f8fafc;
   border: 1px solid var(--border-subtle);
   border-radius: 8px;
@@ -2486,6 +2518,8 @@ body {
   padding: 1.5px 7px;
   border-radius: 12px;
   letter-spacing: 0.02em;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .toggle-arrow {
@@ -2507,6 +2541,8 @@ body {
   padding: 2px 7px;
   border-radius: 4px;
   border: 1px solid #e4e4e7;
+  white-space: nowrap;
+  flex-shrink: 0;
 }
 
 .academic-action-icon-btn {
@@ -2724,7 +2760,8 @@ body {
   font-weight: 600;
   padding: 10px 14px;
   border-bottom: 2px solid #e2e8f0;
-  white-space: nowrap;
+  white-space: normal;
+  word-break: break-word;
 }
 
 .chat-table td {
@@ -2732,6 +2769,14 @@ body {
   color: #334155;
   border-bottom: 1px solid #f1f5f9;
   vertical-align: top;
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.chat-table td code,
+.chat-table td .mono-code {
+  white-space: nowrap;
+  display: inline-block;
 }
 
 .chat-table tr:hover td {
@@ -2930,10 +2975,6 @@ body {
   border-radius: 9999px;
   background: #18181b;
   color: #ffffff;
-}
-  font-weight: 700;
-  color: #ffffff;
-  line-height: 1;
 }
 
 /* 3-dots vertical button matching user's rounded square screenshot */
@@ -3239,9 +3280,6 @@ body {
   text-align: center;
   font-size: 12.5px;
   color: #a1a1aa;
-}
-  align-items: center;
-  gap: 10px;
 }
 
 .slash-command-footer kbd {
@@ -3641,12 +3679,12 @@ body.dark .slash-command-footer kbd {
 .quick-btn-split.mode-offline-dimmed,
 .quick-btn-split.mode-offline-dimmed .quick-select-btn.split-main,
 .quick-btn-split.mode-offline-dimmed .quick-select-btn.split-main.active {
-  opacity: 0.35 !important;
+  opacity: 0.68 !important;
   cursor: not-allowed !important;
   background-color: #f1f5f9 !important;
-  border: 1px dashed #cbd5e1 !important;
-  color: #94a3b8 !important;
-  filter: grayscale(100%) !important;
+  border: 1px dashed #94a3b8 !important;
+  color: #475569 !important;
+  filter: grayscale(80%) !important;
   box-shadow: none !important;
 }
 

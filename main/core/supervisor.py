@@ -162,13 +162,17 @@ class AgenticSupervisorPlanner:
                 return ("DOCUMENT_QA", "Auto_Scout_Document", "CLEAR", "OK", True, True)
             return ("DOCUMENT_QA", "Document_Analysis", "CLEAR", "NO_DOCUMENT_SELECTED", False, False)
 
-        # 7. Pure general-knowledge / explanation query (even if a PDF happens to be selected)
-        if is_general_pattern:
+        # 7. Pure greetings stay GENERAL_QA even if a PDF is selected
+        if re.search(r"^(?:xin\s+chào|chào\s+bạn|hello|hi|hey)\b", q_lower, re.IGNORECASE):
             return ("GENERAL_QA", "Knowledge", "CLEAR", "OK", False, False)
 
-        # 8. If user has selected a PDF and asks a non-general domain question -> DOCUMENT_QA
+        # 8. If user has selected a PDF, route domain/section questions to DOCUMENT_QA (Retrieval=True)
         if has_pdf:
             return ("DOCUMENT_QA", "Document_Analysis", "CLEAR", "OK", False, True)
+
+        # 9. Without a selected PDF, general-knowledge / explanation queries -> GENERAL_QA
+        if is_general_pattern:
+            return ("GENERAL_QA", "Knowledge", "CLEAR", "OK", False, False)
 
         # 9. Default without PDF: GENERAL_QA (RAG is NOT the mandatory default!)
         return ("GENERAL_QA", "Knowledge", "CLEAR", "OK", False, False)

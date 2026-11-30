@@ -1,6 +1,6 @@
 # 🖥️ Thư Mục Chính Dự Án (`main/`)
 
-`main/` là trung tâm điều phối của toàn bộ hệ thống **Multi-Agent Research RAG**, bao gồm máy chủ FastAPI, đồ thị trạng thái LangGraph, **6 chế độ thực thi chính thức** (`modes/`), giao diện người dùng (`web_demo2/`) và bộ kiểm thử đánh giá tự động (`eval/`, `tests/`).
+`main/` là trung tâm điều phối của toàn bộ hệ thống **Multi-Agent Research RAG**, bao gồm máy chủ FastAPI, đồ thị trạng thái LangGraph, **6 chế độ thực thi chính thức** (`modes/`), giao diện người dùng (`web/`) và bộ kiểm thử đánh giá tự động (`eval/`, `tests/`).
 
 ---
 
@@ -14,7 +14,7 @@
 | [`agents/`](agents/) | **Các thành phần Agent cơ sở**: Tìm kiếm học thuật ([`agent0_scout`](agents/agent0_scout/)), FTS5/BM25/Hybrid RRF ([`agent1_retrieval`](agents/agent1_retrieval/)), phân tích bố cục PDF ([`agent2_reader`](agents/agent2_reader/)), tổng hợp ([`agent3_summarizer`](agents/agent3_summarizer/)), kiểm chứng ([`agent4_fact_checker`](agents/agent4_fact_checker/)), xuất báo cáo ([`agent5_writer`](agents/agent5_writer/)). |
 | [`models/`](models/) | **Mô hình Trọng số Cục bộ Offline**: Chứa `multilingual-e5-small` (~493 MB) phục vụ riêng cho Agent 0 (Scout Paper Ranking) chạy 100% offline. |
 | [`api/`](api/) | **FastAPI Backend** (`app.py`): Quản lý phiên làm việc, tải lên PDF, cấu hình động từng Agent, kiểm tra trạng thái phần cứng (`/api/capabilities`). |
-| [`web_demo2/`](web_demo2/) | **Giao diện Web Nghiên cứu chính**: Hỗ trợ chọn tài liệu PDF, xem trích dẫn trực tiếp, chọn chế độ thực thi nhanh hoặc tùy biến từng Agent. |
+| [`web/`](web/) | **Giao diện Web Nghiên cứu chính**: Hỗ trợ chọn tài liệu PDF, xem trích dẫn trực tiếp, chọn chế độ thực thi nhanh hoặc tùy biến từng Agent. |
 | [`eval/`](eval/) | **Bộ Benchmark 120 câu hỏi song ngữ**: Chứa `benchmark_120.jsonl`, `metrics.py`, `run_benchmark.py` và báo cáo `benchmark_report.md`. |
 | [`tests/`](tests/) | **Bộ Kiểm Thử Tự Động (`pytest`)**: Bắt đầu với `test_provider_policy.py` kiểm chứng chính sách provider, chế độ chính thức và cô lập Gemini. |
 | [`utils/`](utils/) | Tiện ích hệ thống: `llm_client.py` (kết nối Ollama Vulkan, Gemini, Kaggle), `local_vulkan_setup.py` (thăm dò tài nguyên phần cứng), `bilingual.py`. |
@@ -24,7 +24,7 @@
 
 ## 🚀 Các Lệnh Vận Hành Chính
 
-### 1. Khởi chạy Web Workspace (`http://localhost:8000/demo2/`)
+### 1. Khởi chạy Web Workspace (`http://localhost:8000/web/`)
 ```bash
 cd main
 py -3.10 -X utf8 main.py --serve

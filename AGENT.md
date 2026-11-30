@@ -453,7 +453,7 @@ Cấu trúc thư mục ghi nhận tại nhánh `develop`:
 - **`main/core/`:** `state.py` (`AgentState`), `graph.py`, `supervisor.py`, `verifier.py`, `db.py` (`main/data/workspace.db`), `config.py`, `tools.py`, `schemas.py`, `base_agent.py`, `local_cpu_server.py`.
 - **`main/agents/`:** `agent0_scout` → `agent5_writer`.
 - **`main/modes/`:** `registry.py` và 6 thư mục mode (`gemini`, `cpu_min`, `cpu_max`, `gpu_finetune`, `gpu_max`, `hybrid`).
-- **`main/api/`, `main/web/`, `main/web_demo2/`:** `api/app.py` (FastAPI), giao diện web (`web/` và `web_demo2/`).
+- **`main/api/`, `main/web/`:** `api/app.py` (FastAPI), giao diện web (`web/`).
 - **`main/tools/` & `main/utils/`:** `python_sandbox.py`, `bilingual.py`, `domain_guard.py`, `llm_client.py`, `local_vulkan_setup.py`, `logger.py`.
 - **`main/eval/`:** Bộ script & dữ liệu đánh giá (`benchmark_120.jsonl`, `run_benchmark.py`, `metrics.py`, `strict_metrics.py`, `evaluate_30_deep_questions.py`, `evaluate_multidomain.py`, `ablation_study.py`).
 

@@ -309,6 +309,43 @@ class SummarizerGeneratorOutput:
         claims = data.get("claims") or []
         if not isinstance(claims, list):
             claims = []
+
+        # Unwrap nested/raw JSON string if the model returned JSON inside 'answer' or 'raw_text'
+        if ans:
+            import json as _json
+            stripped_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", ans, flags=re.IGNORECASE).strip()
+            if stripped_json.startswith("{") and ('"answer"' in stripped_json or '"claims"' in stripped_json):
+                try:
+                    inner = _json.loads(stripped_json)
+                    if isinstance(inner, dict):
+                        if inner.get("answer"):
+                            ans = str(inner["answer"]).strip()
+                        if not claims and isinstance(inner.get("claims"), list):
+                            claims = inner["claims"]
+                        if not ev_spans and isinstance(inner.get("evidence_spans"), list):
+                            ev_spans = inner["evidence_spans"]
+                except Exception:
+                    m_ans = re.search(r'"answer"\s*:\s*"((?:[^"\\]|\\.)*)"', stripped_json, flags=re.DOTALL)
+                    if m_ans:
+                        try:
+                            ans = _json.loads(f'"{m_ans.group(1)}"').strip()
+                        except Exception:
+                            ans = m_ans.group(1).replace("\\n", "\n").replace('\\"', '"').strip()
+
+        # Strip any leaked internal system prompt rules from answer & claims
+        _leak_pat = re.compile(
+            r"(?:Nhiệm vụ của bạn là đọc hiểu ngữ cảnh[^\n]*|QUY TẮC BẮT BUỘC\s*:[\s\S]*?(?=\n\n|\Z)|CHỈ sử dụng định dạng JSON hợp lệ\s*:[\s\S]*?(?=\n\n|\Z))",
+            flags=re.IGNORECASE,
+        )
+        ans = _leak_pat.sub("", ans).strip()
+        cleaned_claims = []
+        for c in claims:
+            c_txt = c.get("text") or c.get("claim_text") or "" if isinstance(c, dict) else str(c)
+            if any(k in c_txt for k in ("Nhiệm vụ của bạn là đọc hiểu ngữ cảnh", "QUY TẮC BẮT BUỘC", "CHỈ sử dụng định dạng JSON hợp lệ")):
+                continue
+            cleaned_claims.append(c)
+        claims = cleaned_claims
+
         return cls(
             answer=ans,
             evidence_spans=ev_spans,

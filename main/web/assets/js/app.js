@@ -87,6 +87,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!e.target.closest(".more-dots-wrap")) {
       document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
       document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+      document.querySelectorAll(".doc-item.menu-open").forEach(d => d.classList.remove("menu-open"));
     }
   });
 
@@ -631,7 +632,7 @@ document.addEventListener("DOMContentLoaded", () => {
             <div class="more-dots-menu doc-dots-menu">
               <button class="more-dots-menu-item doc-view-action" data-id="${doc.id}" title="Mở hiển thị tài liệu này">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8z"></path>
+                  <path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7-10-7-10-7Z"></path>
                   <circle cx="12" cy="12" r="3"></circle>
                 </svg>
                 <span>Xem tài liệu</span>
@@ -659,21 +660,20 @@ document.addEventListener("DOMContentLoaded", () => {
       const docId = item.dataset.id;
       const chk = item.querySelector("input[type='checkbox']");
 
-      // Clicking the checkbox toggles multi-select
+      // Clicking the checkbox toggles multi-select without forcing open the paper tab
       if (chk) {
         chk.addEventListener("click", (e) => {
           e.stopPropagation();
-          toggleDocCheckbox(docId, chk.checked);
+          toggleDocCheckbox(docId, chk.checked, false);
         });
       }
 
-      // Clicking the row: immediately select & display the file (nhấn phát là hiện file luôn)
+      // Clicking the row: select only this document without forcing open the paper tab
       item.addEventListener("click", (e) => {
         if (e.target.closest(".doc-more-dots-wrap") || e.target.closest("input[type='checkbox']")) {
           return;
         }
-        toggleDocCheckbox(docId, true, false);
-        viewDocumentInSidecar(docId);
+        selectDocument(docId, false);
       });
     });
 
@@ -685,9 +685,12 @@ document.addEventListener("DOMContentLoaded", () => {
         const isOpen = menu && menu.classList.contains("open");
         document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
         document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+        document.querySelectorAll(".doc-item.menu-open").forEach(d => d.classList.remove("menu-open"));
         if (!isOpen && menu) {
           menu.classList.add("open");
           btn.classList.add("open");
+          const row = btn.closest(".doc-item");
+          if (row) row.classList.add("menu-open");
 
           // Smart positioning to avoid clipping at the bottom of document list
           const rect = menu.getBoundingClientRect();
@@ -710,7 +713,7 @@ document.addEventListener("DOMContentLoaded", () => {
         document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
         document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
         const docId = btn.dataset.id;
-        toggleDocCheckbox(docId, true, false);
+        selectDocument(docId, false);
         viewDocumentInSidecar(docId);
       });
     });
@@ -727,6 +730,7 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     updateDocDeleteUI();
+    applyDocSearchFilter();
   }
 
   function toggleDocCheckbox(docId, isChecked, updatePdf = true) {
@@ -771,9 +775,11 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     updateDocDeleteUI();
+    applyDocSearchFilter();
   }
 
   function selectDocument(docId, updatePdf = true) {
+    const prevDocId = state.selectedDocId;
     if (state.autoScout) {
       state.autoScout = false;
       if (autoScoutToggleBtn) autoScoutToggleBtn.classList.remove("active");
@@ -784,6 +790,12 @@ document.addEventListener("DOMContentLoaded", () => {
       state.selectedDocId = docId;
     } else {
       state.selectedDocId = null;
+    }
+    if (prevDocId && prevDocId !== docId) {
+      const reportPane = document.getElementById("sidecarReportPane");
+      if (reportPane) {
+        reportPane.innerHTML = `<div class="empty-sidecar"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" class="empty-icon"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg><p>Chưa có báo cáo nào được tạo cho tài liệu này. Hãy gửi câu hỏi nghiên cứu để đọc báo cáo khoa học hoàn chỉnh tại đây.</p></div>`;
+      }
     }
     if (docList) {
       docList.querySelectorAll(".doc-item").forEach(d => {
@@ -801,6 +813,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
     updateDocDeleteUI();
+    applyDocSearchFilter();
   }
 
   async function deleteSingleDocument(docId) {
@@ -970,15 +983,18 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // Quick Search Filter with Diacritics Removal
-  if (docSearchInput) {
-    docSearchInput.addEventListener("input", () => {
-      const term = removeDiacritics(docSearchInput.value);
-      if (!docList) return;
-      document.querySelectorAll(".doc-item").forEach(item => {
-        const text = removeDiacritics(item.querySelector(".doc-name").textContent);
-        item.style.display = text.includes(term) ? "flex" : "none";
-      });
+  function applyDocSearchFilter() {
+    if (!docSearchInput || !docList) return;
+    const term = removeDiacritics(docSearchInput.value);
+    docList.querySelectorAll(".doc-item").forEach(item => {
+      const nameEl = item.querySelector(".doc-name");
+      const text = removeDiacritics(nameEl ? nameEl.textContent : "");
+      item.style.display = text.includes(term) ? "flex" : "none";
     });
+  }
+
+  if (docSearchInput) {
+    docSearchInput.addEventListener("input", applyDocSearchFilter);
   }
 
   // ==================== 4. SUBMIT QUERY ====================
@@ -1909,7 +1925,20 @@ document.addEventListener("DOMContentLoaded", () => {
         try { updateThinkingTraces(messageCard, data, null, true, finalElapsed); } catch (e) {}
         const titleDiv = acc.querySelector(".thinking-title");
         if (titleDiv) {
-          const timeStr = finalElapsed ? `${finalElapsed}s` : "";
+          const traces = (data && data.reasoning_trace) ? data.reasoning_trace : [];
+          const serverTotalSec = traces.reduce((sum, t) => {
+            const d = Number(t.duration_s ?? t.elapsed_s ?? (t.duration_ms ? t.duration_ms / 1000 : 0));
+            return sum + (Number.isFinite(d) && d > 0 ? d : 0);
+          }, 0);
+          const traceSpanSec = (traces.length >= 2 && Number.isFinite(Number(traces[traces.length - 1].timestamp)) && Number.isFinite(Number(traces[0].timestamp)))
+            ? Math.max(0, Number(traces[traces.length - 1].timestamp) - Number(traces[0].timestamp))
+            : 0;
+          const runTotalSec = Number((data && (data.duration_s ?? data.elapsed_s ?? (data.duration_ms ? data.duration_ms / 1000 : 0))) || 0);
+          const bestServerSec = Math.max(serverTotalSec, traceSpanSec, Number.isFinite(runTotalSec) ? runTotalSec : 0);
+          const displayElapsed = bestServerSec > 0
+            ? Math.max(Number(finalElapsed || 0), bestServerSec).toFixed(1)
+            : finalElapsed;
+          const timeStr = displayElapsed ? `${displayElapsed}s` : "";
           const runMode = (data && (data.execution_mode || data.mode)) || getCurrentSelectedMode();
           const modeLabel = MODE_LABELS[runMode] || (runMode ? runMode.toUpperCase() : "");
           const modeSuffix = modeLabel ? ` • <strong>${modeLabel}</strong>` : "";
@@ -1965,7 +1994,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // 1. Extract the direct conversational AI answer
       let mainAnswer = "";
       
-      const execMatch = report.match(/## 1\.\s*(?:Tóm\s*tắt\s*Tổng\s*quan|Executive\s*Summary)[\s\S]*?\n([\s\S]*?)(?=\n## [2-9]|\n# [A-ZÀ-Ỹ0-9]|\n<!--|$)/i);
+      const execMatch = report.match(/## 1\.\s*(?:Tóm\s*tắt\s*Tổng\s*quan|Executive\s*Summary)[\s\S]*?\n([\s\S]*?)(?=\n## [2-9]\.|\n# (?:Báo cáo|Sổ cái|Danh mục)|\n<!--|$)/i);
       const directAnsMatch = report.match(/(?:> \*\*Câu trả lời Trực tiếp:\*\*|### Câu trả lời Trực tiếp)[\s\*]*([\s\S]*?)(?=\n---|## 1|$)/i);
 
       if (execMatch && execMatch[1].trim() && !execMatch[1].includes("Thông tin nghiên cứu học thuật xác thực liên quan đến: tóm tắt.")) {
@@ -1999,21 +2028,33 @@ document.addEventListener("DOMContentLoaded", () => {
                   .replace(/_/g, " ").trim();
       }
 
-      const docObj = (state.documents && state.documents.find(d => d.id === state.selectedDocId)) || (state.documents && state.documents[0]);
-      const rawDocName = docObj ? (docObj.name || docObj.id) : "Tài liệu";
+      const runDocId = (data && (data.document_id || data.doc_id)) || state.selectedDocId;
+      const docObj = (state.documents && state.documents.find(d => d.id === runDocId)) || (state.documents && state.documents[0]);
+      const rawDocName = docObj ? (docObj.name || docObj.title || docObj.id) : "Tài liệu";
       const cleanDoc = cleanTitle(rawDocName);
       const shortDocName = cleanDoc.length > 22 ? cleanDoc.slice(0, 20) + "..." : cleanDoc;
 
-      // Build bottom inline citation list if evidence spans exist
+      // Build bottom inline citation list if evidence spans exist (deduplicated by doc + page)
       let citationBadgesHtml = "";
       if (evidence && evidence.length > 0) {
-        citationBadgesHtml = evidence.slice(0, 4).map((ev, i) => {
+        const seenBadgeKeys = new Set();
+        const uniqueBadges = [];
+        for (let i = 0; i < evidence.length; i++) {
+          const ev = evidence[i];
           const pNum = ev.page || ev.page_no || 1;
-          const rawEvDocId = ev.doc_id || ev.document_id || (docObj ? docObj.id : "");
-          const evDocClean = rawEvDocId ? cleanTitle(rawEvDocId) : shortDocName;
+          const evDocId = ev.document_id || ev.doc_id;
+          const matchedDoc = state.documents && state.documents.find(d => d.id === evDocId);
+          const rawEvDocId = (matchedDoc && (matchedDoc.name || matchedDoc.title)) || ev.filename || (evDocId && !/^doc_\d+$/i.test(evDocId) ? evDocId : "") || rawDocName;
+          const evDocClean = cleanTitle(rawEvDocId) || shortDocName;
           const badgeLabel = evDocClean.length > 18 ? evDocClean.slice(0, 16) + "..." : evDocClean;
-          return `<button class="inline-citation-badge" data-ev="${i}" data-page="${pNum}" data-doc="${escapeHtml(rawEvDocId)}" title="${escapeHtml(ev.quote || '')}">${escapeHtml(badgeLabel)} • Trang ${pNum}</button>`;
-        }).join(" ");
+          const targetDocAttr = (matchedDoc && matchedDoc.id) || (evDocId && !/^doc_\d+$/i.test(evDocId) ? evDocId : runDocId) || "";
+          const dedupKey = `${targetDocAttr}::${pNum}`;
+          if (seenBadgeKeys.has(dedupKey)) continue;
+          seenBadgeKeys.add(dedupKey);
+          uniqueBadges.push(`<button class="inline-citation-badge" data-ev="${i}" data-page="${pNum}" data-doc="${escapeHtml(targetDocAttr)}" title="${escapeHtml(ev.quote || '')}">${escapeHtml(badgeLabel)} • Trang ${pNum}</button>`);
+          if (uniqueBadges.length >= 6) break;
+        }
+        citationBadgesHtml = uniqueBadges.join(" ");
       }
 
       // Split dual reports (Academic Report & Audit Ledger)
@@ -2119,6 +2160,23 @@ document.addEventListener("DOMContentLoaded", () => {
           </div>
         </div>
       `;
+
+      // Render LaTeX math with KaTeX if loaded
+      if (typeof renderMathInElement === "function") {
+        try {
+          renderMathInElement(card, {
+            delimiters: [
+              { left: "$$", right: "$$", display: true },
+              { left: "$", right: "$", display: false },
+              { left: "\\(", right: "\\)", display: false },
+              { left: "\\[", right: "\\]", display: true },
+            ],
+            throwOnError: false,
+          });
+        } catch (e) {
+          console.warn("KaTeX render error:", e);
+        }
+      }
 
       // Collapsible toggle handler
       const toggleBtn = card.querySelector("#academicToggleBtn");
@@ -2880,6 +2938,8 @@ document.addEventListener("DOMContentLoaded", () => {
       } else if (state.documents.length > 0) {
         viewDocumentInSidecar(state.documents[0].id);
       }
+    } else if (pdfFrame && pdfFrame.src !== "about:blank") {
+      pdfFrame.src = "about:blank";
     }
   }
 
@@ -2906,6 +2966,9 @@ document.addEventListener("DOMContentLoaded", () => {
     closeSidecarBtn.addEventListener("click", () => {
       if (sidecar) sidecar.classList.add("collapsed");
       if (toggleSidecarBtn) toggleSidecarBtn.classList.remove("active");
+      if (pdfFrame && pdfFrame.src !== "about:blank") {
+        pdfFrame.src = "about:blank";
+      }
     });
   }
 
@@ -2914,13 +2977,22 @@ document.addEventListener("DOMContentLoaded", () => {
     newChatBtn.addEventListener("click", () => {
       state.activeSessionId = null;
       state.activeRunId = null;
+      state.checkedDocIds.clear();
+      state.selectedDocId = null;
       localStorage.removeItem("researchdesk_active_run");
       localStorage.removeItem("researchdesk_active_session");
+      renderDocuments();
       resetToWelcomeScreen();
     });
   }
 
-  if (sendBtn) sendBtn.addEventListener("click", handleSendBtnClick);
+  if (sendBtn) {
+    sendBtn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      handleSendBtnClick();
+    });
+  }
 
   if (promptInput) {
     promptInput.addEventListener("keydown", (e) => {
@@ -3041,12 +3113,16 @@ document.addEventListener("DOMContentLoaded", () => {
     // 1. Cập nhật các nút Quick Select (Mờ xám nhạt và chặn chọn khi Offline)
     const gpuButtons = document.querySelectorAll('.quick-select-btn[data-mode="gpu_finetune"], .quick-select-btn[data-mode="gpu_max"], .quick-select-btn[data-mode="hybrid"]');
     gpuButtons.forEach(btn => {
+      if (!btn.dataset.defaultTitle) {
+        btn.dataset.defaultTitle = btn.title || "";
+      }
       if (!state.isKaggleOnline) {
         btn.classList.add("mode-offline-dimmed");
         btn.classList.remove("active");
         btn.title = "⚠️ Cụm Kaggle GPU chưa kết nối (Offline). Hãy khởi động Kaggle và nhập URL để kích hoạt.";
       } else {
         btn.classList.remove("mode-offline-dimmed");
+        btn.title = btn.dataset.defaultTitle || "Sẵn sàng chạy trên cụm Kaggle Dual T4";
       }
     });
 
@@ -3218,28 +3294,6 @@ document.addEventListener("DOMContentLoaded", () => {
   // Periodic poll every 15s to keep quota real-time
   setInterval(updateGeminiUsageBadge, 15000);
 
-  async function loadSystemConfig() {
-    try {
-      const res = await fetch("/api/config");
-      const config = await res.json();
-
-      if (config.remote_worker && config.remote_worker !== "Local API") {
-        kaggleUrlInput.value = config.remote_worker;
-      }
-
-      await checkKaggleStatus();
-      // Tự động kiểm tra lại khi người dùng quay lại tab trình duyệt
-      window.addEventListener("focus", () => {
-        checkKaggleStatus();
-        checkOllamaStatus();
-      });
-      // Heartbeat kiểm tra định kỳ mỗi 15 giây
-      setInterval(() => {
-        checkKaggleStatus();
-        checkOllamaStatus();
-      }, 15000);
-      checkOllamaStatus();
-
   // Ollama CPU Status Check & 1-Click Power Button
   const ollamaToggleBtn = document.getElementById("ollamaToggleBtn");
 
@@ -3308,6 +3362,27 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  async function loadSystemConfig() {
+    try {
+      const res = await fetch("/api/config");
+      const config = await res.json();
+
+      if (config.remote_worker && config.remote_worker !== "Local API") {
+        kaggleUrlInput.value = config.remote_worker;
+      }
+
+      await checkKaggleStatus();
+      // Tự động kiểm tra lại khi người dùng quay lại tab trình duyệt
+      window.addEventListener("focus", () => {
+        checkKaggleStatus();
+        checkOllamaStatus();
+      });
+      // Heartbeat kiểm tra định kỳ mỗi 15 giây
+      setInterval(() => {
+        checkKaggleStatus();
+        checkOllamaStatus();
+      }, 15000);
+      checkOllamaStatus();
 
       // Khôi phục mode đã lưu của người dùng (mặc định là hybrid hoặc mode trước đó, không tự động nhảy vào GPU Max nếu chưa hoán đổi)
       let savedMode = localStorage.getItem("rag_preferred_mode") || "hybrid";
@@ -3805,155 +3880,123 @@ document.addEventListener("DOMContentLoaded", () => {
       .replace(/'/g, "&#039;");
   }
 
-  // Enhanced Markdown Renderer with Code Blocks, Lists & Blockquotes
+  function _buildCitationPillHtml(num, evidence) {
+    const evIdx = parseInt(num, 10) - 1;
+    const ev = (evidence && evIdx >= 0 && evIdx < evidence.length) ? evidence[evIdx] : null;
+    if (!ev) return null;
+    const evDocId = ev.document_id || ev.doc_id;
+    const matchedDoc = state.documents && state.documents.find(d => d.id === evDocId);
+    const fallbackDoc = state.documents && state.documents.find(d => d.id === state.selectedDocId);
+    const rawDocName = (matchedDoc && (matchedDoc.name || matchedDoc.title))
+      || ev.filename
+      || (evDocId && !/^doc_\d+$/i.test(evDocId) ? evDocId : "")
+      || (fallbackDoc && (fallbackDoc.name || fallbackDoc.title))
+      || "Tài liệu";
+    const docName = rawDocName.replace(/^(?:gemini|doc)_[a-f0-9]+_/i, "").replace(/\.(?:pdf|md|txt)$/i, "").replace(/_/g, " ").trim() || "Tài liệu";
+    const shortName = docName.length > 20 ? docName.slice(0, 18) + "..." : docName;
+    const pageNum = (ev.page || ev.page_no) ? (ev.page || ev.page_no) : "";
+    const pageInfo = pageNum ? ` • Trang ${pageNum}` : "";
+    const docAttr = evDocId ? ` data-doc="${escapeHtml(evDocId)}"` : "";
+    const pageAttr = pageNum ? ` data-page="${pageNum}"` : "";
+    return `<button class="inline-citation-badge" data-ev="${evIdx}"${pageAttr}${docAttr} title="Nhấn để mở và nhảy đến Trang ${pageNum || 1} của tài liệu">[${num}] ${escapeHtml(shortName)}${pageInfo}</button>`;
+  }
+
+  // Standard Markdown Renderer powered by marked.js + DOMPurify + KaTeX math protection
   function renderMarkdown(md, evidence = []) {
     if (!md) return "";
     let text = md.trim();
 
-    // 1. Pre-process code blocks
-    const codeBlocks = [];
-    text = text.replace(/```([a-z0-9_-]*)\n([\s\S]*?)```/gim, (match, lang, code) => {
-      const idx = codeBlocks.length;
-      codeBlocks.push(`<pre class="code-block"><code class="language-${lang}">${escapeHtml(code.trim())}</code></pre>`);
-      return `__CODE_BLOCK_${idx}__`;
+    // 1. Normalize inline code fences, stray '#', and citation groups
+    text = text.replace(/([^\n])```([a-z0-9_-]*)/gi, '$1\n\n```$2');
+    text = text.replace(/^\s*#\s*$/gm, '');
+    text = text.replace(/\[u(\d+)\]/g, '[$1]');
+    text = text.replace(/\[(\d+(?:\s*,\s*\d+)+)\]/g, (m, nums) => nums.split(',').map(n => `[${n.trim()}]`).join(' '));
+
+    // 2. Protect LaTeX math blocks from Markdown emphasis/underscore mangling
+    const mathBlocks = [];
+    text = text.replace(/\$\$([\s\S]*?)\$\$/g, (match) => {
+      const idx = mathBlocks.length;
+      mathBlocks.push(escapeHtml(match));
+      return `@@MATH_BLOCK_${idx}@@`;
+    });
+    text = text.replace(/(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)/g, (match) => {
+      const idx = mathBlocks.length;
+      mathBlocks.push(escapeHtml(match));
+      return `@@MATH_BLOCK_${idx}@@`;
     });
 
-    // 2. Escape HTML
-    let html = escapeHtml(text);
-
-    // Restore code blocks
-    codeBlocks.forEach((cb, idx) => {
-      html = html.replace(`__CODE_BLOCK_${idx}__`, cb);
-    });
-
-    // 3. Inline code
-    html = html.replace(/`([^`]+)`/gim, '<code class="mono-code">$1</code>');
-
-    // 4. Headers (ensure newline separation even if glued to previous sentence)
-    html = html.replace(/([^\n])\s*(#{1,4}\s+[^\n]+)/g, '$1\n\n$2\n');
-    html = html.replace(/^#### (.*$)/gim, '<h4 class="chat-h4" style="margin-top:16px; margin-bottom:8px; font-weight:600; color:#1e293b;">$1</h4>');
-    html = html.replace(/^### (.*$)/gim, '<h3 class="chat-h3">$1</h3>');
-    html = html.replace(/^## (.*$)/gim, '<h2 class="chat-h2">$1</h2>');
-    html = html.replace(/^# (.*$)/gim, '<h1 class="chat-h1">$1</h1>');
-
-    // 5. Bold & Italic
-    html = html.replace(/\*\*(.*?)\*\*/gim, '<strong>$1</strong>');
-    html = html.replace(/\*(.*?)\*/gim, '<em>$1</em>');
-
-    // 5.5 Markdown Tables
-    html = html.replace(/(?:^|\n)((?:\|[^\r\n]+\|\r?\n?)+)/g, (match, tableBlock) => {
-      const rows = tableBlock.trim().split(/\r?\n/).map(r => r.trim()).filter(Boolean);
-      if (rows.length < 2) return match;
-      const parseRow = (row, isHeader = false) => {
-        const cells = row.split('|').slice(1, -1).map(c => c.trim());
-        const tag = isHeader ? 'th' : 'td';
-        return '<tr>' + cells.map(c => `<${tag}>${c}</${tag}>`).join('') + '</tr>';
-      };
-      const thead = '<thead>' + parseRow(rows[0], true) + '</thead>';
-      const tbody = '<tbody>' + rows.slice(2).map(r => parseRow(r, false)).join('') + '</tbody>';
-      return `\n<div class="chat-table-wrapper"><table class="chat-table">${thead}${tbody}</table></div>\n`;
-    });
-
-    // 5.6 Ensure numbered list items (e.g. 1. , 2. ) and bullet points (- , * ) start on fresh lines (never breaking headers like ## 1.)
-    html = html.replace(/([a-z0-9à-ỹ\.\)\]\>])[ \t]*([0-9]+\.\s+(?:\*\*|<strong>|[A-ZÀ-ỸĐ]))/gi, '$1\n\n$2');
-    html = html.replace(/([a-z0-9à-ỹ\.\)\]\>])[ \t]+([-\*•]\s+)/gi, '$1\n$2');
-
-    // 6. Citations [1], [2], [doc...]
-    // Normalize [u1] -> [1] and [1, 2] -> [1] [2]
-    html = html.replace(/\[u(\d+)\]/g, "[$1]");
-    html = html.replace(/\[(\d+(?:\s*,\s*\d+)+)\]/g, (m, nums) => nums.split(',').map(n => `[${n.trim()}]`).join(' '));
-    html = html.replace(/\[(\d+)\](?:\s*(?:<em>)?\(\s*Trang\s*\d+\s*\)(?:<\/em>)?)?/gi, (match, num) => {
-      const evIdx = parseInt(num, 10) - 1;
-      const ev = (evidence && evidence[evIdx]) ? evidence[evIdx] : null;
-      const docName = (ev && (ev.filename || ev.document_id || ev.doc_id)) || "Tài liệu";
-      const shortName = docName.length > 20 ? docName.slice(0, 18) + "..." : docName;
-      const pageNum = (ev && (ev.page || ev.page_no)) ? (ev.page || ev.page_no) : "";
-      const pageInfo = pageNum ? ` • Trang ${pageNum}` : "";
-      const docAttr = (ev && (ev.document_id || ev.doc_id)) ? ` data-doc="${escapeHtml(ev.document_id || ev.doc_id)}"` : "";
-      const pageAttr = pageNum ? ` data-page="${pageNum}"` : "";
-      return `<button class="inline-citation-badge" data-ev="${evIdx}"${pageAttr}${docAttr} title="Nhấn để mở và nhảy đến Trang ${pageNum || 1} của tài liệu">[${num}] ${escapeHtml(shortName)}${pageInfo}</button>`;
-    });
-
-    // 6b. Clean up trailing periods & smart paragraph spacing after citations without destroying newlines
-    html = html.replace(/[ \t]+([,\.])/g, '$1');
-    html = html.replace(/(<\/button>)[ \t]*\.[ \t]*(?!\n)/g, '$1. ');
-    html = html.replace(/(<\/button>)[ \t]*\.[ \t]*\n/g, '$1.\n');
-    html = html.replace(/(<\/button>[ \t]*\.)[ \t]+(?=[A-ZÀ-ỸĐ])/g, '$1\n\n');
-
-    // 7. Structured List Parsing with Lookahead & Tag Symmetry
-    const lines = html.split(/\r?\n/);
-    const processedLines = [];
-    let currentListType = null; // null | 'ul' | 'ol'
-
-    function closeCurrentList() {
-      if (currentListType === 'ul') {
-        processedLines.push('</ul>');
-      } else if (currentListType === 'ol') {
-        processedLines.push('</ol>');
+    // 3. Parse standard Markdown with marked.js + DOMPurify
+    let html = "";
+    if (typeof marked !== "undefined" && typeof marked.parse === "function") {
+      html = marked.parse(text, { gfm: true, breaks: true });
+      if (typeof DOMPurify !== "undefined" && typeof DOMPurify.sanitize === "function") {
+        html = DOMPurify.sanitize(html);
       }
-      currentListType = null;
+    } else {
+      html = `<p class="chat-paragraph">${escapeHtml(text).replace(/\n\n+/g, '</p><p class="chat-paragraph">').replace(/\n/g, '<br>')}</p>`;
     }
 
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      const trimmed = line.trim();
+    // 4. Restore LaTeX math blocks
+    mathBlocks.forEach((mb, idx) => {
+      html = html.replace(`@@MATH_BLOCK_${idx}@@`, mb);
+    });
 
-      // Blank line handling: Check lookahead to prevent breaking loose lists
-      if (trimmed.length === 0) {
-        let nextListType = null;
-        for (let j = i + 1; j < lines.length; j++) {
-          const nextTrimmed = lines[j].trim();
-          if (nextTrimmed.length === 0) continue;
-          if (nextTrimmed.match(/^(\s*)[-\*•]\s+/)) {
-            nextListType = 'ul';
-          } else if (nextTrimmed.match(/^(\s*)\d+\.\s+/)) {
-            nextListType = 'ol';
-          }
-          break;
-        }
+    // 5. Post-process DOM: apply CSS classes & convert valid [N] citations outside code/em/quotes
+    const container = document.createElement("div");
+    container.innerHTML = html;
 
-        if (currentListType && nextListType === currentListType) {
-          // Keep current list open across blank line between items
-          continue;
-        } else {
-          closeCurrentList();
-          continue;
-        }
+    container.querySelectorAll("pre").forEach(pre => pre.classList.add("code-block"));
+    container.querySelectorAll("code").forEach(c => {
+      if (!c.closest("pre")) c.classList.add("mono-code");
+    });
+    container.querySelectorAll("h1").forEach(h => h.classList.add("chat-h1"));
+    container.querySelectorAll("h2").forEach(h => h.classList.add("chat-h2"));
+    container.querySelectorAll("h3").forEach(h => h.classList.add("chat-h3"));
+    container.querySelectorAll("h4").forEach(h => h.classList.add("chat-h4"));
+    container.querySelectorAll("ul").forEach(u => u.classList.add("chat-bullet-list"));
+    container.querySelectorAll("ol").forEach(o => o.classList.add("chat-number-list"));
+    container.querySelectorAll("blockquote").forEach(b => b.classList.add("chat-blockquote"));
+    container.querySelectorAll("p").forEach(p => p.classList.add("chat-paragraph"));
+    container.querySelectorAll("table").forEach(tbl => {
+      tbl.classList.add("chat-table");
+      if (!tbl.parentElement || !tbl.parentElement.classList.contains("chat-table-wrapper")) {
+        const wrap = document.createElement("div");
+        wrap.className = "chat-table-wrapper";
+        tbl.parentNode.insertBefore(wrap, tbl);
+        wrap.appendChild(tbl);
       }
+    });
 
-      const ulMatch = line.match(/^(\s*)[-\*•]\s+(.*)$/);
-      const olMatch = line.match(/^(\s*)(\d+)\.\s+(.*)$/);
-
-      if (ulMatch) {
-        if (currentListType !== 'ul') {
-          closeCurrentList();
-          processedLines.push('<ul class="chat-bullet-list">');
-          currentListType = 'ul';
-        }
-        const isSub = ulMatch[1].length >= 2;
-        const subClass = isSub ? ' class="chat-sub-bullet"' : '';
-        processedLines.push(`<li${subClass}>${ulMatch[2]}</li>`);
-      } else if (olMatch) {
-        if (currentListType !== 'ol') {
-          closeCurrentList();
-          processedLines.push('<ol class="chat-number-list">');
-          currentListType = 'ol';
-        }
-        processedLines.push(`<li>${olMatch[3]}</li>`);
-      } else {
-        closeCurrentList();
-        if (line.startsWith('&gt; ')) {
-          processedLines.push(`<blockquote class="chat-blockquote">${line.slice(5)}</blockquote>`);
-        } else if (!line.startsWith('<h1') && !line.startsWith('<h2') && !line.startsWith('<h3') && !line.startsWith('<pre') && !line.startsWith('<div')) {
-          processedLines.push(`<p class="chat-paragraph">${line}</p>`);
-        } else {
-          processedLines.push(line);
-        }
+    if (evidence && evidence.length > 0) {
+      const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT, null);
+      const textNodes = [];
+      let n;
+      while ((n = walker.nextNode())) {
+        if (!n.parentElement) continue;
+        if (n.parentElement.closest("pre, code, em, button, a, .katex")) continue;
+        if (/\[\d+\]/.test(n.nodeValue)) textNodes.push(n);
       }
+      textNodes.forEach(tn => {
+        const val = tn.nodeValue;
+        let changed = false;
+        const replaced = val.replace(/\[(\d+)\](?:\s*\(\s*Trang\s*\d+\s*\))?/gi, (match, num, offset, fullStr) => {
+          const prevCh = offset > 0 ? fullStr[offset - 1] : "";
+          const nextCh = fullStr[offset + match.length] || "";
+          if (prevCh === "]" || nextCh === "[") return match;
+          const pill = _buildCitationPillHtml(num, evidence);
+          if (!pill) return match;
+          changed = true;
+          return pill;
+        });
+        if (changed) {
+          const span = document.createElement("span");
+          span.innerHTML = replaced;
+          tn.parentNode.replaceChild(span, tn);
+        }
+      });
     }
-    closeCurrentList();
 
-    return processedLines.join("\n");
+    return container.innerHTML;
   }
 
   document.addEventListener("keydown", (e) => {
