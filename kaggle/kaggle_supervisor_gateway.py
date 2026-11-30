@@ -465,7 +465,7 @@ async def proxy_all(request: Request, path: str):
                                 {"role": "system", "content": sys_inst},
                                 {"role": "user", "content": prompt}
                             ],
-                            "temperature": body_json.get("temperature", 0.2),
+                            "temperature": body_json.get("temperature", 0.0),
                             "max_tokens": body_json.get("max_tokens", 2048),
                         }
                         resp = await _http_client.post(
