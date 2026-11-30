@@ -102,6 +102,42 @@ def build_citation_references(evidence_spans: list[dict[str, Any]]) -> list[dict
     return list(references.values())
 
 
+def _safe_bibliography_preview(raw_text: str, max_len: int = 180) -> str:
+    """
+    Truncates a source quote for the bibliography preview without EVER slicing inside a
+    `$$...$$` / `$...$` LaTeX expression or leaving a broken `\\command` fragment (e.g. `\\mat...`).
+    """
+    clean = " ".join(str(raw_text or "").split()).strip()
+    if len(clean) <= max_len:
+        return clean
+
+    # If a complete `$$...$$` equation starts before `max_len` and closes within a reasonable
+    # extended window, include the full equation intact so KaTeX renders it cleanly.
+    for m_disp in re.finditer(r"\$\$[\s\S]+?\$\$", clean):
+        if m_disp.start() < max_len < m_disp.end():
+            if m_disp.end() <= max_len + 180:
+                return clean[: m_disp.end()].strip()
+            before = clean[: m_disp.start()].rstrip(" :;-")
+            if len(before) >= 24:
+                return before
+            break
+
+    cut = clean[:max_len]
+    if cut.count("$$") % 2 == 1:
+        idx = cut.rfind("$$")
+        cut = cut[:idx] if idx >= 16 else cut.replace("$$", "")
+    single_stripped = cut.replace("$$", "")
+    if single_stripped.count("$") % 2 == 1:
+        idx = cut.rfind("$")
+        cut = cut[:idx] if idx >= 16 else cut.replace("$", "")
+    cut = re.sub(r"\\[A-Za-z]*$", "", cut).rstrip()
+    if len(cut) >= 40 and len(clean) > len(cut) and clean[len(cut)].isalnum() and cut[-1].isalnum():
+        sp = cut.rfind(" ")
+        if sp >= 30:
+            cut = cut[:sp]
+    return cut.rstrip(" ,;:-")
+
+
 def build_academic_report(
     query: str,
     verified_claims: list[dict[str, Any]],
@@ -114,6 +150,7 @@ def build_academic_report(
     statistical_audit: Optional[dict[str, Any]] = None,
     code_verification: Optional[dict[str, Any]] = None,
     answer_language: Optional[str] = None,
+    verified_table_md: Optional[str] = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Returns:
@@ -226,7 +263,7 @@ def build_academic_report(
             "title": doc_title_lookup.get(document_id, document_id),
             "doc_id": document_id,
             "page_no": ref["page"],
-            "preview": evidence_quote(span)[:180],
+            "preview": _safe_bibliography_preview(evidence_quote(span), max_len=180),
             "bbox": span.get("bbox"),
         })
 
@@ -295,7 +332,11 @@ def build_academic_report(
                 )
                 summary_narrative = conflict_banner + "\n\n" + "\n\n".join(dedup_summary)
             else:
-                summary_narrative = "\n\n".join(dedup_summary)
+                if verified_table_md and verified_table_md.strip():
+                    bullet_notes = "\n".join(f"- {item}" for item in dedup_summary)
+                    summary_narrative = f"{verified_table_md.strip()}\n\n{bullet_notes}"
+                else:
+                    summary_narrative = "\n\n".join(dedup_summary)
     elif is_ood:
         status_label = "NOT_FOUND_IN_DOCUMENT"
         if answer and any(tok in answer.lower() for tok in ("table ", "bảng ", "unverified", "kiểm chứng")):
@@ -358,31 +399,292 @@ def build_academic_report(
 
     status_tag = f"[`{status_label}`]"
 
-    # Format display math blocks `$$...$$` cleanly on their own lines for KaTeX aesthetics
-    # and auto-wrap unwrapped bare LaTeX equations (e.g. `\text{Attention}(Q,K,V) = \text{softmax}\left(\frac{...}\right)V`)
+    # Format display math blocks `$$...$$` cleanly on their own lines for KaTeX aesthetics,
+    # promote bare LaTeX equations without slicing inside `\command{...}`, and wrap bare inline LaTeX symbols.
+    _DISPLAY_LATEX_CMD_RE = re.compile(
+        r"\\(?:frac|dfrac|tfrac|sqrt|sum|prod|left|right|text|mathcal|mathbf|boldsymbol|mathbb|tilde|hat|bar|partial|nabla|begin)\b"
+    )
+    _INLINE_LATEX_CMD_RE = re.compile(
+        r"\\(?:alpha|beta|gamma|delta|epsilon|varepsilon|theta|vartheta|lambda|mu|nu|xi|pi|rho|sigma|Sigma|tau|phi|varphi|psi|omega|Omega|Delta|Gamma|Lambda|Phi|Psi|Theta|"
+        r"mathcal|mathbf|boldsymbol|mathbb|tilde|hat|bar|partial|nabla|approx|propto|sim|le|ge|leq|geq|neq|times|cdot|infty)\b"
+    )
+    _BARE_LATEX_TYPO_RE = re.compile(r"(?<!\\)\b(mathbf|boldsymbol|mathcal|mathbb|mathrm|text|tilde|hat|bar)\s*\{")
+    _GREEK_SUB_TYPO_RE = re.compile(
+        r"([_^])\s*(alpha|beta|gamma|delta|epsilon|theta|lambda|mu|sigma|tau|phi|psi|omega)\b"
+    )
+
+    def _braces_balanced(s: str) -> bool:
+        depth = 0
+        for ch in s:
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth < 0:
+                    return False
+        return depth == 0
+
+    def _fix_minor_latex_typos(s: str) -> str:
+        fixed = _BARE_LATEX_TYPO_RE.sub(r"\\\1{", s)
+        fixed = _GREEK_SUB_TYPO_RE.sub(r"\1\\\2", fixed)
+        return fixed
+
+    def _find_bare_equation_span(ln: str) -> tuple[int, int] | None:
+        """
+        Finds the start and end offsets of a bare LaTeX display equation containing a relation
+        (`=`, `:=`, `\\approx`, `\\propto`, `\\sim`) without EVER slicing inside a `\\command{...}` token.
+        """
+        # Locate the first display-worthy math relation operator
+        rel_matches = list(re.finditer(r"(?::=|\\approx|\\propto|\\sim|(?<![<>!=])=(?!=))", ln))
+        if not rel_matches:
+            return None
+        for rel_m in rel_matches:
+            rel_pos = rel_m.start()
+            # Determine equation end: stop before trailing citation `[1]` or end-of-sentence period/line
+            tail = ln[rel_m.end():]
+            m_end = re.search(r"(?=\s*\[\d+\]|\.\s*\[\d+\]|\.\s+[A-ZÀ-Ỹ]|\.$|$)", tail)
+            eq_end = rel_m.end() + (m_end.start() if m_end else len(tail))
+            # Scan backwards from rel_pos over valid math LHS tokens (balanced (), {}, [], \cmds, identifiers)
+            # stopping cleanly at prose separators (`:`, non-ASCII Vietnamese prose words, or long English words)
+            lhs_region = ln[:rel_pos]
+            # Prefer starting right after the last `:` if everything after `:` looks like math
+            eq_start = rel_pos
+            i = rel_pos - 1
+            paren_d = 0
+            brace_d = 0
+            brack_d = 0
+            while i >= 0:
+                ch = lhs_region[i]
+                if ch == ")":
+                    paren_d += 1
+                    eq_start = i
+                    i -= 1
+                    continue
+                if ch == "(":
+                    if paren_d > 0:
+                        paren_d -= 1
+                        eq_start = i
+                        i -= 1
+                        continue
+                    break
+                if ch == "}":
+                    brace_d += 1
+                    eq_start = i
+                    i -= 1
+                    continue
+                if ch == "{":
+                    if brace_d > 0:
+                        brace_d -= 1
+                        eq_start = i
+                        i -= 1
+                        continue
+                    break
+                if ch == "]":
+                    brack_d += 1
+                    eq_start = i
+                    i -= 1
+                    continue
+                if ch == "[":
+                    if brack_d > 0:
+                        brack_d -= 1
+                        eq_start = i
+                        i -= 1
+                        continue
+                    break
+                if paren_d > 0 or brace_d > 0 or brack_d > 0:
+                    eq_start = i
+                    i -= 1
+                    continue
+                if ch in " \t":
+                    # Peek left of whitespace: continue only if preceded by a math token/command/operator
+                    j = i
+                    while j >= 0 and lhs_region[j] in " \t":
+                        j -= 1
+                    if j < 0:
+                        break
+                    prev_ch = lhs_region[j]
+                    if prev_ch in "})]^_+-*/|":
+                        eq_start = j
+                        i = j
+                        continue
+                    # Check if the token ending at j is a LaTeX command (starts with `\`) or single math symbol
+                    k = j
+                    while k >= 0 and (lhs_region[k].isalnum() or lhs_region[k] in "_\\"):
+                        k -= 1
+                    tok = lhs_region[k + 1 : j + 1]
+                    if tok.startswith("\\") or (len(tok) <= 2 and tok.isascii() and tok.lower() not in {"is", "of", "in", "to", "at", "by", "as", "la", "va", "co"}):
+                        eq_start = k + 1
+                        i = k
+                        continue
+                    break
+                if ch in "_^+-*/|,.'\\":
+                    eq_start = i
+                    i -= 1
+                    continue
+                if ch.isascii() and ch.isalnum():
+                    # Consume the whole word/command ending at i so we NEVER cut mid-token or mid-\command
+                    k = i
+                    while k >= 0 and (lhs_region[k].isalnum() or lhs_region[k] in "_\\"):
+                        k -= 1
+                    tok = lhs_region[k + 1 : i + 1]
+                    # Check if this token is prose (non-ASCII / multi-letter plain word not starting with `\`)
+                    if tok.startswith("\\") or "_" in tok or len(tok) <= 2 or (i + 1 < len(lhs_region) and lhs_region[i + 1] in "({_^"):
+                        eq_start = k + 1
+                        i = k
+                        continue
+                    break
+                break
+
+            cand = ln[eq_start:eq_end].strip().rstrip(".")
+            if cand and _DISPLAY_LATEX_CMD_RE.search(cand) and _braces_balanced(cand):
+                return eq_start, eq_end
+        return None
+
+    def _wrap_inline_latex_prose(segment: str) -> str:
+        """Wraps remaining bare inline LaTeX tokens/short assignments in `$...$` inside a non-math prose segment."""
+        if not segment:
+            return segment
+        if "`" in segment and re.search(r"`[^`]+`", segment):
+            # Preserve inline code spans by splitting on paired backticks
+            parts = re.split(r"(`[^`]+`)", segment)
+            return "".join(
+                p if (p.startswith("`") and p.endswith("`") and len(p) >= 2) else _wrap_inline_latex_prose(p)
+                for p in parts
+            )
+        out_seg = _fix_minor_latex_typos(segment)
+        # 1. Bare inline LaTeX assignment, e.g. `\alpha_N = 0.076` or `\tilde{\beta}_t = 0.02`
+        out_seg = re.sub(
+            r"(?<!\$)(\\(?:[a-zA-Z]+)(?:\{[^{}]+\})*(?:[_^](?:\{[^{}]+\}|\\[a-zA-Z]+|[A-Za-z0-9]+))*\s*(?:=|\\approx|\\sim|\\propto)\s*[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?!\$)",
+            r"$\1$",
+            out_seg,
+        )
+        # 2. Bare inline LaTeX commands/symbols with optional subscripts/superscripts/args, e.g. `\epsilon_\theta`, `\epsilon`, `\alpha_N`
+        parts_math = re.split(r"(\$[^$\n]+\$)", out_seg)
+        rebuilt: list[str] = []
+        for pm in parts_math:
+            if pm.startswith("$") and pm.endswith("$"):
+                rebuilt.append(pm)
+            else:
+                pm_w = re.sub(
+                    r"(\\(?:alpha|beta|gamma|delta|epsilon|varepsilon|theta|vartheta|lambda|mu|nu|xi|pi|rho|sigma|Sigma|tau|phi|varphi|psi|omega|Omega|Delta|Gamma|Lambda|Phi|Psi|Theta|"
+                    r"tilde|hat|bar|mathbf|boldsymbol|mathcal|mathbb)(?:\{[^{}]+\})*(?:[_^](?:\{[^{}]+\}|\\[a-zA-Z]+|[A-Za-z0-9]+))*)",
+                    r"$\1$",
+                    pm,
+                )
+                rebuilt.append(pm_w)
+        return "".join(rebuilt)
+
+    _LARGE_INLINE_PROMOTE_CMD_RE = re.compile(
+        r"\\(?:begin\{|frac|dfrac|sum|prod|int|mathbb\{E\}|mathcal\{N\}|left\s*[\[\(\{])"
+    )
+    _MATH_RELATION_RE = re.compile(r"(?::=|\\approx|\\propto|\\sim|(?<![<>!=])=(?!=))")
+
+    def _promote_large_inline_math(ln: str) -> str:
+        """
+        Promotes complex inline `$...$` equations (matrices `\\begin{bmatrix}`, multi-level fractions,
+        long equations with relations) onto centered textbook display blocks `$$\\n...\\n$$`,
+        while keeping short inline symbols/assignments (`$\\alpha_N$`, `$2^{-\\alpha_N} = 0.95$`) inline.
+        """
+        if "$" not in ln or "$$" in ln:
+            return ln
+        matches = list(re.finditer(r"(?<!\\)\$([^$\n]+?)(?<!\\)\$", ln))
+        if not matches:
+            return ln
+        # Find the first display-worthy inline math span on this line
+        target_m = None
+        for m in matches:
+            expr = m.group(1).strip()
+            if not expr or not _braces_balanced(expr):
+                continue
+            has_env = "\\begin{" in expr
+            has_rel = bool(_MATH_RELATION_RE.search(expr))
+            has_big_cmd = bool(_LARGE_INLINE_PROMOTE_CMD_RE.search(expr))
+            if has_env or (has_rel and len(expr) >= 24 and (has_big_cmd or len(expr) >= 48)):
+                target_m = m
+                break
+        if target_m is None:
+            return ln
+
+        expr_clean = _fix_minor_latex_typos(target_m.group(1).strip())
+        before = ln[: target_m.start()].rstrip()
+        after = ln[target_m.end() :].lstrip()
+        # If only trailing period + citation(s) remain after the promoted equation (e.g. `. [1]`),
+        # attach the citation cleanly to the intro sentence so no orphan `. [1]` floats below `$$`.
+        m_only_cite = re.match(r"^\.?\s*((?:\[\d+\]\s*)+)\.?$", after)
+        if m_only_cite:
+            cite_str = m_only_cite.group(1).strip()
+            if before:
+                before = f"{before} {cite_str}"
+                after = ""
+            else:
+                after = cite_str
+        elif after.startswith("."):
+            after = after[1:].lstrip()
+        parts_out = []
+        if before:
+            parts_out.append(before)
+        parts_out.append(f"$$\n{expr_clean}\n$$")
+        if after:
+            parts_out.append(_promote_large_inline_math(after))
+        return "\n\n".join(parts_out)
+
     def _polish_display_math(md_text: str) -> str:
         out = md_text
         if "$$" in out:
-            out = re.sub(r"[ \t]*\$\$\s*([\s\S]*?)\s*\$\$[ \t]*", lambda m: f"\n\n$$\n{m.group(1).strip()}\n$$\n\n", out)
-        # Wrap bare LaTeX equations containing commands like \frac, \sum, \prod, \sqrt, \text{...} outside $...$
-        if re.search(r"\\(?:frac|sqrt|sum|prod|left|text)\b", out):
-            def _wrap_line(ln: str) -> str:
-                if "$" in ln or ln.lstrip().startswith(("#", "|", ">", "```")):
-                    return ln
-                m_eq = re.search(
-                    r"((?:\\text\{[^}]+\}|[A-Za-z_\\][A-Za-z0-9_{}^\\()|,.\s]{0,40})\s*(?:=|\\approx|\\propto)\s*[^\n]+?)(?=\s*\[\d+\]|\.\s*\[\d+\]|\.$|$)",
-                    ln,
-                )
-                if m_eq and re.search(r"\\(?:frac|sqrt|sum|prod|left|text)\b", m_eq.group(1)):
-                    eq_s = m_eq.group(1).strip().rstrip(".")
-                    prefix = ln[: m_eq.start(1)].rstrip()
-                    suffix = ln[m_eq.end(1) :].lstrip()
+            # Normalize display blocks `$$...$$` onto their own lines; if an orphan `. [1]`
+            # immediately trails the closing `$$`, move the citation onto the preceding intro text.
+            def _norm_disp(m: re.Match) -> str:
+                eq_body = _fix_minor_latex_typos(m.group(1).strip())
+                trail_cite = (m.group(2) or "").strip()
+                prefix_cite = f" {trail_cite}" if trail_cite else ""
+                return f"{prefix_cite}\n\n$$\n{eq_body}\n$$\n\n"
+
+            out = re.sub(
+                r"[ \t]*\$\$\s*([\s\S]*?)\s*\$\$[ \t]*(?:\.?\s*((?:\[\d+\]\s*)+)(?=\s*(?:\n|$)))?",
+                _norm_disp,
+                out,
+            )
+
+        in_fence = False
+        in_display_math = False
+        new_lines: list[str] = []
+        for ln in out.splitlines():
+            stripped = ln.strip()
+            if stripped.startswith("```"):
+                in_fence = not in_fence
+                new_lines.append(ln)
+                continue
+            if not in_fence and stripped == "$$":
+                in_display_math = not in_display_math
+                new_lines.append(ln)
+                continue
+            if in_fence or in_display_math or stripped.startswith(("#", "|", ">")) or "$$" in ln:
+                new_lines.append(ln)
+                continue
+            ln_fixed = _fix_minor_latex_typos(ln) if ("\\" in ln or _BARE_LATEX_TYPO_RE.search(ln)) else ln
+            if "$" not in ln_fixed and _DISPLAY_LATEX_CMD_RE.search(ln_fixed):
+                span = _find_bare_equation_span(ln_fixed)
+                if span is not None:
+                    eq_start, eq_end = span
+                    eq_s = ln_fixed[eq_start:eq_end].strip().rstrip(".")
+                    prefix = _wrap_inline_latex_prose(ln_fixed[:eq_start].rstrip())
+                    suffix = ln_fixed[eq_end:].lstrip()
                     if suffix.startswith("."):
                         suffix = suffix[1:].lstrip()
-                    return f"{prefix}\n\n$$\n{eq_s}\n$$\n\n{suffix}".strip()
-                return ln
-            out = "\n".join(_wrap_line(ln) for ln in out.splitlines())
-        return out
+                    suffix = _wrap_inline_latex_prose(suffix)
+                    new_lines.append(f"{prefix}\n\n$$\n{eq_s}\n$$\n\n{suffix}".strip())
+                    continue
+            if _INLINE_LATEX_CMD_RE.search(ln_fixed):
+                # Split around any existing `$...$` spans so we never double-wrap existing inline math
+                segs = re.split(r"((?<!\\)\$[^$\n]+\$)", ln_fixed)
+                wrapped_ln = "".join(
+                    seg if (seg.startswith("$") and seg.endswith("$")) else _wrap_inline_latex_prose(seg)
+                    for seg in segs
+                )
+                new_lines.append(_promote_large_inline_math(wrapped_ln))
+            else:
+                new_lines.append(_promote_large_inline_math(ln_fixed))
+        return "\n".join(new_lines)
 
     # 3.1 Peer review & statistical audit block construction (omit when empty)
     audit_lines = []
