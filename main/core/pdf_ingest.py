@@ -899,7 +899,9 @@ def _estimate_subword_tokens(text: str) -> int:
 def _clean_cell(val: Any) -> str:
     if val is None:
         return ""
-    return re.sub(r"\s+", " ", str(val).replace("\n", " ")).strip()
+    from core.claim_semantics import normalize_pdf_symbol_font_text
+
+    return normalize_pdf_symbol_font_text(re.sub(r"\s+", " ", str(val).replace("\n", " ")).strip())
 
 
 def _format_markdown_rows(header_cells: list[str], rows: list[list[str]]) -> str:

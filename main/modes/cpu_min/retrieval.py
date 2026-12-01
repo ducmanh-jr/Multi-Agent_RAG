@@ -24,6 +24,7 @@ from agents.agent1_retrieval.tools.semantic_pipeline import (
     build_cross_lingual_subqueries,
     extract_searchable_figure_chunks,
     find_referenced_table_chunks,
+    find_referenced_theorem_chunks,
 )
 from core.base_agent import BaseAgent
 from core.comparison_plan import (
@@ -345,15 +346,18 @@ class CPUMinRetrievalAgent(BaseAgent):
 
         def _tool_referenced_table_lookup() -> int:
             raise_if_task_cancelled("cpu_min_tool_table_lookup")
-            seen_id_set = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
-            targeted_tables = find_referenced_table_chunks(active_pool, tool_ctx["primary_queries"], seen_id_set)
-            if targeted_tables:
-                target_ids = {t.get("id") for t in targeted_tables}
-                merged = [*targeted_tables, *(d for d in tool_ctx["results"] if d.get("id") not in target_ids)]
+            seen_id_set = {c.get("id") for c in seen_chunks if isinstance(c, dict)} if tool_ctx["focused"] else set()
+            anchor_queries = [tool_ctx["effective_q"], *tool_ctx["primary_queries"]]
+            targeted_tables = find_referenced_table_chunks(active_pool, anchor_queries, seen_id_set)
+            targeted_theorems = find_referenced_theorem_chunks(active_pool, anchor_queries, seen_id_set)
+            targeted_anchors = [*targeted_tables, *targeted_theorems]
+            if targeted_anchors:
+                target_ids = {t.get("id") for t in targeted_anchors}
+                merged = [*targeted_anchors, *(d for d in tool_ctx["results"] if d.get("id") not in target_ids)]
                 tool_ctx["results"] = boost_entities_tables_and_equations(
                     tool_ctx["boost_q"], merged, required_entities, top_k
                 )
-            return len(targeted_tables)
+            return len(targeted_anchors)
 
         def _tool_bilingual_coverage_expansion() -> int:
             raise_if_task_cancelled("cpu_min_tool_bilingual_expansion")
@@ -380,7 +384,14 @@ class CPUMinRetrievalAgent(BaseAgent):
                     return ("distributed_page_sampler", {})
                 return ("fts5_bm25_search", {})
             last_tool = history[-1]["tool"] if history else ""
-            if last_tool == "fts5_bm25_search" and tool_ctx["focused"] and active_pool:
+            if last_tool == "fts5_bm25_search" and active_pool and (
+                tool_ctx["focused"]
+                or bool(re.search(
+                    r"\b(?:tables?|tab\.?|bảng|bang|theorems?|thm\.?|định\s+lý|dinh\s+ly|propositions?|lemmas?|algorithms?|thuật\s+toán)\s*[A-Z]?\d+\b",
+                    tool_ctx["effective_q"],
+                    re.IGNORECASE,
+                ))
+            ):
                 return ("referenced_table_lookup", {})
             if last_tool in {"fts5_bm25_search", "referenced_table_lookup"} and not is_summary_query:
                 res_now = tool_ctx["results"]

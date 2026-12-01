@@ -247,28 +247,41 @@ def bind_summary_claims(raw_claims: list, spans: list[dict]) -> list[dict]:
             if not matches or not set(uid_list).issubset(resolved_uids):
                 continue
             # When multiple spans come from the same unit_id, bind the most relevant span per unit_id
-            # so each atomic claim links to its specific supporting sentence rather than unrelated sibling spans.
+            # prioritizing numeric coverage first, then bilingual lexical overlap, so each atomic claim
+            # links to its exact supporting slice rather than an unrelated sibling span.
             if len(matches) > len(uid_list):
+                from core.verifier import check_numerical_and_date_consistency, extract_numbers_with_units
                 from utils.bilingual import expand_bilingual_tokens
 
+                c_nums = extract_numbers_with_units(text)
                 c_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", text.lower()) if len(w) >= 3}
                 c_exp = expand_bilingual_tokens(text, c_toks)
+
+                def _sibling_span_rank(sp: dict) -> tuple[int, int]:
+                    q = str(sp.get("quote") or "")
+                    num_ok = 1 if (c_nums and check_numerical_and_date_consistency(text, q)[0]) else 0
+                    lex_ov = len(c_exp & {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", q.lower()) if len(w) >= 3})
+                    return (num_ok, lex_ov)
+
                 narrowed: list[dict] = []
                 for req_u in uid_list:
                     u_spans = [sp for sp in matches if sp["source_unit_id"] == req_u]
                     if len(u_spans) <= 1:
                         narrowed.extend(u_spans)
                     else:
-                        scored_sp = sorted(
-                            u_spans,
-                            key=lambda sp: len(c_exp & {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", str(sp.get("quote") or "").lower()) if len(w) >= 3}),
-                            reverse=True,
-                        )
-                        best_overlap = len(c_exp & {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", str(scored_sp[0].get("quote") or "").lower()) if len(w) >= 3})
-                        narrowed.extend(
-                            [sp for sp in scored_sp[:2] if len(c_exp & {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", str(sp.get("quote") or "").lower()) if len(w) >= 3}) >= max(1, best_overlap - 1)]
-                            or [scored_sp[0]]
-                        )
+                        scored_sp = sorted(u_spans, key=_sibling_span_rank, reverse=True)
+                        best_num, best_lex = _sibling_span_rank(scored_sp[0])
+                        if best_num == 1:
+                            # Bind spans that strictly cover this claim's numbers (preferring richest table/sentence context)
+                            narrowed.extend(
+                                [sp for sp in scored_sp[:2] if _sibling_span_rank(sp)[0] == 1 and _sibling_span_rank(sp)[1] >= max(0, best_lex - 1)]
+                                or [scored_sp[0]]
+                            )
+                        else:
+                            narrowed.extend(
+                                [sp for sp in scored_sp[:2] if _sibling_span_rank(sp)[1] >= max(1, best_lex - 1)]
+                                or [scored_sp[0]]
+                            )
                 matches = narrowed
         elif isinstance(item.get("evidence_ids"), list) and item["evidence_ids"]:
             req_eids = [str(e).strip() for e in item["evidence_ids"] if str(e).strip()]

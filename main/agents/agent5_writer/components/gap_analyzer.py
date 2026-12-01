@@ -62,7 +62,7 @@ def build_cross_paper_matrix(
             else:
                 claim_sample = "Nội dung đối sánh theo ngữ cảnh"
 
-            clean_claim = re.sub(r'\s+', ' ', claim_sample).replace('|', '-').strip()
+            clean_claim = re.sub(r'\s+', ' ', claim_sample).replace('|', r'\|').strip()
             if len(clean_claim) > 90:
                 clean_claim = clean_claim[:87] + "..."
 
@@ -94,7 +94,7 @@ def build_cross_paper_matrix(
     if verified_claims:
         for i, vc in enumerate(verified_claims[:12], 1):
             claim_text = (vc.get("claim") or vc.get("text") or "").strip()
-            claim_text = re.sub(r'\s+', ' ', claim_text).replace('|', '-').strip()
+            claim_text = re.sub(r'\s+', ' ', claim_text).replace('|', r'\|').strip()
             if len(claim_text) > 85:
                 claim_text = claim_text[:82] + "..."
 

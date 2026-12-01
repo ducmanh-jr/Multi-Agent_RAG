@@ -235,6 +235,14 @@ _EQUATION_NUM_REF_RE = re.compile(
     re.IGNORECASE,
 )
 _TABLE_NUM_REF_RE = re.compile(r"\b(?:table|tab\.?|bảng|bang)\s*([A-Z]?\d+(?:[.-]\d+)*)\b", re.IGNORECASE)
+_TABLE_CHAIN_RE = re.compile(
+    r"\b(?:tables?|tab\.?|bảng|bang)\s*([A-Z]?\d+(?:[.-]\d+)*)(?:\s*(?:,|/|&|\band\b|\bvà\b|\bva\b)\s*(?:tables?|tab\.?|bảng|bang)?\s*([A-Z]?\d+(?:[.-]\d+)*))+",
+    re.IGNORECASE,
+)
+_THEOREM_NUM_REF_RE = re.compile(
+    r"\b(theorem|thm\.?|định\s+lý|dinh\s+ly|proposition|prop\.?|mệnh\s+đề|lemma|bổ\s+đề|corollary|hệ\s+quả|algorithm|alg\.?|thuật\s+toán)\s*([A-Z]?\d+(?:\.\d+)?)\b",
+    re.IGNORECASE,
+)
 _FIGURE_NUM_REF_RE = re.compile(r"\b(?:figure|fig\.?|hình|hinh|biểu\s+đồ|bieu\s+do)\s*([A-Z]?\d+(?:[.-]\d+)*)\b", re.IGNORECASE)
 _MATH_VAR_TOKEN_RE = re.compile(r"(?:[A-Za-z][ππαβγθλσ]|[αβγθλμπσΩΔ]|[A-Za-z]_[A-Za-z0-9{]+|[A-Za-z]\^[A-Za-z0-9{]+)")
 
@@ -417,13 +425,20 @@ def find_referenced_table_chunks(
 ) -> list[dict[str, Any]]:
     """
     Locates unseen structured table chunks (or table-captioned pages) in `active_pool`
-    matching explicit table numbers referenced in focused retrieval queries (e.g. 'Table 4', 'Bảng 4').
-    Used during Reader -> Retrieval handoffs so compact table pages aren't buried by verbose prose.
+    matching explicit table numbers referenced in queries (e.g. 'Table 2', 'Table 2 and 3', 'Bảng 4').
+    Runs on both Round 0 and Reader -> Retrieval handoffs so compact tables aren't buried by verbose prose
+    or appendix supplementary tables (`Table S4`).
     """
     if not active_pool:
         return []
     combined_q = " ".join(str(q) for q in queries if isinstance(q, str) and q.strip())
-    tbl_nums = list(dict.fromkeys(m.group(1).strip().lower() for m in _TABLE_NUM_REF_RE.finditer(combined_q)))
+    tbl_nums: list[str] = []
+    for m in _TABLE_NUM_REF_RE.finditer(combined_q):
+        tbl_nums.append(m.group(1).strip().lower())
+    for cm in _TABLE_CHAIN_RE.finditer(combined_q):
+        for n_tok in re.findall(r"\b([A-Z]?\d+(?:[.-]\d+)*)\b", cm.group(0), re.IGNORECASE):
+            tbl_nums.append(n_tok.strip().lower())
+    tbl_nums = list(dict.fromkeys(tbl_nums))
     if not tbl_nums:
         return []
 
@@ -459,10 +474,15 @@ def find_referenced_table_chunks(
 
         pipe_lines = sum(1 for ln in txt.splitlines() if ln.count("|") >= 2)
         has_header_caption = any(
+            re.search(rf"(?:^|\n)\s*(?:table|tab\.?|bảng|bang)\s*{re.escape(n)}\s*[:.\-–\s]", txt_l, re.IGNORECASE)
+            or re.search(rf"\b(?:table|tab\.?|bảng|bang)\s*{re.escape(n)}\s*[:.\-–]", caption_l, re.IGNORECASE)
+            for n in tbl_nums
+        )
+        has_inline_caption = any(
             re.search(rf"\b(?:table|tab\.?|bảng|bang)\s*{re.escape(n)}\s*[:.\-–\n]", txt_l, re.IGNORECASE)
             for n in tbl_nums
         )
-        is_pure_cross_ref = bool(cross_ref_re.search(txt_l)) and u_type != "table" and pipe_lines < 2 and not has_header_caption
+        is_pure_cross_ref = bool(cross_ref_re.search(txt_l)) and u_type != "table" and pipe_lines < 2 and not has_header_caption and not has_inline_caption
         if is_pure_cross_ref:
             continue
 
@@ -472,18 +492,115 @@ def find_referenced_table_chunks(
         if pipe_lines >= 2:
             score += 2.0
         if has_header_caption:
+            score += 3.0
+        elif has_inline_caption:
             score += 1.5
         if re.search(r"\d+(?:[.,]\d+)?", txt):
             score += 0.5
+        # Prefer main-body tables over distant appendix pages when scores are close
+        page_no = int(chunk.get("page_no") or chunk.get("page") or 99)
+        score += 0.4 / (1.0 + 0.05 * max(page_no, 1))
         # Prefer table chunks that also contain the focused query's entity/column tokens (e.g. 'p99', 'hybrid-x')
         focus_tokens = [
             tok for tok in re.findall(r"[a-zA-ZÀ-ỹ0-9_-]{3,}", combined_q.lower())
-            if tok not in {"table", "bảng", "bang", "tab"}
+            if tok not in {"table", "tables", "bảng", "bang", "tab"}
         ]
         if focus_tokens:
             score += 0.75 * sum(1 for tok in dict.fromkeys(focus_tokens) if tok in txt_l)
         if score > 0:
             scored.append((score, -idx, chunk))
+
+    scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [chunk for _, _, chunk in scored[:limit]]
+
+
+def find_referenced_theorem_chunks(
+    active_pool: list[dict[str, Any]],
+    queries: Iterable[str],
+    seen_ids: set[Any] | None = None,
+    *,
+    limit: int = 3,
+) -> list[dict[str, Any]]:
+    """
+    Locates chunks containing the formal definition/statement of an explicitly referenced
+    Theorem / Proposition / Lemma / Corollary / Algorithm (e.g. 'Theorem 2', 'Định lý 2',
+    'Algorithm 1'), prioritizing formal statement headers (e.g. `Theorem 2. ...`) over
+    appendix parenthetical cross-references (`similar to the forward pass (Theorem 2)`).
+    """
+    if not active_pool:
+        return []
+    combined_q = " ".join(str(q) for q in queries if isinstance(q, str) and q.strip())
+    refs: list[tuple[str, str]] = []
+    for m in _THEOREM_NUM_REF_RE.finditer(combined_q):
+        raw_kind = m.group(1).strip().lower()
+        num = m.group(2).strip().lower()
+        if raw_kind.startswith(("thm", "theorem", "định", "dinh")):
+            kind_pat = r"(?:theorem|thm\.?|định\s+lý)"
+        elif raw_kind.startswith(("prop", "mệnh")):
+            kind_pat = r"(?:proposition|prop\.?|mệnh\s+đề)"
+        elif raw_kind.startswith(("lem", "bổ")):
+            kind_pat = r"(?:lemma|bổ\s+đề)"
+        elif raw_kind.startswith(("cor", "hệ")):
+            kind_pat = r"(?:corollary|hệ\s+quả)"
+        else:
+            kind_pat = r"(?:algorithm|alg\.?|thuật\s+toán)"
+        pair = (kind_pat, num)
+        if pair not in refs:
+            refs.append(pair)
+    if not refs:
+        return []
+
+    seen = seen_ids or set()
+    scored: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, chunk in enumerate(active_pool):
+        if not isinstance(chunk, dict):
+            continue
+        cid = chunk.get("id") or chunk.get("chunk_id")
+        if cid in seen:
+            continue
+        txt = str(chunk.get("text") or chunk.get("content") or "")
+        if not txt.strip():
+            continue
+        txt_l = txt.lower()
+        u_type = str(chunk.get("unit_type") or "text").lower()
+        if u_type == "figure":
+            continue
+
+        best_ref_score = -99.0
+        for kind_pat, num in refs:
+            mention_re = re.compile(rf"\b{kind_pat}\s*{re.escape(num)}\b", re.IGNORECASE)
+            if not mention_re.search(txt_l):
+                continue
+            # Formal statement header: line/sentence start `Theorem 2.` / `Theorem 2 (` / `Theorem 2:`
+            formal_re = re.compile(
+                rf"(?:^|\n|\.\s+)\s*{kind_pat}\s*{re.escape(num)}\s*(?:[:.\(]|$)",
+                re.IGNORECASE,
+            )
+            xref_re = re.compile(
+                rf"(?:\(\s*{kind_pat}\s*{re.escape(num)}\s*\)|"
+                rf"\b(?:see|by|from|in|of|per|using|via|to|as\s+in|similar\s+to|proof\s+of)\s+{kind_pat}\s*{re.escape(num)}\b)",
+                re.IGNORECASE,
+            )
+            sc = 0.0
+            has_formal = bool(formal_re.search(txt))
+            has_xref = bool(xref_re.search(txt_l))
+            if has_formal:
+                sc += 6.0
+            elif has_xref:
+                sc += 0.5
+            else:
+                sc += 2.0
+            # Prefer chunks with mathematical notation / complexity symbols
+            if re.search(r"[ΘΩΟ∑∏∫≤≥≈]|\\(?:Theta|Omega|mathcal|frac|sum)|O\s*\(|N\^|d\^", txt):
+                sc += 1.5
+            # Main-body formal statement appears earlier than appendix proof/recap
+            page_no = int(chunk.get("page_no") or chunk.get("page") or 99)
+            sc += 1.5 / (1.0 + 0.08 * max(page_no, 1))
+            if sc > best_ref_score:
+                best_ref_score = sc
+
+        if best_ref_score > 0:
+            scored.append((best_ref_score, -idx, chunk))
 
     scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
     return [chunk for _, _, chunk in scored[:limit]]

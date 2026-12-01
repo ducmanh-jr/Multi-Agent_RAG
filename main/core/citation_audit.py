@@ -13,6 +13,8 @@ from core.claim_semantics import (
     extract_structured_quantities,
     infer_and_bind_derived_claim,
     normalize_math_preserving_structure,
+    normalize_pdf_symbol_font_text,
+    strip_refuted_contrastive_clause,
     verify_derived_claim,
 )
 from core.state import AgentState, compute_context_hash
@@ -73,7 +75,21 @@ def _contains(text: str, excerpt: str) -> bool:
     return bool(re.search(start + re.escape(m_excerpt) + end, m_text))
 
 
-_NUMBER = re.compile(r"(?<!\w)[−+-]?\d+(?:[.,/\-]\d+)*(?:\s*%|(?=\s|[^\w.,/\-]|[.,/\-](?!\d)|$))")
+_NUMBER = re.compile(
+    r"(?<!\w)[−+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,/\-]\d+)*)"
+    r"(?:\s*%|(?=\s|[^\w.,/\-]|[.,/\-](?!\d)|$))"
+)
+_ATTACHED_UNIT_NUM_RE = re.compile(
+    r"(?<!\w)([−+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?))"
+    r"(?=(?:M(?:[⊙☉]|(?![A-Za-z]))|B(?![A-Za-z])|K(?![A-Za-z])|"
+    r"(?:ms|Hz|kHz|MHz|GHz|GB|MB|KB|TB|Mpc|kpc|pc|km|cm|mm|kg|mg|mL|ml|µm|nm|eV|keV|MeV|GeV|TeV)(?![A-Za-z])))"
+)
+_ASYM_UNCERTAINTY_RE = re.compile(
+    r"(?<!\w)(\d+(?:[.,]\d+)?)\s*(?:"
+    r"\^\s*\{\s*\+?\s*(\d+(?:[.,]\d+)?)\s*\}\s*_\s*\{\s*[−-]\s*(\d+(?:[.,]\d+)?)\s*\}|"
+    r"_\s*\{\s*[−-]\s*(\d+(?:[.,]\d+)?)\s*\}\s*\^\s*\{\s*\+?\s*(\d+(?:[.,]\d+)?)\s*\}"
+    r")"
+)
 _SCRIPT_LITERAL_RE = re.compile(r"(?<=[A-Za-zΑ-Ωα-ω0-9\)\}])([\^_])\s*\{?\s*([−+-]?\d+)\s*\}?")
 _LOCATOR = re.compile(
     r"\[\d+\]|\b(?:trang|page|mục|section|hình|figure|fig\.?|table|tab\.?|bảng|"
@@ -84,12 +100,27 @@ _LOCATOR = re.compile(
 
 def _strip_inline_math_dollars(text: str) -> str:
     out = re.sub(r"\$\$([\s\S]*?)\$\$", r" \1 ", text or "")
-    out = re.sub(
-        r"(?<!\\)\$([^\$\n]+?)\$",
-        lambda m: f" {m.group(1)} " if not re.match(r"^\s*\d+(?:[.,]\d+)?\s*$", m.group(1)) else m.group(0),
-        out,
-    )
-    return out
+
+    def _unwrap(m: re.Match) -> str:
+        inner = m.group(1)
+        if re.match(r"^\d+(?:[.,]\d+)?\s+[A-Za-zÀ-ỹ]{2,}", inner) and not re.search(r"[\\^_=<>+\-*/{}()]", inner):
+            return m.group(0)
+        return f" {inner} "
+
+    return re.sub(r"(?<!\\)\$([^\$\n]+?)\$(?!\d)", _unwrap, out)
+
+
+def _canonical_num_str(raw: str) -> str:
+    s = re.sub(r"\s+", "", raw or "").replace("−", "-")
+    pct = s.endswith("%")
+    body = s[:-1] if pct else s
+    if re.match(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$", body):
+        body = body.replace(",", "")
+    elif re.match(r"^[+-]?[1-9]\d{0,2}(?:\.\d{3})+$", body):
+        body = body.replace(".", "")
+    else:
+        body = body.replace(",", ".")
+    return f"{body}%" if pct else body
 
 
 _PDF_SCI_SOURCE_RE = re.compile(
@@ -142,21 +173,45 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
     """
     Extracts numeric literals, dates, percentages, and explicit superscript (`^2`) vs subscript (`_2`)
     numeric indices so `x_2 = 4` is never accepted against `x^2 = 4`, while `x²` matches `x^2`.
-    When `for_source=True`, also recognizes PDF-flattened scientific notation (`2.3 · 1019` -> `2.3`, `10`, `^19`),
-    benchmark-attached years (`newstest2014` -> `2014`), and Gregorian calendar month names (`September 14` -> `9`, `09`).
+    Handles asymmetric error bars (`36^{+5}_{-4}` <-> `36 +5 -4`), attached SI/scale suffixes (`4.7M`, `175B`, `-4M⊙`),
+    slash-delimited table tuples (`53.8/29.8/45.9`), space-grouped thousands (`203 000`), and table `(%)` headers.
     """
-    cleaned = _LOCATOR.sub(" ", _strip_inline_math_dollars(text or ""))
+    cleaned = _LOCATOR.sub(" ", _strip_inline_math_dollars(normalize_pdf_symbol_font_text(text or "")))
     cleaned = expand_unicode_scripts_preserving_role(cleaned)
+
+    # Expand paired asymmetric error bars (e.g. `36^{+5}_{-4}` or `0.09^{+0.03}_{-0.04}`) BEFORE
+    # algebraic script extraction while strictly keeping explicit `+`/`-` signs.
+    def _expand_asym(m: re.Match) -> str:
+        val = m.group(1)
+        hi = m.group(2) or m.group(5)
+        lo = m.group(3) or m.group(4)
+        return f" {val} +{hi} -{lo} "
+
+    cleaned = _ASYM_UNCERTAINTY_RE.sub(_expand_asym, cleaned)
     script_tokens = {
         f"{m.group(1)}{m.group(2).replace('−', '-')}"
         for m in _SCRIPT_LITERAL_RE.finditer(cleaned)
     }
     without_scripts = _SCRIPT_LITERAL_RE.sub(" ", cleaned)
     plain_tokens = {
-        re.sub(r"\s+", "", value).replace("−", "-").replace(",", ".")
+        _canonical_num_str(value)
         for value in _NUMBER.findall(without_scripts)
     }
+    for am in _ATTACHED_UNIT_NUM_RE.finditer(without_scripts):
+        plain_tokens.add(_canonical_num_str(am.group(1)))
     if for_source:
+        # Allow unsigned equivalent of explicit positive offsets (`+5` <-> `5`) while never dropping `-` signs
+        for tok in list(plain_tokens):
+            if tok.startswith("+") and len(tok) > 1:
+                plain_tokens.add(tok[1:])
+            if "/" in tok and not tok.endswith("%"):
+                parts = tok.split("/")
+                if len(parts) >= 2 and all(re.match(r"^[−+-]?\d+(?:\.\d+)?$", p) for p in parts):
+                    for p in parts:
+                        plain_tokens.add(p)
+        # Support ISO/APS space-grouped thousands (`203 000` <-> `203,000` / `203000`)
+        for sp_m in re.finditer(r"(?<!\d)(\d{1,3}(?:[ \u00a0\u2009]\d{3})+)(?!\d)", without_scripts):
+            plain_tokens.add(re.sub(r"[ \u00a0\u2009]+", "", sp_m.group(1)))
         for sm in _PDF_SCI_SOURCE_RE.finditer(cleaned):
             mantissa = sm.group(1).replace(",", ".")
             exp = (sm.group(2) or sm.group(3) or "").lstrip("+")
@@ -188,6 +243,18 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
             if m_num:
                 plain_tokens.add(m_num)
                 plain_tokens.add(m_num.zfill(2))
+        # When a structured table explicitly declares percentage columns (`Acc. (%)`, `(%)`, `in %`),
+        # allow bare cell numbers in [0, 100] to verify against claims written with explicit `%`.
+        if re.search(r"\(\s*%\s*\)|acc\.?\s*\(\s*%\s*\)|accuracy\s*\(\s*%\s*\)|in\s+%(?:\b|$)", cleaned, re.IGNORECASE):
+            for tok in list(plain_tokens):
+                if not tok.endswith("%") and not tok.startswith("-") and re.match(r"^\d+(?:\.\d+)?$", tok):
+                    if not re.match(r"^(?:19|20)\d{2}$", tok):
+                        try:
+                            v = float(tok)
+                            if 0.0 <= v <= 100.0:
+                                plain_tokens.add(f"{tok}%")
+                        except ValueError:
+                            pass
     return plain_tokens | script_tokens
 
 
@@ -300,18 +367,26 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
                 if not narrowed:
                     from utils.bilingual import expand_bilingual_tokens
 
+                    c_nums = _numeric_literals(text)
                     c_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", text.lower()) if len(w) >= 3}
                     c_exp = expand_bilingual_tokens(text, c_toks)
-                    scored_eids = sorted(
-                        unit_spans,
-                        key=lambda eid: len(c_exp & {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", evidence_quote(checked[eid]).lower()) if len(w) >= 3}),
-                        reverse=True,
-                    )
-                    best_ov = len(c_exp & {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", evidence_quote(checked[scored_eids[0]]).lower()) if len(w) >= 3})
-                    if best_ov > 0:
+
+                    def _span_score(eid: str) -> tuple[int, int, int]:
+                        q = evidence_quote(checked[eid])
+                        q_nums = _numeric_literals(q, for_source=True) if c_nums else set()
+                        num_cov = len(c_nums & q_nums)
+                        all_nums = 1 if (c_nums and c_nums.issubset(q_nums)) else 0
+                        lex_ov = len(c_exp & {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", q.lower()) if len(w) >= 3})
+                        return (all_nums, num_cov, lex_ov)
+
+                    scored_eids = sorted(unit_spans, key=_span_score, reverse=True)
+                    best_score = _span_score(scored_eids[0])
+                    if best_score > (0, 0, 0):
                         narrowed = [
                             eid for eid in scored_eids[:2]
-                            if len(c_exp & {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", evidence_quote(checked[eid]).lower()) if len(w) >= 3}) >= max(1, best_ov - 1)
+                            if _span_score(eid)[0] == best_score[0]
+                            and _span_score(eid)[1] >= max(0, best_score[1] - 1)
+                            and _span_score(eid)[2] >= max(0, best_score[2] - 1)
                         ]
                 unit_spans = narrowed or unit_spans
             if unit_spans:
@@ -365,7 +440,8 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
                     for tok in _numeric_literals(cap_m.group(0), for_source=True):
                         if not tok.startswith(("^", "_")):
                             quoted_values.add(tok)
-        missing_values = sorted(_numeric_literals(text) - quoted_values) if evidence_ids else []
+        effective_claim_for_nums = strip_refuted_contrastive_clause(text, combined_quotes) if combined_quotes else text
+        missing_values = sorted(_numeric_literals(effective_claim_for_nums) - quoted_values) if evidence_ids else []
 
         derivation_spec = (
             check.get("derivation")

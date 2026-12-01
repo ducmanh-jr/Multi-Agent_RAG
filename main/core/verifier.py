@@ -11,11 +11,15 @@ Two-Tier Agentic Verification & Grounding Engine (L3-L4):
 
 from __future__ import annotations
 
+from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import contextvars
+import hashlib
 import json
 import math
 import re
+import threading
+import time
 import unicodedata
 from typing import Any, Optional, Callable
 
@@ -26,6 +30,8 @@ from core.claim_semantics import (
     expand_unicode_scripts_preserving_role,
     infer_and_bind_derived_claim,
     normalize_math_preserving_structure,
+    normalize_pdf_symbol_font_text,
+    strip_refuted_contrastive_clause,
     verify_derived_claim,
 )
 from core.schemas import SummarizerCriticOutput
@@ -146,16 +152,23 @@ _SUPERSCRIPT_SUBSCRIPT_MAP = str.maketrans({
 def _strip_latex_math_delimiters(text: str) -> str:
     """
     Strips LaTeX display ($$...$$) and inline ($...$) delimiters without stripping currency
-    like '$100', preventing trailing numbers inside '$x + 1$' from being parsed as '1 usd'.
+    like '$100' or '$50 and $100', while cleanly unwrapping single-number inline math like '$24$'.
     """
     out = re.sub(r"\$\$([\s\S]*?)\$\$", r" \1 ", text or "")
-    out = re.sub(r"(?<!\\)\$([^\$\n]+?)\$", lambda m: f" {m.group(1)} " if not re.match(r"^\s*\d+(?:[.,]\d+)?\s*$", m.group(1)) else m.group(0), out)
-    return out
+
+    def _unwrap(m: re.Match) -> str:
+        inner = m.group(1)
+        # Preserve currency spans accidentally bridged to a later '$' (e.g. "$50 in cash and $x$")
+        if re.match(r"^\d+(?:[.,]\d+)?\s+[A-Za-zÀ-ỹ]{2,}", inner) and not re.search(r"[\\^_=<>+\-*/{}()]", inner):
+            return m.group(0)
+        return f" {inner} "
+
+    return re.sub(r"(?<!\\)\$([^\$\n]+?)\$(?!\d)", _unwrap, out)
 
 
 def _expand_unicode_math_digits(text: str) -> str:
-    """Expands Unicode superscripts (`x²` -> `x^2`) and subscripts (`x₂` -> `x_2`) distinctly."""
-    cleaned = _strip_latex_math_delimiters(text or "")
+    """Expands Unicode superscripts (`x²` -> `x^2`), subscripts (`x₂` -> `x_2`), and legacy Symbol-font operators."""
+    cleaned = _strip_latex_math_delimiters(normalize_pdf_symbol_font_text(text or ""))
     return expand_unicode_scripts_preserving_role(cleaned)
 
 
@@ -288,21 +301,51 @@ def _extract_header_unit(header_text: str) -> str:
     """
     Extracts an explicit canonical measurement unit declared in a table column header,
     such as `Total (GB)` -> `gb`, `Latency p50 (ms)` -> `ms`, `Throughput (samples/s)` -> `samples/s`,
-    `Accuracy (%)` -> `%`, or `Memory in GB` -> `gb`. Never guesses units from bare prose.
+    `Accuracy (%)` -> `%`, `Params (M)` -> `million`, or `Memory in GB` -> `gb`. Never guesses units from bare prose.
     """
     hdr = str(header_text or "").strip()
     if not hdr:
         return ""
     for paren in re.findall(r"\(([^()]{1,28})\)", hdr):
-        cand = re.sub(r"\s+", " ", paren.strip().lower())
+        raw_p = paren.strip()
+        if raw_p == "M":
+            return "million"
+        if raw_p == "B":
+            return "billion"
+        cand = re.sub(r"\s+", " ", raw_p.lower())
         if cand in _UNIT_CANONICAL_MAP:
             return _UNIT_CANONICAL_MAP[cand]
     m_in = re.search(r"\b(?:in|unit[:\s]+)\s*([a-zA-Z%/]+)\s*$", hdr, re.IGNORECASE)
     if m_in:
-        cand = m_in.group(1).strip().lower()
+        raw_in = m_in.group(1).strip()
+        if raw_in == "M":
+            return "million"
+        if raw_in == "B":
+            return "billion"
+        cand = raw_in.lower()
         if cand in _UNIT_CANONICAL_MAP:
             return _UNIT_CANONICAL_MAP[cand]
     return ""
+
+
+_PCT_METRIC_HEADER_RE = re.compile(
+    r"(?:acc(?:uracy|\.)?|top-[15]|pass@\d+|exact\s*match|\bem\b|\bf1\b|precision|recall|"
+    r"error\s*rate|\berr\.?|win\s*rate|success\s*rate|\brate\b|\bauc\b|\bauroc\b|\bmap\b|\biou\b|\bdice\b)",
+    re.IGNORECASE,
+)
+_NON_PCT_COUNT_HEADER_RE = re.compile(
+    r"(?:param|size|flop|mac|token|latency|time|memory|vram|speed|throughput|epoch|step|layer|dim|rank|cost|count|#)",
+    re.IGNORECASE,
+)
+
+
+def _header_implies_percentage_metric(header_text: str) -> bool:
+    hdr = str(header_text or "").strip()
+    if not hdr:
+        return False
+    if _NON_PCT_COUNT_HEADER_RE.search(hdr) and not re.search(r"%|percent", hdr, re.I):
+        return False
+    return bool(_PCT_METRIC_HEADER_RE.search(hdr))
 
 
 def _entity_matches_text(ent: str, target_lower: str) -> bool:
@@ -1061,12 +1104,28 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
         ent for ent in missing
         if _ENTITY_ROLE_PREFIX_RE.match(ent)
     ]
+    # Catch benchmark/dataset swaps (e.g. claiming scores from `Table 9. IVEBench` under `OpenVE-Bench`):
+    # if a claim attributes numeric metrics to a specific named benchmark/dataset (`*-Bench`, `on <Dataset>`,
+    # `trên <Dataset>`) that is completely absent from the cited evidence, reject it even if the model name matched.
+    missing_benchmark_entities = [
+        ent for ent in missing
+        if re.search(r"(?:bench(?:mark)?|dataset|corpus|eval)\b", ent, re.IGNORECASE)
+        or bool(
+            re.search(
+                rf"(?:\b(?:on|trên|tập(?:\s+dữ\s+liệu)?|bộ\s+dữ\s+liệu|benchmark|dataset)\s+(?:the\s+)?{re.escape(ent)}\b)",
+                claim_text or "",
+                re.IGNORECASE,
+            )
+            and len(ent) >= 4
+            and (any(ch.isupper() for ch in ent) or "-" in ent)
+        )
+    ]
     non_metric_entities = [
         ent for ent in entities
         if ent.lower() not in initialism_map and ent.lower().rstrip(".") not in _METRIC_ENTITY_SKIP
     ]
     all_subjects_missing = bool(non_metric_entities) and all(ent in missing for ent in non_metric_entities)
-    if (len(missing) == len(entities) or all_subjects_missing) and not explicit_pair_missing:
+    if (len(missing) == len(entities) or all_subjects_missing) and not explicit_pair_missing and not missing_benchmark_entities:
         # Academic tables universally label the paper's own method row `Ours` / `Proposed`
         # instead of repeating the model's acronym (e.g., `Ours (Lsimple)` in DDPM Table 1).
         # Defer to NLI only when a table row carrying the claimed number(s) explicitly uses `Ours`/`Proposed`.
@@ -1087,8 +1146,8 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
             all_subjects_missing = False
             if len(missing) == len(entities):
                 missing = []
-    if explicit_pair_missing or len(missing) == len(entities) or all_subjects_missing:
-        return False, explicit_pair_missing or [e for e in non_metric_entities if e in missing] or missing
+    if explicit_pair_missing or missing_benchmark_entities or len(missing) == len(entities) or all_subjects_missing:
+        return False, explicit_pair_missing or missing_benchmark_entities or [e for e in non_metric_entities if e in missing] or missing
 
     # Table-level row/column/unit guard when evidence contains a Markdown pipe table
     pipe_lines = [ln.strip() for ln in (evidence_text or "").splitlines() if ln.strip().startswith("|") and ln.strip().endswith("|")]
@@ -1250,9 +1309,11 @@ _UNIT_CANONICAL_MAP: dict[str, str] = {
     # Storage / compute / frequency
     "tb": "tb", "gb": "gb", "mb": "mb", "kb": "kb",
     "ghz": "ghz", "mhz": "mhz", "khz": "khz", "hz": "hz",
-    # Mass & currency
+    # Mass, scale multipliers & currency
     "kg": "kg", "g": "g", "mg": "mg",
     "usd": "usd", "$": "usd", "vnd": "vnd",
+    "million": "million", "millions": "million", "triệu": "million", "trieu": "million",
+    "billion": "billion", "billions": "billion", "tỷ": "billion", "tỉ": "billion",
     # Count / architecture units
     "layer": "layer", "layers": "layer", "lớp": "layer", "tầng": "layer",
     "epoch": "epoch", "epochs": "epoch",
@@ -1262,19 +1323,20 @@ _UNIT_CANONICAL_MAP: dict[str, str] = {
 }
 
 _UNIT_PATTERN = re.compile(
-    r"(?<!\d)(\d+(?:[.,]\d+)?)\s*("
-    r"điểm\s+phần\s+trăm|diem\s+phan\s+tram|percentage\s+points?\b|pct\s+points?\b|pp\b|"
+    r"(?<!\d)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)"
+    r"(?:(?<!\s)(M\b(?![⊙☉]|_\s*\\?odot)|B\b)|\s*("
+    r"(?i:điểm\s+phần\s+trăm|diem\s+phan\s+tram|percentage\s+points?\b|pct\s+points?\b|pp\b|"
     r"km/h|kmh|kph|km/giờ|km/gio|m/h|m/giờ|m/gio|m/s|mps|m/giây|km/s|"
     r"tokens?/s|toks?/s|samples?/s|samples?/sec|gb/s|gbps|mb/s|mbps|kb/s|req/s|qps|fps|"
     r"%|phần\s+trăm|phan\s+tram|percent\b|pct\b|"
+    r"millions?\b|triệu\b|trieu\b|billions?\b|tỷ\b|tỉ\b|"
     r"kilometers?|kilomet|km\b|meters?|mét|met|cm\b|mm\b|"
     r"milliliters?\b|ml\b|liters?\b|litres?\b|lít\b|lit\b|"
     r"milliseconds?|ms\b|seconds?|secs?\b|giây|minutes?|mins?\b|phút|hours?|hrs?\b|giờ|days?\b|ngày|"
     r"ghz\b|mhz\b|khz\b|hz\b|tb\b|gb\b|mb\b|kb\b|kg\b|mg\b|usd\b|vnd\b|\$|"
-    r"layers?\b|lớp|tầng|epochs?\b|gpus?\b|cpus?\b|heads?\b|bits?\b|"
+    r"layers?\b|lớp|tầng|epochs?\b|gpus?\b|cpus?\b|heads?\b|bits?\b)|"
     r"m\b|s\b|g\b|h\b|l\b"
-    r")?",
-    re.IGNORECASE,
+    r"))?"
 )
 
 _METRIC_NAME_ANCHORS = {
@@ -1286,6 +1348,27 @@ _METRIC_ANCHOR_WORDS = _METRIC_NAME_ANCHORS | {
 }
 
 _GROUPED_THOUSANDS_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3})+$")
+_COMMA_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+_SPACE_THOUSANDS_RE = re.compile(r"(?<!\d)(\d{1,3}(?:[ \u00a0\u2009]\d{3})+)(?!\d)")
+
+
+def _normalize_numeric_token(raw_num: str) -> str:
+    s = (raw_num or "").strip()
+    if _COMMA_THOUSANDS_RE.match(s):
+        return s.replace(",", "")
+    return s.replace(",", ".")
+
+
+def _is_script_number_pos(text: str, pos: int) -> bool:
+    """Returns True when a number starting at `pos` is an exponent (`^2`, `^{-1}`) or subscript (`_2`)."""
+    i = pos - 1
+    while i >= 0 and text[i] in " \t+-−":
+        i -= 1
+    if i >= 0 and text[i] == "{":
+        i -= 1
+        while i >= 0 and text[i] in " \t":
+            i -= 1
+    return i >= 0 and text[i] in "^_"
 
 
 def _numeric_tokens_match(claim_num: str, ctx_num: str) -> bool:
@@ -1314,7 +1397,12 @@ def _numeric_tokens_match(claim_num: str, ctx_num: str) -> bool:
 def _canonicalize_unit(raw_unit: Optional[str]) -> str:
     if not raw_unit:
         return ""
-    cleaned = re.sub(r"\s+", " ", raw_unit.strip().lower())
+    stripped = raw_unit.strip()
+    if stripped == "M":
+        return "million"
+    if stripped == "B":
+        return "billion"
+    cleaned = re.sub(r"\s+", " ", stripped.lower())
     return _UNIT_CANONICAL_MAP.get(cleaned, cleaned)
 
 
@@ -1335,16 +1423,19 @@ def _clean_claim_for_numeric_extraction(text: str) -> str:
 def extract_numbers_with_units(text: str) -> list[tuple[str, str, int]]:
     """
     Extracts (normalized_number, canonical_unit, char_index) tuples from text, supporting
-    compound units (km/h vs m/h, tokens/s, mb/s) and quantified single digits (3 layers, 2 GPUs).
-    Ignores citation brackets [1], list ordinals, page/section/table/figure indices, and arXiv IDs.
+    compound units (km/h vs m/h, tokens/s, mb/s), case-sensitive scale suffixes (`4.7M` -> `million`,
+    `175B` -> `billion`), and quantified single digits (3 layers, 2 GPUs).
+    Ignores citation brackets [1], list ordinals, page/section/table/figure indices, arXiv IDs,
+    and avoids binding trailing math variables (`d^2 M^{-1}`) as physical units on exponents.
     """
     cleaned = _clean_claim_for_numeric_extraction(text)
 
     results: list[tuple[str, str, int]] = []
     seen: set[tuple[str, str]] = set()
     for m in _UNIT_PATTERN.finditer(cleaned):
-        norm_num = m.group(1).replace(",", ".")
-        canon_unit = _canonicalize_unit(m.group(2))
+        norm_num = _normalize_numeric_token(m.group(1))
+        raw_u = m.group(2) or m.group(3)
+        canon_unit = "" if _is_script_number_pos(cleaned, m.start(1)) else _canonicalize_unit(raw_u)
         if len(norm_num) == 1 and norm_num.isdigit() and not canon_unit:
             continue
         key = (norm_num, canon_unit)
@@ -1409,23 +1500,53 @@ def _extract_markdown_table_cell_units(ctx_text: str) -> list[tuple[str, str, in
         ):
             headers = [c.strip() for c in s0.strip("|").split("|")]
             col_units = [_extract_header_unit(h) for h in headers]
+            col_pct_metric = [_header_implies_percentage_metric(h) for h in headers]
             idx += 2
+            first_data_row = True
             while idx < n:
                 sr = lines[idx].strip()
                 if not (sr.startswith("|") and sr.endswith("|")):
                     break
                 if not re.match(r"^[\s|:\-]+$", sr):
                     cols = [c.strip() for c in sr.strip("|").split("|")]
+                    # Handle two-row academic table headers (e.g. row 1: `| Method | WikiSQL | MNLI-m |`,
+                    # row 2: `| | Acc. (%) | Acc. (%) |`) before reading numeric data rows.
+                    if (
+                        first_data_row
+                        and not any(re.search(r"\d+\.\d+|\b\d{2,}\b", c) for c in cols)
+                        and any(_extract_header_unit(c) or _header_implies_percentage_metric(c) for c in cols)
+                    ):
+                        for ci, sub_h in enumerate(cols):
+                            if ci < len(col_units) and not col_units[ci]:
+                                sub_u = _extract_header_unit(sub_h)
+                                if sub_u:
+                                    col_units[ci] = sub_u
+                            if ci < len(col_pct_metric) and not col_pct_metric[ci]:
+                                if _header_implies_percentage_metric(sub_h):
+                                    col_pct_metric[ci] = True
+                        first_data_row = False
+                        idx += 1
+                        continue
+                    first_data_row = False
                     row_off = offsets[idx]
                     for ci, cell_val in enumerate(cols):
-                        if ci >= len(col_units) or not col_units[ci]:
+                        col_u = col_units[ci] if ci < len(col_units) else ""
+                        is_pct_col = col_pct_metric[ci] if ci < len(col_pct_metric) else False
+                        if not col_u and not is_pct_col:
                             continue
-                        col_u = col_units[ci]
                         for m in _UNIT_PATTERN.finditer(cell_val):
-                            explicit_u = _canonicalize_unit(m.group(2))
+                            explicit_u = _canonicalize_unit(m.group(2) or m.group(3))
                             if not explicit_u:
-                                norm_num = m.group(1).replace(",", ".")
-                                out.append((norm_num, col_u, row_off))
+                                norm_num = _normalize_numeric_token(m.group(1))
+                                if col_u:
+                                    out.append((norm_num, col_u, row_off))
+                                elif is_pct_col:
+                                    try:
+                                        v = float(norm_num)
+                                        if 0.0 <= v <= 100.0 and not re.match(r"^(?:19|20)\d{2}$", norm_num):
+                                            out.append((norm_num, "%", row_off))
+                                    except ValueError:
+                                        pass
                 idx += 1
             continue
         idx += 1
@@ -1479,13 +1600,18 @@ _DATE_CONTEXT_MONTH_RE = re.compile(
 
 
 def _extract_context_matches(full_context_text: str) -> list[tuple[str, str, int]]:
-    """Extracts all (normalized_number, canonical_unit, char_index) occurrences in context, including table column-header units, PDF-flattened scientific notation, and Gregorian calendar month names."""
+    """Extracts all (normalized_number, canonical_unit, char_index) occurrences in context, including table column-header units, PDF-flattened scientific notation, space-grouped thousands, and Gregorian calendar month names."""
     ctx = _expand_unicode_math_digits(full_context_text or "")
     out: list[tuple[str, str, int]] = []
     for m in _UNIT_PATTERN.finditer(ctx):
-        norm_num = m.group(1).replace(",", ".")
-        canon_unit = _canonicalize_unit(m.group(2))
+        norm_num = _normalize_numeric_token(m.group(1))
+        raw_u = m.group(2) or m.group(3)
+        canon_unit = "" if _is_script_number_pos(ctx, m.start(1)) else _canonicalize_unit(raw_u)
         out.append((norm_num, canon_unit, m.start()))
+    # Support ISO/APS space-grouped thousands (e.g. `203 000 years` <-> `203,000` / `203000`)
+    for sp_m in _SPACE_THOUSANDS_RE.finditer(ctx):
+        compact = re.sub(r"[ \u00a0\u2009]+", "", sp_m.group(1))
+        out.append((compact, "", sp_m.start()))
     # Support PDF-flattened scientific notation (e.g., `2.3 · 1019` <-> `2.3 * 10^19`, `3.8×109` <-> `3.8 * 10^9`)
     # strictly when preceded by a mantissa + explicit multiplication operator so bare integers like `1019` never match.
     for sm in _PDF_FLATTENED_SCI_RE.finditer(ctx):
@@ -1544,11 +1670,12 @@ def check_numerical_and_date_consistency(claim_text: str, full_context_text: str
     ):
         return True, True, []
 
-    claim_items = extract_numbers_with_units(claim_text)
+    effective_claim = strip_refuted_contrastive_clause(claim_text or "", full_context_text or "")
+    claim_items = extract_numbers_with_units(effective_claim)
     if not claim_items:
         return True, True, []
 
-    cleaned_lower = _clean_claim_for_numeric_extraction(claim_text).lower()
+    cleaned_lower = _clean_claim_for_numeric_extraction(effective_claim).lower()
     ctx_text = full_context_text or ""
     ctx_lower = ctx_text.lower()
     ctx_matches = _extract_context_matches(ctx_text)
@@ -1556,6 +1683,13 @@ def check_numerical_and_date_consistency(claim_text: str, full_context_text: str
     missing_nums: list[str] = []
     dates_passed = True
     numerical_passed = True
+
+    ctx_has_explicit_pct_table_header = bool(
+        re.search(
+            r"\(\s*%\s*\)|acc\.?\s*\(\s*%\s*\)|accuracy\s*\(\s*%\s*\)|in\s+%(?:\b|$)|percentage\s*\(\s*%\s*\)",
+            ctx_lower,
+        )
+    )
 
     for norm_num, claim_unit, claim_pos in claim_items:
         candidates = [
@@ -1568,7 +1702,18 @@ def check_numerical_and_date_consistency(claim_text: str, full_context_text: str
             if claim_unit:
                 if c_unit == claim_unit:
                     unit_matched_positions.append(c_pos)
-                elif not c_unit and claim_unit not in {"pp", "%", "km/h", "m/h", "m/s", "km/s", "km", "m", "cm", "mm", "l", "ml", "ms", "s", "gb", "mb", "kb", "tb", "kg", "g", "mg", "usd", "vnd"}:
+                elif (
+                    not c_unit
+                    and claim_unit == "%"
+                    and ctx_has_explicit_pct_table_header
+                    and not re.match(r"^(?:19|20)\d{2}$", norm_num)
+                ):
+                    try:
+                        if 0.0 <= float(norm_num) <= 100.0:
+                            unit_matched_positions.append(c_pos)
+                    except ValueError:
+                        pass
+                elif not c_unit and claim_unit not in {"pp", "%", "million", "billion", "km/h", "m/h", "m/s", "km/s", "km", "m", "cm", "mm", "l", "ml", "ms", "s", "gb", "mb", "kb", "tb", "kg", "g", "mg", "usd", "vnd"}:
                     # Allow soft count words like "3 layers" when context writes bare "3" with non-conflicting unit
                     unit_matched_positions.append(c_pos)
                 elif not c_unit and claim_unit in {"m", "s", "g", "h"}:
@@ -2160,7 +2305,9 @@ _CROSS_LINGUAL_MATH_NLI_SYSTEM = (
     "such as P_i, sum, :=, N^-1, R_bar, or contain pipe-delimited table rows). Return ONLY a JSON object with key 'evaluations': a list of objects each with "
     "'claim_id' (string), 'verdict' ('SUPPORT' | 'CONTRADICT' | 'NOT_ENOUGH_INFO'), 'confidence' (float 0.0 to 1.0), "
     "and 'reason' (short explanation). Rules: SUPPORT if the claim accurately translates, paraphrases, or states facts/formulas/table cells "
-    "present in the evidence; CONTRADICT if any number, sign, condition, row-column pairing, or meaning conflicts with the evidence; "
+    "present in the evidence, OR if the claim accurately reports that a table/passage lists/uses X and does NOT include/use/report Y "
+    "(or refutes a false premise 'X, not Y') when X matches the evidence and Y is genuinely absent from the evidence; "
+    "CONTRADICT if any number, sign, condition, row-column pairing, or meaning conflicts with the evidence (including denying something that IS in the evidence); "
     "NOT_ENOUGH_INFO if the evidence does not contain enough information to verify the claim."
 )
 
@@ -2267,11 +2414,64 @@ def _batch_qwen_cross_lingual_nli(candidates: list[dict[str, Any]], client: Any)
         return {}
 
 
+_SPECIALIST_NLI_CACHE_LOCK = threading.Lock()
+_SPECIALIST_NLI_CACHE: OrderedDict[tuple[int, str, bool, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_SPECIALIST_NLI_CACHE_MAX = 512
+_SPECIALIST_NLI_CACHE_TTL_SEC = 180.0
+
+
+def clear_specialist_nli_cache() -> None:
+    with _SPECIALIST_NLI_CACHE_LOCK:
+        _SPECIALIST_NLI_CACHE.clear()
+
+
+def _specialist_nli_cache_key(client: Any, finetuned: bool, claim: str, evidence: str) -> tuple[int, str, bool, str, str] | None:
+    base_url = (getattr(getattr(client, "settings", None), "REMOTE_INFERENCE_URL", "") or "").strip().rstrip("/")
+    if not base_url.startswith(("http://", "https://")):
+        return None
+    # Never cache mocked/RFC-2606 test clients so unit tests with monkeypatched workers stay deterministic
+    if any(tok in base_url.lower() for tok in (".invalid", "example.com", "localhost", "127.0.0.1")):
+        return None
+    try:
+        inst_vars = vars(client)
+        if "call_kaggle_specialist" in inst_vars or "_post_worker" in inst_vars:
+            return None
+    except TypeError:
+        pass
+    c_hash = hashlib.sha1(" ".join(str(claim or "").split()).encode("utf-8", errors="ignore")).hexdigest()
+    e_hash = hashlib.sha1(" ".join(str(evidence or "").split()).encode("utf-8", errors="ignore")).hexdigest()
+    return (id(client), base_url, bool(finetuned), c_hash, e_hash)
+
+
 def specialist_nli(pairs, client, *, finetuned):
-    """Bind each classifier result to the single claim and premise used for inference."""
+    """Bind each classifier result to the single claim and premise used for inference (with per-client LRU caching)."""
     pairs = list(pairs or [])
     if not pairs:
         return []
+
+    now_mono = time.monotonic()
+    cached_results: dict[str, dict[str, Any]] = {}
+    uncached_pairs: list[dict[str, Any]] = []
+    pair_cache_keys: dict[str, tuple[int, str, bool, str, str] | None] = {}
+    for pair in pairs:
+        ck = _specialist_nli_cache_key(client, finetuned, pair.get("claim", ""), pair.get("evidence", ""))
+        pair_cache_keys[pair["claim_id"]] = ck
+        hit = None
+        if ck is not None:
+            with _SPECIALIST_NLI_CACHE_LOCK:
+                cached_item = _SPECIALIST_NLI_CACHE.get(ck)
+                if cached_item is not None:
+                    ts, cached_entry = cached_item
+                    if (now_mono - ts) <= _SPECIALIST_NLI_CACHE_TTL_SEC:
+                        _SPECIALIST_NLI_CACHE.move_to_end(ck)
+                        hit = dict(cached_entry)
+                    else:
+                        _SPECIALIST_NLI_CACHE.pop(ck, None)
+        if hit is not None:
+            hit["claim_id"] = pair["claim_id"]
+            cached_results[pair["claim_id"]] = hit
+        else:
+            uncached_pairs.append(pair)
 
     def _call_one(pair: dict[str, Any]):
         payload = ({"claims": [pair["claim"]], "context": pair["evidence"], "adapter": "factcheck"}
@@ -2280,22 +2480,24 @@ def specialist_nli(pairs, client, *, finetuned):
             endpoint="api/factcheck", payload=payload, fallback_prompt=nli_prompt([pair]),
             fallback_system=NLI_INSTRUCTION, adapter="critic", allow_generate_fallback=not finetuned)
 
-    if len(pairs) > 1:
-        max_workers = min(4, len(pairs))
+    responses: list[Any] = []
+    if len(uncached_pairs) > 1:
+        max_workers = min(4, len(uncached_pairs))
         with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futures = [pool.submit(contextvars.copy_context().run, _call_one, pair) for pair in pairs]
+            futures = [pool.submit(contextvars.copy_context().run, _call_one, pair) for pair in uncached_pairs]
             responses = [f.result() for f in futures]
-    else:
-        responses = [_call_one(pairs[0])]
+    elif len(uncached_pairs) == 1:
+        responses = [_call_one(uncached_pairs[0])]
 
-    results = []
+    fresh_results: dict[str, dict[str, Any]] = {}
     xl_math_candidates = []
-    for pair, response in zip(pairs, responses):
+    for pair, response in zip(uncached_pairs, responses):
         if not isinstance(response, dict):
             continue
         if not finetuned and isinstance(response.get("results"), list):  # generative fallback
-            results.extend(row for row in response["results"]
-                           if isinstance(row, dict) and row.get("claim_id") == pair["claim_id"])
+            for row in response["results"]:
+                if isinstance(row, dict) and row.get("claim_id") == pair["claim_id"]:
+                    fresh_results[pair["claim_id"]] = row
             continue
         if finetuned:
             items = response.get("evaluations") or []
@@ -2311,6 +2513,7 @@ def specialist_nli(pairs, client, *, finetuned):
         else:
             row = response
             verdict = row.get("label")
+            confidence = None
             valid_conf = False
         reason = str(row.get("reason") or "")
         if re.search(r"\b(?:mock|fallback)\b", reason, re.I):
@@ -2321,23 +2524,28 @@ def specialist_nli(pairs, client, *, finetuned):
             "quote": row.get("quote", pair["evidence"]),
             "rationale": reason,
         }
-        results.append(entry)
+        fresh_results[pair["claim_id"]] = entry
         # Small encoder NLI (mDeBERTa/BGE 278M) struggles on EN<->VI translation, symbolic math, pipe/booktabs tables,
-        # and entity/dataset paraphrases (`CIFAR10` vs `CIFAR-10`) even when all claim numbers appear in evidence.
-        # Escalate qualifying non-SUPPORT (cross-lingual/math) or NOT_ENOUGH_INFO (tables / numeric-matched prose)
-        # pairs to Qwen3 on GPU 0 (still cross-family independent from Gemini).
-        has_num_match_nei = (
-            verdict == "NOT_ENOUGH_INFO"
-            and bool(extract_numbers_and_years(pair["claim"]))
-            and check_numerical_and_date_consistency(pair["claim"], pair["evidence"])[0]
+        # and entity/dataset paraphrases even when all claim numbers appear in evidence, and occasionally emits
+        # low-confidence CONTRADICT (p < 0.65) on dense English tables. Escalate qualifying pairs to Qwen3 on GPU 0.
+        claim_has_nums = bool(extract_numbers_and_years(pair["claim"]))
+        nums_consistent = claim_has_nums and check_numerical_and_date_consistency(pair["claim"], pair["evidence"])[0]
+        is_tbl_ev = _is_structured_table_evidence(pair["evidence"])
+        has_num_match_nei = verdict == "NOT_ENOUGH_INFO" and nums_consistent
+        has_low_conf_contradict = (
+            verdict == "CONTRADICT"
+            and valid_conf
+            and float(confidence) < 0.65
+            and (is_tbl_ev or nums_consistent)
         )
         should_escalate = (
             finetuned
             and valid_conf
             and (
                 (verdict != "SUPPORT" and _is_cross_lingual_or_symbolic_math(pair["claim"], pair["evidence"]))
-                or (verdict == "NOT_ENOUGH_INFO" and _is_structured_table_evidence(pair["evidence"]))
+                or (verdict == "NOT_ENOUGH_INFO" and is_tbl_ev)
                 or has_num_match_nei
+                or has_low_conf_contradict
             )
         )
         if should_escalate:
@@ -2346,12 +2554,31 @@ def specialist_nli(pairs, client, *, finetuned):
     if xl_math_candidates:
         overrides = _batch_qwen_cross_lingual_nli(xl_math_candidates, client)
         if overrides:
-            for entry in results:
-                ov = overrides.get(entry["claim_id"])
+            for cid, entry in fresh_results.items():
+                ov = overrides.get(cid)
                 if ov:
                     entry["status"] = ov["status"]
                     entry["rationale"] = ov["rationale"]
-    return results
+
+    # Populate per-client LRU cache for valid non-fallback fresh verdicts
+    store_ts = time.monotonic()
+    for cid, entry in fresh_results.items():
+        ck = pair_cache_keys.get(cid)
+        if ck is not None and entry.get("status") in {"SUPPORT", "CONTRADICT", "NOT_ENOUGH_INFO"}:
+            with _SPECIALIST_NLI_CACHE_LOCK:
+                _SPECIALIST_NLI_CACHE[ck] = (store_ts, dict(entry))
+                _SPECIALIST_NLI_CACHE.move_to_end(ck)
+                while len(_SPECIALIST_NLI_CACHE) > _SPECIALIST_NLI_CACHE_MAX:
+                    _SPECIALIST_NLI_CACHE.popitem(last=False)
+
+    ordered_results: list[dict[str, Any]] = []
+    for pair in pairs:
+        cid = pair["claim_id"]
+        if cid in cached_results:
+            ordered_results.append(cached_results[cid])
+        elif cid in fresh_results:
+            ordered_results.append(fresh_results[cid])
+    return ordered_results
 
 
 def _extract_focused_evidence_window(claim_text: str, full_evidence: str, max_chars: int = 900) -> str:
