@@ -164,12 +164,17 @@ def detect_research_gaps_and_hypotheses(
     gaps: list[dict[str, Any]] = []
 
     extracted_limitations = []
+    seen_lim_keys: set[str] = set()
     limitation_keywords = ["hạn chế", "thách thức", "cần tiếp tục", "mở rộng", "limitation", "limitations", "challenge", "challenges", "future work", "bottleneck"]
     for doc in (retrieved_docs or []):
         text = doc.get("text", "")
         paras = [p.strip() for p in text.split("\n") if len(p.strip()) > 30]
         for p in paras:
             if any(kw in p.lower() for kw in limitation_keywords):
+                dedup_key = " ".join(p.lower().split())[:100]
+                if dedup_key in seen_lim_keys:
+                    continue
+                seen_lim_keys.add(dedup_key)
                 extracted_limitations.append(p[:250])
                 if len(extracted_limitations) >= 2:
                     break

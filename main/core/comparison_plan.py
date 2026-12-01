@@ -245,7 +245,18 @@ async def review_comparison(
             budget.remaining()
         events = list(update.get("reasoning_trace") or [])
         if events and events[-1].get("action") == "agent_handoff":
-            handoff = events.pop()
+            # If `audit_report` already produced a complete audited comparison report covering all
+            # required sources (passing `_writer_node`'s `missing_audited_source` check), do not abort
+            # the schedule over a secondary dropped-claim recheck handoff.
+            audit_already_complete = (
+                task.id == "audit_report"
+                and bool((update.get("final_report") or "").strip())
+                and update.get("answer_status") != "INSUFFICIENT_EVIDENCE"
+            )
+            if audit_already_complete:
+                events.pop()
+            else:
+                handoff = events.pop()
         changes.update({key: value for key, value in update.items() if key != "reasoning_trace"})
         trace.extend(events)
         if handoff:

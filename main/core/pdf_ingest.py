@@ -376,8 +376,26 @@ def extract_page_equations_2d(
                     })
             if not spans_info:
                 continue
+            spans_info.sort(key=lambda sp_i: sp_i["bbox"][0])
             lb = fitz.Rect(ln["bbox"]) * derot
-            full_txt = "".join(s["text"] for s in spans_info).strip()
+            from core.claim_semantics import normalize_pdf_symbol_font_text
+
+            parts: list[str] = []
+            for sp_idx, sp_i in enumerate(spans_info):
+                st = sp_i["text"]
+                if sp_idx > 0:
+                    prev_sp = spans_info[sp_idx - 1]
+                    gap = sp_i["bbox"][0] - prev_sp["bbox"][2]
+                    ref_sz = min(prev_sp["size"], sp_i["size"])
+                    if (
+                        gap > max(1.2, 0.14 * ref_sz)
+                        and parts
+                        and not parts[-1].endswith((" ", "\t"))
+                        and not st.startswith((" ", "\t", ".", ",", ";", ":", ")", "]", "}"))
+                    ):
+                        parts.append(" ")
+                parts.append(st)
+            full_txt = normalize_pdf_symbol_font_text("".join(parts).strip())
             full_txt = re.sub(r"[ \t]+", " ", full_txt)
             if not full_txt:
                 continue

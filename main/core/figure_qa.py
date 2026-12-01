@@ -220,6 +220,9 @@ def cross_check_figure_reading(fig: dict) -> dict:
         (fig.get("reference") or {}).get("text") or "",
     ]
     pdf_text = "\n".join(p for p in pdf_parts if p).strip()
+    if pdf_text:
+        # Collapse PDF comma-space thousands formatting (`1, 038, 240` -> `1,038,240`) so numeric comparison stays accurate.
+        pdf_text = re.sub(r"(?<=\d),\s+(?=\d{3}\b)", ",", pdf_text)
     if not pdf_text:
         return {
             "status": "visual_only_numbers",
@@ -625,6 +628,35 @@ def draft_visual_answer(state: AgentState, mode: str | None = None) -> dict:
             extra_span_ids.add(span.id)
             extra_text_units += 1
 
+    # Re-filter visual-only number disclaimers against any attached verified body-text spans so numbers
+    # already present verbatim in cited PDF body text (`36.7 million`, `1,038,240`) are not falsely flagged.
+    if cross_check_notes and extra_span_ids:
+        all_verified_text = re.sub(
+            r"(?<=\d),\s+(?=\d{3}\b)",
+            ",",
+            "\n".join(str(s.get("quote") or "") for s in spans),
+        )
+        refined_notes: list[str] = []
+        for fig in context["figures"]:
+            cc = fig.get("cross_check") or {}
+            if cc.get("status") == "entity_value_conflict" and cc.get("conflicts"):
+                conflict_str = "; ".join(str(c) for c in cc["conflicts"][:6])
+                refined_notes.append(
+                    f"Cảnh báo mâu thuẫn nhãn–trị số trên hình: kết quả đọc ảnh ({_plain(conflict_str)}) "
+                    "bị đảo nhãn hoặc lệch với văn bản nguồn PDF — không dùng trị số bị đảo này làm kết luận."
+                )
+            elif cc.get("status") in {"visual_only_numbers", "axis_estimated_values"} and cc.get("unverified_numbers"):
+                still_missing = [
+                    str(n) for n in cc["unverified_numbers"][:8]
+                    if not check_numerical_and_date_consistency(str(n), all_verified_text)[0]
+                ]
+                if still_missing:
+                    refined_notes.append(
+                        f"Lưu ý đối chiếu ảnh–chữ: các giá trị ({_plain(', '.join(still_missing))}) chỉ đọc/ước lượng từ pixel ảnh, "
+                        "chưa có trong phần chữ gốc/chú thích PDF — vui lòng kiểm tra trực tiếp trên hình bên dưới."
+                    )
+        cross_check_notes = refined_notes
+
     synthesized = ""
     if context["status"] == "matched" and context["figures"]:
         synthesized = _synthesize_natural_visual_answer(
@@ -842,7 +874,12 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
         if state.get("answer_status") in blocked_statuses or result.get("answer_status") in blocked_statuses:
             return result
         query = state.get("query", "")
-        if _NON_VISUAL_STRUCTURED_QUERY_RE.search(query) and not _VISUAL_UNAMBIGUOUS.search(_fold(query)):
+        folded_vis_q = re.sub(
+            r"\b(?:mo|tinh|dien|loai|doi|tao|cau|trinh)\s+hinh\b|\bhinh\s+anh\b",
+            " ",
+            _fold(query),
+        )
+        if _NON_VISUAL_STRUCTURED_QUERY_RE.search(query) and not _VISUAL_UNAMBIGUOUS.search(folded_vis_q):
             return result
         terms = _tokens(query)
         for translation in expand_bilingual_tokens(query, set()):

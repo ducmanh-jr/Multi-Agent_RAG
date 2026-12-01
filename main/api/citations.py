@@ -1,12 +1,17 @@
 """Persist audited evidence and resolve document routes in the local catalog."""
 
 import hashlib
+import os
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from core.citation_audit import citation_location, citation_source_units, evidence_quote, get_citation_audit
 from core.state import AgentState, compute_context_hash
+
+
+def _norm_path_key(raw: str | Path) -> str:
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(raw))))
 
 
 def file_sha256(path: Path) -> str | None:
@@ -114,7 +119,7 @@ def pin_citation_provenance(
     units = citation_source_units(state, evidence_ids)
     aliases = _document_aliases(documents)
     by_id = {document["id"]: document for document in documents}
-    by_path = {Path(document["path"]): document["id"] for document in documents}
+    by_path = {_norm_path_key(document["path"]): document["id"] for document in documents if document.get("path")}
     file_versions: dict[str, str | None] = {}
     provenance = {}
     for evidence_id in sorted(evidence_ids):
@@ -134,7 +139,7 @@ def pin_citation_provenance(
         }
         path = unit.get("source_path")
         if isinstance(path, str) and path:
-            source_id = by_path.get(Path(path))
+            source_id = by_path.get(_norm_path_key(path))
         else:
             matches = aliases.get(doc_id, set())
             if len(matches) > 1:

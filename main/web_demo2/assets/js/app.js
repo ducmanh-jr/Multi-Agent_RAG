@@ -4834,6 +4834,13 @@ document.addEventListener("DOMContentLoaded", () => {
       return stashMath(d1 || d2, true);
     });
     text = text.replace(/(?<!\\)\$([^\$\n]+?)\$|\\\(([\s\S]+?)\\\)/g, (_m, i1, i2) => stashMath(i1 || i2, false));
+    // Convert stray bare LaTeX comparison/operator macros outside math delimiters (`(\ge 11)` -> `(≥ 11)`)
+    text = text
+      .replace(/\\(?:geq|ge)\b/g, "≥")
+      .replace(/\\(?:leq|le)\b/g, "≤")
+      .replace(/\\(?:neq|ne)\b/g, "≠")
+      .replace(/\\approx\b/g, "≈")
+      .replace(/\\pm\b/g, "±");
 
     // 2. Escape HTML
     let html = escapeHtml(text);
