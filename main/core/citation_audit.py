@@ -76,11 +76,11 @@ def _contains(text: str, excerpt: str) -> bool:
 
 
 _NUMBER = re.compile(
-    r"(?<!\w)[−+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,/\-]\d+)*)"
+    r"(?<!\w)[−+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d{1,3}(?:\.\d{3}){2,}|\d+(?:[.,/\-]\d+)*)"
     r"(?:\s*%|(?=\s|[^\w.,/\-]|[.,/\-](?!\d)|$))"
 )
 _ATTACHED_UNIT_NUM_RE = re.compile(
-    r"(?<!\w)([−+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?))"
+    r"(?<!\w)([−+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d{1,3}(?:\.\d{3}){2,}|\d+(?:[.,]\d+)?))"
     r"(?=(?:M(?:[⊙☉]|(?![A-Za-z]))|B(?![A-Za-z])|K(?![A-Za-z])|"
     r"(?:ms|Hz|kHz|MHz|GHz|GB|MB|KB|TB|Mpc|kpc|pc|km|cm|mm|kg|mg|mL|ml|µm|nm|eV|keV|MeV|GeV|TeV)(?![A-Za-z])))"
 )
@@ -93,7 +93,9 @@ _ASYM_UNCERTAINTY_RE = re.compile(
 _SCRIPT_LITERAL_RE = re.compile(r"(?<=[A-Za-zΑ-Ωα-ω0-9\)\}])([\^_])\s*\{?\s*([−+-]?\d+)\s*\}?")
 _LOCATOR = re.compile(
     r"\[\d+\]|\b(?:trang|page|mục|section|hình|figure|fig\.?|table|tab\.?|bảng|"
-    r"equation|eq\.?|formula|công\s+thức|phương\s+trình|biểu\s+thức)\s*\(?\d+(?:\.\d+)*\)?(?!\w)",
+    r"equation|eq\.?|formula|công\s+thức|phương\s+trình|biểu\s+thức)\s*\(?\d+(?:\.\d+)*\)?(?!\w)"
+    r"|\b(?:rouge|bleu|top|pass|hit|recall|precision|ndcg|mrr)[-\s@]*\d+(?:/\d+)*(?:/[a-z]+)?\b"
+    r"|\bR\d+(?:/R\d+)*(?:/RL)?\b",
     re.I,
 )
 
@@ -116,6 +118,8 @@ def _canonical_num_str(raw: str) -> str:
     body = s[:-1] if pct else s
     if re.match(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$", body):
         body = body.replace(",", "")
+    elif re.match(r"^[+-]?\d{1,3}(?:\.\d{3})+,\d+$", body):
+        body = body.replace(".", "").replace(",", ".")
     elif re.match(r"^[+-]?[1-9]\d{0,2}(?:\.\d{3})+$", body):
         body = body.replace(".", "")
     else:
@@ -169,15 +173,87 @@ _DATE_CONTEXT_MONTH_RE = re.compile(
 )
 
 
+def _normalize_math_alphanum(text: str) -> str:
+    """Normalizes Unicode Mathematical Alphanumeric Symbols (U+1D400..U+1D7FF, e.g. `𝑁` -> `N`, `𝑑` -> `d`)
+    WITHOUT touching superscripts (`²`) or subscripts (`₂`) so `^` vs `_` stays strictly distinct."""
+    if not text:
+        return ""
+    out: list[str] = []
+    for ch in text:
+        cp = ord(ch)
+        if 0x1D400 <= cp <= 0x1D7FF:
+            out.append(unicodedata.normalize("NFKC", ch))
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _missing_numeric_literals(
+    claim_lits: set[str],
+    quoted_values: set[str],
+    claim_text: str = "",
+    source_text: str = "",
+) -> list[str]:
+    """
+    Computes missing claim numeric literals against `quoted_values` with strict numeric soundness:
+      - Exact string match always passes.
+      - Explicit script tokens (`^2`, `_2`) match ONLY exact script tokens (never cross-matching `^` vs `_`),
+        with one narrow mathematical exception: big-O `O(n^2)` against prose explicitly stating `quadratic`.
+      - Plain decimal/integer tokens honor float equality (`1.0` <-> `1`, `21.0` <-> `21`) while preserving
+        exact `%` suffix and exact sign (`-4` never matches `4`, `85%` never matches `85`).
+    """
+    if not claim_lits:
+        return []
+    plain_quoted_floats: list[tuple[float, bool]] = []
+    for qv in quoted_values:
+        if qv.startswith(("^", "_")):
+            continue
+        q_pct = qv.endswith("%")
+        q_body = qv[:-1] if q_pct else qv
+        try:
+            plain_quoted_floats.append((float(q_body), q_pct))
+        except ValueError:
+            pass
+
+    src_has_quadratic = bool(re.search(r"\bquadratic\b", source_text or "", re.IGNORECASE))
+    claim_has_big_o_sq = bool(re.search(r"\bO\s*\(\s*[A-Za-z]\s*\^\s*\{?\s*2\s*\}?\s*\)", claim_text or ""))
+
+    missing: list[str] = []
+    for tok in sorted(claim_lits):
+        if tok in quoted_values:
+            continue
+        if tok.startswith(("^", "_")):
+            if tok == "^2" and claim_has_big_o_sq and src_has_quadratic:
+                continue
+            missing.append(tok)
+            continue
+        t_pct = tok.endswith("%")
+        t_body = tok[:-1] if t_pct else tok
+        matched_float = False
+        try:
+            t_val = float(t_body)
+            for q_val, q_pct in plain_quoted_floats:
+                if q_pct == t_pct and math.isclose(t_val, q_val, abs_tol=1e-9, rel_tol=0.0):
+                    matched_float = True
+                    break
+        except ValueError:
+            pass
+        if not matched_float:
+            missing.append(tok)
+    return missing
+
+
 def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
     """
     Extracts numeric literals, dates, percentages, and explicit superscript (`^2`) vs subscript (`_2`)
     numeric indices so `x_2 = 4` is never accepted against `x^2 = 4`, while `x²` matches `x^2`.
     Handles asymmetric error bars (`36^{+5}_{-4}` <-> `36 +5 -4`), attached SI/scale suffixes (`4.7M`, `175B`, `-4M⊙`),
-    slash-delimited table tuples (`53.8/29.8/45.9`), space-grouped thousands (`203 000`), and table `(%)` headers.
+    slash-delimited table tuples (`53.8/29.8/45.9`), space-grouped thousands (`203 000`), PDF math-italic
+    flattened exponents (`Θ(𝑁2𝑑2𝑀−1)`), and table `(%)` headers.
     """
     cleaned = _LOCATOR.sub(" ", _strip_inline_math_dollars(normalize_pdf_symbol_font_text(text or "")))
     cleaned = expand_unicode_scripts_preserving_role(cleaned)
+    cleaned = _normalize_math_alphanum(cleaned)
 
     # Expand paired asymmetric error bars (e.g. `36^{+5}_{-4}` or `0.09^{+0.03}_{-0.04}`) BEFORE
     # algebraic script extraction while strictly keeping explicit `+`/`-` signs.
@@ -231,6 +307,29 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
         for g_sub in re.findall(r"(?<=[Α-Ωα-ω])(\d)(?!\d)", without_scripts):
             plain_tokens.add(g_sub)
             script_tokens.add(f"_{g_sub}")
+        # Recognize PDF-flattened exponents on single-letter math variables inside formal math expressions
+        # (e.g. PyMuPDF flattening `Θ(𝑁𝑑 + 𝑁2)` / `Θ(𝑁2𝑑2𝑀−1)` -> `^2`, `^-1`), strictly after explicit `^`/`_`
+        # scripts were removed so `x^2` never cross-matches `x_2`.
+        if re.search(r"[ΘΩΟ∑∏∫≤≥≈∈]|\\(?:Theta|Omega)|\b[OΘΩ]\s*\(", without_scripts):
+            for exp_m in re.finditer(r"(?<![A-Za-z0-9])[A-Za-z]([−-]\d|[23])(?![A-Za-z0-9])", without_scripts):
+                exp_tok = exp_m.group(1).replace("−", "-")
+                plain_tokens.add(exp_tok)
+                script_tokens.add(f"^{exp_tok}")
+            # Also handle concatenated flattened monomials inside complexity parens like `Θ(N2d2M-1)`
+            for paren_m in re.finditer(r"[OΘΩo]\s*\(([^()]{1,40})\)", without_scripts):
+                inner = paren_m.group(1)
+                for var_exp in re.finditer(r"[A-Za-z]([−-]\d|\d)(?!\d)", inner):
+                    exp_tok = var_exp.group(1).replace("−", "-")
+                    plain_tokens.add(exp_tok)
+                    script_tokens.add(f"^{exp_tok}")
+        # Recognize PDF-flattened SI / physics unit exponents (e.g. `M⊙c2` -> `^2`, `m/s2` -> `^2`, `cm2` -> `^2`, `s-1` -> `^-1`)
+        for u_exp in re.finditer(
+            r"(?:[⊙☉]|/|\b)(?:c|m|cm|mm|km|s|kg|Hz|eV|MeV|GeV|TeV)([−-]\d|[23])(?![A-Za-z0-9])",
+            without_scripts,
+        ):
+            exp_tok = u_exp.group(1).replace("−", "-")
+            plain_tokens.add(exp_tok)
+            script_tokens.add(f"^{exp_tok}")
         # Recognize standard Gregorian calendar month names so translated dates ("September 14, 2015" <-> "ngày 14 tháng 9 năm 2015") verify cleanly.
         for mm in _UNAMBIGUOUS_MONTH_RE.finditer(cleaned):
             m_num = _UNAMBIGUOUS_MONTH_TO_NUM.get(mm.group(1).lower())
@@ -243,6 +342,21 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
             if m_num:
                 plain_tokens.add(m_num)
                 plain_tokens.add(m_num.zfill(2))
+        # Recognize standard English ordinal words (`first`/`second`/`third` <-> `bậc 1`/`bậc 2`/`bậc 3`)
+        _ORDINAL_MAP = {
+            "first": "1", "1st": "1", "second": "2", "2nd": "2", "third": "3", "3rd": "3",
+            "fourth": "4", "4th": "4", "fifth": "5", "5th": "5", "sixth": "6", "6th": "6",
+            "seventh": "7", "7th": "7", "eighth": "8", "8th": "8", "ninth": "9", "9th": "9",
+            "tenth": "10", "10th": "10",
+        }
+        for om in re.finditer(
+            r"\b(first|1st|second|2nd|third|3rd|fourth|4th|fifth|5th|sixth|6th|seventh|7th|eighth|8th|ninth|9th|tenth|10th)\b",
+            cleaned,
+            re.IGNORECASE,
+        ):
+            o_num = _ORDINAL_MAP.get(om.group(1).lower())
+            if o_num:
+                plain_tokens.add(o_num)
         # When a structured table explicitly declares percentage columns (`Acc. (%)`, `(%)`, `in %`),
         # allow bare cell numbers in [0, 100] to verify against claims written with explicit `%`.
         if re.search(r"\(\s*%\s*\)|acc\.?\s*\(\s*%\s*\)|accuracy\s*\(\s*%\s*\)|in\s+%(?:\b|$)", cleaned, re.IGNORECASE):
@@ -441,7 +555,11 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
                         if not tok.startswith(("^", "_")):
                             quoted_values.add(tok)
         effective_claim_for_nums = strip_refuted_contrastive_clause(text, combined_quotes) if combined_quotes else text
-        missing_values = sorted(_numeric_literals(effective_claim_for_nums) - quoted_values) if evidence_ids else []
+        missing_values = (
+            _missing_numeric_literals(_numeric_literals(effective_claim_for_nums), quoted_values, text, combined_quotes)
+            if evidence_ids
+            else []
+        )
 
         derivation_spec = (
             check.get("derivation")

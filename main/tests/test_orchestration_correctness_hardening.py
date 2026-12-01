@@ -6820,6 +6820,123 @@ def test_wave16_generalized_stress_remediation_guards(monkeypatch, tmp_path):
     )
     assert r"\|Θ\|" in md_tbl and "-Θ-" not in md_tbl
 
+    # --- Wave 16.5 Generalized Guards (math-italic, float audit, acronym expansion, word-bounded windows, ratio derivation, VI "mô hình" figure filter) ---
+    from core.citation_audit import _contains, _missing_numeric_literals, _normalized
+    from core.claim_semantics import infer_and_bind_derived_claim, verify_derived_claim
+    from core.verifier import _extract_focused_evidence_window, extract_salient_entities
+
+    assert _missing_numeric_literals(_numeric_literals("1.0"), _numeric_literals("1", for_source=True)) == []
+    assert _missing_numeric_literals(_numeric_literals("85%"), _numeric_literals("85", for_source=True)) == ["85%"]
+    collapsed_thm = "Theorem 2.Let𝑁be length,𝑑be head dim,𝑀be cache. Algorithm1requiresΘ(𝑁2𝑑2𝑀−1)accesses."
+    c_thm = "Algorithm 1 yêu cầu $$\\Theta(N^2 d^2 M^{-1})$$ lần truy cập."
+    assert "Theta" not in extract_salient_entities(c_thm)
+    assert check_entity_value_binding(c_thm, collapsed_thm)[0]
+    assert _missing_numeric_literals(_numeric_literals(c_thm), _numeric_literals(collapsed_thm, for_source=True), c_thm, collapsed_thm) == []
+    # Lowercase hyphenated expansion <-> ALL-CAPS acronym (`signal-to-noise ratio` <-> `SNR`)
+    assert check_entity_value_binding("Tỷ số tín hiệu trên nhiễu (SNR) đạt 24.", "observed with a signal-to-noise ratio of 24")[0]
+    # Word-bounded focused window never cuts mid-word
+    long_prose = "Introductory text " * 25 + "The detector recorded a calibrated output of 48 +6 -5 units with high fidelity. " + "Trailing details " * 25
+    win = _extract_focused_evidence_window("Kết quả đo là 48 +6 -5.", long_prose, max_chars=240)
+    assert "48" in win and _contains(_normalized(long_prose), _normalized(win))
+    # Derived ratio (`175,255.8M / 4.7M = 37,288`) verified deterministically while fabricated ratio rejects
+    ratio_src = [{"id": "ev_r", "quote": "BaseFT 175,255.8M params vs AdapterNet 4.7M params."}]
+    c_ratio_ok = "So với BaseFT (175,255.8M tham số), AdapterNet (4.7M tham số) giảm khoảng 37,288 lần."
+    d_ratio = infer_and_bind_derived_claim(c_ratio_ok, ratio_src)
+    assert d_ratio is not None and d_ratio["op"] == "ratio" and verify_derived_claim(c_ratio_ok, d_ratio, ratio_src)["passed"]
+    assert infer_and_bind_derived_claim("So với BaseFT (175,255.8M), AdapterNet (4.7M) giảm 99,999 lần.", ratio_src) is None
+    # Vietnamese "mô hình" on Table query must NOT trigger visual "hình" auto-attachment
+    vi_tbl_fig_state = {
+        **fig_state_base,
+        "query": "Theo Table 2, hãy so sánh các mô hình A và B.",
+        "document_schema": {
+            "figure_evidence": {
+                "explicit": False,
+                "status": "matched",
+                "figures": [
+                    {"figure_id": "f3", "doc_id": "paper_x", "page_no": 5, "label": "Figure 5", "caption": "Figure 5: Comparison of models A and B on benchmark.", "embedded_text": "", "unique_title": True, "source_path": "p.pdf", "bbox": [0, 0, 10, 10]},
+                ],
+            }
+        },
+    }
+    assert attach_answer_figures(vi_tbl_fig_state, {}) == {}
+    # Metric label indices (`ROUGE-1/2/L`, `R1/R2/RL`) never trigger missing fraction `1/2`
+    assert "1/2" not in _numeric_literals("Đạt chỉ số ROUGE-1/2/L là 53.8/29.8/45.9 trên SAMSum.")
+    # Vietnamese interrogative `"hay không"` (`whether ... or not`) is not logical negation
+    assert not has_clause_negation("Khó xác định liệu bước trung gian có chính xác hay không.")
+    # `review_comparison` publishes a complete audited 3-doc report even if writer emits a secondary recheck handoff
+    res_3doc_handoff = asyncio.run(
+        review_comparison(
+            {"query": "Compare Alpha, Beta, Gamma"},
+            three_sources,
+            _run_3doc_specialist,
+            lambda view: {
+                "final_report": "Verified 3-doc comparison report.",
+                "answer_status": "ANSWERED",
+                "reasoning_trace": [{"action": "agent_handoff", "reason": "request_verification"}],
+            },
+        )
+    )
+    assert res_3doc_handoff.get("answer_status") == "ANSWERED"
+    assert "Verified 3-doc" in (res_3doc_handoff.get("final_report") or "")
+    # Vietnamese/European grouped decimal notation (`175.255,8 triệu`, `37.288,5 lần`, `1.403.337`) vs English (`175,255.8M`, `1,403,337`)
+    ok_vi_num, _, miss_vi_num = check_numerical_and_date_consistency(
+        "Phương pháp FullFT có 175.255,8 triệu tham số và giá trị cuối là 1.403.337.",
+        "FullFT has 175,255.8M trainable parameters and final value 1,403,337.",
+    )
+    assert ok_vi_num and not miss_vi_num
+    c_ratio_vi = "Cấu hình AdapterNet có 4,7 triệu tham số, giảm khoảng 37.288,5 lần so với BaseFT (175.255,8M / 4,7M)."
+    d_ratio_vi = infer_and_bind_derived_claim(c_ratio_vi, ratio_src)
+    assert d_ratio_vi is not None and verify_derived_claim(c_ratio_vi, d_ratio_vi, ratio_src)["passed"]
+    assert _missing_numeric_literals(
+        _numeric_literals("FullFT dùng 175.255,8 triệu tham số và tổng năng lượng là 3.0 M_{\\odot}c^2."),
+        _numeric_literals("FullFT 175,255.8M params; energy radiated is 3.0M⊙c2.", for_source=True),
+    ) == []
+    assert "^2" in _missing_numeric_literals(
+        _numeric_literals("Giá trị $x^2 = 4$."),
+        _numeric_literals("Here x_2 = 4.", for_source=True),
+    )
+    # Blind-test remediation guards:
+    # 1. Path normalization (`core/../uploads/doc.pdf` == `uploads/doc.pdf`) in `pin_citation_provenance`
+    from api.citations import _norm_path_key
+    assert _norm_path_key("D:/repo/main/core/../uploads/doc_x.pdf") == _norm_path_key("D:/repo/main/uploads/doc_x.pdf")
+    # 2. English ordinal words (`first`/`second`/`third`) map to digits (`1`/`2`/`3`) in citation_audit
+    assert _missing_numeric_literals(
+        _numeric_literals("Công thức hiệu chỉnh mô-men bậc 2 là $\\widehat{v}_t = v_t / (1 - \\beta_2^t)$."),
+        _numeric_literals("Compute bias-corrected second raw moment estimate: v_t / (1 - β_2^t).", for_source=True),
+    ) == []
+    # 3. Spaced PDF table subscripts (`N C`, `N T`) & whole-word row matching (`NC` must never match `NCT00119613`)
+    from core.verifier import check_table_cell_binding, check_entity_value_binding
+    tbl_sub_unit = {
+        "id": "u_sub",
+        "text": "Table 1: Dataset counts (N C), (N T).\n| Dataset | N C | N T |\n| --- | --- | --- |\n| TrialA 320 | 577 | 574 |\n| NCT00119613 | 236 | 235 |",
+    }
+    c_sub_ok = "Theo Table 1, tập TrialA 320 có nhóm đối chứng NC là 577 và nhóm điều trị NT là 574."
+    assert check_table_cell_binding(c_sub_ok, [tbl_sub_unit])[0]
+    assert check_entity_value_binding(c_sub_ok, tbl_sub_unit["text"])[0]
+    # 4. Vietnamese adjectival/statistical negative predicates aligned with source sign-flip / non-significant p-value
+    from core.claim_semantics import check_sentence_entailment_guards
+    ok_instab, _, _ = check_sentence_entailment_guards(
+        "Hệ số tương tác đổi dấu từ -6.48 thành +2.28 khi loại bỏ năm 2020, chứng tỏ kết quả không ổn định.",
+        "The most consequential change is excluding 2020: the interaction becomes +2.28 instead of -6.48.",
+    )
+    assert ok_instab
+    ok_nonsig, _, _ = check_sentence_entailment_guards(
+        "Chênh lệch tác động có p-value là 0.1018, không đạt mức ý nghĩa thống kê p < 0.01.",
+        "The restricted wild cluster test gives a two-sided p-value of 0.1018.",
+    )
+    assert ok_nonsig
+    # Ensure genuine polarity trap STILL fails when source asserts significance/stability
+    ok_trap, _, _ = check_sentence_entailment_guards(
+        "Kết quả thử nghiệm không ổn định.",
+        "The experimental results are highly stable and statistically significant (p < 0.001).",
+    )
+    assert not ok_trap
+    # 5. Research gap radar deduplicates identical limitation paragraphs across overlapping chunks
+    from agents.agent5_writer.components.gap_analyzer import detect_research_gaps_and_hypotheses
+    dup_lim = "A central challenge is modeling censored survival endpoints under small sample sizes."
+    gaps_dedup = detect_research_gaps_and_hypotheses("limitations", [], [{"text": dup_lim}, {"text": dup_lim}])
+    assert len(gaps_dedup) == 1
+
 
 
 

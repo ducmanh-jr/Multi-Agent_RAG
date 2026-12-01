@@ -115,6 +115,7 @@ _ENTITY_STOPWORDS = {
     "system", "approach", "framework", "architecture", "evaluation", "summary", "conclusion",
     "note", "data", "context", "evidence", "answer", "claim", "source", "sources",
     "total", "average", "mean", "median", "minimum", "maximum", "accuracy", "latency", "throughput", "performance",
+    "strict", "lenient", "macro", "micro", "weighted", "cumulative", "annualized", "relative", "absolute", "exact", "unconditional", "conditional",
     "treatment", "control", "training", "inference", "memory", "warning", "concrete",
     "normal", "standard", "primary", "secondary", "final", "initial", "during",
     "according", "based", "however", "therefore", "moreover", "furthermore", "although",
@@ -192,9 +193,15 @@ def extract_numbers_and_years(text: str) -> list[str]:
     cleaned = re.sub(r"\b\d{4}\.\d{4,5}(?:v\d+)?\b", " ", cleaned)
 
     normalized: list[str] = []
-    # 1. Multi-digit numbers, decimals, and percentages
-    for n in re.findall(r"\b\d+(?:[.,]\d+)?%?\b", cleaned):
-        norm = n.replace(",", ".")
+    # 1. Multi-digit numbers, grouped thousands/decimals (EN & VI/EU), and percentages
+    for n in re.findall(
+        r"\b(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d{1,3}(?:\.\d{3}){2,}|\d+(?:[.,]\d+)?)%?\b",
+        cleaned,
+    ):
+        pct = n.endswith("%")
+        body = n[:-1] if pct else n
+        norm_body = _normalize_numeric_token(body)
+        norm = f"{norm_body}%" if pct else norm_body
         if len(norm) == 1 and norm.isdigit():
             continue
         if norm not in normalized:
@@ -220,6 +227,15 @@ def extract_salient_entities(text: str) -> list[str]:
     for entity-value binding checks.
     """
     clean = re.sub(r"\[\d{1,3}\]", " ", text or "")
+    # Strip LaTeX math macro names (e.g. `\Theta`, `\Omega`, `\mathcal`, `\mathrm`) so Greek/math
+    # commands are never mistaken for named models or datasets.
+    clean = re.sub(
+        r"\\(?:Theta|Omega|Lambda|Sigma|Delta|Gamma|Phi|Psi|Pi|Xi|Upsilon|"
+        r"mathcal|mathrm|mathbf|mathbb|mathit|text|operatorname|frac|sqrt|sum|prod|int|"
+        r"cdot|times|pm|mp|leq|le|geq|ge|neq|ne|approx|sim|infty|odot|oplus|otimes)\b",
+        " ",
+        clean,
+    )
     candidates: list[str] = []
     covered_tails: set[str] = set()
 
@@ -381,6 +397,10 @@ def _entity_matches_text(ent: str, target_lower: str) -> bool:
     if m_trail_num:
         variants.append(f"{m_trail_num.group(1)}-{m_trail_num.group(2)}")
         variants.append(f"{m_trail_num.group(1)} {m_trail_num.group(2)}")
+    # Short mathematical/table subscript identifiers split by PyMuPDF (`NC` <-> `N C` / `N_C`, `NT` <-> `N T` / `N_T`, `Wq` <-> `W q`)
+    if 2 <= len(ent_l) <= 3 and re.match(r"^[a-z][a-z0-9]{1,2}$", ent_l) and any(ch.isupper() for ch in (ent or "")):
+        variants.append(f"{ent_l[0]} {ent_l[1:]}")
+        variants.append(f"{ent_l[0]}_{ent_l[1:]}")
     if ent_l.startswith("mô hình "):
         variants.append("model " + ent_l[len("mô hình "):])
     elif ent_l.startswith("nhóm "):
@@ -394,9 +414,17 @@ def _entity_matches_text(ent: str, target_lower: str) -> bool:
     stripped_suffix = _ENTITY_ROLE_PREFIX_RE.sub("", ent_l).strip()
     if stripped_suffix and stripped_suffix != ent_l and len(stripped_suffix) >= 3 and stripped_suffix not in _ENTITY_STOPWORDS:
         variants.append(stripped_suffix)
+    is_space_collapsed_pdf = bool(
+        re.search(r"[a-z]{16,}|[a-z]{4,}\d[a-z]{4,}", target_lower)
+    )
     for tgt in search_targets:
         if any(re.search(r"(?<![a-z0-9à-ỹ])" + re.escape(v) + r"(?![a-z0-9à-ỹ])", tgt) for v in variants):
             return True
+        if is_space_collapsed_pdf:
+            for v in variants:
+                v_compact = v.replace(" ", "")
+                if (len(v) >= 3 and v in tgt) or (len(v_compact) >= 5 and v_compact in tgt):
+                    return True
 
     # Architectural depth alias: e.g. `resnet-152` <-> `152-layer resnet` (exact depth number required)
     core_ent = stripped_suffix or ent_l
@@ -467,6 +495,8 @@ def _col_header_matches_claim(col_header: str, claim_lower: str) -> bool:
         return True
     col_alpha = re.sub(r"[^a-z]", "", col)
     if 2 <= len(col_alpha) <= 5:
+        if re.search(rf"(?<![a-z0-9]){re.escape(col_alpha)}(?![a-z0-9])", claim_lower):
+            return True
         words = re.findall(r"[a-z]+", claim_lower)
         # Match contiguous multi-word initials (e.g., "natural questions" -> "nq", "exact match" -> "em")
         for i in range(0, len(words) - len(col_alpha) + 1):
@@ -767,7 +797,7 @@ def check_table_cell_binding(
         ent_short_k = _ent_key(ent_short)
         ent_rows = [
             c for c in cells
-            if ent_l in c["row_header"].lower()
+            if re.search(rf"(?<![a-z0-9]){re.escape(ent_l)}(?![a-z0-9])", c["row_header"].lower())
             or _entity_matches_text(ent, c["row_header"].lower())
             or (len(ent_k) >= 4 and ent_k in _ent_key(c["row_header"]))
             or (ent_short and re.search(rf"(?<!\w){re.escape(ent_short)}(?!\w)", c["row_header"].lower()))
@@ -1076,9 +1106,11 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
             return True, []
 
     # Structural initialism expansion (domain-agnostic, zero metric wordlist):
-    # Maps consecutive Title-Case multi-word terms in the claim (e.g., `Sharpe Ratio` -> `sr`,
-    # `Inception Score` -> `is`, `Dice Similarity Coefficient` -> `dsc`, excluding role labels
-    # like `Model Alpha` / `Group Beta`) to their acronym if that exact acronym appears in the evidence.
+    # (a) Maps consecutive Title-Case multi-word terms in the claim (`Sharpe Ratio` -> `sr`,
+    #     `Inception Score` -> `is`) to their acronym when that acronym appears in the evidence.
+    # (b) Symmetrically maps ALL-CAPS acronyms in the claim (`SNR`, `FAR`, `IOU`, `MDP`, `VAE`)
+    #     when their multi-word expansion appears in the evidence (`signal-to-noise ratio` -> `snr`,
+    #     `false alarm rate` -> `far`, `intersection over union` -> `iou`).
     initialism_map: dict[str, str] = {}
     for m_init in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,3})\b", claim_text or ""):
         phrase_str = m_init.group(1)
@@ -1089,6 +1121,30 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
         if 2 <= len(acronym) <= 4 and re.search(rf"(?<![a-z0-9]){re.escape(acronym)}(?![a-z0-9])", ev_lower):
             for w in words_p:
                 initialism_map[w.lower()] = acronym
+
+    _CONNECTOR_WORDS = frozenset({"to", "of", "in", "for", "on", "the", "and", "a", "an", "by", "with", "over", "per"})
+    ev_word_seq = re.findall(r"[a-z]{2,}", ev_lower)
+    if ev_word_seq:
+        ev_acronyms: set[str] = set()
+        n_w = len(ev_word_seq)
+        for i_w in range(n_w):
+            # Build 2..5 word windows starting at a non-connector content word
+            if ev_word_seq[i_w] in _CONNECTOR_WORDS:
+                continue
+            full_ini = ""
+            content_ini = ""
+            for j_w in range(i_w, min(n_w, i_w + 5)):
+                w_tok = ev_word_seq[j_w]
+                full_ini += w_tok[0]
+                if w_tok not in _CONNECTOR_WORDS:
+                    content_ini += w_tok[0]
+                if 2 <= len(full_ini) <= 5:
+                    ev_acronyms.add(full_ini)
+                if 2 <= len(content_ini) <= 5:
+                    ev_acronyms.add(content_ini)
+        for ent in entities:
+            if ent.isupper() and 2 <= len(ent) <= 5 and ent.lower() in ev_acronyms:
+                initialism_map[ent.lower()] = ent.lower()
 
     missing = []
     for ent in entities:
@@ -1323,7 +1379,7 @@ _UNIT_CANONICAL_MAP: dict[str, str] = {
 }
 
 _UNIT_PATTERN = re.compile(
-    r"(?<!\d)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)"
+    r"(?<!\d)(\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d{1,3}(?:\.\d{3}){2,}|\d+(?:[.,]\d+)?)"
     r"(?:(?<!\s)(M\b(?![⊙☉]|_\s*\\?odot)|B\b)|\s*("
     r"(?i:điểm\s+phần\s+trăm|diem\s+phan\s+tram|percentage\s+points?\b|pct\s+points?\b|pp\b|"
     r"km/h|kmh|kph|km/giờ|km/gio|m/h|m/giờ|m/gio|m/s|mps|m/giây|km/s|"
@@ -1349,6 +1405,8 @@ _METRIC_ANCHOR_WORDS = _METRIC_NAME_ANCHORS | {
 
 _GROUPED_THOUSANDS_RE = re.compile(r"^[1-9]\d{0,2}(?:\.\d{3})+$")
 _COMMA_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$")
+_DOT_THOUSANDS_DEC_RE = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3})+,\d+$")
+_MULTI_DOT_THOUSANDS_RE = re.compile(r"^[+-]?\d{1,3}(?:\.\d{3}){2,}$")
 _SPACE_THOUSANDS_RE = re.compile(r"(?<!\d)(\d{1,3}(?:[ \u00a0\u2009]\d{3})+)(?!\d)")
 
 
@@ -1356,6 +1414,10 @@ def _normalize_numeric_token(raw_num: str) -> str:
     s = (raw_num or "").strip()
     if _COMMA_THOUSANDS_RE.match(s):
         return s.replace(",", "")
+    if _DOT_THOUSANDS_DEC_RE.match(s):
+        return s.replace(".", "").replace(",", ".")
+    if _MULTI_DOT_THOUSANDS_RE.match(s):
+        return s.replace(".", "")
     return s.replace(",", ".")
 
 
@@ -2535,8 +2597,10 @@ def specialist_nli(pairs, client, *, finetuned):
         has_low_conf_contradict = (
             verdict == "CONTRADICT"
             and valid_conf
-            and float(confidence) < 0.65
-            and (is_tbl_ev or nums_consistent)
+            and (
+                (is_tbl_ev and nums_consistent and float(confidence) < 0.80)
+                or (float(confidence) < 0.65 and (is_tbl_ev or nums_consistent))
+            )
         )
         should_escalate = (
             finetuned
@@ -2581,22 +2645,50 @@ def specialist_nli(pairs, client, *, finetuned):
     return ordered_results
 
 
+def _snap_slice_to_word_boundaries(text: str, start: int, end: int) -> str:
+    """Adjusts `[start:end]` so it never begins or ends mid-word (preserving verbatim `(?<!\\w)...(?!\\w)` matches)."""
+    n = len(text)
+    s = max(0, min(start, n))
+    e = max(s, min(end, n))
+    if s > 0 and s < n and text[s].isalnum() and text[s - 1].isalnum():
+        # Snap left up to 24 chars to start of the word; otherwise advance right past partial word
+        back = s
+        while back > 0 and (s - back) < 24 and text[back - 1].isalnum():
+            back -= 1
+        if back == 0 or not text[back - 1].isalnum():
+            s = back
+        else:
+            while s < e and text[s].isalnum():
+                s += 1
+    if 0 < e < n and text[e - 1].isalnum() and text[e].isalnum():
+        fwd = e
+        while fwd < n and (fwd - e) < 24 and text[fwd].isalnum():
+            fwd += 1
+        if fwd == n or not text[fwd].isalnum():
+            e = fwd
+        else:
+            while e > s and text[e - 1].isalnum():
+                e -= 1
+    return text[s:e].strip()
+
+
 def _extract_focused_evidence_window(claim_text: str, full_evidence: str, max_chars: int = 900) -> str:
     """
-    Extracts a contiguous substring window (~900 chars, ~220 tokens) of `full_evidence` centered
-    around the best matching region for `claim_text`.
-    Prevents 512-token Cross-Encoder NLI models (e.g. mDeBERTa-v3 / BGE NLI) from truncating away
-    matching sentences that appear near the end of a long PDF page chunk.
+    Extracts a contiguous word-bounded substring window (~900 chars, ~220 tokens) of `full_evidence`
+    centered around the best matching region for `claim_text`.
+    Prevents 512-token Cross-Encoder NLI models from truncating away matching sentences AND guarantees
+    clean word boundaries so downstream verbatim `citation_audit` checks never reject mid-word slices.
     """
     text = str(full_evidence or "")
     if len(text) <= max_chars:
         return text
     claim = str(claim_text or "").strip()
     if not claim:
-        return text[:max_chars]
+        return _snap_slice_to_word_boundaries(text, 0, max_chars)
 
     # 1. Exact or prefix substring match (case-insensitive)
     lower_text = text.lower()
+    norm_lower_text = normalize_pdf_symbol_font_text(text).lower()
     lower_claim = claim.lower()
     pos = lower_text.find(lower_claim)
     if pos < 0 and len(lower_claim) >= 30:
@@ -2626,7 +2718,7 @@ def _extract_focused_evidence_window(claim_text: str, full_evidence: str, max_ch
             if not starts or starts[-1] != tail_start:
                 starts.append(tail_start)
             for start in starts:
-                window = lower_text[start:start + max_chars]
+                window = norm_lower_text[start:start + max_chars] if len(norm_lower_text) == len(lower_text) else normalize_pdf_symbol_font_text(text[start:start + max_chars]).lower()
                 score = 0.0
                 for npat in num_pats:
                     if npat.search(window):
@@ -2641,15 +2733,15 @@ def _extract_focused_evidence_window(claim_text: str, full_evidence: str, max_ch
                     best_score = score
                     best_pos = start
             if best_score > 0:
-                return text[best_pos:best_pos + max_chars]
-        return text[:max_chars]
+                return _snap_slice_to_word_boundaries(text, best_pos, best_pos + max_chars)
+        return _snap_slice_to_word_boundaries(text, 0, max_chars)
 
     match_len = min(len(lower_claim), max_chars)
     pad = max(0, (max_chars - match_len) // 2)
     start = max(0, pos - pad)
     end = min(len(text), start + max_chars)
     start = max(0, end - max_chars)
-    return text[start:end]
+    return _snap_slice_to_word_boundaries(text, start, end)
 
 
 _SENTENCE_SPAN_SPLIT_RE = re.compile(
@@ -2974,7 +3066,14 @@ def review_claims(state, reviewer: Optional[Callable] = None):
                         reason = "Cổng đối chiếu ô bảng bác bỏ kết quả NLI (lệch hàng/cột)."
                     else:
                         full_unit_text = str(unit.get("text") or unit.get("content") or "") if isinstance(unit, dict) else str(source)
-                        has_anaphora = bool(re.search(r"\b(?:this\s+(?:model|network|method|result|architecture)|the\s+(?:model|network|method)|it)\b", str(quote or ""), re.IGNORECASE))
+                        has_anaphora = bool(
+                            re.search(
+                                r"\b(?:(?:this|these|those)\s+(?:[a-z]+\s+){0,2}(?:models?|networks?|methods?|results?|architectures?|configurations?|systems?|approaches?)"
+                                r"|the\s+(?:model|network|method)|it)\b",
+                                str(quote or ""),
+                                re.IGNORECASE,
+                            )
+                        )
                         num_ok_q, date_ok_q, miss_q = check_numerical_and_date_consistency(claim["text"], quote)
                         if not (num_ok_q and date_ok_q):
                             num_ok_g, date_ok_g, miss_g = check_numerical_and_date_consistency(claim["text"], guard_context)

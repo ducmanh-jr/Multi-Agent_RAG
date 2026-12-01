@@ -294,6 +294,30 @@ class HybridRetrievalAgent(BaseAgent):
                 eq_cands.sort(key=lambda pair: pair[0], reverse=True)
                 rescued = [c for _, c in eq_cands[:3]]
                 fused = [*fused[:3], *rescued, *fused[3:]]
+        # For enumeration/multi-item narrative queries (e.g. "which unsuccessful attempts", "những phương pháp nào"),
+        # rescue the immediate continuation chunk on `page_no + 1` of the top retrieved page so multi-page
+        # sections (e.g. item 1 at bottom of p.63, item 2 at top of p.64) are not split across page boundaries.
+        is_list_q = bool(re.search(
+            r"(?:\b(?:which|what)\s+(?:methods|approaches|attempts|techniques|limitations|factors)\b|"
+            r"những\s+(?:phương\s+pháp|cách|thử\s+nghiệm|hạn\s+chế|yếu\s+tố)\s+nào|liệt\s+kê|unsuccessful\s+attempts)",
+            boost_q,
+            re.IGNORECASE,
+        ))
+        if is_list_q and active_pool and fused:
+            top_doc_id = fused[0].get("doc_id")
+            top_p = fused[0].get("page_no")
+            if isinstance(top_p, int):
+                fused_ids = {d.get("id") for d in fused}
+                next_p_cands = [
+                    c for c in active_pool
+                    if c.get("doc_id") == top_doc_id
+                    and c.get("page_no") == top_p + 1
+                    and str(c.get("unit_type") or "text").lower() == "text"
+                    and c.get("id") not in fused_ids
+                    and c.get("id") not in seen_ids
+                ]
+                if next_p_cands:
+                    fused = [*fused[:4], next_p_cands[0], *fused[4:]]
         fused = boost_entities_tables_and_equations(boost_q, fused, required_entities, max(top_k, len(fused[: top_k + 3])))
 
         fresh_docs = [d for d in fused if d.get("id") not in seen_ids]

@@ -241,6 +241,7 @@ _MASK_NON_NEGATION_RE = re.compile(
     r"không\s+(?:khí|gian|hàng|lực|phận|độ|chỉ|những)|chân\s+không|"
     r"(?:tổng\s+)?bằng\s+không|"
     r"(?:tiến\s+(?:về|tới)|hội\s+tụ\s+về|về|gần|tại|lớn\s+hơn|nhỏ\s+hơn)\s+không|"
+    r"(?:hay|hoặc)\s+không|"
     r"not\s+only|non-?zero|khác\s+0|"
     r"(?:khi|nếu|nhánh|trường\s+hợp|if|when|on|branch)\s+['\"`]?(?:no|false|sai|không|khong|fail|invalid|reject)"
     r")\b"
@@ -623,6 +624,49 @@ def check_sentence_entailment_guards(
                 ):
                     has_aligned_polarity_sent = True
                     break
+        # Lexical-equivalence alignment for adjectival/statistical negative predicates
+        # (e.g. Vietnamese `"không ổn định"` <-> English `"sensitive to ... changes sign"` / `"becomes +X instead of -Y"`,
+        # or `"không đạt mức ý nghĩa thống kê"` <-> explicit non-significant `p >= 0.05` / `"does not establish"`).
+        if not has_aligned_polarity_sent:
+            instab_claim = bool(
+                re.search(
+                    r"(?:không\s+(?:ổn\s+định|bền\s+vững|nhất\s+quán)|\b(?:unstable|not\s+(?:stable|robust|consistent))\b)",
+                    effective_claim,
+                    re.I,
+                )
+            )
+            if instab_claim and (
+                re.search(
+                    r"\b(?:changes?\s+sign|flips?\s+sign|sensitive\s+to|unstable|fragile|volatile|inconsistent)\b",
+                    source_text,
+                    re.I,
+                )
+                or bool(
+                    re.search(r"\binstead\s+of\b", source_text, re.I)
+                    and re.search(r"\+\s*\d+(?:\.\d+)?", source_text)
+                    and re.search(r"[−-]\s*\d+(?:\.\d+)?", source_text)
+                )
+            ):
+                has_aligned_polarity_sent = True
+            nonsig_claim = bool(
+                re.search(
+                    r"(?:không\s+(?:đạt(?:\s+mức)?\s+ý\s+nghĩa|có\s+ý\s+nghĩa\s+thống\s+kê)|"
+                    r"\bnot\s+(?:statistically\s+)?significant\b|\binsignificant\b)",
+                    effective_claim,
+                    re.I,
+                )
+            )
+            if not has_aligned_polarity_sent and nonsig_claim:
+                if re.search(r"\b(?:insignificant|not\s+(?:statistically\s+)?significant|does\s+not\s+establish|imprecision)\b", source_text, re.I):
+                    has_aligned_polarity_sent = True
+                else:
+                    for pm in re.finditer(r"(?:p[- ]?values?\s*(?:of|=|:)?|wild\s+p\s*(?:=|:)?)\s*(0\.\d+)", source_text, re.I):
+                        try:
+                            if float(pm.group(1)) >= 0.05:
+                                has_aligned_polarity_sent = True
+                                break
+                        except ValueError:
+                            pass
 
     for sent in matching_sents:
         sent_neg = has_clause_negation(sent)
@@ -733,7 +777,7 @@ _ORDERED_UNIT_RULES: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _QUANTITY_WITH_UNIT_RE = re.compile(
-    r"(?<![\w.,])([−+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[−+-]?\d+(?:[.,]\d+)?)"
+    r"(?<![\w.,])([−+-]?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d{1,3}(?:\.\d{3})+,\d+|\d{1,3}(?:\.\d{3}){2,}|\d+(?:[.,]\d+)?))"
     r"(?:\s+(?i:consecutive|clear|encoder|attention|total|full|additional))?"
     r"(?:(?<!\s)(M\b(?![⊙☉]|_\s*\\?odot)|B\b)|\s*("
     r"(?i:điểm\s+phần\s+trăm|diem\s+phan\s+tram|percentage\s+points?\b|pct\s+points?\b|\bpp\b|"
@@ -770,7 +814,8 @@ def canonicalize_unit_strict(raw_unit: Optional[str]) -> str:
 
 
 def extract_structured_quantities(text: str) -> list[tuple[float, str, str]]:
-    """Returns `(float_value, canonical_unit, raw_number_str)` tuples from `text`."""
+    """Returns `(float_value, canonical_unit, raw_number_str)` tuples from `text`,
+    supporting English (`175,255.8`), Vietnamese/European (`175.255,8`, `1.403.337`), and plain decimals."""
     cleaned = _LOCATOR_CLEAN_RE.sub(
         " ",
         expand_unicode_scripts_preserving_role(normalize_pdf_symbol_font_text(text or "")),
@@ -782,6 +827,10 @@ def extract_structured_quantities(text: str) -> list[tuple[float, str, str]]:
         raw_tok = m.group(1).replace("−", "-")
         if re.match(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$", raw_tok):
             raw_num = raw_tok.replace(",", "")
+        elif re.match(r"^[+-]?\d{1,3}(?:\.\d{3})+,\d+$", raw_tok):
+            raw_num = raw_tok.replace(".", "").replace(",", ".")
+        elif re.match(r"^[+-]?\d{1,3}(?:\.\d{3}){2,}$", raw_tok):
+            raw_num = raw_tok.replace(".", "")
         else:
             raw_num = raw_tok.replace(",", ".")
         try:
@@ -896,17 +945,93 @@ def extract_entity_quantity_bindings(
     return bindings
 
 
+def _infer_ratio_derivation(
+    claim_text: str,
+    sources: Sequence[Mapping[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """
+    Deterministically infers an `op='ratio'` derivation spec when `claim_text` expresses a
+    multiplicative fold/ratio (`giảm 37,288 lần`, `3.5x faster`, `4,649 times fewer`), both
+    same-unit operands appear directly in `sources`, and `a / b` matches the derived ratio within 2%.
+    Never accepts fabricated ratios or cross-unit divisions.
+    """
+    if not re.search(
+        r"(?:\b(?:lần|lan|gấp|gap|times|fold|ratio|tỷ\s+số|ty\s+so|tỷ\s+lệ|ty\s+le)\b|\d+(?:[.,]\d+)?\s*[×x]\b)",
+        claim_text or "",
+        re.IGNORECASE,
+    ):
+        return None
+    claim_qs = extract_structured_quantities(claim_text)
+    if len(claim_qs) < 3:
+        return None
+    all_src_text = "\n".join(
+        str(src.get("quote") or src.get("text") or src.get("content") or "")
+        for src in sources
+        if isinstance(src, Mapping)
+    )
+    src_qs = extract_structured_quantities(all_src_text)
+    if len(src_qs) < 2:
+        return None
+
+    def _in_src(val: float, unit: str) -> bool:
+        return any(
+            math.isclose(val, sv, abs_tol=1e-4) and (unit == su if unit else su != "%")
+            for sv, su, _ in src_qs
+        )
+
+    grounded_ops: list[tuple[float, str]] = []
+    derived_cands: list[tuple[float, str, str]] = []
+    for qv, qu, qraw in claim_qs:
+        if _in_src(qv, qu):
+            grounded_ops.append((qv, qu))
+        else:
+            derived_cands.append((qv, qu, qraw))
+
+    if len(grounded_ops) < 2 or len(derived_cands) != 1:
+        return None
+    target_val, target_unit, target_raw = derived_cands[0]
+    if target_unit not in {"", "x"} or target_val <= 0:
+        return None
+    target_candidates = [target_val]
+    if re.match(r"^[1-9]\d{0,2}\.\d{3}$", target_raw):
+        target_candidates.append(float(target_raw.replace(".", "")))
+
+    for i in range(len(grounded_ops)):
+        for j in range(len(grounded_ops)):
+            if i == j:
+                continue
+            a_val, a_u = grounded_ops[i]
+            b_val, b_u = grounded_ops[j]
+            if a_u != b_u or b_val <= 0 or math.isclose(a_val, b_val, abs_tol=1e-9):
+                continue
+            ratio = a_val / b_val
+            tol = max(0.15, abs(ratio) * 0.02)
+            if any(math.isclose(ratio, tv, abs_tol=tol) for tv in target_candidates):
+                return {
+                    "op": "ratio",
+                    "operands": [
+                        {"value": a_val, "unit": a_u},
+                        {"value": b_val, "unit": b_u},
+                    ],
+                    "tolerance": tol,
+                }
+    return None
+
+
 def infer_and_bind_derived_claim(
     claim_text: str,
     sources: Sequence[Mapping[str, Any]],
 ) -> Optional[dict[str, Any]]:
     """
-    Attempts to bind an implicit comparative difference / relative-change claim
-    (e.g., `"B cao hơn A 11 điểm phần trăm"` against `"A = 81%, B = 92%"`) into a formal
-    `derivation` specification so it can be deterministically verified.
+    Attempts to bind an implicit comparative difference, relative-change, or multiplicative ratio claim
+    (e.g., `"B cao hơn A 11 điểm phần trăm"`, `"giảm 37,288 lần từ 175,255.8M xuống 4.7M"`) into a
+    formal `derivation` specification so it can be deterministically verified.
     """
     if not claim_text or not sources:
         return None
+    ratio_spec = _infer_ratio_derivation(claim_text, sources)
+    if ratio_spec is not None:
+        return ratio_spec
     pairs = extract_directed_entity_pairs(claim_text)
     if not pairs:
         return None
@@ -1132,8 +1257,12 @@ def verify_derived_claim(
     matched_derived = False
     allowed_source_quantities = extract_structured_quantities(all_text)
 
+    expected_cmp = abs(computed) if computed < 0 and _LESS_REL_RE.search(claim_text) else computed
     for qv, qu, raw_str in claim_quantities:
-        if math.isclose(qv, abs(computed) if computed < 0 and _LESS_REL_RE.search(claim_text) else computed, abs_tol=tolerance):
+        q_cands = [qv]
+        if re.match(r"^[1-9]\d{0,2}\.\d{3}$", raw_str):
+            q_cands.append(float(raw_str.replace(".", "")))
+        if any(math.isclose(qc, expected_cmp, abs_tol=tolerance) for qc in q_cands):
             if expected_unit and qu != expected_unit:
                 return {"passed": False, "reason": f"derived_unit_mismatch:{qu or 'none'}_expected_{expected_unit}"}
             matched_derived = True
