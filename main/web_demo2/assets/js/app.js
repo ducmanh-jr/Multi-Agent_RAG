@@ -3120,7 +3120,10 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     };
 
-    const normQuoteFull = normPdfHighlightString(rawQuote.replace(/\$\$[\s\S]*?\$\$/g, " ").replace(/\|/g, " "));
+    const normQuoteFull = normPdfHighlightString(
+      rawQuote.replace(/\$\$[\s\S]*?\$\$/g, " ").replace(/\|/g, " ")
+    ).replace(/^[:;,\s]+|[:;,\s]+$/g, "").trim();
+    const isMathQuote = rawQuote.includes("$$") || /\\[a-z]+/i.test(rawQuote);
     if (normQuoteFull.length >= 12) {
       // A1: Try exact match of the full quote or its individual sentences
       const candidatePhrases = [normQuoteFull];
@@ -3137,11 +3140,23 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
       if (exactHit && highlighted.size > 0) {
+        // When an equation quote's label matched verbatim on one visual line (e.g. `(Compute bias-corrected first moment estimate)`),
+        // expand the highlight across that same single visual line so the formula beside the label is highlighted too.
+        if (isMathQuote && firstMatchedSpan) {
+          const lines = buildVisualLines();
+          const matchedLine = lines.find(ln => ln.items.some(it => highlighted.has(it.span)));
+          if (matchedLine) {
+            matchedLine.items.forEach(it => markSpan(it.span));
+          }
+        }
         return { matchedCount: highlighted.size, firstMatchedSpan };
       }
 
       // A2: Sliding 4-word shingle anchor clustering (handles minor OCR/ligature/linebreak drift)
-      const qWords = normQuoteFull.split(/\s+/).filter(Boolean);
+      const qWords = normQuoteFull
+        .split(/\s+/)
+        .map(w => w.replace(/^[:;,()[\]]+|[:;,()[\]]+$/g, ""))
+        .filter(Boolean);
       if (qWords.length >= 4) {
         const hitPositions = [];
         const step = qWords.length > 18 ? 2 : 1;
@@ -3180,35 +3195,155 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
 
-    // MODE C: Vision LaTeX equation / algorithm anchor matching (e.g. `GRPO objective function (1): $$...$$`)
-    if (rawQuote.includes("$$") || /\\[a-z]+/i.test(rawQuote)) {
+    // MODE C: Precision Vision LaTeX equation / algorithm / hyperparameter line matching
+    // Matches numeric literals, Unicode Greek/math symbols translated from LaTeX, equation numbers,
+    // and descriptive prose terms on 1-line or tight adjacent 2-line windows (never crossing paragraph gaps).
+    if (isMathQuote) {
       const eqNumMatch = rawQuote.match(/\(\s*(\d{1,2})\s*\)/);
       const eqNumTok = eqNumMatch ? `(${eqNumMatch[1]})` : null;
-      const eqKeywords = Array.from(new Set(
-        (rawQuote.match(/[A-Za-z]{3,}/g) || [])
-          .map(w => w.toLowerCase())
-          .filter(w => !new Set(["text", "frac", "left", "right", "mathcal", "mathbb", "mathbf", "widehat", "widetilde", "leftarrow", "rightarrow", "cdot", "sqrt", "sum", "prod", "begin", "end", "aligned", "function", "term", "computation", "update", "steps", "the", "and", "for", "with"]).has(w))
+
+      // 1. High-precision numeric anchors (e.g. `0.001`, `0.9`, `0.999`, `10`)
+      const rawNums = Array.from(new Set(
+        (rawQuote.match(/\b\d+\.\d+%?|\b\d{2,}%?/g) || [])
       ));
+
+      // 2. Map LaTeX Greek letters & operators -> actual Unicode glyphs present in PDF text layers
+      const latexToGlyphs = [
+        [/\\alpha\b/i, ["α"]],
+        [/\\beta\b/i, ["β"]],
+        [/\\gamma\b/i, ["γ"]],
+        [/\\delta\b/i, ["δ", "∆", "Δ"]],
+        [/\\(?:var)?epsilon\b/i, ["ϵ", "ε"]],
+        [/\\theta\b/i, ["θ"]],
+        [/\\lambda\b/i, ["λ"]],
+        [/\\mu\b/i, ["μ"]],
+        [/\\sigma\b/i, ["σ", "Σ"]],
+        [/\\eta\b/i, ["η"]],
+        [/\\rho\b/i, ["ρ"]],
+        [/\\tau\b/i, ["τ"]],
+        [/\\(?:var)?phi\b/i, ["φ", "ϕ"]],
+        [/\\psi\b/i, ["ψ"]],
+        [/\\omega\b/i, ["ω", "Ω"]],
+        [/\\pi\b/i, ["π"]],
+        [/\\leftarrow\b/i, ["←"]],
+        [/\\rightarrow\b/i, ["→"]],
+        [/\\sqrt\b/i, ["√"]],
+        [/\\nabla\b/i, ["∇"]],
+        [/\\sum\b/i, ["∑"]],
+        [/\\prod\b/i, ["∏"]],
+      ];
+      const mathGlyphGroups = [];
+      for (const [rx, glyphs] of latexToGlyphs) {
+        if (rx.test(rawQuote)) mathGlyphGroups.push(glyphs);
+      }
+      // Also detect direct subscripted indices like `\beta_1` vs `\beta_2`
+      const hasSub1 = /\\beta_\{?1\}?|first\b/i.test(rawQuote);
+      const hasSub2 = /\\beta_\{?2\}?|second\b/i.test(rawQuote);
+
+      // 3. Meaningful prose keywords from label BEFORE/OUTSIDE `$$...$$` (keeps `update`, `parameter`, `default`, etc.)
+      const latexStop = new Set([
+        "text", "mathrm", "frac", "left", "right", "mathcal", "mathbb", "mathbf", "widehat", "widetilde",
+        "leftarrow", "rightarrow", "cdot", "sqrt", "sum", "prod", "begin", "end", "aligned", "quad", "qquad",
+        "the", "and", "for", "with", "from", "that", "this", "rule", "formula", "equation", "function",
+      ]);
+      const proseOnly = rawQuote.replace(/\$\$[\s\S]*?\$\$/g, " ");
+      const proseKeywords = Array.from(new Set(
+        (normPdfHighlightString(proseOnly).match(/[a-z]{3,}/g) || [])
+          .filter(w => !latexStop.has(w))
+      ));
+
       const lines = buildVisualLines();
-      let bestBand = null;
-      let bestBandScore = 0;
-      for (let i = 0; i < lines.length; i++) {
-        const bandLines = lines.slice(i, Math.min(lines.length, i + 4));
-        if (bandLines[bandLines.length - 1].top - bandLines[0].top > 75) continue;
-        const bandText = bandLines.map(l => l.text).join(" ");
+      const rawLineTexts = lines.map(ln => ln.items.map(x => x.text).join(" "));
+      const scoreWindow = (winLines, winRawTexts) => {
+        const joinedNorm = winLines.map(l => l.text).join(" ");
+        const compactNorm = joinedNorm.replace(/(\d)\s*\.\s*(\d)/g, "$1.$2");
+        const joinedRaw = winRawTexts.join(" ");
         let score = 0;
-        if (eqNumTok && bandText.includes(eqNumTok)) score += 4.0;
-        if (/[=←∇√∑∏]/.test(bandLines.map(l => l.items.map(x => x.text).join(" ")).join(" "))) score += 1.5;
-        for (const kw of eqKeywords) {
-          if (bandText.includes(kw)) score += 1.5;
+        let anchorHits = 0;
+
+        if (eqNumTok && joinedNorm.includes(eqNumTok)) {
+          score += 4.5;
+          anchorHits += 2;
         }
-        if (score > bestBandScore) {
-          bestBandScore = score;
-          bestBand = bandLines;
+        for (const num of rawNums) {
+          if (compactNorm.includes(num)) {
+            score += num.includes(".") ? 3.2 : 1.4;
+            anchorHits += 1;
+          }
+        }
+        for (const glyphs of mathGlyphGroups) {
+          if (glyphs.some(g => joinedRaw.includes(g))) {
+            score += (glyphs[0] === "√" || glyphs[0] === "∑" || glyphs[0] === "∏") ? 1.8 : 1.25;
+            anchorHits += 1;
+          }
+        }
+        if (/[=←∇√∑∏]/.test(joinedRaw)) {
+          score += 0.6;
+        }
+        for (const kw of proseKeywords) {
+          const stem = kw.length >= 6 ? kw.slice(0, kw.length - 1) : kw;
+          if (joinedNorm.includes(kw) || (stem.length >= 5 && joinedNorm.includes(stem))) {
+            score += 1.8;
+            anchorHits += 1;
+          }
+        }
+        // Subtle tie-breaker for β_1 vs β_2 lines
+        if (hasSub1 && !hasSub2 && /β\s*t?\s*1|first/i.test(joinedRaw)) score += 0.8;
+        if (hasSub2 && !hasSub1 && /β\s*t?\s*2|second/i.test(joinedRaw)) score += 0.8;
+        return { score, anchorHits };
+      };
+
+      const isMultilineLatex = /\\begin\{aligned\}|\\\\/.test(rawQuote);
+      const maxWin = isMultilineLatex ? 3 : 2;
+      let bestSingle = null;
+      let bestSingleScore = 0;
+      let bestSingleHits = 0;
+      let bestMulti = null;
+      let bestMultiScore = 0;
+      let bestMultiHits = 0;
+
+      for (let i = 0; i < lines.length; i++) {
+        // Always evaluate tight 1-line candidate first
+        const r1 = scoreWindow([lines[i]], [rawLineTexts[i]]);
+        if (r1.anchorHits >= 2 && r1.score > bestSingleScore) {
+          bestSingleScore = r1.score;
+          bestSingleHits = r1.anchorHits;
+          bestSingle = [lines[i]];
+        }
+        // Evaluate adjacent multi-line window ONLY when lines are tightly stacked (no paragraph break!)
+        for (let winLen = 2; winLen <= maxWin && i + winLen <= lines.length; winLen++) {
+          const sliceLines = lines.slice(i, i + winLen);
+          let hasParaGap = false;
+          for (let g = 1; g < sliceLines.length; g++) {
+            if (sliceLines[g].top - sliceLines[g - 1].top > 26) {
+              hasParaGap = true;
+              break;
+            }
+          }
+          if (hasParaGap) break;
+          const rM = scoreWindow(sliceLines, rawLineTexts.slice(i, i + winLen));
+          if (rM.anchorHits >= 2 && rM.score > bestMultiScore) {
+            bestMultiScore = rM.score;
+            bestMultiHits = rM.anchorHits;
+            bestMulti = sliceLines;
+          }
         }
       }
-      if (bestBand && bestBandScore >= 4.0) {
-        bestBand.forEach(ln => ln.items.forEach(it => markSpan(it.span)));
+
+      // Prefer 1-line surgical highlight unless a tight 2-line window meaningfully adds new anchors (>= +30%)
+      let chosenBand = null;
+      if (bestSingle && bestSingleScore >= 3.0) {
+        if (bestMulti && bestMultiScore > bestSingleScore * 1.30 && bestMultiHits > bestSingleHits) {
+          chosenBand = bestMulti;
+        } else {
+          chosenBand = bestSingle;
+        }
+      } else if (bestMulti && bestMultiScore >= 3.2) {
+        chosenBand = bestMulti;
+      }
+
+      if (chosenBand) {
+        chosenBand.forEach(ln => ln.items.forEach(it => markSpan(it.span)));
         return { matchedCount: highlighted.size, firstMatchedSpan };
       }
     }
@@ -5056,6 +5191,57 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // ==================== 11. INITIALIZATION & SESSION RESTORE ====================
   
+  function resolveContextualQuoteForBadge(button, fallbackQuote) {
+    const pageNum = parseInt(button?.dataset?.page || "", 10);
+    const samePageEv = Array.isArray(state.activeEvidence)
+      ? state.activeEvidence.filter(ev => Number(ev?.page ?? ev?.page_no) === pageNum && (ev?.quote || ev?.text))
+      : [];
+    if (samePageEv.length <= 1) return fallbackQuote;
+
+    // Collect text from the paragraph containing the clicked badge + its immediately following formula block (if any)
+    const hostBlock = button.closest("p, li, td, div.chat-paragraph") || button.parentElement;
+    let ctxText = hostBlock ? (hostBlock.textContent || "") : "";
+    const nextEl = hostBlock ? hostBlock.nextElementSibling : null;
+    if (nextEl && (nextEl.classList.contains("math-display-block") || nextEl.querySelector?.("annotation"))) {
+      const texAnn = Array.from(nextEl.querySelectorAll("annotation"))
+        .map(a => a.textContent || "")
+        .join(" ");
+      ctxText += " " + (texAnn || nextEl.textContent || "");
+    }
+    const normCtx = normPdfHighlightString(ctxText);
+    const ctxNums = new Set(ctxText.match(/\b\d+\.\d+%?|\b\d{2,}%?/g) || []);
+    const ctxLatex = new Set((ctxText.match(/\\[a-z]+(?:_\{?[0-9a-z]+\}?)?/gi) || []).map(s => s.toLowerCase()));
+
+    let bestEv = null;
+    let bestScore = 0;
+    for (const ev of samePageEv) {
+      const q = String(ev.quote || ev.text || "");
+      let score = 0;
+      for (const n of (q.match(/\b\d+\.\d+%?|\b\d{2,}%?/g) || [])) {
+        if (ctxNums.has(n)) score += 3.5;
+      }
+      for (const ltx of (q.match(/\\[a-z]+(?:_\{?[0-9a-z]+\}?)?/gi) || [])) {
+        if (ctxLatex.has(ltx.toLowerCase())) score += 2.2;
+      }
+      // Distinguish first/second/theta/default cues in bilingual Vietnamese/English sentences
+      if (/\\beta_1|first moment/i.test(q) && (/\\beta_1|bậc nhất|bac nhat|first/i.test(ctxText))) score += 4.0;
+      if (/\\beta_2|second moment/i.test(q) && (/\\beta_2|bậc hai|bac hai|second/i.test(ctxText))) score += 4.0;
+      if (/\\theta|parameter update/i.test(q) && (/\\theta|cập nhật tham số|cap nhat tham so|update/i.test(ctxText))) score += 4.0;
+      if (/default|0\.001|0\.999/i.test(q) && (/mặc định|mac dinh|siêu tham số|sieu tham so|0\.001|0\.999/i.test(ctxText))) score += 4.0;
+      for (const w of (normPdfHighlightString(q.replace(/\$\$[\s\S]*?\$\$/g, " ")).match(/[a-z]{4,}/g) || [])) {
+        if (normCtx.includes(w)) score += 1.0;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestEv = ev;
+      }
+    }
+    if (bestEv && bestScore >= 2.5) {
+      return bestEv.quote || bestEv.text || fallbackQuote;
+    }
+    return fallbackQuote;
+  }
+
   function handleCitationClick(event) {
     const button = event.target.closest(".inline-citation-badge");
     if (!button) return false;
@@ -5069,7 +5255,8 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       if (button.dataset.figureBox) figureBox = JSON.parse(button.dataset.figureBox);
     } catch (_) {}
-    jumpToPdfPage(button.dataset.page, button.dataset.doc, button.dataset.quote, {
+    const resolvedQuote = resolveContextualQuoteForBadge(button, button.dataset.quote);
+    jumpToPdfPage(button.dataset.page, button.dataset.doc, resolvedQuote, {
       exactDocument: false,
       regions,
       figureBox,
