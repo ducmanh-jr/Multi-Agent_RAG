@@ -20,7 +20,7 @@ from core import db
 from core.citation_audit import get_citation_audit
 from core.comparison_plan import (
     COMPARISON_REVIEW, DEFAULT_COMPARISON_TIMEOUT_SECONDS, ComparisonBudget, comparison_schedule,
-    incomplete_comparison, use_comparison_budget,
+    incomplete_comparison, resolve_comparison_timeout_seconds, use_comparison_budget,
 )
 from core.config import RunConfig
 from core.graph import build_research_rag_graph, resolve_next_node_after_checkpoint
@@ -168,7 +168,7 @@ class ResearchRequest:
     session_id: str | None = None
     parallel_retrieval: bool = False
     comparison_plan: bool = False
-    comparison_timeout_seconds: float = DEFAULT_COMPARISON_TIMEOUT_SECONDS
+    comparison_timeout_seconds: float = field(default_factory=resolve_comparison_timeout_seconds)
     token_budget: int | None = None
     answer_language: str | None = None
     supervisor_mode: str | None = None
