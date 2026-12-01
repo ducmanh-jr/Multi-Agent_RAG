@@ -40,7 +40,12 @@ from core.figure_qa import figure_context
 from core.provider_router import is_gemini_permitted
 from core.research_dag import replan_research_dag_for_gaps
 from core.state import AgentState
-from core.task_scheduler import ParallelPolicy, resolve_parallel_policy, should_enable_parallel_dispatch
+from core.task_scheduler import (
+    MAX_PER_RUN_CONCURRENT_TASKS,
+    ParallelPolicy,
+    resolve_parallel_policy,
+    should_enable_parallel_dispatch,
+)
 from utils.logger import logger
 
 
@@ -654,6 +659,7 @@ def supervisor_hub_step(
         raw_proposal = raw_decision.get("task_proposal") if isinstance(raw_decision, Mapping) else None
         dispatched_tasks: list[AgentTask] = [next_task]
         dispatched_next_node = _ROLE_TO_NODE[next_role]
+        proposal_dispatched = False
         if isinstance(raw_proposal, Mapping):
             prop_verdict, prop_tasks, prop_audit = evaluate_task_proposal(
                 raw_proposal,
@@ -685,40 +691,107 @@ def supervisor_hub_step(
             existing_props.append(prop_audit)
             updates["task_proposals"] = existing_props
             resolved_prop_par_policy = resolve_parallel_policy(parallel_retrieval, parallel_policy)
-            if (
-                resolved_prop_par_policy != ParallelPolicy.DISABLED
-                and len(prop_tasks) >= 2
-                and all(pt.role == "retrieval" for pt in prop_tasks)
-                and next_role == "retrieval"
-            ):
-                dispatched_tasks = [
-                    AgentTask(
-                        task_id=pt.task_id,
-                        role=pt.role,
-                        objective=pt.objective,
-                        sender=last_role,
-                        reason=approved_handoff.reason,
-                        focus=pt.focus or approved_handoff.focus,
-                        source_ids=pt.source_ids,
-                        budget_category=budget_cat,
-                        round_index=attempt,
-                        metadata={**pt.metadata, **task_meta, "parallel_batch": True, "batch_kind": "sub_query"},
-                        parent_task_id=parent_task_id,
-                        correlation_id=correlation_id,
-                        run_id=run_id,
-                        dependencies=pt.dependencies,
-                        depends_on_success=pt.depends_on_success,
-                        depends_on_terminal=pt.depends_on_terminal,
-                        priority=pt.priority,
-                        deadline_seconds=pt.deadline_seconds or 60.0,
-                        deadline_at=pt.deadline_at,
+            if len(prop_tasks) >= 2:
+                all_ret = all(pt.role == "retrieval" for pt in prop_tasks)
+                if all_ret:
+                    has_distinct_queries = len({
+                        str((pt.metadata or {}).get("target_query") or "").strip().lower()
+                        for pt in prop_tasks
+                        if str((pt.metadata or {}).get("target_query") or "").strip()
+                    }) >= 2
+                    all_have_doc = all(
+                        bool((pt.metadata or {}).get("target_doc_id") or (pt.metadata or {}).get("target_pdf"))
+                        for pt in prop_tasks
                     )
-                    for pt in prop_tasks
-                ]
+                    batch_kind = "document" if (all_have_doc and not has_distinct_queries) else "sub_query"
+                else:
+                    batch_kind = "multi_role_proposal"
+                eff_max_conc = (
+                    1
+                    if resolved_prop_par_policy == ParallelPolicy.DISABLED
+                    else min(len(prop_tasks), MAX_PER_RUN_CONCURRENT_TASKS)
+                )
+                built_batch: list[AgentTask] = []
+                for pt in prop_tasks:
+                    pt_meta = dict(pt.metadata or {})
+                    if pt_meta.get("target_doc_id") and not pt_meta.get("target_pdf"):
+                        pt_meta["target_pdf"] = pt_meta["target_doc_id"]
+                    merged_meta = {
+                        **task_meta,
+                        **pt_meta,
+                        "parallel_batch": True,
+                        "batch_kind": batch_kind,
+                        "proposal_id": prop_verdict.proposal_id,
+                        "approved_subtask_id": pt.task_id,
+                        "max_concurrency": eff_max_conc,
+                    }
+                    built_batch.append(
+                        AgentTask(
+                            task_id=pt.task_id,
+                            role=pt.role,
+                            objective=pt.objective,
+                            sender=last_role,
+                            reason=approved_handoff.reason,
+                            focus=pt.focus or approved_handoff.focus,
+                            source_ids=pt.source_ids or approved_handoff.source_ids,
+                            budget_category=budget_cat,
+                            round_index=attempt,
+                            metadata=merged_meta,
+                            parent_task_id=parent_task_id,
+                            correlation_id=correlation_id,
+                            run_id=run_id,
+                            dependencies=pt.dependencies,
+                            depends_on_success=pt.depends_on_success,
+                            depends_on_terminal=pt.depends_on_terminal,
+                            priority=pt.priority,
+                            deadline_seconds=pt.deadline_seconds or 60.0,
+                            deadline_at=pt.deadline_at,
+                        )
+                    )
+                dispatched_tasks = built_batch
                 dispatched_next_node = "parallel_dispatch_node"
-            elif len(prop_tasks) == 1 and prop_tasks[0].role == next_role:
-                task_meta["proposal_id"] = prop_verdict.proposal_id
-                task_meta["approved_subtask_id"] = prop_tasks[0].task_id
+                proposal_dispatched = True
+            elif len(prop_tasks) == 1:
+                pt = prop_tasks[0]
+                pt_meta = dict(pt.metadata or {})
+                if pt_meta.get("target_doc_id") and not pt_meta.get("target_pdf"):
+                    pt_meta["target_pdf"] = pt_meta["target_doc_id"]
+                single_meta = {
+                    **task_meta,
+                    **pt_meta,
+                    "proposal_id": prop_verdict.proposal_id,
+                    "approved_subtask_id": pt.task_id,
+                }
+                single_tid = (
+                    f"{pt.task_id}_c{attempt}"
+                    if (parent_task_id and pt.task_id == parent_task_id)
+                    else pt.task_id
+                )
+                single_task = AgentTask(
+                    task_id=single_tid,
+                    role=pt.role,
+                    objective=pt.objective or next_task.objective,
+                    sender=last_role,
+                    reason=approved_handoff.reason,
+                    focus=pt.focus or approved_handoff.focus,
+                    source_ids=pt.source_ids or approved_handoff.source_ids,
+                    budget_category=budget_cat,
+                    round_index=attempt,
+                    metadata=single_meta,
+                    parent_task_id=parent_task_id,
+                    correlation_id=correlation_id,
+                    run_id=run_id,
+                    dependencies=pt.dependencies or ((parent_task_id,) if parent_task_id else ()),
+                    depends_on_success=pt.depends_on_success,
+                    depends_on_terminal=pt.depends_on_terminal,
+                    priority=pt.priority,
+                    deadline_seconds=pt.deadline_seconds,
+                    deadline_at=pt.deadline_at,
+                )
+                dispatched_tasks = [single_task]
+                next_role = single_task.role
+                dispatched_next_node = _ROLE_TO_NODE.get(next_role, _ROLE_TO_NODE[approved_handoff.recipient])
+                proposal_dispatched = True
 
         handoff_trace = {
             **approved_handoff.as_trace(),
@@ -739,7 +812,7 @@ def supervisor_hub_step(
             "next_role": next_role,
             "next_node": dispatched_next_node,
             "reason": approved_handoff.reason,
-            "policy_source": "task_proposal_approved" if dispatched_next_node == "parallel_dispatch_node" else "agent_decision",
+            "policy_source": "task_proposal_approved" if proposal_dispatched else "agent_decision",
             "task_id": dispatched_tasks[0].task_id,
             "task_ids": [t.task_id for t in dispatched_tasks],
             "parent_task_id": dispatched_tasks[0].parent_task_id,

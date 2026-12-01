@@ -865,7 +865,7 @@ def build_policy_driven_task_proposal(
             ProposedSubTask(
                 objective=f"[{role}->{target_role}] {focus_label[:200]}",
                 target_role=target_role,
-                target_query=decision.focus[0] if (target_role == "retrieval" and decision.focus) else None,
+                target_query=decision.focus[0] if (target_role in {"retrieval", "scout"} and decision.focus) else None,
                 priority=5,
                 budget_cost=1,
                 deadline_seconds=60.0,

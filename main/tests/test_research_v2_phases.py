@@ -839,5 +839,506 @@ def test_phase4c_two_tier_specialist_planning_and_anti_loop_guard():
     assert build_policy_driven_task_proposal("writer", looped, {}, w_dec) is None
 
 
+# =============================================================================
+# P1 & P2 Runtime Integration: Real LangGraph Hub + AgentTaskExecutor + FileLock
+# =============================================================================
+
+
+def test_p1_langgraph_hub_executes_single_approved_task_proposal_fields(monkeypatch, tmp_path):
+    """Proves a single approved TaskProposal subtask preserves target_doc_id, target_query,
+    objective, priority, deadline_seconds, and proposal_id all the way into the LangGraph runner."""
+    from core import graph as graph_mod
+    from core.agent_protocol import ProposedSubTask, TaskProposal
+    from core.graph import build_research_rag_graph
+
+    doc_a = str(_make_text_pdf(tmp_path / "doc_a.pdf", "Doc A intro overview."))
+    doc_b = str(_make_text_pdf(tmp_path / "doc_b.pdf", "Doc B Table 2: Aurora-7B energy is 0.82 J/tok."))
+
+    observed_ret_calls: list[dict[str, Any]] = []
+
+    def fake_retrieval(st: dict[str, Any]) -> dict[str, Any]:
+        observed_ret_calls.append({
+            "retry_count": int(st.get("retry_count") or 0),
+            "query": st.get("query"),
+            "sub_queries": list(st.get("sub_queries") or []),
+            "pdf_path": st.get("pdf_path"),
+            "pdf_paths": list(st.get("pdf_paths") or []),
+            "pending_tasks": list(st.get("pending_tasks") or []),
+        })
+        r = int(st.get("retry_count") or 0)
+        if r == 0:
+            return {"retrieved_docs": [{"id": "c_a1", "doc_id": "doc_a.pdf", "source_path": doc_a, "page_no": 1, "text": "Doc A intro overview."}]}
+        return {"retrieved_docs": [{"id": "c_b1", "doc_id": "doc_b.pdf", "source_path": doc_b, "page_no": 1, "text": "Doc B Table 2: Aurora-7B energy is 0.82 J/tok."}]}
+
+    def fake_reader(st: dict[str, Any]) -> dict[str, Any]:
+        return {"source_units": list(st.get("retrieved_docs") or [])}
+
+    def fake_summarizer(st: dict[str, Any]) -> dict[str, Any]:
+        units = list(st.get("source_units") or [])
+        has_b = any("0.82" in str(u.get("text") or "") for u in units)
+        txt = "Aurora-7B energy is 0.82 J/tok [1]." if has_b else "Intro overview only [1]."
+        u = units[0] if units else {"id": "c_a1", "doc_id": "doc_a.pdf", "page_no": 1, "text": "Intro"}
+        return {
+            "answer": txt,
+            "claims": [{"id": "clm_energy", "text": txt, "evidence_ids": ["sp_1"]}],
+            "evidence_spans": [{"id": "sp_1", "source_unit_id": u["id"], "doc_id": u["doc_id"], "page_no": 1, "quote": u["text"]}],
+        }
+
+    def fake_checker(st: dict[str, Any]) -> dict[str, Any]:
+        r = int(st.get("retry_count") or 0)
+        if r == 0:
+            prop = TaskProposal(
+                agent="fact_checker",
+                objective="Retrieve missing energy metric from doc_b",
+                proposed_tasks=(
+                    ProposedSubTask(
+                        objective="Fetch Aurora Table 2 energy from doc_b",
+                        target_role="retrieval",
+                        target_doc_id=doc_b,
+                        target_query="Table 2 energy J/tok",
+                        priority=9,
+                        deadline_seconds=42.0,
+                        budget_cost=1,
+                    ),
+                ),
+                reason="missing_energy_table",
+                run_id=str(st.get("run_id") or "run_single_prop"),
+            )
+            return {
+                "fact_check_label": "not_enough_info",
+                "verified_claims": [],
+                "rejected_claims": [],
+                "evidence_gaps": [{"missing_aspect": "Table 2 energy", "suggested_query": "Table 2 energy J/tok", "target_doc_id": doc_b}],
+                "agent_decision": {
+                    "source_agent": "fact_checker",
+                    "action": "request_more_evidence",
+                    "target_agent": "retrieval",
+                    "reason": "missing_energy_table",
+                    "parameters": {"focus": ["Table 2 energy J/tok"]},
+                    "task_proposal": prop.to_dict(),
+                },
+            }
+        return {
+            "fact_check_label": "support",
+            "verified_claims": [{**c, "status": "SUPPORT"} for c in (st.get("claims") or [])],
+            "rejected_claims": [],
+            "evidence_gaps": [],
+        }
+
+    def fake_writer(st: dict[str, Any]) -> dict[str, Any]:
+        return {"final_report": f"Verified report: {st.get('answer', '')}"}
+
+    monkeypatch.setattr(
+        graph_mod,
+        "get_agent_runners",
+        lambda _mode: {
+            "retrieval": fake_retrieval,
+            "reader": fake_reader,
+            "summarizer": fake_summarizer,
+            "fact_checker": fake_checker,
+            "writer": fake_writer,
+        },
+    )
+
+    g = build_research_rag_graph("cpu_min", supervisor_mode="hub", auto_scout=False, parallel_retrieval=False)
+    out = g.invoke({
+        "run_id": "run_single_prop",
+        "query": "What is Aurora-7B energy in Table 2?",
+        "pdf_path": doc_a,
+        "pdf_paths": [doc_a, doc_b],
+        "document_scope": [{"path": doc_a}, {"path": doc_b}],
+        "enable_retrieval_strategy_switch": False,
+        "enable_reader_handoff": False,
+        "max_reflection_loops": 2,
+    })
+
+    assert len(observed_ret_calls) == 2
+    r1 = observed_ret_calls[1]
+    assert r1["pdf_path"] == doc_b and r1["pdf_paths"] == [doc_b]
+    assert r1["query"] == "Table 2 energy J/tok"
+    assert "Table 2 energy J/tok" in r1["sub_queries"]
+    assert len(r1["pending_tasks"]) == 1
+    pt = r1["pending_tasks"][0]
+    assert pt["task_id"].startswith("sub_retrieval_")
+    assert pt["objective"] == "Fetch Aurora Table 2 energy from doc_b"
+    assert pt["priority"] == 9
+    assert pt["deadline_seconds"] == 42.0
+    assert pt["metadata"].get("proposal_id")
+    assert pt["metadata"].get("target_doc_id") == doc_b
+    assert pt["task_id"] in (out.get("committed_task_commits") or {})
+    assert "0.82" in out.get("final_report", "")
+
+
+def test_p1_langgraph_hub_executes_mixed_role_proposal_via_agent_task_executor(monkeypatch, tmp_path):
+    """Proves a multi-role TaskProposal (`Retrieval A + Retrieval B -> Reader C` via depends_on_success)
+    AND `depends_on_terminal` execute end-to-end inside REAL LangGraph `parallel_dispatch_node` via `AgentTaskExecutor`."""
+    from core import graph as graph_mod
+    from core.agent_protocol import AgentTask, ProposedSubTask, TaskProposal
+    from core.graph import build_research_rag_graph
+    from core.task_scheduler import ParallelPolicy
+
+    doc_a = str(_make_text_pdf(tmp_path / "alpha.pdf", "Alpha latency is 14.6 ms."))
+    doc_b = str(_make_text_pdf(tmp_path / "beta.pdf", "Beta precision is 94.1%."))
+
+    exec_log: list[tuple[str, str]] = []
+    reader_seen_docs_on_proposal: list[list[str]] = []
+
+    def fake_retrieval(st: dict[str, Any]) -> dict[str, Any]:
+        pt = (st.get("pending_tasks") or [{}])[0]
+        tid = str(pt.get("task_id") or "ret")
+        exec_log.append(("retrieval", tid))
+        if st.get("pdf_path") == doc_b:
+            return {"retrieved_docs": [{"id": "chunk_b", "doc_id": "beta.pdf", "source_path": doc_b, "page_no": 1, "text": "Beta precision is 94.1%."}]}
+        return {"retrieved_docs": [{"id": "chunk_a", "doc_id": "alpha.pdf", "source_path": doc_a, "page_no": 1, "text": "Alpha latency is 14.6 ms."}]}
+
+    def fake_reader(st: dict[str, Any]) -> dict[str, Any]:
+        pt = (st.get("pending_tasks") or [{}])[0]
+        tid = str(pt.get("task_id") or "reader")
+        exec_log.append(("reader", tid))
+        docs = list(st.get("retrieved_docs") or [])
+        if tid == "sub_reader_merge":
+            reader_seen_docs_on_proposal.append(sorted(str(d.get("id")) for d in docs))
+        return {"source_units": docs}
+
+    def fake_summarizer(st: dict[str, Any]) -> dict[str, Any]:
+        units = list(st.get("source_units") or [])
+        has_both = any("14.6" in str(u.get("text") or "") for u in units) and any("94.1" in str(u.get("text") or "") for u in units)
+        txt = "Alpha is 14.6 ms and Beta is 94.1% [1]." if has_both else "Partial info [1]."
+        u = units[0] if units else {"id": "chunk_a", "doc_id": "alpha.pdf", "page_no": 1, "text": "Alpha"}
+        return {
+            "answer": txt,
+            "claims": [{"id": "clm_both", "text": txt, "evidence_ids": ["sp_both"]}],
+            "evidence_spans": [{"id": "sp_both", "source_unit_id": u["id"], "doc_id": u["doc_id"], "page_no": 1, "quote": u["text"]}],
+        }
+
+    def fake_checker(st: dict[str, Any]) -> dict[str, Any]:
+        r = int(st.get("retry_count") or 0)
+        if r == 0:
+            prop = TaskProposal(
+                agent="fact_checker",
+                objective="Fetch Alpha and Beta in parallel then run Reader C",
+                proposed_tasks=(
+                    ProposedSubTask(
+                        subtask_id="sub_ret_a",
+                        objective="Search Alpha",
+                        target_role="retrieval",
+                        target_doc_id=doc_a,
+                        target_query="Alpha latency",
+                        priority=8,
+                    ),
+                    ProposedSubTask(
+                        subtask_id="sub_ret_b",
+                        objective="Search Beta",
+                        target_role="retrieval",
+                        target_doc_id=doc_b,
+                        target_query="Beta precision",
+                        priority=7,
+                    ),
+                    ProposedSubTask(
+                        subtask_id="sub_reader_merge",
+                        objective="Read combined Alpha and Beta passages",
+                        target_role="reader",
+                        depends_on_success=("sub_ret_a", "sub_ret_b"),
+                        priority=5,
+                    ),
+                ),
+                reason="cross_doc_gap",
+                run_id="run_mixed_hub",
+            )
+            return {
+                "fact_check_label": "not_enough_info",
+                "verified_claims": [],
+                "rejected_claims": [],
+                "evidence_gaps": [
+                    {"missing_aspect": "Alpha latency", "suggested_query": "Alpha latency", "target_doc_id": doc_a},
+                    {"missing_aspect": "Beta precision", "suggested_query": "Beta precision", "target_doc_id": doc_b},
+                ],
+                "agent_decision": {
+                    "source_agent": "fact_checker",
+                    "action": "request_more_evidence",
+                    "target_agent": "retrieval",
+                    "reason": "cross_doc_gap",
+                    "parameters": {"focus": ["Alpha latency", "Beta precision"]},
+                    "task_proposal": prop.to_dict(),
+                },
+            }
+        return {
+            "fact_check_label": "support",
+            "verified_claims": [{**c, "status": "SUPPORT"} for c in (st.get("claims") or [])],
+            "rejected_claims": [],
+            "evidence_gaps": [],
+        }
+
+    def fake_writer(st: dict[str, Any]) -> dict[str, Any]:
+        return {"final_report": f"Mixed-role verified: {st.get('answer', '')}"}
+
+    monkeypatch.setattr(
+        graph_mod,
+        "get_agent_runners",
+        lambda _mode: {
+            "retrieval": fake_retrieval,
+            "reader": fake_reader,
+            "summarizer": fake_summarizer,
+            "fact_checker": fake_checker,
+            "writer": fake_writer,
+        },
+    )
+
+    g = build_research_rag_graph(
+        "cpu_min",
+        supervisor_mode="hub",
+        auto_scout=False,
+        parallel_retrieval=None,
+        parallel_policy=ParallelPolicy.AUTO,
+    )
+    out = g.invoke({
+        "run_id": "run_mixed_hub",
+        "query": "Compare Alpha latency and Beta precision",
+        "pdf_path": doc_a,
+        "pdf_paths": [doc_a, doc_b],
+        "document_scope": [{"path": doc_a}, {"path": doc_b}],
+        "enable_retrieval_strategy_switch": False,
+        "enable_reader_handoff": False,
+        "max_reflection_loops": 2,
+    })
+
+    # Verify AgentTaskExecutor executed the mixed-role batch inside parallel_dispatch_node!
+    batch_events = [
+        e for e in (out.get("reasoning_trace") or [])
+        if e.get("action") == "supervisor_parallel_batch_completed" and e.get("batch_kind") == "multi_role_proposal"
+    ]
+    assert len(batch_events) == 1
+    assert batch_events[0]["executor"] == "AgentTaskExecutor"
+    assert batch_events[0]["executed_roles"] == ["retrieval", "reader"]
+    assert batch_events[0]["terminal_role"] == "reader"
+    assert batch_events[0]["completed_tasks"] == 3
+
+    # Reader C ran strictly AFTER Retrieval A & B and received BOTH chunks!
+    idx_a = exec_log.index(("retrieval", "sub_ret_a"))
+    idx_b = exec_log.index(("retrieval", "sub_ret_b"))
+    idx_c = exec_log.index(("reader", "sub_reader_merge"))
+    assert idx_c > idx_a and idx_c > idx_b
+    assert reader_seen_docs_on_proposal == [["chunk_a", "chunk_b"]]
+    assert {"sub_ret_a", "sub_ret_b", "sub_reader_merge"}.issubset((out.get("committed_task_commits") or {}).keys())
+    assert "14.6" in out.get("final_report", "") and "94.1%" in out.get("final_report", "")
+
+    # Also verify depends_on_terminal vs depends_on_success inside real parallel_dispatch_node
+    term_ran: list[str] = []
+
+    def failing_ret(st: dict[str, Any]) -> dict[str, Any]:
+        raise RuntimeError("upstream_source_unavailable")
+
+    def reader_term(st: dict[str, Any]) -> dict[str, Any]:
+        tid = str(((st.get("pending_tasks") or [{}])[0]).get("task_id") or "")
+        term_ran.append(tid)
+        return {"source_units": [{"id": f"u_{tid}", "doc_id": "alpha.pdf", "page_no": 1, "text": "Fallback cleanup"}]}
+
+    monkeypatch.setattr(
+        graph_mod,
+        "get_agent_runners",
+        lambda _mode: {
+            "retrieval": failing_ret,
+            "reader": reader_term,
+            "summarizer": fake_summarizer,
+            "fact_checker": lambda _s: {"fact_check_label": "support", "verified_claims": [{"id": "c1", "text": "ok"}], "rejected_claims": []},
+            "writer": fake_writer,
+        },
+    )
+    g_dep = build_research_rag_graph("cpu_min", supervisor_mode="hub", start_at_node="parallel_dispatch_node", auto_scout=False)
+    t_fail = AgentTask(task_id="t_fail", role="retrieval", objective="Will fail", metadata={"parallel_batch": True, "batch_kind": "multi_role_proposal"})
+    t_blocked = AgentTask(task_id="t_blocked", role="reader", objective="Needs success", depends_on_success=("t_fail",), metadata={"parallel_batch": True, "batch_kind": "multi_role_proposal"})
+    t_cleanup = AgentTask(task_id="t_cleanup", role="reader", objective="Runs on terminal", depends_on_terminal=("t_fail",), metadata={"parallel_batch": True, "batch_kind": "multi_role_proposal"})
+    dep_out = g_dep.invoke({
+        "run_id": "run_dep_term",
+        "query": "Check terminal dependency",
+        "pdf_paths": [doc_a],
+        "pending_tasks": [t_fail.to_dict(), t_blocked.to_dict(), t_cleanup.to_dict()],
+    })
+    assert term_ran == ["t_cleanup"]
+    dag_evs = [e for e in (dep_out.get("reasoning_trace") or []) if e.get("action") == "research_dag_executed"]
+    assert dag_evs and dag_evs[-1]["task_outcomes"] == {
+        "t_fail": "FAILED",
+        "t_blocked": "SKIPPED",
+        "t_cleanup": "COMPLETED",
+    }
+
+
+def test_p1_langgraph_hub_checkpoint_resume_skips_committed_tasks_and_gates_writer(monkeypatch, tmp_path):
+    """Simulates a crash mid-replan inside real LangGraph Hub, persists checkpoint JSON, resumes via
+    LangGraph proving committed tasks NEVER re-run, and verifies Writer Publication Gate blocks unverified claims."""
+    import json
+    from core import graph as graph_mod
+    from core.agent_protocol import AgentTask
+    from core.graph import build_research_rag_graph
+
+    doc_a = str(_make_text_pdf(tmp_path / "p_a.pdf", "Doc A value 11."))
+    doc_b = str(_make_text_pdf(tmp_path / "p_b.pdf", "Doc B value 22."))
+    doc_c = str(_make_text_pdf(tmp_path / "p_c.pdf", "Doc C value 33."))
+
+    call_counts = {"ret_a": 0, "ret_b": 0, "ret_c": 0}
+    crash_c = {"armed": True}
+    writer_seen_claims: list[list[str]] = []
+
+    def fake_retrieval(st: dict[str, Any]) -> dict[str, Any]:
+        tid = str(((st.get("pending_tasks") or [{}])[0]).get("task_id") or "")
+        call_counts[tid] = call_counts.get(tid, 0) + 1
+        if tid == "ret_c" and crash_c["armed"]:
+            crash_c["armed"] = False
+            raise RuntimeError("transient_crash_on_ret_c")
+        return {"retrieved_docs": [{"id": f"chunk_{tid}", "doc_id": f"{tid}.pdf", "page_no": 1, "text": f"Evidence from {tid}"}]}
+
+    def fake_writer(st: dict[str, Any]) -> dict[str, Any]:
+        writer_seen_claims.append([str(c.get("id")) for c in (st.get("verified_claims") or []) if isinstance(c, dict)])
+        return {"final_report": f"Claims: {writer_seen_claims[-1]}"}
+
+    monkeypatch.setattr(
+        graph_mod,
+        "get_agent_runners",
+        lambda _mode: {
+            "retrieval": fake_retrieval,
+            "reader": lambda st: {"source_units": list(st.get("retrieved_docs") or [])},
+            "summarizer": lambda st: {"answer": "Draft", "claims": [{"id": "c_all", "text": "Draft"}]},
+            "fact_checker": lambda st: {"fact_check_label": "support", "verified_claims": [{"id": "c_all", "text": "Draft"}], "rejected_claims": []},
+            "writer": fake_writer,
+        },
+    )
+
+    batch_tasks = [
+        AgentTask(task_id="ret_a", role="retrieval", objective="A", metadata={"parallel_batch": True, "batch_kind": "document", "target_doc_id": doc_a}),
+        AgentTask(task_id="ret_b", role="retrieval", objective="B", metadata={"parallel_batch": True, "batch_kind": "document", "target_doc_id": doc_b}),
+        AgentTask(task_id="ret_c", role="retrieval", objective="C", metadata={"parallel_batch": True, "batch_kind": "document", "target_doc_id": doc_c}),
+    ]
+
+    # Run 1: execute parallel_dispatch_node ONLY (stop after node via invoking compiled graph entry with mock terminal supervisor or direct resume)
+    # Use a minimal checkpointed invocation through real `build_research_rag_graph(..., start_at_node="parallel_dispatch_node")`
+    g_part = build_research_rag_graph("cpu_min", supervisor_mode="hub", start_at_node="parallel_dispatch_node", auto_scout=False)
+    part_out = g_part.invoke({
+        "run_id": "run_resume_ckpt",
+        "query": "Combine A, B, C",
+        "pdf_paths": [doc_a, doc_b, doc_c],
+        "pending_tasks": [t.to_dict() for t in batch_tasks],
+        "max_reflection_loops": 0,
+    })
+    assert call_counts == {"ret_a": 1, "ret_b": 1, "ret_c": 1}
+    assert {"ret_a", "ret_b"}.issubset((part_out.get("committed_task_commits") or {}).keys())
+    assert "ret_c" not in (part_out.get("committed_task_commits") or {})
+
+    # Serialize checkpoint JSON and resume the EXACT same batch
+    ckpt_json = json.dumps({"committed_task_commits": part_out["committed_task_commits"]})
+    restored_commits = json.loads(ckpt_json)["committed_task_commits"]
+
+    resumed_out = g_part.invoke({
+        "run_id": "run_resume_ckpt",
+        "query": "Combine A, B, C",
+        "pdf_paths": [doc_a, doc_b, doc_c],
+        "pending_tasks": [t.to_dict() for t in batch_tasks],
+        "committed_task_commits": restored_commits,
+        "max_reflection_loops": 0,
+    })
+    # Committed tasks ret_a & ret_b MUST NOT re-run; only ret_c runs!
+    assert call_counts == {"ret_a": 1, "ret_b": 1, "ret_c": 2}
+    resumed_batches = [
+        e for e in (resumed_out.get("reasoning_trace") or [])
+        if e.get("action") == "supervisor_parallel_batch_completed"
+    ]
+    assert resumed_batches and sorted(resumed_batches[-1]["skipped_committed_ids"]) == ["ret_a", "ret_b"]
+    assert {"ret_a", "ret_b", "ret_c"}.issubset((resumed_out.get("committed_task_commits") or {}).keys())
+
+    # Writer Publication Gate through real LangGraph writer_node: blocks unverified claims before re-verification!
+    g_writer = build_research_rag_graph("cpu_min", supervisor_mode="hub", start_at_node="writer_node", auto_scout=False)
+    blocked_out = g_writer.invoke({
+        "run_id": "run_resume_ckpt",
+        "query": "Combine A, B, C",
+        "answer": "Unverified C claim",
+        "claims": [{"id": "clm_ok", "text": "A is 11"}, {"id": "clm_unver", "text": "C is 999"}],
+        "verified_claims": [{"id": "clm_ok", "text": "A is 11"}],
+        "rejected_claims": [],
+        "fact_check_label": "not_enough_info",
+        "verification_incomplete": True,
+        "publication_policy": "strict",
+    })
+    assert writer_seen_claims[-1] == ["clm_ok"]
+    assert blocked_out["verification_incomplete"] is True and blocked_out["research_completed"] is False
+
+    # After re-verification passes, Writer receives ALL verified claims and marks research_completed=True
+    verified_out = g_writer.invoke({
+        "run_id": "run_resume_ckpt",
+        "query": "Combine A, B, C",
+        "answer": "A is 11 and C is 33",
+        "claims": [{"id": "clm_ok", "text": "A is 11"}, {"id": "clm_c", "text": "C is 33"}],
+        "verified_claims": [{"id": "clm_ok", "text": "A is 11"}, {"id": "clm_c", "text": "C is 33"}],
+        "rejected_claims": [],
+        "fact_check_label": "support",
+        "verification_incomplete": False,
+        "publication_policy": "strict",
+    })
+    assert writer_seen_claims[-1] == ["clm_ok", "clm_c"]
+    assert verified_out["verification_incomplete"] is False and verified_out["research_completed"] is True
+
+
+def test_p2_file_lock_concurrency_limiter_caps_slots_and_releases_on_error(monkeypatch, tmp_path):
+    """Proves cross-process `FileLockConcurrencyLimiter` caps global active slots across multiple
+    worker instances, recovers stale dead-PID lockfiles, and leaves zero leaked lockfiles on error/timeout."""
+    import asyncio
+    import json
+    from core.research_tasks import ResearchTask
+    from core.task_scheduler import (
+        FileLockConcurrencyLimiter,
+        TaskPolicy,
+        TaskScheduler,
+        get_default_concurrency_limiter,
+    )
+
+    lock_dir = tmp_path / "worker_slots"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    # Seed a stale dead-PID lockfile to verify automatic stale recovery
+    stale_file = lock_dir / "slot_0.lock"
+    stale_file.write_text(json.dumps({"pid": 99999999, "slot": 0, "created_at": 1.0}), encoding="utf-8")
+
+    # Simulate 2 independent Uvicorn workers pointing to the same shared lock_dir
+    worker_1 = FileLockConcurrencyLimiter(max_slots=3, lock_dir=lock_dir, stale_seconds=1.0)
+    worker_2 = FileLockConcurrencyLimiter(max_slots=3, lock_dir=lock_dir, stale_seconds=1.0)
+
+    async def _run_two_workers():
+        async def _fn(task: ResearchTask, _deps: Any) -> str:
+            if task.id.endswith("_fail"):
+                await asyncio.sleep(0.02)
+                raise RuntimeError("worker_boom")
+            if task.id.endswith("_timeout"):
+                await asyncio.sleep(1.0)
+                return "never"
+            await asyncio.sleep(0.04)
+            return task.id
+
+        s1 = TaskScheduler(
+            [ResearchTask("w1_a"), ResearchTask("w1_b"), ResearchTask("w1_fail")],
+            max_concurrency=3,
+            concurrency_limiter=worker_1,
+        )
+        s2 = TaskScheduler(
+            [ResearchTask("w2_a"), ResearchTask("w2_b"), ResearchTask("w2_timeout")],
+            max_concurrency=3,
+            task_policies={"w2_timeout": TaskPolicy(timeout_seconds=0.05)},
+            concurrency_limiter=worker_2,
+        )
+        return await asyncio.gather(s1.run(_fn), s2.run(_fn))
+
+    r1, r2 = asyncio.run(_run_two_workers())
+    assert r1["w1_a"].status.value == "COMPLETED"
+    assert r1["w1_fail"].status.value == "FAILED"
+    assert r2["w2_a"].status.value == "COMPLETED"
+    assert r2["w2_timeout"].status.value == "FAILED"
+    assert max(worker_1.peak_active_count, worker_2.peak_active_count) <= 3
+    assert worker_1.active_count == 0 and worker_2.active_count == 0
+    assert list(lock_dir.glob("slot_*.lock")) == []
+
+    # Verify env-var factory switches seamlessly to FileLockConcurrencyLimiter
+    monkeypatch.setenv("CONCURRENCY_LOCK_DIR", str(tmp_path / "env_slots"))
+    env_lim = get_default_concurrency_limiter()
+    assert isinstance(env_lim, FileLockConcurrencyLimiter)
+    monkeypatch.delenv("CONCURRENCY_LOCK_DIR", raising=False)
+
+
+
 
 

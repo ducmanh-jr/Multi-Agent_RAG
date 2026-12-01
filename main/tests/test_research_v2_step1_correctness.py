@@ -52,6 +52,20 @@ def _make_pdf(path: Path, pages: list[str]) -> Path:
 
 
 def _strip_runtime_timing(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    import re
+
+    id_map: dict[str, str] = {}
+
+    def _canon_id(val: Any) -> Any:
+        if isinstance(val, str) and re.fullmatch(r"(?:sub|task)_[a-z_]+_[0-9a-f]{10,12}(?:_c\d+)?", val):
+            if val not in id_map:
+                prefix = re.sub(r"_[0-9a-f]{10,12}(?:_c\d+)?$", "", val)
+                id_map[val] = f"{prefix}_#{len(id_map) + 1}"
+            return id_map[val]
+        if isinstance(val, list):
+            return [_canon_id(x) for x in val]
+        return val
+
     cleaned = []
     for ev in events:
         if not isinstance(ev, dict):
@@ -59,7 +73,8 @@ def _strip_runtime_timing(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if ev.get("action") in {"run_manifest", "run_resumed_from_checkpoint", "citation_audit", "answer_figures"}:
             continue
         item = {
-            k: v for k, v in ev.items()
+            k: _canon_id(v) if k in {"task_id", "task_ids", "parent_task_id", "origin_task_id"} else v
+            for k, v in ev.items()
             if k not in {
                 "duration", "duration_sec", "timestamp", "elapsed_ms",
                 "run_id", "correlation_id", "proposal_id", "approved_task_ids",

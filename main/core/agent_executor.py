@@ -41,6 +41,7 @@ from core.task_scheduler import (
     TaskOutcome,
     TaskPolicy,
     TaskScheduler,
+    get_default_concurrency_limiter,
     raise_if_task_cancelled,
     run_in_thread_cancellable,
 )
@@ -48,6 +49,10 @@ from core.task_scheduler import (
 
 class TaskExecutionValidationError(ValueError):
     """Raised when a specialist runner returns an invalid payload before atomic commit."""
+
+
+class InvalidTaskDependencyError(ValueError):
+    """Raised/recorded when a scheduled AgentTask declares an invalid dependency (e.g. self-dependency)."""
 
 
 def compute_commit_id(
@@ -93,6 +98,7 @@ class AdaptedTaskBatch:
     skipped_committed_ids: list[str] = field(default_factory=list)
     expired_deadline_ids: list[str] = field(default_factory=list)
     invalid_dependency_errors: dict[str, str] = field(default_factory=dict)
+    invalid_dependency_exceptions: dict[str, Exception] = field(default_factory=dict)
     external_sentinels: dict[str, ResearchTask] = field(default_factory=dict)
 
 
@@ -197,7 +203,9 @@ class AgentTaskAdapter:
                     raw_succ = list(t.dependencies)
 
             if t.task_id in raw_succ or t.task_id in raw_term:
-                batch.invalid_dependency_errors[t.task_id] = f"Task {t.task_id!r} cannot depend on itself."
+                msg = f"Task {t.task_id!r} cannot depend on itself."
+                batch.invalid_dependency_errors[t.task_id] = msg
+                batch.invalid_dependency_exceptions[t.task_id] = InvalidTaskDependencyError(msg)
                 batch.research_tasks.append(ResearchTask(id=t.task_id, status=TaskStatus.FAILED))
                 continue
 
@@ -249,10 +257,166 @@ class AgentExecutionBatchResult:
     agent_results: dict[str, AgentResult] = field(default_factory=dict)
     committed_commits: dict[str, dict[str, Any]] = field(default_factory=dict)
     merged_state_update: dict[str, Any] = field(default_factory=dict)
+    ordered_tasks: list[AgentTask] = field(default_factory=list)
     executed_task_ids: list[str] = field(default_factory=list)
+    executed_roles: list[str] = field(default_factory=list)
     skipped_committed_ids: list[str] = field(default_factory=list)
     expired_deadline_ids: list[str] = field(default_factory=list)
     failed_task_ids: list[str] = field(default_factory=list)
+    terminal_role: str | None = None
+    terminal_task_id: str | None = None
+    terminal_output: dict[str, Any] = field(default_factory=dict)
+
+
+def _compute_task_depths(tasks: Iterable[AgentTask]) -> dict[str, int]:
+    """Compute topological dependency depth for each task in a batch (0 = root, >0 = downstream)."""
+    by_id = {t.task_id: t for t in tasks}
+    memo: dict[str, int] = {}
+
+    def _depth(tid: str, visiting: set[str]) -> int:
+        if tid in memo:
+            return memo[tid]
+        if tid in visiting or tid not in by_id:
+            return 0
+        visiting.add(tid)
+        t = by_id[tid]
+        deps = [
+            d
+            for d in (*t.depends_on_success, *t.depends_on_terminal, *t.dependencies)
+            if d in by_id and d != tid
+        ]
+        val = 0 if not deps else (1 + max(_depth(d, visiting) for d in deps))
+        visiting.discard(tid)
+        memo[tid] = val
+        return val
+
+    for tid in by_id:
+        _depth(tid, set())
+    return memo
+
+
+def _merge_role_outputs(
+    base_state: Mapping[str, Any],
+    ordered_pairs: list[tuple[AgentTask, dict[str, Any]]],
+    *,
+    round_index: int,
+) -> dict[str, Any]:
+    """Merge validated outputs from one or more completed specialist tasks in topological order."""
+    merged: dict[str, Any] = {}
+    retrieval_branches: list[tuple[str, dict[str, Any]]] = []
+    doc_path_by_branch: dict[str, str | None] = {}
+    new_units: list[dict[str, Any]] = []
+    seen_unit_keys: set[tuple[Any, ...]] = set()
+    merged_schema: dict[str, Any] = (
+        dict(base_state.get("document_schema") or {})
+        if isinstance(base_state.get("document_schema"), Mapping)
+        else {}
+    )
+    schema_touched = False
+
+    for task, payload in ordered_pairs:
+        if not isinstance(payload, Mapping):
+            continue
+        if task.role == "retrieval":
+            retrieval_branches.append((task.task_id, dict(payload)))
+            meta = task.metadata or {}
+            doc_path_by_branch[task.task_id] = (
+                str(meta.get("target_doc_id") or meta.get("target_pdf") or "").strip() or None
+            )
+        if isinstance(payload.get("source_units"), list):
+            for u in payload["source_units"]:
+                if isinstance(u, dict):
+                    uk = (u.get("doc_id"), u.get("page_no"), u.get("id") or u.get("text"))
+                    if uk not in seen_unit_keys:
+                        seen_unit_keys.add(uk)
+                        new_units.append(u)
+        if isinstance(payload.get("document_schema"), Mapping):
+            merged_schema.update(dict(payload["document_schema"]))
+            schema_touched = True
+
+        # Propagate role-specific state fields cleanly in topological order
+        if task.role == "scout":
+            for k in ("pdf_path", "pdf_paths", "scout_decision", "answer_status", "no_new_evidence"):
+                if k in payload:
+                    merged[k] = payload[k]
+        elif task.role == "reader":
+            for k in ("source_language", "no_new_evidence"):
+                if k in payload:
+                    merged[k] = payload[k]
+        elif task.role == "summarizer":
+            for k in (
+                "answer",
+                "claims",
+                "evidence_spans",
+                "critic_action",
+                "critic_feedback",
+                "thinking_trace",
+                "generator_model_family",
+                "short_answer",
+                "answer_status",
+                "draft_revision_needed",
+            ):
+                if k in payload:
+                    merged[k] = payload[k]
+        elif task.role == "fact_checker":
+            for k in (
+                "verified_claims",
+                "rejected_claims",
+                "unverified_claims",
+                "evidence_gaps",
+                "fact_check_label",
+                "statistical_audit",
+                "code_verification",
+                "verifier_model_family",
+                "factcheck_calls",
+                "verification_incomplete",
+                "budget_exhausted",
+                "research_completed",
+            ):
+                if k in payload:
+                    merged[k] = payload[k]
+        elif task.role == "writer":
+            for k in (
+                "final_report",
+                "short_answer",
+                "answer_status",
+                "written_report_data",
+                "confidence",
+                "budget_exhausted",
+                "verification_incomplete",
+                "research_completed",
+            ):
+                if k in payload:
+                    merged[k] = payload[k]
+
+    if retrieval_branches:
+        top_k = max(4, int(base_state.get("top_k") or 10), len(retrieval_branches) * 2)
+        prev_seen = list(base_state.get("seen_chunks") or [])
+        merged_docs, merged_seen, no_new_ev = merge_parallel_branch_results(
+            retrieval_branches,
+            top_k=top_k,
+            guarantee_top_per_branch=True,
+            previous_seen_chunks=prev_seen,
+            round_index=round_index,
+            doc_path_by_branch=doc_path_by_branch,
+        )
+        merged["retrieved_docs"] = merged_docs
+        merged["seen_chunks"] = merged_seen
+        merged["no_new_evidence"] = bool(no_new_ev and prev_seen)
+
+    if new_units:
+        for eu in base_state.get("source_units") or []:
+            if isinstance(eu, dict):
+                uk = (eu.get("doc_id"), eu.get("page_no"), eu.get("id") or eu.get("text"))
+                if uk not in seen_unit_keys:
+                    seen_unit_keys.add(uk)
+                    new_units.append(eu)
+        merged["source_units"] = new_units
+
+    if schema_touched:
+        merged["document_schema"] = merged_schema
+
+    return merged
 
 
 class AgentTaskExecutor:
@@ -273,7 +437,9 @@ class AgentTaskExecutor:
         self._runners = {str(k).strip().lower(): v for k, v in runners.items()}
         self._max_concurrency = max(1, min(int(max_concurrency or 1), MAX_PER_RUN_CONCURRENT_TASKS))
         self._run_timeout_seconds = run_timeout_seconds
-        self._concurrency_limiter = concurrency_limiter if concurrency_limiter is not None else GLOBAL_PROCESS_CONCURRENCY_LIMITER
+        self._concurrency_limiter = (
+            concurrency_limiter if concurrency_limiter is not None else get_default_concurrency_limiter()
+        )
 
     @asynccontextmanager
     async def _acquire_global_slot(self):
@@ -299,7 +465,7 @@ class AgentTaskExecutor:
         if target_query:
             scoped["query"] = target_query
             scoped["sub_queries"] = [target_query]
-        elif task.focus:
+        elif task.focus and task.role == "retrieval":
             scoped["sub_queries"] = list(task.focus)
         return scoped
 
@@ -335,17 +501,20 @@ class AgentTaskExecutor:
 
         batch_result = AgentExecutionBatchResult(
             committed_commits=commit_store,
+            ordered_tasks=list(adapted.ordered_tasks),
             skipped_committed_ids=list(adapted.skipped_committed_ids),
             expired_deadline_ids=list(adapted.expired_deadline_ids),
         )
         if not adapted.ordered_tasks:
             return batch_result
 
+        round_idx = int(state.get("retry_count") or 0)
+        task_depths = _compute_task_depths(adapted.ordered_tasks)
         commit_lock = threading.Lock()
         live_outputs: dict[str, dict[str, Any]] = {}
         executed_ids: list[str] = []
 
-        # Rehydrate outputs from already-committed tasks so merge sees prior evidence without re-running them
+        # Rehydrate outputs from already-committed tasks so downstream tasks & merge see prior evidence without re-running
         for tid in adapted.skipped_committed_ids:
             rec = commit_store.get(tid) or {}
             cached_out = rec.get("output")
@@ -362,9 +531,10 @@ class AgentTaskExecutor:
             max_concurrency=eff_conc,
             task_policies=adapted.policies,
             run_timeout_seconds=self._run_timeout_seconds,
+            concurrency_limiter=self._concurrency_limiter,
         )
 
-        async def _exec(rtask: ResearchTask, _deps: Mapping[str, TaskOutcome]) -> dict[str, Any]:
+        async def _exec(rtask: ResearchTask, deps: Mapping[str, TaskOutcome]) -> dict[str, Any]:
             atask = adapted.task_by_id[rtask.id]
             runner = self._runners.get(atask.role)
             if runner is None:
@@ -375,13 +545,31 @@ class AgentTaskExecutor:
                 existing = commit_store.get(atask.task_id)
                 if existing and existing.get("commit_id"):
                     return dict(existing.get("output") or {})
+                # Collect completed upstream outputs from intra-batch dependencies so downstream tasks
+                # (e.g. Reader depending on Retrieval A + Retrieval B) see merged upstream evidence!
+                upstream_pairs: list[tuple[AgentTask, dict[str, Any]]] = []
+                for dep_id, dep_outcome in deps.items():
+                    if dep_outcome.status != TaskStatus.COMPLETED:
+                        continue
+                    dep_task = adapted.task_by_id.get(dep_id)
+                    dep_out = live_outputs.get(dep_id)
+                    if dep_out is None and isinstance(dep_outcome.output, Mapping):
+                        dep_out = dict(dep_outcome.output)
+                    if dep_task is not None and isinstance(dep_out, Mapping):
+                        upstream_pairs.append((dep_task, dict(dep_out)))
 
-            task_state = self._build_task_state(atask, state)
-            async with self._acquire_global_slot():
-                raise_if_task_cancelled(f"agent_executor:{atask.task_id}")
-                raw_out = await run_in_thread_cancellable(runner, task_state)
-                raise_if_task_cancelled(f"agent_executor_validate:{atask.task_id}")
-                validated = self._validate_runner_output(atask, raw_out)
+            if upstream_pairs:
+                upstream_pairs.sort(key=lambda pair: task_depths.get(pair[0].task_id, 0))
+                upstream_merged = _merge_role_outputs(state, upstream_pairs, round_index=round_idx)
+                effective_base: dict[str, Any] = {**dict(state), **upstream_merged}
+            else:
+                effective_base = dict(state)
+
+            task_state = self._build_task_state(atask, effective_base)
+            raise_if_task_cancelled(f"agent_executor:{atask.task_id}")
+            raw_out = await run_in_thread_cancellable(runner, task_state)
+            raise_if_task_cancelled(f"agent_executor_validate:{atask.task_id}")
+            validated = self._validate_runner_output(atask, raw_out)
 
             # Atomic commit step: ONLY after validation succeeds and cancellation wasn't triggered!
             summary = compact_result_summary(atask.role, task_state, validated)
@@ -411,6 +599,11 @@ class AgentTaskExecutor:
                 run_id=atask.run_id or (str(state.get("run_id") or "").strip() or None),
                 commit_id=cid,
             )
+            commit_output = {
+                k: v
+                for k, v in validated.items()
+                if k not in {"committed_task_commits", "agent_messages", "pending_tasks", "last_result"}
+            }
             commit_record = {
                 "commit_id": cid,
                 "task_id": atask.task_id,
@@ -418,7 +611,7 @@ class AgentTaskExecutor:
                 "status": "COMPLETED",
                 "round_index": atask.round_index,
                 "committed_at": round(time.time(), 3),
-                "output": validated,
+                "output": commit_output,
                 "agent_result": a_result.to_dict(),
             }
             with commit_lock:
@@ -433,11 +626,13 @@ class AgentTaskExecutor:
 
         raw_outcomes = await scheduler.run(_exec)
 
-        # Collect outcomes strictly for tasks in this batch
-        retrieval_branches: list[tuple[str, dict[str, Any]]] = []
-        doc_path_by_branch: dict[str, str | None] = {}
-        merged_units: list[dict[str, Any]] = []
-        seen_unit_keys: set[tuple[Any, ...]] = set()
+        # Preserve explicit InvalidTaskDependencyError outcomes for self-dependent tasks (attempts=0)
+        for tid, dep_exc in adapted.invalid_dependency_exceptions.items():
+            raw_outcomes[tid] = TaskOutcome(TaskStatus.FAILED, error=dep_exc, attempts=0)
+
+        # Collect outcomes strictly for tasks in this batch, ordered topologically by dependency depth
+        completed_pairs: list[tuple[AgentTask, dict[str, Any]]] = []
+        executed_roles: list[str] = []
         messages: list[dict[str, Any]] = []
         traces: list[dict[str, Any]] = []
 
@@ -446,15 +641,9 @@ class AgentTaskExecutor:
             batch_result.outcomes[t.task_id] = out
             if out.status == TaskStatus.COMPLETED:
                 payload = live_outputs.get(t.task_id) or (out.output if isinstance(out.output, dict) else {})
-                if t.role == "retrieval":
-                    retrieval_branches.append((t.task_id, payload))
-                    doc_path_by_branch[t.task_id] = str((t.metadata or {}).get("target_doc_id") or (t.metadata or {}).get("target_pdf") or "") or None
-                for u in payload.get("source_units") or []:
-                    if isinstance(u, dict):
-                        uk = (u.get("doc_id"), u.get("page_no"), u.get("id") or u.get("text"))
-                        if uk not in seen_unit_keys:
-                            seen_unit_keys.add(uk)
-                            merged_units.append(u)
+                completed_pairs.append((t, dict(payload)))
+                if t.role not in executed_roles:
+                    executed_roles.append(t.role)
                 for ev in payload.get("reasoning_trace") or []:
                     if isinstance(ev, dict):
                         traces.append(ev)
@@ -498,7 +687,26 @@ class AgentTaskExecutor:
                     )
                 )
 
+        # Merge all completed role outputs in topological depth order (upstream before downstream)
+        topo_completed = sorted(
+            completed_pairs,
+            key=lambda pair: (task_depths.get(pair[0].task_id, 0), adapted.ordered_tasks.index(pair[0])),
+        )
+        role_merged = _merge_role_outputs(state, topo_completed, round_index=round_idx)
+
+        # Determine terminal task/role (deepest completed task, or deepest task overall if none completed)
+        if topo_completed:
+            term_task, term_out = topo_completed[-1]
+            batch_result.terminal_role = term_task.role
+            batch_result.terminal_task_id = term_task.task_id
+            batch_result.terminal_output = dict(term_out)
+        else:
+            deepest = max(adapted.ordered_tasks, key=lambda t: task_depths.get(t.task_id, 0))
+            batch_result.terminal_role = deepest.role
+            batch_result.terminal_task_id = deepest.task_id
+
         merged_update: dict[str, Any] = {
+            **role_merged,
             "committed_task_commits": dict(commit_store),
             "agent_messages": messages,
             "reasoning_trace": [
@@ -507,6 +715,8 @@ class AgentTaskExecutor:
                     "agent": "agent_task_executor",
                     "action": "agent_task_batch_executed",
                     "executed_task_ids": list(executed_ids),
+                    "executed_roles": list(executed_roles),
+                    "terminal_role": batch_result.terminal_role,
                     "skipped_committed_ids": list(adapted.skipped_committed_ids),
                     "expired_deadline_ids": list(adapted.expired_deadline_ids),
                     "failed_task_ids": list(batch_result.failed_task_ids),
@@ -514,36 +724,18 @@ class AgentTaskExecutor:
                 },
             ],
         }
-        if retrieval_branches:
-            top_k = max(4, int(state.get("top_k") or 10), len(retrieval_branches) * 2)
-            prev_seen = list(state.get("seen_chunks") or [])
-            merged_docs, merged_seen, no_new_ev = merge_parallel_branch_results(
-                retrieval_branches,
-                top_k=top_k,
-                guarantee_top_per_branch=True,
-                previous_seen_chunks=prev_seen,
-                round_index=int(state.get("retry_count") or 0),
-                doc_path_by_branch=doc_path_by_branch,
-            )
-            merged_update["retrieved_docs"] = merged_docs
-            merged_update["seen_chunks"] = merged_seen
-            merged_update["no_new_evidence"] = bool(no_new_ev and prev_seen)
-        if merged_units:
-            existing_units = list(state.get("source_units") or [])
-            for eu in existing_units:
-                if isinstance(eu, dict):
-                    uk = (eu.get("doc_id"), eu.get("page_no"), eu.get("id") or eu.get("text"))
-                    if uk not in seen_unit_keys:
-                        seen_unit_keys.add(uk)
-                        merged_units.append(eu)
-            merged_update["source_units"] = merged_units
 
         # Sync EvidenceStore atomically from committed updates
-        doc_schema = dict(state.get("document_schema") or {}) if isinstance(state.get("document_schema"), Mapping) else {}
+        doc_schema = (
+            dict(merged_update.get("document_schema") or state.get("document_schema") or {})
+            if isinstance(merged_update.get("document_schema") or state.get("document_schema"), Mapping)
+            else {}
+        )
         doc_schema["evidence_store"] = EvidenceStore.from_state({**dict(state), **merged_update}).to_dict()
         merged_update["document_schema"] = doc_schema
 
         batch_result.executed_task_ids = executed_ids
+        batch_result.executed_roles = executed_roles
         batch_result.merged_state_update = merged_update
         return batch_result
 

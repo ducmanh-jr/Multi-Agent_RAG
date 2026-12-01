@@ -436,6 +436,7 @@ def _coerce_explicit_decision(sender: Sender, raw: Any, state: AgentState) -> Ag
             decision_id=raw.get("decision_id"),
             task_id=raw.get("task_id"),
             signature=raw.get("signature"),
+            task_proposal=raw.get("task_proposal") if isinstance(raw.get("task_proposal"), Mapping) else None,
         )
     return None
 

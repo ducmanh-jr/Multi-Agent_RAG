@@ -120,5 +120,24 @@ jobs:
           print('Offline CPU pilot OK across cold and warm_no_cache regimes')
           "
 
+      - name: Run 4-baseline LangGraph architecture benchmark
+        run: |
+          python main/eval/benchmark_single_vs_pipeline_vs_hub.py
+          python -c "
+          import json
+          with open('docs/benchmarks/single_vs_pipeline_vs_hub_report.json', encoding='utf-8') as f:
+              rep = json.load(f)
+          s = rep['summary']
+          pipe = s['multi_agent_pipeline']
+          hub = s['multi_agent_hub']
+          assert hub['hallucination_rate'] == 0.0, f'Hub hallucination > 0: {hub}'
+          assert hub['task_success_rate'] >= pipe['task_success_rate'], f'Hub < Pipeline: {hub} vs {pipe}'
+          assert hub['document_coverage'] >= pipe['document_coverage'], f'Hub cov < Pipeline: {hub} vs {pipe}'
+          hub_rows = rep['per_task_results']['multi_agent_hub']
+          assert all(r.get('runtime_engine') == 'langgraph_hub' for r in hub_rows)
+          assert sum(int(r.get('agent_task_executor_batches', 0)) for r in hub_rows) > 0
+          print('4-baseline LangGraph benchmark OK:', {k: v['task_success_rate'] for k, v in s.items()})
+          "
+
       - name: Run full offline unit and integration pytest suite
         run: python -m pytest main/tests -q

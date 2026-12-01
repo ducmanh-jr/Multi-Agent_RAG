@@ -2,13 +2,17 @@
 
 import asyncio
 import contextvars
+import json
 import math
+import os
 import socket
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from enum import Enum
+from pathlib import Path
 from threading import Event, Lock
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
@@ -144,6 +148,199 @@ class ProcessConcurrencyLimiter:
 
 
 GLOBAL_PROCESS_CONCURRENCY_LIMITER = ProcessConcurrencyLimiter(MAX_PROCESS_CONCURRENT_TASKS)
+
+
+def _pid_is_alive(pid: int) -> bool:
+    """Best-effort check whether an OS process ID is still alive (POSIX & Windows)."""
+    if pid <= 0:
+        return False
+    if pid == os.getpid():
+        return True
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            SYNCHRONIZE = 0x00100000
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            handle = ctypes.windll.kernel32.OpenProcess(
+                SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid)
+            )
+            if not handle:
+                return False
+            try:
+                exit_code = ctypes.c_ulong(0)
+                if ctypes.windll.kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                    return exit_code.value == STILL_ACTIVE
+                return True
+            finally:
+                ctypes.windll.kernel32.CloseHandle(handle)
+        except Exception:
+            return True
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+class FileLockConcurrencyLimiter:
+    """
+    Cross-process, multi-worker concurrency limiter implementing `ConcurrencyLimiter` via atomic
+    exclusive lockfiles (`os.O_CREAT | os.O_EXCL`). Works across multiple Uvicorn/Gunicorn workers
+    on both Windows NTFS and Linux POSIX without requiring external Redis infrastructure, with
+    guaranteed `try/finally` slot cleanup and stale-PID/stale-age lock recovery.
+    """
+
+    def __init__(
+        self,
+        max_slots: int = MAX_PROCESS_CONCURRENT_TASKS,
+        lock_dir: str | Path | None = None,
+        *,
+        stale_seconds: float = 300.0,
+        poll_interval: float = 0.008,
+    ):
+        if type(max_slots) is not int or max_slots < 1:
+            raise ValueError("max_slots must be a positive integer.")
+        self._max_slots = max_slots
+        base_dir = Path(lock_dir) if lock_dir is not None else (Path(tempfile.gettempdir()) / "marag_concurrency_slots")
+        self._lock_dir = base_dir
+        self._lock_dir.mkdir(parents=True, exist_ok=True)
+        self._stale_seconds = max(1.0, float(stale_seconds))
+        self._poll_interval = max(0.002, float(poll_interval))
+        self._local_lock = Lock()
+        self._peak_active = 0
+
+    @property
+    def max_slots(self) -> int:
+        return self._max_slots
+
+    @property
+    def lock_dir(self) -> Path:
+        return self._lock_dir
+
+    @property
+    def active_count(self) -> int:
+        count = 0
+        for idx in range(self._max_slots):
+            slot_path = self._lock_dir / f"slot_{idx}.lock"
+            if slot_path.exists() and not self._is_stale_lock(slot_path):
+                count += 1
+        return count
+
+    @property
+    def peak_active_count(self) -> int:
+        with self._local_lock:
+            return self._peak_active
+
+    def reset_peak(self) -> None:
+        with self._local_lock:
+            self._peak_active = self.active_count
+
+    def _is_stale_lock(self, slot_path: Path) -> bool:
+        try:
+            stat = slot_path.stat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return False
+        age = time.time() - stat.st_mtime
+        if age > self._stale_seconds:
+            return True
+        # Give freshly created files a brief grace period before reading JSON metadata
+        if age < 0.05:
+            return False
+        try:
+            raw = slot_path.read_text(encoding="utf-8").strip()
+            if not raw:
+                return age > 2.0
+            meta = json.loads(raw)
+            pid = int(meta.get("pid") or 0)
+            if pid > 0 and not _pid_is_alive(pid):
+                return True
+        except Exception:
+            return age > self._stale_seconds
+        return False
+
+    def _try_acquire(self) -> Path | None:
+        self._lock_dir.mkdir(parents=True, exist_ok=True)
+        flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY
+        for idx in range(self._max_slots):
+            slot_path = self._lock_dir / f"slot_{idx}.lock"
+            for _attempt in range(2):
+                try:
+                    fd = os.open(str(slot_path), flags)
+                    try:
+                        payload = json.dumps({"pid": os.getpid(), "slot": idx, "created_at": round(time.time(), 4)})
+                        os.write(fd, payload.encode("utf-8"))
+                    finally:
+                        os.close(fd)
+                    cur = self.active_count
+                    with self._local_lock:
+                        if cur > self._peak_active:
+                            self._peak_active = cur
+                    return slot_path
+                except FileExistsError:
+                    if _attempt == 0 and self._is_stale_lock(slot_path):
+                        try:
+                            slot_path.unlink(missing_ok=True)
+                        except OSError:
+                            break
+                        continue
+                    break
+                except OSError:
+                    break
+        return None
+
+    def _release(self, slot_path: Path) -> None:
+        try:
+            slot_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    @asynccontextmanager
+    async def slot(self):
+        acquired_path: Path | None = None
+        try:
+            while True:
+                acquired_path = self._try_acquire()
+                if acquired_path is not None:
+                    break
+                await asyncio.sleep(self._poll_interval)
+            yield
+        finally:
+            if acquired_path is not None:
+                self._release(acquired_path)
+
+
+_FILE_LIMITER_CACHE: dict[tuple[str, int], FileLockConcurrencyLimiter] = {}
+_FILE_LIMITER_CACHE_LOCK = Lock()
+
+
+def get_default_concurrency_limiter() -> ConcurrencyLimiter:
+    """
+    Returns the active global concurrency limiter:
+      - If `CONCURRENCY_LOCK_DIR` is set in the environment (multi-worker Uvicorn/Gunicorn),
+        returns a cached `FileLockConcurrencyLimiter` coordinating across worker processes.
+      - Otherwise returns the zero-overhead in-process `GLOBAL_PROCESS_CONCURRENCY_LIMITER`.
+    """
+    lock_dir = os.environ.get("CONCURRENCY_LOCK_DIR", "").strip()
+    if lock_dir:
+        key = (os.path.abspath(lock_dir), MAX_PROCESS_CONCURRENT_TASKS)
+        with _FILE_LIMITER_CACHE_LOCK:
+            limiter = _FILE_LIMITER_CACHE.get(key)
+            if limiter is None:
+                limiter = FileLockConcurrencyLimiter(
+                    max_slots=MAX_PROCESS_CONCURRENT_TASKS,
+                    lock_dir=key[0],
+                )
+                _FILE_LIMITER_CACHE[key] = limiter
+            return limiter
+    return GLOBAL_PROCESS_CONCURRENCY_LIMITER
 
 
 def _extract_httpcore_limits(pool: Any) -> Any:

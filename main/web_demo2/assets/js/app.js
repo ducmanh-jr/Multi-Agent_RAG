@@ -3698,15 +3698,30 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // Return to main Welcome screen (used by Logo click and "Mới" button)
+  function returnToHomeScreen() {
+    state.activeSessionId = null;
+    state.activeRunId = null;
+    localStorage.removeItem("researchdesk_active_run");
+    localStorage.removeItem("researchdesk_active_session");
+    resetToWelcomeScreen();
+  }
+
+  // Click Logo / Brand -> Return to main Welcome screen
+  const brandHomeBtn = document.getElementById("brandHomeBtn") || document.querySelector(".brand-badge");
+  if (brandHomeBtn) {
+    brandHomeBtn.addEventListener("click", returnToHomeScreen);
+    brandHomeBtn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        returnToHomeScreen();
+      }
+    });
+  }
+
   // Click "Mới" Button -> Reset session & clear active run
   if (newChatBtn) {
-    newChatBtn.addEventListener("click", () => {
-      state.activeSessionId = null;
-      state.activeRunId = null;
-      localStorage.removeItem("researchdesk_active_run");
-      localStorage.removeItem("researchdesk_active_session");
-      resetToWelcomeScreen();
-    });
+    newChatBtn.addEventListener("click", returnToHomeScreen);
   }
 
   if (sendBtn) sendBtn.addEventListener("click", handleSendBtnClick);

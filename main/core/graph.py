@@ -11,6 +11,12 @@ from langgraph.graph import END, START, StateGraph
 
 from agents.agent0_scout.node import ScoutAgent
 from core.agent_decisions import decide_for_role
+from core.agent_executor import (
+    AgentTaskAdapter,
+    AgentTaskExecutor,
+    InvalidTaskDependencyError,
+    compute_commit_id,
+)
 from core.agent_protocol import (
     AgentResult,
     AgentTask,
@@ -57,6 +63,7 @@ from core.task_scheduler import (
     TaskOutcome,
     TaskPolicy,
     TaskScheduler,
+    get_default_concurrency_limiter,
     is_task_cancelled,
     raise_if_task_cancelled,
     resolve_parallel_policy,
@@ -69,10 +76,6 @@ from core.supervisor_hub import route_from_supervisor_hub, supervisor_hub_step
 from modes.registry import get_active_agents, get_agent_runners, normalize_mode, resolve_agent_modes
 from utils.language import detect_corpus_language, localized_status_message, resolve_language_bundle
 from utils.logger import logger
-
-
-class InvalidTaskDependencyError(ValueError):
-    """Raised/recorded when a scheduled AgentTask declares an invalid dependency (e.g. self-dependency)."""
 
 
 _TERMINAL_TASK_STATUS_MAP: dict[str, TaskStatus] = {
@@ -1066,8 +1069,44 @@ def build_research_rag_graph(
     def run_specialist(role: str, state: AgentState, *, inline_handoff: bool | None = None) -> dict[str, Any]:
         use_inline_handoff = (not hub_mode) if inline_handoff is None else bool(inline_handoff)
         task = _active_task_for(state, role) if hub_mode else None
+        if hub_mode and task is not None:
+            committed_map = state.get("committed_task_commits")
+            if isinstance(committed_map, dict):
+                existing_commit = committed_map.get(task.task_id)
+                if isinstance(existing_commit, dict) and existing_commit.get("commit_id"):
+                    cached_out = dict(existing_commit.get("output") or {})
+                    cached_res = existing_commit.get("agent_result")
+                    cached_out["pending_tasks"] = []
+                    cached_out["committed_task_commits"] = dict(committed_map)
+                    if isinstance(cached_res, dict):
+                        cached_out["last_result"] = dict(cached_res)
+                    cached_out["reasoning_trace"] = [
+                        {
+                            "agent": role,
+                            "action": "committed_task_skipped_on_resume",
+                            "task_id": task.task_id,
+                            "commit_id": existing_commit["commit_id"],
+                        }
+                    ]
+                    return cached_out
         request = (task.to_handoff_request() if task else None) or _handoff_for(state, role, "recipient")
         inputs = prepare_handoff_input(state, request) if request else state
+        if task is not None and isinstance(task.metadata, dict):
+            t_doc = str(task.metadata.get("target_doc_id") or task.metadata.get("target_pdf") or "").strip()
+            if t_doc:
+                inputs = {**inputs, "pdf_path": t_doc, "pdf_paths": [t_doc]}
+            t_query = str(task.metadata.get("target_query") or "").strip()
+            if t_query:
+                existing_subs = [
+                    q.strip()
+                    for q in (inputs.get("sub_queries") or [])
+                    if isinstance(q, str) and q.strip()
+                ]
+                inputs = {
+                    **inputs,
+                    "query": t_query,
+                    "sub_queries": list(dict.fromkeys([t_query, *existing_subs])),
+                }
         if role == "reader" and (not enable_reader_handoff or state.get("enable_reader_handoff") is False):
             inputs = {**inputs, "enable_reader_handoff": False}
         existing_schema = dict(inputs.get("document_schema") or state.get("document_schema") or {})
@@ -1077,9 +1116,15 @@ def build_research_rag_graph(
             if state.get("dag_round_index") is not None
             else (dag_manifest.get("round_index", 0) if isinstance(dag_manifest, dict) else 0)
         )
+        is_targeted_proposal_task = bool(
+            task is not None
+            and isinstance(task.metadata, dict)
+            and task.metadata.get("proposal_id")
+            and (task.metadata.get("target_query") or task.metadata.get("target_doc_id") or task.metadata.get("target_pdf"))
+        )
         gap_queries = (
             pending_dag_investigation_queries(dag_manifest)
-            if role == "retrieval" and current_dag_round > 0
+            if role == "retrieval" and current_dag_round > 0 and not is_targeted_proposal_task
             else []
         )
         if gap_queries:
@@ -1104,7 +1149,7 @@ def build_research_rag_graph(
             update = run_comparison_step(role, inputs, comparison, previous)
         elif pilot_enabled and role == "retrieval" and _accepts_kwarg(run_agents[role], "parallel_search"):
             update = run_agents[role](inputs, parallel_search=True)
-        elif (effective_parallel_enabled or bool(gap_queries)) and role == "retrieval":
+        elif (effective_parallel_enabled or bool(gap_queries)) and role == "retrieval" and not is_targeted_proposal_task:
             sub_queries = list(dict.fromkeys(
                 q.strip() for q in (inputs.get("sub_queries") or [])
                 if isinstance(q, str) and q.strip()
@@ -1489,7 +1534,35 @@ def build_research_rag_graph(
 
         update["agent_decision"] = None
         update["reasoning_trace"] = trace
-        return _attach_protocol_envelope(role, state, update, task, explicit_decision=role_decision)
+        wrapped = _attach_protocol_envelope(role, state, update, task, explicit_decision=role_decision)
+        if hub_mode and task is not None:
+            lr = dict(wrapped.get("last_result") or {})
+            cid = compute_commit_id(
+                run_id=task.run_id or (str(state.get("run_id") or "").strip() or None),
+                task_id=task.task_id,
+                role=role,
+                round_index=task.round_index,
+                output_summary=lr.get("summary") if isinstance(lr.get("summary"), dict) else None,
+            )
+            lr["commit_id"] = cid
+            wrapped["last_result"] = lr
+            commit_store = dict(state.get("committed_task_commits") or {})
+            commit_output = {
+                k: v
+                for k, v in wrapped.items()
+                if k not in {"committed_task_commits", "agent_messages", "pending_tasks", "last_result", "reasoning_trace"}
+            }
+            commit_store[task.task_id] = {
+                "commit_id": cid,
+                "task_id": task.task_id,
+                "role": role,
+                "status": "COMPLETED",
+                "round_index": task.round_index,
+                "output": commit_output,
+                "agent_result": lr,
+            }
+            wrapped["committed_task_commits"] = commit_store
+        return wrapped
 
     def _mark_write_stage(state: AgentState, result: dict[str, Any]) -> dict[str, Any]:
         schema = dict(result.get("document_schema") or state.get("document_schema") or {})
@@ -1652,22 +1725,143 @@ def build_research_rag_graph(
         return dispatch_next_node("reader_node", state, comparison_plan=comparison_enabled)
 
     def _parallel_dispatch_node(state: AgentState) -> dict[str, Any]:
-        """Execute a Supervisor-dispatched batch of retrieval `AgentTask`s via `TaskScheduler`,
-        enforcing per-task `priority`, intra-batch `dependencies`, and `deadline_seconds`."""
+        """Execute a Supervisor-dispatched batch of `AgentTask`s across ANY authorized specialist role(s)
+        via `AgentTaskAdapter` + `AgentTaskExecutor` + `TaskScheduler`, enforcing per-task `priority`,
+        `depends_on_success` / `depends_on_terminal`, `deadline_seconds` / `deadline_at`, two-tier
+        concurrency bounds, and idempotent commit reconciliation on resume."""
         pending_raw = [dict(t) for t in (state.get("pending_tasks") or []) if isinstance(t, dict)]
         if not pending_raw:
             return {"pending_tasks": []}
         raw_tasks = [AgentTask.from_dict(item) for item in pending_raw]
-        # Stable priority ordering: higher `AgentTask.priority` enters TaskScheduler ready queue first.
-        ordered_tasks = [
+        ordered_preview = [
             task for _, task in sorted(
                 enumerate(raw_tasks),
                 key=lambda pair: (-int(pair[1].priority or 0), pair[0]),
             )
         ]
-        batch_kind = str((ordered_tasks[0].metadata or {}).get("batch_kind") or "sub_query")
+        batch_kind = str((ordered_preview[0].metadata or {}).get("batch_kind") or "sub_query")
         top_k = max(4, int(state.get("top_k") or 10))
         round_idx = int(state.get("retry_count") or 0)
+
+        requested_conc = next(
+            (
+                (t.metadata or {}).get("max_concurrency")
+                for t in ordered_preview
+                if (t.metadata or {}).get("max_concurrency") is not None
+            ),
+            None,
+        )
+        if requested_conc is not None:
+            try:
+                max_conc = max(1, min(int(requested_conc), len(ordered_preview), MAX_PER_RUN_CONCURRENT_TASKS))
+            except (TypeError, ValueError):
+                max_conc = min(2, len(ordered_preview), MAX_PER_RUN_CONCURRENT_TASKS)
+        else:
+            max_conc = min(2, len(ordered_preview), MAX_PER_RUN_CONCURRENT_TASKS)
+
+        all_explicit_deadlines = all(
+            t.deadline_seconds is not None and float(t.deadline_seconds) > 0 for t in ordered_preview
+        )
+        timeout_values = [
+            float(t.deadline_seconds) if (t.deadline_seconds is not None and float(t.deadline_seconds) > 0) else 75.0
+            for t in ordered_preview
+        ]
+        if all_explicit_deadlines:
+            run_timeout_s = max(1.0, min(150.0, sum(timeout_values) + 5.0))
+        else:
+            run_timeout_s = max(150.0, max(timeout_values) + 5.0)
+
+        def _exec_retrieval_runner(branch_state: dict[str, Any]) -> dict[str, Any]:
+            with use_run_config(run_config):
+                if pilot_enabled and _accepts_kwarg(run_agents["retrieval"], "parallel_search"):
+                    return run_agents["retrieval"](branch_state, parallel_search=True)
+                return run_agents["retrieval"](branch_state)
+
+        def _exec_reader_runner(branch_state: dict[str, Any]) -> dict[str, Any]:
+            with use_run_config(run_config):
+                scoped_in = branch_state
+                if not enable_reader_handoff or branch_state.get("enable_reader_handoff") is False:
+                    scoped_in = {**branch_state, "enable_reader_handoff": False}
+                out = run_agents["reader"](scoped_in)
+                if not comparison_enabled:
+                    out = add_figure_evidence(scoped_in, out, reader_mode)
+                    out = add_vision_equation_evidence(scoped_in, out, reader_mode)
+                schema = {
+                    **(scoped_in.get("document_schema") or {}),
+                    **(out.get("document_schema") or {}),
+                }
+                schema["evidence_store"] = EvidenceStore.from_state({**scoped_in, **out}).to_dict()
+                src_lang = detect_corpus_language(
+                    out.get("source_units") or scoped_in.get("source_units") or scoped_in.get("retrieved_docs"),
+                    default=scoped_in.get("source_language") or "en",
+                )
+                return {**out, "document_schema": schema, "source_language": src_lang}
+
+        def _exec_summarizer_runner(branch_state: dict[str, Any]) -> dict[str, Any]:
+            with use_run_config(run_config):
+                out = run_agents["summarizer"](branch_state)
+                out = {**out, "draft_revision_needed": False}
+                schema = dict(out.get("document_schema") or branch_state.get("document_schema") or {})
+                schema["evidence_store"] = EvidenceStore.from_state({**branch_state, **out}).to_dict()
+                return {**out, "document_schema": schema}
+
+        def _exec_fact_checker_runner(branch_state: dict[str, Any]) -> dict[str, Any]:
+            with use_run_config(run_config):
+                out = run_agents["fact_checker"](branch_state)
+                snap = {**branch_state, **out}
+                schema = dict(out.get("document_schema") or branch_state.get("document_schema") or {})
+                schema["evidence_store"] = EvidenceStore.from_state(snap).to_dict()
+                schema["verification_result"] = VerificationResult.from_state(snap).to_dict()
+                return {**out, "document_schema": schema}
+
+        def _exec_writer_runner(branch_state: dict[str, Any]) -> dict[str, Any]:
+            with use_run_config(run_config):
+                gated_state, gate_audit = apply_publication_gate(branch_state, is_escalation=False)
+                writer_fn = write_visual_answer if figure_context(gated_state).get("explicit") else run_agents["writer"]
+                out = write_with_citation_audit(gated_state, writer_fn)
+                out["document_schema"] = {
+                    **(gated_state.get("document_schema") or {}),
+                    **(out.get("document_schema") or {}),
+                }
+                out["budget_exhausted"] = bool(gate_audit["budget_exhausted"])
+                out["verification_incomplete"] = bool(gate_audit["verification_incomplete"])
+                out["research_completed"] = bool(gate_audit["research_completed"])
+                out["reasoning_trace"] = [*(out.get("reasoning_trace") or []), gate_audit]
+                if branch_state.get("critic_action") == "lower_confidence" or gate_audit["verification_incomplete"]:
+                    out["confidence"] = "low"
+                else:
+                    out.setdefault("confidence", "high" if gated_state.get("verified_claims") else "low")
+                return _mark_write_stage(branch_state, attach_answer_figures(branch_state, out))
+
+        def _exec_scout_runner(branch_state: dict[str, Any]) -> dict[str, Any]:
+            with use_run_config(run_config):
+                return scout.run(branch_state)
+
+        executor_runners: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] = {
+            "scout": _exec_scout_runner,
+            "retrieval": _exec_retrieval_runner,
+            "reader": _exec_reader_runner,
+            "summarizer": _exec_summarizer_runner,
+            "fact_checker": _exec_fact_checker_runner,
+            "writer": _exec_writer_runner,
+        }
+
+        executor = AgentTaskExecutor(
+            executor_runners,
+            max_concurrency=max_conc,
+            run_timeout_seconds=run_timeout_s,
+            concurrency_limiter=get_default_concurrency_limiter(),
+        )
+        exec_batch = executor.execute_tasks(
+            raw_tasks,
+            state,
+            committed_commits=state.get("committed_task_commits"),
+            external_task_statuses=_collect_run_task_statuses(state),
+        )
+
+        ordered_tasks = exec_batch.ordered_tasks or ordered_preview
+        outcomes = exec_batch.outcomes
+        skipped_committed_set = set(exec_batch.skipped_committed_ids)
         child_task_ids = [t.task_id for t in ordered_tasks]
         child_task_id_set = set(child_task_ids)
 
@@ -1693,137 +1887,7 @@ def build_research_rag_graph(
             str(state.get("run_id") or "").strip() or None
         )
 
-        def _run_one_task(t: AgentTask) -> dict[str, Any]:
-            raise_if_task_cancelled(f"parallel_dispatch:{t.task_id}")
-            meta = t.metadata or {}
-            branch_state: dict[str, Any] = {**state, "pending_tasks": [t.to_dict()]}
-            if meta.get("target_pdf"):
-                branch_state["pdf_path"] = str(meta["target_pdf"])
-                branch_state["pdf_paths"] = [str(meta["target_pdf"])]
-            elif meta.get("target_query"):
-                branch_state["query"] = str(meta["target_query"])
-                branch_state["sub_queries"] = [str(meta["target_query"])]
-            with use_run_config(run_config):
-                if pilot_enabled and _accepts_kwarg(run_agents["retrieval"], "parallel_search"):
-                    return run_agents["retrieval"](branch_state, parallel_search=True)
-                return run_agents["retrieval"](branch_state)
-
-        run_task_statuses = _collect_run_task_statuses(state)
-        invalid_dep_errors: dict[str, Exception] = {}
-
-        async def _execute_batch() -> dict[str, Any]:
-            plan_tasks: list[ResearchTask] = []
-            external_sentinels: dict[str, ResearchTask] = {}
-            by_id: dict[str, AgentTask] = {}
-            policies: dict[str, TaskPolicy] = {}
-
-            for t in ordered_tasks:
-                by_id[t.task_id] = t
-                meta = t.metadata or {}
-                timeout_s = (
-                    float(t.deadline_seconds)
-                    if (t.deadline_seconds is not None and float(t.deadline_seconds) > 0)
-                    else 75.0
-                )
-                try:
-                    task_retries = max(0, int(meta.get("max_retries") or 0))
-                except (TypeError, ValueError):
-                    task_retries = 0
-                policies[t.task_id] = TaskPolicy(timeout_seconds=timeout_s, max_retries=task_retries)
-
-                # Contract check 1: Reject explicit self-dependency instead of silently dropping it.
-                if t.task_id in t.dependencies:
-                    invalid_dep_errors[t.task_id] = InvalidTaskDependencyError(
-                        f"Task {t.task_id!r} cannot depend on itself."
-                    )
-                    plan_tasks.append(ResearchTask(id=t.task_id, status=TaskStatus.FAILED))
-                    continue
-
-                dep_mode = str(meta.get("dependency_mode") or "success").strip().lower()
-                intra_deps = [dep for dep in t.dependencies if dep in child_task_id_set]
-                ext_deps = [dep for dep in t.dependencies if dep not in child_task_id_set]
-
-                success_deps: list[str] = list(intra_deps) if dep_mode != "terminal" else []
-                terminal_deps: list[str] = list(intra_deps) if dep_mode == "terminal" else []
-
-                # Contract check 2: Verify out-of-batch dependencies against Blackboard run history.
-                for ext_dep in ext_deps:
-                    ext_status = run_task_statuses.get(ext_dep)
-                    if dep_mode == "terminal":
-                        if ext_status is not None and ext_status.is_terminal:
-                            external_sentinels.setdefault(ext_dep, ResearchTask(id=ext_dep, status=ext_status))
-                            terminal_deps.append(ext_dep)
-                        else:
-                            # Unknown / non-terminal external dependency blocks execution via `depends_on_success`.
-                            external_sentinels.setdefault(ext_dep, ResearchTask(id=ext_dep, status=TaskStatus.FAILED))
-                            success_deps.append(ext_dep)
-                    else:
-                        resolved_status = (
-                            ext_status
-                            if (ext_status is not None and ext_status.is_terminal)
-                            else TaskStatus.FAILED
-                        )
-                        external_sentinels.setdefault(ext_dep, ResearchTask(id=ext_dep, status=resolved_status))
-                        success_deps.append(ext_dep)
-
-                plan_tasks.append(
-                    ResearchTask(
-                        id=t.task_id,
-                        depends_on_success=tuple(dict.fromkeys(success_deps)),
-                        depends_on_terminal=tuple(dict.fromkeys(terminal_deps)),
-                    )
-                )
-
-            requested_conc = next(
-                (
-                    (t.metadata or {}).get("max_concurrency")
-                    for t in ordered_tasks
-                    if (t.metadata or {}).get("max_concurrency") is not None
-                ),
-                None,
-            )
-            if requested_conc is not None:
-                try:
-                    max_conc = max(1, min(int(requested_conc), len(ordered_tasks), MAX_PER_RUN_CONCURRENT_TASKS))
-                except (TypeError, ValueError):
-                    max_conc = min(2, len(ordered_tasks), MAX_PER_RUN_CONCURRENT_TASKS)
-            else:
-                max_conc = min(2, len(ordered_tasks), MAX_PER_RUN_CONCURRENT_TASKS)
-
-            all_explicit_deadlines = all(
-                t.deadline_seconds is not None and float(t.deadline_seconds) > 0 for t in ordered_tasks
-            )
-            total_timeouts = sum(float(p.timeout_seconds or 75.0) for p in policies.values())
-            max_timeout = max(float(p.timeout_seconds or 75.0) for p in policies.values())
-            if all_explicit_deadlines:
-                run_timeout_s = max(1.0, min(150.0, total_timeouts + 5.0))
-            else:
-                run_timeout_s = max(150.0, max_timeout + 5.0)
-
-            all_plan_tasks = [*external_sentinels.values(), *plan_tasks]
-            scheduler = TaskScheduler(
-                all_plan_tasks,
-                max_concurrency=max_conc,
-                task_policies=policies,
-                run_timeout_seconds=run_timeout_s,
-                concurrency_limiter=GLOBAL_PROCESS_CONCURRENCY_LIMITER,
-            )
-
-            async def _exec(rtask: ResearchTask, _deps: Any) -> dict[str, Any]:
-                return await run_in_thread_cancellable(_run_one_task, by_id[rtask.id])
-
-            raw_outcomes = await scheduler.run(_exec)
-            filtered: dict[str, Any] = {}
-            for tid in child_task_ids:
-                if tid in invalid_dep_errors:
-                    filtered[tid] = TaskOutcome(TaskStatus.FAILED, error=invalid_dep_errors[tid], attempts=0)
-                else:
-                    filtered[tid] = raw_outcomes[tid]
-            return filtered
-
-        outcomes = run_coro_sync(_execute_batch())
-
-        # Unified RRF merge + multi-branch provenance + pre-truncation seen_chunks & no_new_evidence
+        # Unified RRF merge + multi-branch provenance + pre-truncation seen_chunks & multi-role telemetry
         completed_ids: list[str] = []
         failed_ids: list[str] = []
         skipped_ids: list[str] = []
@@ -1834,12 +1898,13 @@ def build_research_rag_graph(
         path_by_task: dict[str, str] = {}
         branch_messages: list[dict[str, Any]] = []
         branch_schedule_traces: list[dict[str, Any]] = []
-        branch_tools_used: list[str] = ["task_scheduler_parallel_batch"]
+        branch_tools_used: list[str] = ["agent_task_executor", "task_scheduler_parallel_batch"]
         branch_summaries: list[dict[str, Any]] = []
+        has_retrieval_tasks = any(t.role == "retrieval" for t in ordered_tasks)
 
         for t in ordered_tasks:
             meta = t.metadata or {}
-            t_pdf = str(meta.get("target_pdf") or "").strip() or None
+            t_pdf = str(meta.get("target_doc_id") or meta.get("target_pdf") or "").strip() or None
             t_query = str(meta.get("target_query") or "").strip()
             doc_path_by_branch[t.task_id] = t_pdf
             if t_query:
@@ -1848,29 +1913,42 @@ def build_research_rag_graph(
                 path_by_task[t.task_id] = t_pdf
 
             outcome = outcomes.get(t.task_id)
-            if outcome and outcome.status == TaskStatus.COMPLETED and isinstance(outcome.output, dict):
+            commit_rec = exec_batch.committed_commits.get(t.task_id) or {}
+            commit_id = commit_rec.get("commit_id")
+            resolved_out = (
+                outcome.output
+                if (outcome is not None and isinstance(outcome.output, dict))
+                else (commit_rec.get("output") if isinstance(commit_rec.get("output"), dict) else None)
+            )
+            if outcome and outcome.status == TaskStatus.COMPLETED and isinstance(resolved_out, dict):
                 completed_ids.append(t.task_id)
-                branch_outputs.append((t.task_id, outcome.output))
-                for ev in outcome.output.get("reasoning_trace") or []:
+                if t.role == "retrieval":
+                    branch_outputs.append((t.task_id, resolved_out))
+                for ev in resolved_out.get("reasoning_trace") or []:
                     if isinstance(ev, dict) and ev.get("action") == "retrieval_task_schedule":
                         branch_schedule_traces.append(ev)
-                for tool_name in outcome.output.get("tools_used") or []:
+                for tool_name in resolved_out.get("tools_used") or []:
                     if isinstance(tool_name, str) and tool_name.strip() and tool_name not in branch_tools_used:
                         branch_tools_used.append(tool_name)
-                branch_docs = [d for d in (outcome.output.get("retrieved_docs") or []) if isinstance(d, dict)]
+                branch_docs = [d for d in (resolved_out.get("retrieved_docs") or []) if isinstance(d, dict)]
+                branch_units = [u for u in (resolved_out.get("source_units") or []) if isinstance(u, dict)]
                 branch_summaries.append({
                     "id": t.task_id,
                     "task_id": t.task_id,
+                    "role": t.role,
                     "status": "COMPLETED",
-                    "attempts": int(getattr(outcome, "attempts", 1) or 1),
-                    "hits": len(branch_docs),
+                    "attempts": int(getattr(outcome, "attempts", 0) or (0 if t.task_id in skipped_committed_set else 1)),
+                    "hits": len(branch_docs) if t.role == "retrieval" else len(branch_units),
                     "retrieved_count": len(branch_docs),
+                    "source_units_count": len(branch_units),
+                    "commit_id": commit_id,
+                    "skipped_committed": t.task_id in skipped_committed_set,
                     "error": None,
                     "priority": t.priority,
                     "deadline_seconds": t.deadline_seconds,
                     "dependencies": list(t.dependencies),
-                    "target_pdf": meta.get("target_pdf"),
-                    "target_query": meta.get("target_query"),
+                    "target_pdf": t_pdf,
+                    "target_query": t_query or None,
                 })
                 branch_messages.append(make_agent_message(
                     sender=t.role,
@@ -1884,7 +1962,11 @@ def build_research_rag_graph(
                     run_id=t.run_id or (str(state.get("run_id") or "").strip() or None),
                     focus=t.focus,
                     summary={
+                        "role": t.role,
+                        "commit_id": commit_id,
+                        "skipped_committed": t.task_id in skipped_committed_set,
                         "retrieved_count": len(branch_docs),
+                        "source_units_count": len(branch_units),
                         "batch_kind": batch_kind,
                         "batch_id": batch_id,
                     },
@@ -1896,6 +1978,7 @@ def build_research_rag_graph(
                 branch_summaries.append({
                     "id": t.task_id,
                     "task_id": t.task_id,
+                    "role": t.role,
                     "status": str(TaskStatus.SKIPPED),
                     "attempts": int(getattr(outcome, "attempts", 0) or 0),
                     "hits": 0,
@@ -1905,8 +1988,8 @@ def build_research_rag_graph(
                     "priority": t.priority,
                     "deadline_seconds": t.deadline_seconds,
                     "dependencies": list(t.dependencies),
-                    "target_pdf": meta.get("target_pdf"),
-                    "target_query": meta.get("target_query"),
+                    "target_pdf": t_pdf,
+                    "target_query": t_query or None,
                 })
                 branch_messages.append(make_agent_message(
                     sender=t.role,
@@ -1920,6 +2003,7 @@ def build_research_rag_graph(
                     run_id=t.run_id or (str(state.get("run_id") or "").strip() or None),
                     focus=t.focus,
                     summary={
+                        "role": t.role,
                         "batch_kind": batch_kind,
                         "batch_id": batch_id,
                         "blocked_by": blocked_by,
@@ -1941,6 +2025,7 @@ def build_research_rag_graph(
                 branch_summaries.append({
                     "id": t.task_id,
                     "task_id": t.task_id,
+                    "role": t.role,
                     "status": st_str,
                     "attempts": int(getattr(outcome, "attempts", 0) or 0) if outcome is not None else 0,
                     "hits": 0,
@@ -1949,8 +2034,8 @@ def build_research_rag_graph(
                     "priority": t.priority,
                     "deadline_seconds": t.deadline_seconds,
                     "dependencies": list(t.dependencies),
-                    "target_pdf": meta.get("target_pdf"),
-                    "target_query": meta.get("target_query"),
+                    "target_pdf": t_pdf,
+                    "target_query": t_query or None,
                 })
                 branch_messages.append(make_agent_message(
                     sender=t.role,
@@ -1963,20 +2048,27 @@ def build_research_rag_graph(
                     correlation_id=t.correlation_id or batch_corr,
                     run_id=t.run_id or (str(state.get("run_id") or "").strip() or None),
                     focus=t.focus,
-                    summary={"batch_kind": batch_kind, "batch_id": batch_id, "error": err_name},
+                    summary={"role": t.role, "batch_kind": batch_kind, "batch_id": batch_id, "error": err_name},
                     round_index=round_idx,
                 ))
 
-        effective_limit = max(top_k, len(ordered_tasks) * 2)
         prev_seen_list = list(state.get("seen_chunks") or [])
-        merged_docs, merged_seen, no_new_ev = merge_parallel_branch_results(
-            branch_outputs,
-            top_k=effective_limit,
-            guarantee_top_per_branch=True,
-            previous_seen_chunks=prev_seen_list,
-            round_index=round_idx,
-            doc_path_by_branch=doc_path_by_branch,
-        )
+        if has_retrieval_tasks:
+            effective_limit = max(top_k, len(ordered_tasks) * 2)
+            merged_docs, merged_seen, no_new_ev = merge_parallel_branch_results(
+                branch_outputs,
+                top_k=effective_limit,
+                guarantee_top_per_branch=True,
+                previous_seen_chunks=prev_seen_list,
+                round_index=round_idx,
+                doc_path_by_branch=doc_path_by_branch,
+            )
+        else:
+            merged_docs = list(exec_batch.merged_state_update.get("retrieved_docs") or state.get("retrieved_docs") or [])
+            merged_seen = list(exec_batch.merged_state_update.get("seen_chunks") or prev_seen_list)
+            no_new_ev = False
+
+        envelope_role = exec_batch.terminal_role or ordered_tasks[-1].role or "retrieval"
         canonical_tasks = build_dag_task_summaries(
             outcomes,
             query_by_task=query_by_task or None,
@@ -1986,8 +2078,12 @@ def build_research_rag_graph(
         batch_trace = {
             "agent": "task_scheduler",
             "action": "supervisor_parallel_batch_completed",
+            "executor": "AgentTaskExecutor",
             "batch_id": batch_id,
             "batch_kind": batch_kind,
+            "executed_roles": list(exec_batch.executed_roles),
+            "terminal_role": envelope_role,
+            "skipped_committed_ids": list(exec_batch.skipped_committed_ids),
             "total_tasks": len(ordered_tasks),
             "completed_tasks": len(completed_ids),
             "failed_tasks": len(failed_ids),
@@ -2038,11 +2134,12 @@ def build_research_rag_graph(
         lead_task = ordered_tasks[0]
         lead_meta = lead_task.metadata or {}
         if lead_task.sender != "supervisor" and lead_meta.get("signature"):
+            receipt_role = lead_task.role or envelope_role
             handoff_receipt = {
                 "action": "agent_handoff_received",
-                "agent": "retrieval",
+                "agent": receipt_role,
                 "sender": lead_task.sender,
-                "recipient": "retrieval",
+                "recipient": receipt_role,
                 "reason": lead_task.reason,
                 "signature": lead_meta.get("signature"),
                 "retry_count": lead_task.round_index,
@@ -2050,43 +2147,62 @@ def build_research_rag_graph(
             }
             if lead_meta.get("decision_id"):
                 handoff_receipt["decision_id"] = lead_meta["decision_id"]
+            if envelope_role == "retrieval":
+                h_outcome_status = "no_new_evidence" if batch_no_new else "evidence_retrieved"
+            elif envelope_role == "reader":
+                h_outcome_status = (
+                    "units_extracted"
+                    if (exec_batch.merged_state_update.get("source_units") or [])
+                    else "no_units"
+                )
+            else:
+                h_outcome_status = "completed"
             handoff_outcome = {
                 "action": "handoff_outcome_recorded",
-                "agent": "retrieval",
+                "agent": receipt_role,
                 "sender": lead_task.sender,
-                "recipient": "retrieval",
+                "recipient": receipt_role,
                 "signature": lead_meta.get("signature"),
                 "decision_id": lead_meta.get("decision_id"),
                 "task_id": batch_id,
-                "outcome_status": "no_new_evidence" if batch_no_new else "evidence_retrieved",
+                "outcome_status": h_outcome_status,
             }
             batch_trace_entries = [handoff_receipt, *batch_trace_entries, handoff_outcome]
 
         batch_update: dict[str, Any] = {
-            "retrieved_docs": merged_docs,
-            "seen_chunks": merged_seen,
-            "no_new_evidence": batch_no_new,
+            **exec_batch.merged_state_update,
+            "committed_task_commits": dict(exec_batch.committed_commits),
             "tools_used": branch_tools_used,
             "agent_messages": branch_messages,
             "reasoning_trace": batch_trace_entries,
         }
-        existing_schema = dict(state.get("document_schema") or {})
+        if has_retrieval_tasks:
+            batch_update["retrieved_docs"] = merged_docs
+            batch_update["seen_chunks"] = merged_seen
+            batch_update["no_new_evidence"] = batch_no_new
+
+        existing_schema = {
+            **(state.get("document_schema") or {}),
+            **(batch_update.get("document_schema") or {}),
+        }
         if batch_kind == "document":
             existing_schema["document_fanout"] = canonical_dag_trace
-        if isinstance(existing_schema.get("research_dag"), dict):
+        if has_retrieval_tasks and isinstance(existing_schema.get("research_dag"), dict):
             existing_schema["research_dag"] = sync_dag_manifest_from_retrieval(
                 existing_schema["research_dag"],
-                canonical_dag_trace if batch_kind == "sub_query" else None,
+                canonical_dag_trace if batch_kind != "document" else None,
                 retrieved_count=len(merged_docs),
                 round_index=int(state.get("dag_round_index") or 0),
             )
-            batch_update["document_schema"] = existing_schema
-        elif batch_kind == "document":
-            batch_update["document_schema"] = existing_schema
+        existing_schema["evidence_store"] = EvidenceStore.from_state({**state, **batch_update}).to_dict()
+        batch_update["document_schema"] = existing_schema
+
+        if isinstance(exec_batch.terminal_output.get("agent_decision"), dict):
+            batch_update["agent_decision"] = exec_batch.terminal_output["agent_decision"]
 
         batch_task = AgentTask(
-            role="retrieval",
-            objective=f"Aggregate parallel {batch_kind} retrieval batch ({len(ordered_tasks)} branches)",
+            role=envelope_role,
+            objective=f"Aggregate parallel {batch_kind} batch ({len(ordered_tasks)} tasks)",
             sender="supervisor",
             reason=f"parallel_{batch_kind}_batch",
             round_index=round_idx,
@@ -2099,13 +2215,14 @@ def build_research_rag_graph(
             metadata={
                 "parallel_batch": True,
                 "is_aggregate_batch": True,
+                "executor": "AgentTaskExecutor",
                 "batch_id": batch_id,
                 "batch_kind": batch_kind,
                 "child_task_ids": child_task_ids,
             },
         )
-        return _attach_protocol_envelope(
-            "retrieval",
+        wrapped = _attach_protocol_envelope(
+            envelope_role,
             state,
             batch_update,
             batch_task,
@@ -2113,6 +2230,10 @@ def build_research_rag_graph(
             child_task_ids=tuple(child_task_ids),
             summary_extra={
                 "parallel_batch": True,
+                "executor": "AgentTaskExecutor",
+                "executed_roles": list(exec_batch.executed_roles),
+                "terminal_role": envelope_role,
+                "skipped_committed_count": len(exec_batch.skipped_committed_ids),
                 "batch_id": batch_id,
                 "batch_kind": batch_kind,
                 "child_task_count": len(child_task_ids),
@@ -2122,6 +2243,8 @@ def build_research_rag_graph(
                 "cancelled_tasks": len(cancelled_ids),
             },
         )
+        wrapped["agent_decision"] = None
+        return wrapped
 
     def _make_graph_node(
         fn: Callable[[AgentState], dict[str, Any]],
