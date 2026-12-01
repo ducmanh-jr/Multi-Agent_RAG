@@ -455,7 +455,7 @@ def run():
                         is_ready = True
                         pbar.update(total_seconds - s - 1)
                         break
-                    if trans_st == "failed" or runtime_st == "error":
+                    if trans_st in ("failed", "error") or runtime_st == "error":
                         fail_reason = payload.get("transition_message") or payload.get("last_error") or "Worker startup failed"
                         break
             except Exception:
