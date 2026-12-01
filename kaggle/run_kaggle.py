@@ -11,8 +11,68 @@ import shutil
 import time
 import hashlib
 import json
+import re
 import urllib.request
 import zipfile
+
+
+def _open_cloudflare_tunnel(port: int = 8000, max_attempts: int = 3):
+    """Opens a Cloudflare quick tunnel with retry and direct cloudflared CLI fallback."""
+    last_err = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            from pycloudflared import try_cloudflare
+            tunnel = try_cloudflare(port=port, verbose=True)
+            url = str(getattr(tunnel, "tunnel", "") or "").rstrip("/")
+            if url.startswith("https://"):
+                return url, None
+        except Exception as exc:
+            last_err = exc
+            print(f"    ⚠️ pycloudflared lần {attempt}/{max_attempts} thất bại: {exc}")
+            if attempt < max_attempts:
+                time.sleep(3)
+
+    # Fallback: launch cloudflared binary directly and parse trycloudflare.com URL from stderr/stdout
+    print("    🔄 Chuyển sang khởi chạy trực tiếp cloudflared CLI...")
+    cf_bin = shutil.which("cloudflared")
+    if not cf_bin:
+        cf_bin = "/tmp/cloudflared"
+        if not os.path.exists(cf_bin):
+            dl_url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+            urllib.request.urlretrieve(dl_url, cf_bin)
+        os.chmod(cf_bin, 0o755)
+
+    proc = subprocess.Popen(
+        [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        bufsize=1,
+    )
+    url_pattern = re.compile(r"(https://[a-zA-Z0-9-]+\.trycloudflare\.com)")
+    deadline = time.time() + 45
+    collected_logs: list[str] = []
+    try:
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            line = proc.stdout.readline() if proc.stdout else ""
+            if not line:
+                time.sleep(0.2)
+                continue
+            collected_logs.append(line.strip())
+            m = url_pattern.search(line)
+            if m:
+                return m.group(1).rstrip("/"), proc
+    except Exception as exc:
+        last_err = exc
+
+    try:
+        proc.terminate()
+    except Exception:
+        pass
+    tail = "\n".join(collected_logs[-10:])
+    raise RuntimeError(f"Cloudflared failed to start after {max_attempts} attempts ({last_err}). Logs:\n{tail}")
 
 def format_bytes(size):
     for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
@@ -438,12 +498,10 @@ def run():
         print(f"    (Thông tin VRAM chi tiết: {e})")
 
     # -------------------------------------------------------------------------
-    # 5. Open Cloudflare Tunnel
+    # 5. Open Cloudflare Tunnel (with retry + direct cloudflared CLI fallback)
     # -------------------------------------------------------------------------
     print("\n🌐 Đang mở đường hầm bảo mật Cloudflare Tunnel...")
-    from pycloudflared import try_cloudflare
-    tunnel = try_cloudflare(port=8000)
-    tunnel_url = tunnel.tunnel.rstrip("/")
+    tunnel_url, _tunnel_proc = _open_cloudflare_tunnel(port=8000, max_attempts=3)
 
     # -------------------------------------------------------------------------
     # 6. Beautiful Link Output Banner
