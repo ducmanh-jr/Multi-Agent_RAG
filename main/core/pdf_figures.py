@@ -21,13 +21,30 @@ _CAPTION = re.compile(
 _FIGURE_ID = re.compile(r"fig-[0-9a-f]{24}-p[1-9]\d*-f[1-9]\d*")
 
 
+_PDF_LIGATURE_MAP = str.maketrans({
+    "ﬁ": "fi",
+    "ﬂ": "fl",
+    "ﬀ": "ff",
+    "ﬃ": "ffi",
+    "ﬄ": "ffl",
+    "þ": "+",
+})
+
+
+def _clean_pdf_caption_text(text: str) -> str:
+    """Normalize common PDF Symbol-font/ligature artifacts (e.g. Oxford `þ` -> `+`)."""
+    cleaned = (text or "").translate(_PDF_LIGATURE_MAP)
+    cleaned = re.sub(r"\(\s*\+\s*", "(+ ", cleaned)
+    return re.sub(r"\s+", " ", cleaned).strip()
+
+
 def _text_blocks(page):
     flags = fitz.TEXTFLAGS_DICT & ~fitz.TEXT_PRESERVE_IMAGES
     groups = []
     for block in page.get_text("dict", flags=flags)["blocks"]:
         lines = []
         for line in block.get("lines", []):
-            text = "".join(span["text"] for span in line["spans"]).strip()
+            text = _clean_pdf_caption_text("".join(span["text"] for span in line["spans"]))
             if not text:
                 continue
             box = fitz.Rect(line["bbox"])
@@ -262,7 +279,7 @@ def figure_reference(figure: dict, query_terms: set[str]) -> dict | None:
         origin = figure["page_no"] - 1
         for page_index in range(max(0, origin - 2), min(len(doc), origin + 3)):
             for block in doc[page_index].get_text("blocks"):
-                text = " ".join(block[4].split())
+                text = _clean_pdf_caption_text(block[4])
                 if not mention.search(text) or (figure["caption"] and text.startswith(figure["caption"])):
                     continue
                 # Keep an initial 'Fig.' abbreviation attached to its number.

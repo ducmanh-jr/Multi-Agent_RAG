@@ -128,8 +128,17 @@
       ctx.rotate(this.rotation);
       ctx.fillStyle = this.color;
 
-      // Soft opacity for pleasant background contrast
-      ctx.globalAlpha = (this.color === '#E8F0FE' || this.color === '#DADCE0') ? 0.9 : 0.7;
+      // Soft opacity with gentle central fade so confetti never obscures hero typography
+      let baseAlpha = (this.color === '#E8F0FE' || this.color === '#DADCE0') ? 0.55 : 0.42;
+      const cx = width * 0.5;
+      const cy = height * 0.4;
+      const nx = (this.x - cx) / Math.max(260, width * 0.24);
+      const ny = (this.y - cy) / Math.max(150, height * 0.22);
+      const centerDist = Math.sqrt(nx * nx + ny * ny);
+      if (centerDist < 1.15) {
+        baseAlpha *= Math.max(0.08, (centerDist / 1.15) * 0.55);
+      }
+      ctx.globalAlpha = baseAlpha;
 
       // Subtle shadow for depth
       ctx.shadowColor = 'rgba(0, 0, 0, 0.05)';
@@ -190,11 +199,13 @@
   });
 
   function animate() {
-    ctx.clearRect(0, 0, width, height);
+    if (!document.body.classList.contains('reading-mode')) {
+      ctx.clearRect(0, 0, width, height);
 
-    for (let i = 0; i < particles.length; i++) {
-      particles[i].update(mouseX, mouseY);
-      particles[i].draw();
+      for (let i = 0; i < particles.length; i++) {
+        particles[i].update(mouseX, mouseY);
+        particles[i].draw();
+      }
     }
 
     requestAnimationFrame(animate);

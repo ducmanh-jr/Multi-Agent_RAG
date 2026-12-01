@@ -640,6 +640,21 @@ def build_academic_report(
         r"\\(?:begin\{|frac|dfrac|sum|prod|int|sqrt|leftarrow|gets|widehat|widetilde|nabla|mathbb\{E\}|mathcal\{N\}|left\s*[\[\(\{])"
     )
 
+    def _clean_post_display_math_tail(tail_text: str) -> str:
+        """
+        Strips orphan leading `,` / `;` / `.` immediately following a promoted display-math block
+        (e.g. `, trong đó $A_i$...` -> `Trong đó $A_i$...`) so the continuation paragraph reads cleanly.
+        """
+        cleaned = (tail_text or "").lstrip()
+        if not cleaned:
+            return ""
+        if cleaned[0] in ",;.":
+            rest = cleaned[1:].lstrip()
+            if rest and rest[0].isalpha() and rest[0].islower():
+                rest = rest[0].upper() + rest[1:]
+            return rest
+        return cleaned
+
     def _promote_large_inline_math(ln: str) -> str:
         """
         Promotes complex inline `$...$` equations (matrices `\\begin{bmatrix}`, multi-level fractions,
@@ -671,7 +686,7 @@ def build_academic_report(
         after = ln[target_m.end() :].lstrip()
         # If only trailing period + citation(s) remain after the promoted equation (e.g. `. [1]`),
         # attach the citation cleanly to the intro sentence so no orphan `. [1]` floats below `$$`.
-        m_only_cite = re.match(r"^\.?\s*((?:\[\d+\]\s*)+)\.?$", after)
+        m_only_cite = re.match(r"^[.,;]?\s*((?:\[\d+\]\s*)+)\.?$", after)
         if m_only_cite:
             cite_str = m_only_cite.group(1).strip()
             if before:
@@ -679,8 +694,8 @@ def build_academic_report(
                 after = ""
             else:
                 after = cite_str
-        elif after.startswith("."):
-            after = after[1:].lstrip()
+        else:
+            after = _clean_post_display_math_tail(after)
         parts_out = []
         if before:
             parts_out.append(before)
@@ -701,8 +716,14 @@ def build_academic_report(
                 return f"{prefix_cite}\n\n$$\n{eq_body}\n$$\n\n"
 
             out = re.sub(
-                r"[ \t]*\$\$\s*([\s\S]*?)\s*\$\$[ \t]*(?:\.?\s*((?:\[\d+\]\s*)+)(?=\s*(?:\n|$)))?",
+                r"[ \t]*\$\$\s*([\s\S]*?)\s*\$\$[ \t]*(?:[.,;]?\s*((?:\[\d+\]\s*)+)(?=\s*(?:\n|$)))?",
                 _norm_disp,
+                out,
+            )
+            # Clean any orphan leading comma/semicolon at the start of a paragraph immediately after `$$`
+            out = re.sub(
+                r"(\n\$\$\n\n)[,;][ \t]+([a-zà-ỹ])",
+                lambda m: m.group(1) + m.group(2).upper(),
                 out,
             )
 
@@ -730,7 +751,7 @@ def build_academic_report(
                     eq_s = ln_fixed[eq_start:eq_end].strip().rstrip(".")
                     prefix = _wrap_inline_latex_prose(ln_fixed[:eq_start].rstrip())
                     suffix = ln_fixed[eq_end:].lstrip()
-                    m_only_cite = re.match(r"^\.?\s*((?:\[\d+\]\s*)+)\.?$", suffix)
+                    m_only_cite = re.match(r"^[.,;]?\s*((?:\[\d+\]\s*)+)\.?$", suffix)
                     if m_only_cite:
                         cite_str = m_only_cite.group(1).strip()
                         if prefix:
@@ -738,8 +759,8 @@ def build_academic_report(
                             suffix = ""
                         else:
                             suffix = cite_str
-                    elif suffix.startswith("."):
-                        suffix = suffix[1:].lstrip()
+                    else:
+                        suffix = _clean_post_display_math_tail(suffix)
                     suffix = _wrap_inline_latex_prose(suffix)
                     new_lines.append(f"{prefix}\n\n$$\n{eq_s}\n$$\n\n{suffix}".strip())
                     continue

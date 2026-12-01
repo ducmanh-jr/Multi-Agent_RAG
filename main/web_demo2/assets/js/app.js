@@ -14,6 +14,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const docCount = document.getElementById("docCountBadge");
   const docSearchInput = document.getElementById("docSearchInput");
   const activeDocName = document.getElementById("activeDocName");
+  const activeScopeBar = document.getElementById("activeScopeBar");
   const autoScoutToggleBtn = document.getElementById("autoScoutToggleBtn");
 
   // Message Canvas Elements
@@ -81,11 +82,62 @@ document.addEventListener("DOMContentLoaded", () => {
     maxReflectionLoops: parseInt(localStorage.getItem("researchdesk_loops") || "2", 10),
   };
 
+  // Non-blocking Toast Notification helper (replaces intrusive browser alert())
+  function showToast(message, type = "info", duration = 2800) {
+    const container = document.getElementById("toastContainer");
+    if (!container || !message) return;
+    const item = document.createElement("div");
+    item.className = `toast-item toast-${type}`;
+    const dot = document.createElement("span");
+    dot.className = "toast-dot";
+    const textSpan = document.createElement("span");
+    textSpan.textContent = String(message).replace(/\s*\n+\s*/g, " — ");
+    item.append(dot, textSpan);
+    container.appendChild(item);
+    requestAnimationFrame(() => item.classList.add("visible"));
+    const removeAfter = Math.max(1600, duration);
+    setTimeout(() => {
+      item.classList.remove("visible");
+      setTimeout(() => {
+        if (item.parentElement) item.parentElement.removeChild(item);
+      }, 220);
+    }, removeAfter);
+  }
+  window.showResearchDeskToast = showToast;
+
+  async function copyTextToClipboard(text) {
+    const val = String(text || "");
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(val);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = val;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function closeAllMoreDotsMenus() {
+    document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
+    document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+    document.querySelectorAll(".history-item.menu-open, .doc-item.menu-open").forEach(el => el.classList.remove("menu-open"));
+  }
+
   // Close any open 3-dots menu when clicking outside
   document.addEventListener("click", (e) => {
     if (!e.target.closest(".more-dots-wrap")) {
-      document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
-      document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+      closeAllMoreDotsMenus();
     }
   });
 
@@ -191,6 +243,19 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function classifySessionDateGroup(isoStr) {
+    if (!isoStr) return "Cũ hơn";
+    const parsed = new Date(isoStr);
+    if (Number.isNaN(parsed.getTime())) return "Cũ hơn";
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startOfItem = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+    const diffDays = Math.floor((startOfToday - startOfItem) / (1000 * 60 * 60 * 24));
+    if (diffDays <= 0) return "Hôm nay";
+    if (diffDays <= 7) return "7 ngày qua";
+    return "Cũ hơn";
+  }
+
   function renderChatHistory() {
     if (!chatHistoryList) return;
     if (!state.sessions.length) {
@@ -198,7 +263,14 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    chatHistoryList.innerHTML = state.sessions.map(sess => {
+    const groupOrder = ["Hôm nay", "7 ngày qua", "Cũ hơn"];
+    const grouped = new Map(groupOrder.map(label => [label, []]));
+    state.sessions.forEach(sess => {
+      const bucket = classifySessionDateGroup(sess.updated_at || sess.created_at);
+      grouped.get(bucket).push(sess);
+    });
+
+    const renderSessionRow = (sess) => {
       const isSelected = state.activeSessionId === sess.id;
       const title = sess.title || "Cuộc trò chuyện";
       return `
@@ -234,7 +306,16 @@ document.addEventListener("DOMContentLoaded", () => {
           </div>
         </div>
       `;
-    }).join("");
+    };
+
+    const htmlParts = [];
+    for (const label of groupOrder) {
+      const items = grouped.get(label);
+      if (!items || !items.length) continue;
+      htmlParts.push(`<div class="history-date-group-label">${label}</div>`);
+      htmlParts.push(items.map(renderSessionRow).join(""));
+    }
+    chatHistoryList.innerHTML = htmlParts.join("");
 
     // Click to select session
     chatHistoryList.querySelectorAll(".history-item").forEach(item => {
@@ -250,12 +331,13 @@ document.addEventListener("DOMContentLoaded", () => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         const menu = btn.parentElement.querySelector(".more-dots-menu");
+        const row = btn.closest(".history-item");
         const isOpen = menu.classList.contains("open");
-        document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
-        document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+        closeAllMoreDotsMenus();
         if (!isOpen) {
           menu.classList.add("open");
           btn.classList.add("open");
+          if (row) row.classList.add("menu-open");
         }
       });
     });
@@ -264,7 +346,7 @@ document.addEventListener("DOMContentLoaded", () => {
     chatHistoryList.querySelectorAll(".history-rename-action").forEach(btn => {
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
-        document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
+        closeAllMoreDotsMenus();
         const id = btn.dataset.rename;
         const currentSess = state.sessions.find(s => s.id === id);
         const oldTitle = currentSess ? currentSess.title : "";
@@ -279,7 +361,7 @@ document.addEventListener("DOMContentLoaded", () => {
     chatHistoryList.querySelectorAll(".history-del-action").forEach(btn => {
       btn.addEventListener("click", async (e) => {
         e.stopPropagation();
-        document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
+        closeAllMoreDotsMenus();
         const id = btn.dataset.del;
         await deleteSession(id);
       });
@@ -463,9 +545,18 @@ document.addEventListener("DOMContentLoaded", () => {
       const lastRun = runs[runs.length - 1];
       if (lastRun) {
         state.activeRunId = lastRun.id;
-        const docId = lastRun.document_id;
-        if (docId) {
-          selectDocument(docId, false);
+        const multiIds = Array.from(new Set([
+          ...(Array.isArray(lastRun.document_ids) ? lastRun.document_ids : []),
+          ...((Array.isArray(lastRun.evidence) ? lastRun.evidence : []).map(e => e && (e.document_id || e.doc_id)).filter(Boolean)),
+        ])).filter(id => state.documents.some(d => d.id === id));
+        if (multiIds.length >= 2) {
+          state.checkedDocIds.clear();
+          multiIds.forEach(id => state.checkedDocIds.add(id));
+          state.selectedDocId = multiIds[0];
+          renderDocuments();
+          syncSidecarHeaderFromEvidence(lastRun.evidence || []);
+        } else if (lastRun.document_id) {
+          selectDocument(lastRun.document_id, false);
         }
       }
 
@@ -502,6 +593,7 @@ document.addEventListener("DOMContentLoaded", () => {
     state.activeRunId = null;
     state.activeSessionId = null;
     state.selectedDocId = null;
+    state.checkedDocIds.clear();
     localStorage.removeItem("researchdesk_active_run");
     localStorage.removeItem("researchdesk_active_session");
     updateSidecarEvidence([]);
@@ -517,6 +609,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (activeDocName) {
       activeDocName.innerHTML = state.autoScout ? '<span style="color:#1d4ed8; font-weight:600">Auto-Scout (ArXiv Toàn Cầu)</span>' : 'Chưa chọn tài liệu';
     }
+    updateDocDeleteUI();
+    renderActiveScopeBar();
     if (chatHistoryList) {
       chatHistoryList.querySelectorAll(".history-item").forEach(el => el.classList.remove("active"));
     }
@@ -538,10 +632,10 @@ document.addEventListener("DOMContentLoaded", () => {
       const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
       const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
 
-      if (diffMins < 5) return "V\xc3\xb9a xong";
-      if (diffMins < 60) return `${diffMins} ph\xc3\xba t tr\xc6\xb0\xe1\xbb\x9bc`;
-      if (diffHours < 24) return `${diffHours} gi\xe1\xbb\x9d tr\xc6\xb0\xe1\xbb\x9bc`;
-      if (diffDays === 1) return "H\xc3\xb4m qua";
+      if (diffMins < 5) return "Vừa xong";
+      if (diffMins < 60) return `${diffMins} phút trước`;
+      if (diffHours < 24) return `${diffHours} giờ trước`;
+      if (diffDays === 1) return "Hôm qua";
       return `${d.getDate()}/${d.getMonth() + 1}`;
     } catch (e) {
       return "";
@@ -599,6 +693,72 @@ document.addEventListener("DOMContentLoaded", () => {
     if (selectAllDocsChk) {
       selectAllDocsChk.checked = state.documents.length > 0 && count === state.documents.length;
     }
+    renderActiveScopeBar();
+  }
+
+  function renderActiveScopeBar() {
+    if (!activeScopeBar) return;
+    if (state.autoScout) {
+      activeScopeBar.innerHTML = `
+        <span class="scope-pill scope-pill-scout" title="Agent 0 đang bật tự động tìm bài báo trên ArXiv &amp; CrossRef">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
+          <span class="scope-pill-label">Auto-Scout (ArXiv Toàn Cầu)</span>
+          <button type="button" class="scope-pill-remove" data-remove-scout="1" title="Tắt Auto-Scout" aria-label="Tắt Auto-Scout">×</button>
+        </span>
+      `;
+      const rmBtn = activeScopeBar.querySelector("[data-remove-scout]");
+      if (rmBtn) rmBtn.addEventListener("click", () => toggleAutoScout(false));
+      return;
+    }
+
+    const activeIds = Array.from(state.checkedDocIds || []);
+    if (!activeIds.length && state.selectedDocId) {
+      activeIds.push(state.selectedDocId);
+    }
+
+    const resolvedDocs = activeIds
+      .map(id => state.documents.find(d => d.id === id))
+      .filter(Boolean);
+
+    if (!resolvedDocs.length) {
+      activeScopeBar.innerHTML = `
+        <span class="scope-pill-empty">
+          <span>Chưa chọn tài liệu nghiên cứu</span>
+          <button type="button" class="scope-quick-scout-btn" data-enable-scout="1">Bật Auto-Scout</button>
+        </span>
+      `;
+      const enBtn = activeScopeBar.querySelector("[data-enable-scout]");
+      if (enBtn) enBtn.addEventListener("click", () => toggleAutoScout(true));
+      return;
+    }
+
+    const maxVisible = 3;
+    const shown = resolvedDocs.slice(0, maxVisible);
+    const overflowCount = resolvedDocs.length - shown.length;
+    const pillsHtml = shown.map(doc => `
+      <span class="scope-pill" title="${escapeHtml(doc.name || doc.title || doc.id)}">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0; opacity:0.75;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
+        <span class="scope-pill-label">${escapeHtml(doc.name || doc.title || doc.id)}</span>
+        <button type="button" class="scope-pill-remove" data-remove-doc="${escapeHtml(doc.id)}" title="Bỏ chọn tài liệu này" aria-label="Bỏ chọn">×</button>
+      </span>
+    `).join("");
+
+    const overflowHtml = overflowCount > 0
+      ? `<span class="scope-pill scope-pill-more" title="${escapeHtml(resolvedDocs.slice(maxVisible).map(d => d.name).join(', '))}">+${overflowCount} tài liệu khác</span>`
+      : "";
+
+    const compareBadge = resolvedDocs.length >= 2
+      ? `<span class="scope-pill scope-pill-compare">So sánh ${resolvedDocs.length} bài</span>`
+      : "";
+
+    activeScopeBar.innerHTML = pillsHtml + overflowHtml + compareBadge;
+    activeScopeBar.querySelectorAll("[data-remove-doc]").forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.removeDoc;
+        if (id) toggleDocCheckbox(id, false, false);
+      });
+    });
   }
 
   function renderDocuments() {
@@ -686,12 +846,13 @@ document.addEventListener("DOMContentLoaded", () => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         const menu = btn.parentElement.querySelector(".doc-dots-menu");
+        const row = btn.closest(".doc-item");
         const isOpen = menu && menu.classList.contains("open");
-        document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
-        document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+        closeAllMoreDotsMenus();
         if (!isOpen && menu) {
           menu.classList.add("open");
           btn.classList.add("open");
+          if (row) row.classList.add("menu-open");
 
           // Smart positioning to avoid clipping at the bottom of document list
           const rect = menu.getBoundingClientRect();
@@ -711,8 +872,7 @@ document.addEventListener("DOMContentLoaded", () => {
     docList.querySelectorAll(".doc-view-action").forEach(btn => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
-        document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+        closeAllMoreDotsMenus();
         const docId = btn.dataset.id;
         toggleDocCheckbox(docId, true, false);
         viewDocumentInSidecar(docId);
@@ -723,8 +883,7 @@ document.addEventListener("DOMContentLoaded", () => {
     docList.querySelectorAll(".doc-delete-action").forEach(btn => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
-        document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
-        document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+        closeAllMoreDotsMenus();
         const docId = btn.dataset.id;
         deleteSingleDocument(docId);
       });
@@ -832,6 +991,12 @@ document.addEventListener("DOMContentLoaded", () => {
         if (pdfFrame) {
           pdfFrame.src = "about:blank";
         }
+        currentPdfDoc = null;
+        currentPdfUrl = null;
+        const pdfjsContainer = document.getElementById("pdfjsContainer");
+        const pdfjsToolbar = document.getElementById("pdfjsToolbar");
+        if (pdfjsContainer) pdfjsContainer.style.display = "none";
+        if (pdfjsToolbar) pdfjsToolbar.style.display = "none";
         const sidecarDocTitle = document.getElementById("sidecarDocTitle");
         if (sidecarDocTitle) {
           sidecarDocTitle.textContent = "Chưa có tài liệu được chọn";
@@ -839,9 +1004,10 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       await loadDocuments();
       updateDocDeleteUI();
+      showToast(`Đã xóa tài liệu "${docName}"`, "success");
     } catch (err) {
       console.error("Failed to delete document:", err);
-      alert("Không thể xóa tài liệu. Vui lòng thử lại!");
+      showToast("Không thể xóa tài liệu. Vui lòng thử lại!", "error");
     }
   }
 
@@ -919,7 +1085,7 @@ document.addEventListener("DOMContentLoaded", () => {
     confirmBulkDelDocsBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       if (state.checkedDocIds.size === 0) {
-        alert("Vui lòng tích chọn ít nhất 1 tài liệu để xóa.");
+        showToast("Vui lòng tích chọn ít nhất 1 tài liệu để xóa.", "warn");
         return;
       }
       deleteCheckedDocuments();
@@ -946,6 +1112,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // 2. Bỏ tích TẤT CẢ các bài báo trong kho
       state.selectedDocId = null;
+      state.checkedDocIds.clear();
       if (docList) {
         docList.querySelectorAll(".doc-item").forEach(d => {
           d.classList.remove("selected");
@@ -954,7 +1121,7 @@ document.addEventListener("DOMContentLoaded", () => {
         });
       }
 
-      // 3. Cập nhật nhãn phạm vi trên thanh Canvas Header
+      // 3. Cập nhật nhãn phạm vi trên thanh Canvas Header & Scope Bar
       if (activeDocName) {
         activeDocName.innerHTML = `<span style="color:#1d4ed8; font-weight:600">Auto-Scout (ArXiv Toàn Cầu)</span>`;
       }
@@ -965,6 +1132,8 @@ document.addEventListener("DOMContentLoaded", () => {
         activeDocName.textContent = "Chưa chọn tài liệu";
       }
     }
+    updateDocDeleteUI();
+    renderActiveScopeBar();
   }
 
   if (autoScoutToggleBtn) {
@@ -1071,8 +1240,8 @@ document.addEventListener("DOMContentLoaded", () => {
               ℹ️ Vui lòng <b>chọn một tài liệu</b> trong kho hoặc bật <b>Auto-Scout</b> để bắt đầu nghiên cứu.
             </div>
             <div style="font-size: 12.5px; color: #64748b; margin-top: 6px; line-height: 1.5;">
-              • Bấm vào tên bài báo (ví dụ: <i>Báo Hà Nội mới</i> hoặc <i>Môi trường</i>) ở cột bên trái để chọn.<br>
-              • Hoặc gạt bật nút <b>Auto-Scout</b> ở phía trên để AI tự động tìm kiếm bài báo khoa học.
+              • Tích chọn 1 hoặc nhiều tệp PDF nghiên cứu ở cột Kho Tài Liệu bên trái.<br>
+              • Hoặc bật <b>Auto-Scout</b> để hệ thống tự động tìm bài báo trên ArXiv &amp; CrossRef.
             </div>
           </div>
         </div>
@@ -1317,8 +1486,8 @@ document.addEventListener("DOMContentLoaded", () => {
             </div>
           </div>
           <div class="thinking-collapsible-wrapper">
-            <div class="thinking-body" id="liveTraces">
-              <div class="thinking-timeline" id="tracesContent">
+            <div class="thinking-body thinking-traces-body">
+              <div class="thinking-timeline thinking-traces-content">
                 <div class="thinking-node active">
                   <div class="node-rail">
                     <span class="node-status-icon active" title="Đang thực thi">
@@ -1449,11 +1618,63 @@ document.addEventListener("DOMContentLoaded", () => {
     return null;
   }
 
+  function isLowLevelTelemetryTrace(t) {
+    if (!t || typeof t !== "object") return false;
+    const raw = String(t.action || "").toLowerCase().trim();
+    return (
+      raw === "provider_token_usage" ||
+      raw === "token_usage" ||
+      raw === "llm_usage" ||
+      raw === "worker_inference_telemetry" ||
+      raw === "heartbeat" ||
+      raw.endsWith("_token_usage")
+    );
+  }
+
+  function computeRunDurationSeconds(data, finalElapsed = null) {
+    if (finalElapsed !== null && finalElapsed !== undefined && String(finalElapsed).trim() !== "") {
+      const n = Number(finalElapsed);
+      if (Number.isFinite(n) && n > 0) return n.toFixed(1);
+    }
+    if (!data || typeof data !== "object") return null;
+    const directCandidates = [
+      data.duration_seconds,
+      data.elapsed_seconds,
+      data.total_seconds,
+      data.run_manifest && data.run_manifest.duration_seconds,
+      data.result && data.result.duration_seconds,
+    ];
+    for (const c of directCandidates) {
+      const n = Number(c);
+      if (Number.isFinite(n) && n > 0) return n.toFixed(1);
+    }
+    const traces = Array.isArray(data.reasoning_trace) ? data.reasoning_trace : [];
+    const numericTimestamps = traces
+      .map(t => Number(t && t.timestamp))
+      .filter(ts => Number.isFinite(ts) && ts > 0);
+    if (numericTimestamps.length >= 2) {
+      const span = numericTimestamps[numericTimestamps.length - 1] - numericTimestamps[0];
+      if (span >= 0.05 && span < 7200) return span.toFixed(1);
+    }
+    const startIso = data.created_at || data.started_at;
+    const endIso = data.completed_at || data.updated_at;
+    if (startIso && endIso) {
+      const sMs = Date.parse(startIso);
+      const eMs = Date.parse(endIso);
+      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs > sMs) {
+        const secs = (eMs - sMs) / 1000;
+        if (secs >= 0.05 && secs < 7200) return secs.toFixed(1);
+      }
+    }
+    return null;
+  }
+
   function updateThinkingTraces(messageCard, data, startTime = null, isCompleted = false, finalElapsed = null) {
-    const traceBox = messageCard.querySelector("#tracesContent");
+    const traceBox = messageCard.querySelector(".thinking-traces-content");
     if (!traceBox) return;
 
-    const traces = data?.reasoning_trace ?? data?.data?.handoffs ?? [];
+    const rawTraces = data?.reasoning_trace ?? data?.data?.handoffs ?? [];
+    const traces = Array.isArray(rawTraces) ? rawTraces : [];
     const runIsDone = isCompleted || (data && (data.status === "completed" || data.status === "failed"));
     const now = performance.now();
     const baseStart = startTime || messageCard._startTime || now;
@@ -1471,10 +1692,10 @@ document.addEventListener("DOMContentLoaded", () => {
       messageCard._currentStepStartTime = now;
     }
 
-    let html = "";
-
-    // 1. Render all COMPLETED steps from traces (with checkmark and real duration)
+    // 1. Filter noisy low-level telemetry & collapse consecutive identical (badge, action) rows
+    const groupedRows = [];
     traces.forEach((t, idx) => {
+      if (isLowLevelTelemetryTrace(t)) return;
       const rawAction = String(t.action || "Đang xử lý...");
       const handoffMessage = (rawAction === "agent_handoff" || rawAction === "agent_handoff_received")
         ? (t.message || data?.events?.[idx]?.message) : null;
@@ -1497,12 +1718,30 @@ document.addEventListener("DOMContentLoaded", () => {
         badge = formatAgentBadge(t.agent);
       }
 
-      let durationStr = t.duration || "0.1s";
-      if (!t.duration && t.timestamp && idx > 0 && traces[idx - 1].timestamp) {
-        const diff = Math.max(0.1, t.timestamp - traces[idx - 1].timestamp);
-        durationStr = `${diff.toFixed(1)}s`;
+      let stepSecs = 0.1;
+      if (typeof t.duration === "number" && Number.isFinite(t.duration)) {
+        stepSecs = Math.max(0.1, t.duration);
+      } else if (typeof t.duration === "string") {
+        const parsed = parseFloat(t.duration);
+        if (Number.isFinite(parsed)) stepSecs = Math.max(0.1, parsed);
+      } else if (t.timestamp && idx > 0 && traces[idx - 1].timestamp) {
+        const diff = Number(t.timestamp) - Number(traces[idx - 1].timestamp);
+        if (Number.isFinite(diff) && diff > 0) stepSecs = Math.max(0.1, diff);
       }
 
+      const prev = groupedRows[groupedRows.length - 1];
+      if (prev && prev.badge === badge && prev.action === action) {
+        prev.count += 1;
+        prev.totalSecs += stepSecs;
+      } else {
+        groupedRows.push({ badge, action, count: 1, totalSecs: stepSecs });
+      }
+    });
+
+    let html = "";
+    groupedRows.forEach((row) => {
+      const durationStr = `${row.totalSecs.toFixed(1)}s`;
+      const repeatHtml = row.count > 1 ? `<span class="node-repeat-badge">×${row.count}</span>` : "";
       html += `
         <div class="thinking-node completed">
           <div class="node-rail">
@@ -1513,8 +1752,9 @@ document.addEventListener("DOMContentLoaded", () => {
             </span>
           </div>
           <div class="node-content">
-            <span class="node-badge">${escapeHtml(badge)}</span>
-            <span class="node-text">${escapeHtml(action)}</span>
+            <span class="node-badge">${escapeHtml(row.badge)}</span>
+            <span class="node-text" title="${escapeHtml(row.action)}">${escapeHtml(row.action)}</span>
+            ${repeatHtml}
           </div>
           <div class="node-time">${escapeHtml(durationStr)}</div>
         </div>
@@ -1648,6 +1888,19 @@ document.addEventListener("DOMContentLoaded", () => {
     };
   }
 
+  function normalizeFigureCaptionText(raw) {
+    return String(raw || "")
+      .replace(/ﬁ/g, "fi")
+      .replace(/ﬂ/g, "fl")
+      .replace(/ﬀ/g, "ff")
+      .replace(/ﬃ/g, "ffi")
+      .replace(/ﬄ/g, "ffl")
+      .replace(/þ/g, "+")
+      .replace(/\(\s*\+\s*/g, "(+ ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
   function appendAnswerFigures(container, figures) {
     if (!container || !Array.isArray(figures)) return;
     for (const ref of figures) {
@@ -1657,13 +1910,14 @@ document.addEventListener("DOMContentLoaded", () => {
           || !Number.isSafeInteger(ref.page) || ref.page < 1) continue;
       const base = "/api/documents/" + encodeURIComponent(ref.document_id);
       const src = base + "/figures/" + encodeURIComponent(ref.figure_id);
+      const cleanCaption = normalizeFigureCaptionText(ref.caption || ref.label || "");
       const figureBox = buildFigureBoxPayload(ref);
       const openFramedFigure = (ev) => {
         if (ev) {
           ev.preventDefault();
           ev.stopPropagation();
         }
-        jumpToPdfPage(ref.page, ref.document_id, ref.caption || ref.label || "", {
+        jumpToPdfPage(ref.page, ref.document_id, cleanCaption, {
           exactDocument: false,
           figureBox,
         });
@@ -1672,7 +1926,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const figure = document.createElement("figure");
       figure.className = "answer-figure";
       const img = document.createElement("img");
-      img.alt = ref.caption || ref.label || "Hình trích từ tài liệu";
+      img.alt = cleanCaption || "Hình trích từ tài liệu";
       img.title = "Nhấn để mở trang PDF gốc và đóng khung vùng ảnh này";
       img.loading = "lazy";
       img.addEventListener("click", openFramedFigure);
@@ -1685,10 +1939,9 @@ document.addEventListener("DOMContentLoaded", () => {
       img.src = src;
 
       const caption = document.createElement("figcaption");
-      const title = ref.caption || ref.label;
-      if (title) {
+      if (cleanCaption) {
         const titleSpan = document.createElement("span");
-        titleSpan.textContent = title;
+        titleSpan.textContent = cleanCaption;
         caption.append(titleSpan);
       }
       const locateLink = document.createElement("a");
@@ -1729,18 +1982,21 @@ document.addEventListener("DOMContentLoaded", () => {
         try { updateThinkingTraces(messageCard, data, null, true, finalElapsed); } catch (e) {}
         const titleDiv = acc.querySelector(".thinking-title");
         if (titleDiv) {
-          const timeStr = finalElapsed ? `${finalElapsed}s` : "";
+          const durationSec = computeRunDurationSeconds(data, finalElapsed);
+          const timeStr = durationSec ? `${durationSec}s` : "";
           const runMode = (data && (data.execution_mode || data.mode)) || getCurrentSelectedMode();
           const modeLabel = MODE_LABELS[runMode] || (runMode ? runMode.toUpperCase() : "");
           const modeSuffix = modeLabel ? ` • <strong>${modeLabel}</strong>` : "";
+          const labelHtml = timeStr
+            ? `<span class="thinking-label-completed">Thought for</span><span class="thinking-timer">${timeStr}</span>`
+            : `<span class="thinking-label-completed">Quá trình suy luận</span>`;
           titleDiv.innerHTML = `
             <span class="thinking-sparkle completed">
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                 <polyline points="20 6 9 17 4 12"></polyline>
               </svg>
             </span>
-            <span class="thinking-label-completed">Thought for</span>
-            ${timeStr ? `<span class="thinking-timer">${timeStr}</span>` : ""}
+            ${labelHtml}
             <span class="thinking-task-sep">•</span>
             <span class="thinking-task-text">Đã hoàn tất xử lý và đối soát${modeSuffix}</span>
           `;
@@ -1891,18 +2147,18 @@ document.addEventListener("DOMContentLoaded", () => {
           </div>` : ''}
 
           <!-- Chatbot Action Toolbar -->
-          <div class="chat-action-bar" style="display:flex; justify-content:space-between; align-items:center; margin-top:12px; padding-top:8px; border-top:1px solid #f4f4f5;">
-            <div class="chat-action-left" style="display:flex; gap:6px;">
-              <button class="chat-act-btn" id="likeBtn" title="Hữu ích">
+          <div class="chat-action-bar">
+            <div class="chat-action-left">
+              <button type="button" class="chat-act-btn btn-like" data-action="like" title="Đánh giá hữu ích" aria-label="Hữu ích">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"></path></svg>
               </button>
-              <button class="chat-act-btn" id="dislikeBtn" title="Chưa chuẩn">
+              <button type="button" class="chat-act-btn btn-dislike" data-action="dislike" title="Báo chưa chính xác" aria-label="Chưa chuẩn">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3"></path></svg>
               </button>
-              <button class="chat-act-btn" id="reloadBtn" title="Tạo lại câu trả lời">
+              <button type="button" class="chat-act-btn btn-reload" data-action="reload" title="Tạo lại câu trả lời" aria-label="Tạo lại câu trả lời">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
               </button>
-              <button class="chat-act-btn" id="copyBtn" title="Sao chép câu trả lời">
+              <button type="button" class="chat-act-btn btn-copy" data-action="copy" title="Sao chép câu trả lời" aria-label="Sao chép câu trả lời">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
               </button>
             </div>
@@ -1911,43 +2167,43 @@ document.addEventListener("DOMContentLoaded", () => {
           <!-- Collapsible Dual Academic Report & Audit Ledger -->
           <div class="academic-report-collapsible">
             <div class="academic-collapse-header">
-              <button class="academic-collapse-toggle" id="academicToggleBtn" title="Bấm để mở hoặc đóng báo cáo">
+              <button type="button" class="academic-collapse-toggle" data-action="toggle-report" title="Bấm để mở hoặc đóng báo cáo">
                 <svg class="toggle-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"></polyline></svg>
                 <span class="toggle-main-title">Báo cáo Học thuật &amp; Sổ cái Đối soát</span>
               </button>
 
               <div class="academic-actions-toolbar">
                 <span class="evidence-count-badge">${evidence ? evidence.length : 0} trích dẫn</span>
-                <button class="academic-action-icon-btn" id="exportMdBtn" title="Xuất file Markdown (.md)">
+                <button type="button" class="academic-action-icon-btn btn-export-md" data-action="export-md" title="Xuất file Markdown (.md)">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
                   <span class="action-btn-label">MD</span>
                 </button>
-                <button class="academic-action-icon-btn" id="exportPdfBtn" title="Xuất file PDF (.pdf)">
+                <button type="button" class="academic-action-icon-btn btn-export-pdf" data-action="export-pdf" title="Xuất file PDF (.pdf)">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9V2h12v7"></path><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
                   <span class="action-btn-label">PDF</span>
                 </button>
-                <button class="academic-action-icon-btn" id="copyReportBtn" title="Sao chép nội dung">
+                <button type="button" class="academic-action-icon-btn btn-copy-report" data-action="copy-report" title="Sao chép nội dung báo cáo">
                   <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
                 </button>
               </div>
             </div>
 
-            <div class="academic-collapse-content" id="academicContent" style="display:none;">
+            <div class="academic-collapse-content" style="display:none;">
               <!-- Minimalist Segmented Tabs -->
               <div class="report-segmented-control">
-                <button class="report-segment-tab active" data-target="paneAcademicReport">Báo cáo Hoàn chỉnh</button>
-                <button class="report-segment-tab" data-target="paneAuditLedger">Sổ cái Kiểm chứng</button>
+                <button type="button" class="report-segment-tab active" data-target="academic">Báo cáo Hoàn chỉnh</button>
+                <button type="button" class="report-segment-tab" data-target="audit">Sổ cái Kiểm chứng</button>
               </div>
 
               <!-- Tab Pane 1: Full Academic Report -->
-              <div class="report-pane-container" id="paneAcademicReport" style="display:block;">
+              <div class="report-pane-container pane-academic-report" style="display:block;">
                 <div class="academic-content-inner report-markdown-view">
                   ${renderMarkdown(academicReportMd, citations)}
                 </div>
               </div>
 
               <!-- Tab Pane 2: Audit Ledger -->
-              <div class="report-pane-container" id="paneAuditLedger" style="display:none;">
+              <div class="report-pane-container pane-audit-ledger" style="display:none;">
                 <div class="academic-content-inner report-markdown-view">
                   ${renderMarkdown(auditLedgerMd, citations)}
                 </div>
@@ -1959,8 +2215,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // Collapsible toggle handler
       appendAnswerFigures(card.querySelector(".chatbot-answer-body"), figures);
-      const toggleBtn = card.querySelector("#academicToggleBtn");
-      const contentDiv = card.querySelector("#academicContent");
+      const toggleBtn = card.querySelector(".academic-collapse-toggle");
+      const contentDiv = card.querySelector(".academic-collapse-content");
       const arrowSvg = card.querySelector(".toggle-arrow");
       if (toggleBtn && contentDiv) {
         toggleBtn.addEventListener("click", () => {
@@ -1978,23 +2234,76 @@ document.addEventListener("DOMContentLoaded", () => {
         tab.addEventListener("click", () => {
           tabBtns.forEach(t => t.classList.remove("active"));
           tab.classList.add("active");
-          const targetId = tab.dataset.target;
-          const p1 = card.querySelector("#paneAcademicReport");
-          const p2 = card.querySelector("#paneAuditLedger");
+          const targetKey = tab.dataset.target;
+          const p1 = card.querySelector(".pane-academic-report");
+          const p2 = card.querySelector(".pane-audit-ledger");
           if (p1 && p2) {
-            p1.style.display = targetId === "paneAcademicReport" ? "block" : "none";
-            p2.style.display = targetId === "paneAuditLedger" ? "block" : "none";
+            p1.style.display = targetKey === "academic" ? "block" : "none";
+            p2.style.display = targetKey === "audit" ? "block" : "none";
           }
         });
       });
 
+      // Like / Dislike feedback state persisted per runId
+      const feedbackKey = `researchdesk_feedback_${(data && data.id) || query || "default"}`;
+      const likeBtn = card.querySelector(".btn-like");
+      const dislikeBtn = card.querySelector(".btn-dislike");
+      const syncFeedbackButtons = (val) => {
+        if (likeBtn) likeBtn.classList.toggle("active-like", val === "like");
+        if (dislikeBtn) dislikeBtn.classList.toggle("active-dislike", val === "dislike");
+      };
+      try {
+        syncFeedbackButtons(localStorage.getItem(feedbackKey) || "");
+      } catch (_) {}
+
+      if (likeBtn) {
+        likeBtn.addEventListener("click", () => {
+          const next = likeBtn.classList.contains("active-like") ? "" : "like";
+          try {
+            if (next) localStorage.setItem(feedbackKey, next);
+            else localStorage.removeItem(feedbackKey);
+          } catch (_) {}
+          syncFeedbackButtons(next);
+          if (next) showToast("Cảm ơn đánh giá hữu ích của bạn!", "success", 2000);
+        });
+      }
+      if (dislikeBtn) {
+        dislikeBtn.addEventListener("click", () => {
+          const next = dislikeBtn.classList.contains("active-dislike") ? "" : "dislike";
+          try {
+            if (next) localStorage.setItem(feedbackKey, next);
+            else localStorage.removeItem(feedbackKey);
+          } catch (_) {}
+          syncFeedbackButtons(next);
+          if (next) showToast("Đã ghi nhận phản hồi để cải thiện độ chính xác.", "info", 2200);
+        });
+      }
+
+      // Reload / regenerate button
+      const reloadBtn = card.querySelector(".btn-reload");
+      if (reloadBtn) {
+        reloadBtn.addEventListener("click", () => {
+          if (sendBtn && sendBtn.classList.contains("running")) {
+            showToast("Đang xử lý một yêu cầu khác. Vui lòng đợi hoặc bấm Dừng trước.", "warn");
+            return;
+          }
+          const retryQuery = (query || (data && data.question) || "").trim();
+          if (!retryQuery) {
+            showToast("Không tìm thấy câu hỏi gốc để chạy lại.", "warn");
+            return;
+          }
+          showToast("Đang tạo lại câu trả lời...", "info", 1800);
+          submitQuery(retryQuery);
+        });
+      }
+
       // Export Markdown button
-      const exportMdBtn = card.querySelector("#exportMdBtn");
+      const exportMdBtn = card.querySelector(".btn-export-md");
       if (exportMdBtn) {
         exportMdBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           const activeTab = card.querySelector(".report-segment-tab.active");
-          const isAudit = activeTab && activeTab.dataset.target === "paneAuditLedger";
+          const isAudit = activeTab && activeTab.dataset.target === "audit";
           const contentToExport = isAudit ? auditLedgerMd : academicReportMd;
           const fileSuffix = isAudit ? "kiem_chung" : "bao_cao";
           const blob = new Blob([contentToExport || report], { type: "text/markdown;charset=utf-8" });
@@ -2005,17 +2314,18 @@ document.addEventListener("DOMContentLoaded", () => {
           link.click();
           document.body.removeChild(link);
           URL.revokeObjectURL(link.href);
+          showToast("Đã tải xuống tệp Markdown (.md)", "success", 2000);
         });
       }
 
-      // Export PDF button (Print layout)
-      const exportPdfBtn = card.querySelector("#exportPdfBtn");
+      // Export PDF button (Print layout with full KaTeX & Academic CSS)
+      const exportPdfBtn = card.querySelector(".btn-export-pdf");
       if (exportPdfBtn) {
         exportPdfBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           const activeTab = card.querySelector(".report-segment-tab.active");
-          const isAudit = activeTab && activeTab.dataset.target === "paneAuditLedger";
-          const pane = card.querySelector(isAudit ? "#paneAuditLedger" : "#paneAcademicReport");
+          const isAudit = activeTab && activeTab.dataset.target === "audit";
+          const pane = card.querySelector(isAudit ? ".pane-audit-ledger" : ".pane-academic-report");
           const rawHtml = pane ? pane.innerHTML : "";
           const docTitle = isAudit ? "Sổ cái Thẩm định & Đối soát Bằng chứng" : "Báo cáo Nghiên cứu Khoa học";
           const safeTitle = escapeHtml(docTitle);
@@ -2024,26 +2334,34 @@ document.addEventListener("DOMContentLoaded", () => {
             : rawHtml.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
                      .replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, "");
 
-          const printWin = window.open("", "_blank", "width=850,height=900");
+          const printWin = window.open("", "_blank", "width=880,height=920");
           if (printWin) {
             printWin.document.write(`
               <!DOCTYPE html>
-              <html>
+              <html lang="vi">
               <head>
                 <meta charset="utf-8">
                 <title>${safeTitle}</title>
+                <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
                 <style>
-                  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; padding: 40px; color: #18181b; line-height: 1.6; font-size: 11pt; }
-                  h1 { font-size: 18pt; border-bottom: 2px solid #e4e4e7; padding-bottom: 8px; margin-bottom: 16px; color: #09090b; }
-                  h2 { font-size: 14pt; margin-top: 24px; color: #18181b; border-bottom: 1px solid #f4f4f5; padding-bottom: 4px; }
-                  h3 { font-size: 12pt; margin-top: 18px; color: #27272a; }
-                  p, li { line-height: 1.6; color: #27272a; }
-                  table { width: 100%; border-collapse: collapse; margin: 16px 0; font-size: 10pt; }
-                  th, td { border: 1px solid #d4d4d8; padding: 7px 10px; text-align: left; }
+                  body { font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; padding: 36px; color: #18181b; line-height: 1.65; font-size: 11pt; }
+                  h1 { font-size: 17pt; border-bottom: 2px solid #e4e4e7; padding-bottom: 8px; margin-bottom: 14px; color: #09090b; }
+                  h2 { font-size: 13.5pt; margin-top: 22px; color: #18181b; border-bottom: 1px solid #f4f4f5; padding-bottom: 4px; }
+                  h3 { font-size: 11.5pt; margin-top: 16px; color: #27272a; }
+                  p, li { line-height: 1.62; color: #27272a; }
+                  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 9.8pt; page-break-inside: auto; }
+                  tr { page-break-inside: avoid; }
+                  th, td { border: 1px solid #d4d4d8; padding: 7px 10px; text-align: left; vertical-align: top; }
                   th { background: #f4f4f5; font-weight: 600; color: #09090b; }
                   tr:nth-child(even) { background: #fafafa; }
-                  blockquote { border-left: 3px solid #71717a; margin: 16px 0; padding: 8px 16px; background: #f8fafc; font-style: italic; color: #3f3f46; }
-                  code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; background: #f1f5f9; padding: 2px 4px; font-size: 9.5pt; border-radius: 3px; }
+                  blockquote { border-left: 3px solid #71717a; margin: 14px 0; padding: 8px 14px; background: #f8fafc; font-style: italic; color: #3f3f46; }
+                  code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; background: #f1f5f9; padding: 1.5px 4px; font-size: 9.5pt; border-radius: 3px; }
+                  .math-block { margin: 12px 0; padding: 10px 14px; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; text-align: center; page-break-inside: avoid; }
+                  .status-pill { display: inline-block; padding: 1px 8px; border-radius: 999px; font-size: 9pt; font-weight: 600; background: #f1f5f9; border: 1px solid #cbd5e1; }
+                  .status-pill-ok { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+                  .inline-citation-badge { display: inline-block; padding: 1px 6px; border-radius: 999px; font-size: 9pt; background: #f4f4f5; border: 1px solid #d4d4d8; color: #3f3f46; }
+                  .answer-figure { margin: 14px 0; text-align: center; page-break-inside: avoid; }
+                  .answer-figure img { max-width: 100%; max-height: 420px; border: 1px solid #e4e4e7; border-radius: 6px; }
                   @media print { body { padding: 0; } @page { margin: 1.5cm; } }
                 </style>
               </head>
@@ -2051,41 +2369,60 @@ document.addEventListener("DOMContentLoaded", () => {
                 ${sanitizedHtml}
                 <script>
                   window.onload = function() {
-                    setTimeout(() => { window.print(); }, 250);
+                    const triggerPrint = () => setTimeout(() => { window.print(); }, 250);
+                    if (document.fonts && document.fonts.ready) {
+                      document.fonts.ready.then(triggerPrint).catch(triggerPrint);
+                    } else {
+                      triggerPrint();
+                    }
                   };
-                </script>
+                <\/script>
               </body>
               </html>
             `);
             printWin.document.close();
+          } else {
+            showToast("Trình duyệt đang chặn cửa sổ pop-up in PDF.", "warn");
           }
         });
       }
 
+      const checkSvgHtml = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+
       // Copy report button
-      const copyReportBtn = card.querySelector("#copyReportBtn");
+      const copyReportBtn = card.querySelector(".btn-copy-report");
       if (copyReportBtn) {
-        copyReportBtn.addEventListener("click", (e) => {
+        const origHtml = copyReportBtn.innerHTML;
+        copyReportBtn.addEventListener("click", async (e) => {
           e.stopPropagation();
           const activeTab = card.querySelector(".report-segment-tab.active");
-          const isAudit = activeTab && activeTab.dataset.target === "paneAuditLedger";
+          const isAudit = activeTab && activeTab.dataset.target === "audit";
           const textToCopy = isAudit ? auditLedgerMd : academicReportMd;
-          navigator.clipboard.writeText(textToCopy || report);
+          await copyTextToClipboard(textToCopy || report);
           copyReportBtn.classList.add("copied");
-          setTimeout(() => copyReportBtn.classList.remove("copied"), 1500);
+          copyReportBtn.innerHTML = checkSvgHtml;
+          showToast(isAudit ? "Đã sao chép Sổ cái Kiểm chứng" : "Đã sao chép Báo cáo Học thuật", "success", 2000);
+          setTimeout(() => {
+            copyReportBtn.classList.remove("copied");
+            copyReportBtn.innerHTML = origHtml;
+          }, 1600);
         });
       }
 
-      // Copy button with feedback
-      const copyBtn = card.querySelector("#copyBtn");
+      // Copy primary answer button with checkmark swap + toast
+      const copyBtn = card.querySelector(".btn-copy");
       if (copyBtn) {
-        copyBtn.addEventListener("click", () => {
-          navigator.clipboard.writeText(mainAnswer);
+        const origHtml = copyBtn.innerHTML;
+        copyBtn.addEventListener("click", async () => {
+          await copyTextToClipboard(mainAnswer);
           copyBtn.title = "Đã sao chép";
-          copyBtn.style.color = "#09090b";
+          copyBtn.classList.add("copied");
+          copyBtn.innerHTML = checkSvgHtml;
+          showToast("Đã sao chép câu trả lời", "success", 1900);
           setTimeout(() => {
             copyBtn.title = "Sao chép câu trả lời";
-            copyBtn.style.color = "";
+            copyBtn.classList.remove("copied");
+            copyBtn.innerHTML = origHtml;
           }, 1800);
         });
       }
@@ -2156,39 +2493,69 @@ document.addEventListener("DOMContentLoaded", () => {
     return safe;
   }
 
+  function cleanDisplayDocTitle(rawTitle) {
+    return String(rawTitle || "")
+      .replace(/^(?:gemini|doc)_corpus_[a-f0-9]+_/i, "")
+      .replace(/^(?:gemini|doc)_[a-f0-9]+_/i, "")
+      .replace(/\.(?:pdf|md|txt)$/i, "")
+      .replace(/_/g, " ")
+      .trim();
+  }
+
   function syncSidecarHeaderFromEvidence(evidence) {
     const sidecarDocTitle = document.getElementById("sidecarDocTitle");
     if (!sidecarDocTitle) return;
     if (evidence && evidence.length > 0) {
-      const ev0 = evidence[0];
-      const docId = ev0.document_id || ev0.doc_id || "";
-      const docObj = docId ? resolveTargetDocument(docId) : null;
-      const rawTitle = (docObj && (docObj.title || docObj.name)) || ev0.doc_title || ev0.title || docId || "";
-      if (rawTitle) {
-        const cleanTitle = String(rawTitle)
-          .replace(/^(?:gemini|doc)_[a-f0-9]+_/i, "")
-          .replace(/\.(?:pdf|md|txt)$/i, "")
-          .replace(/_/g, " ")
-          .trim();
-        const rawPage = Number(ev0.page ?? ev0.page_no);
+      const seenLabels = [];
+      const seenKeys = new Set();
+      for (const ev of evidence) {
+        const docId = ev.document_id || ev.doc_id || ev.filename || "";
+        const docObj = docId ? resolveTargetDocument(docId) : null;
+        const rawTitle = (docObj && (docObj.title || docObj.name)) || ev.doc_title || ev.title || docId || "";
+        const label = cleanDisplayDocTitle(rawTitle);
+        const key = label.toLowerCase();
+        if (label && !seenKeys.has(key)) {
+          seenKeys.add(key);
+          seenLabels.push(label);
+        }
+      }
+      if (seenLabels.length >= 2) {
+        const summaryTitle = seenLabels.length === 2
+          ? `${seenLabels[0]} + ${seenLabels[1]}`
+          : `${seenLabels[0]} + ${seenLabels[1]} (+${seenLabels.length - 2})`;
+        sidecarDocTitle.textContent = summaryTitle;
+        sidecarDocTitle.title = `Đối soát ${seenLabels.length} tài liệu: ${seenLabels.join(", ")}`;
+        return;
+      }
+      if (seenLabels.length === 1) {
+        const rawPage = Number(evidence[0].page ?? evidence[0].page_no);
         const pageSuffix = Number.isSafeInteger(rawPage) && rawPage > 0 ? ` • Trang ${rawPage}` : "";
-        sidecarDocTitle.textContent = `${cleanTitle}${pageSuffix}`;
-        sidecarDocTitle.title = `${cleanTitle}${pageSuffix}`;
+        sidecarDocTitle.textContent = `${seenLabels[0]}${pageSuffix}`;
+        sidecarDocTitle.title = `${seenLabels[0]}${pageSuffix}`;
         return;
       }
     }
-    const selectedIds = Array.isArray(state.selectedDocIds) ? state.selectedDocIds : [];
+    const selectedIds = Array.from(state.checkedDocIds || []);
     if (selectedIds.length === 1) {
       const docObj = resolveTargetDocument(selectedIds[0]);
       if (docObj) {
-        const displayTitle = docObj.title || docObj.name || "Tài liệu học thuật";
+        const displayTitle = cleanDisplayDocTitle(docObj.title || docObj.name) || "Tài liệu học thuật";
         sidecarDocTitle.textContent = displayTitle;
         sidecarDocTitle.title = displayTitle;
         return;
       }
     } else if (selectedIds.length > 1) {
-      sidecarDocTitle.textContent = `So sánh ${selectedIds.length} tài liệu`;
-      sidecarDocTitle.title = `Đang đối soát ${selectedIds.length} tài liệu`;
+      const names = selectedIds
+        .map(id => {
+          const d = resolveTargetDocument(id);
+          return d ? cleanDisplayDocTitle(d.title || d.name) : "";
+        })
+        .filter(Boolean);
+      const multiLabel = names.length >= 2
+        ? (names.length === 2 ? `${names[0]} + ${names[1]}` : `${names[0]} + ${names[1]} (+${names.length - 2})`)
+        : `So sánh ${selectedIds.length} tài liệu`;
+      sidecarDocTitle.textContent = multiLabel;
+      sidecarDocTitle.title = names.length ? `Đang đối soát: ${names.join(", ")}` : `Đang đối soát ${selectedIds.length} tài liệu`;
     }
   }
 
@@ -2221,6 +2588,7 @@ document.addEventListener("DOMContentLoaded", () => {
   function updateSidecarEvidence(evidence, figures = []) {
     const safeEvidence = Array.isArray(evidence) ? evidence : [];
     const safeFigures = Array.isArray(figures) ? figures : [];
+    state.activeEvidence = safeEvidence;
     state.activeFigures = safeFigures;
     evidenceCountBadge.textContent = `${safeEvidence.length} trích dẫn`;
     syncSidecarHeaderFromEvidence(safeEvidence);
@@ -2304,19 +2672,38 @@ document.addEventListener("DOMContentLoaded", () => {
         el.style.display = isActive ? "flex" : "none";
       }
     });
+    if ((targetTab === "reportViewTab" || targetTab === "evidenceTab") && Array.isArray(state.activeEvidence) && state.activeEvidence.length > 0) {
+      syncSidecarHeaderFromEvidence(state.activeEvidence);
+    }
   }
 
   // ==================== PDF.JS TEXT LAYER & EXACT CITATION HIGHLIGHT OVERLAY ====================
   let currentPdfDoc = null;
   let currentPdfUrl = null;
   let currentPdfPage = 1;
-  let currentPdfScale = 1.25;
+  let currentPdfScale = 1.0;
+  let pdfAutoFitMode = true;
   let currentHighlightPhrase = null;
   let currentHighlightRegions = [];
   let currentFigureBox = null;
   let isPdfjsRendering = false;
   let pdfRenderJobCounter = 0;
   let activePdfCanvasTask = null;
+
+  function computePdfFitWidthScale(page, containerEl) {
+    const baseViewport = page.getViewport({ scale: 1.0 });
+    const rawW = (containerEl && containerEl.clientWidth)
+      || (sidecar && sidecar.clientWidth)
+      || 480;
+    const availW = Math.max(260, rawW - 28);
+    const ratio = availW / Math.max(1, baseViewport.width);
+    return Math.min(1.85, Math.max(0.55, Math.round(ratio * 100) / 100));
+  }
+
+  function syncPdfFitWidthButton() {
+    const fitBtn = document.getElementById("pdfFitWidthBtn");
+    if (fitBtn) fitBtn.classList.toggle("active", pdfAutoFitMode);
+  }
 
   function normalizeDocLookupKey(str) {
     if (!str) return "";
@@ -2499,6 +2886,11 @@ document.addEventListener("DOMContentLoaded", () => {
       currentHighlightPhrase = highlightText;
       currentHighlightRegions = Array.isArray(regions) ? regions : [];
       currentFigureBox = figureBox || null;
+      if (pdfjsContainer) pdfjsContainer.style.display = "block";
+      if (pdfAutoFitMode) {
+        currentPdfScale = computePdfFitWidthScale(page, pdfjsContainer);
+      }
+      syncPdfFitWidthButton();
       const viewport = page.getViewport({ scale: currentPdfScale });
 
       const ctx = canvas.getContext("2d");
@@ -2891,11 +3283,26 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     });
   }
+  const fitWidthBtn = document.getElementById("pdfFitWidthBtn");
+  if (fitWidthBtn) {
+    fitWidthBtn.addEventListener("click", () => {
+      pdfAutoFitMode = true;
+      syncPdfFitWidthButton();
+      if (currentPdfDoc && currentPdfUrl) {
+        renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+          regions: currentHighlightRegions,
+          figureBox: currentFigureBox,
+        });
+      }
+    });
+  }
   const zoomInBtn = document.getElementById("pdfZoomInBtn");
   if (zoomInBtn) {
     zoomInBtn.addEventListener("click", () => {
       if (currentPdfDoc && currentPdfScale < 2.5) {
-        currentPdfScale = Math.min(2.5, currentPdfScale + 0.2);
+        pdfAutoFitMode = false;
+        syncPdfFitWidthButton();
+        currentPdfScale = Math.min(2.5, Math.round((currentPdfScale + 0.15) * 100) / 100);
         renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
           regions: currentHighlightRegions,
           figureBox: currentFigureBox,
@@ -2906,8 +3313,10 @@ document.addEventListener("DOMContentLoaded", () => {
   const zoomOutBtn = document.getElementById("pdfZoomOutBtn");
   if (zoomOutBtn) {
     zoomOutBtn.addEventListener("click", () => {
-      if (currentPdfDoc && currentPdfScale > 0.75) {
-        currentPdfScale = Math.max(0.75, currentPdfScale - 0.2);
+      if (currentPdfDoc && currentPdfScale > 0.55) {
+        pdfAutoFitMode = false;
+        syncPdfFitWidthButton();
+        currentPdfScale = Math.max(0.55, Math.round((currentPdfScale - 0.15) * 100) / 100);
         renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
           regions: currentHighlightRegions,
           figureBox: currentFigureBox,
@@ -3054,26 +3463,30 @@ document.addEventListener("DOMContentLoaded", () => {
       activePdfCanvasTask = null;
     }
 
+    openSidecar();
+    switchSidecarTab("pdfViewerTab");
+
     if (hasPdf) {
+      if (mdViewer) mdViewer.style.display = "none";
+      const renderedPdfjs = await renderPdfWithHighlight(docFileUrl, 1, null, { regions: [], figureBox: null });
+      if (renderedPdfjs) {
+        if (pdfWrapper) pdfWrapper.style.display = "none";
+        if (pdfFrame && pdfFrame.src !== "about:blank") pdfFrame.src = "about:blank";
+        return;
+      }
+
+      // Fallback to native Chromium iframe ONLY if PDF.js is unavailable
       if (pdfjsContainer) pdfjsContainer.style.display = "none";
       if (pdfjsToolbar) pdfjsToolbar.style.display = "none";
-      const canvas = document.getElementById("pdfCanvas");
-      const textLayerDiv = document.getElementById("pdfTextLayer");
-      if (canvas) {
-        const cCtx = canvas.getContext("2d");
-        if (cCtx) cCtx.clearRect(0, 0, canvas.width, canvas.height);
-      }
-      if (textLayerDiv) textLayerDiv.innerHTML = "";
-      currentPdfDoc = null;
-      currentPdfUrl = null;
-
       if (pdfWrapper) pdfWrapper.style.display = "block";
-      if (mdViewer) mdViewer.style.display = "none";
       if (pdfFrame) {
         pdfFrame.src = `${docFileUrl}#page=1`;
       }
     } else {
+      if (pdfjsContainer) pdfjsContainer.style.display = "none";
+      if (pdfjsToolbar) pdfjsToolbar.style.display = "none";
       if (pdfWrapper) pdfWrapper.style.display = "none";
+      if (pdfFrame && pdfFrame.src !== "about:blank") pdfFrame.src = "about:blank";
       if (mdViewer) {
         mdViewer.style.display = "block";
         const titleStr = doc.title || doc.name || "Tài liệu học thuật";
@@ -3165,6 +3578,14 @@ document.addEventListener("DOMContentLoaded", () => {
         } else {
           localStorage.removeItem("researchdesk_sidecar_w");
           rootStyle.removeProperty("--sidecar-w");
+          if (pdfAutoFitMode && currentPdfDoc && currentPdfUrl) {
+            requestAnimationFrame(() => {
+              renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+                regions: currentHighlightRegions,
+                figureBox: currentFigureBox,
+              });
+            });
+          }
         }
       });
 
@@ -3204,6 +3625,14 @@ document.addEventListener("DOMContentLoaded", () => {
             localStorage.setItem("researchdesk_sidebar_w", String(Math.round(sidebar.getBoundingClientRect().width)));
           } else if (side === "right" && sidecar) {
             localStorage.setItem("researchdesk_sidecar_w", String(Math.round(sidecar.getBoundingClientRect().width)));
+            if (pdfAutoFitMode && currentPdfDoc && currentPdfUrl) {
+              requestAnimationFrame(() => {
+                renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+                  regions: currentHighlightRegions,
+                  figureBox: currentFigureBox,
+                });
+              });
+            }
           }
         };
 
@@ -3351,12 +3780,14 @@ document.addEventListener("DOMContentLoaded", () => {
         
         if (data.document && data.document.id) {
           state.selectedDocId = data.document.id;
+          state.checkedDocIds.add(data.document.id);
           activeDocName.textContent = data.document.name;
           renderDocuments();
+          showToast(`Đã tải lên "${data.document.name}"`, "success");
         }
       } catch (err) {
         console.error("PDF Upload Error:", err);
-        alert("Lỗi khi tải tệp lên: " + err.message);
+        showToast("Lỗi khi tải tệp lên: " + err.message, "error", 3600);
       } finally {
         uploadPdfBtn.innerHTML = originalBtnHtml;
         uploadPdfBtn.style.opacity = "1";
@@ -3367,14 +3798,42 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // ==================== 9. MODEL POPOVER ====================
+  function positionAgentMatrixPopover() {
+    if (!agentMatrixPopover || !agentMatrixPopover.classList.contains("open")) return;
+    agentMatrixPopover.style.left = "0px";
+    agentMatrixPopover.style.width = "";
+    const canvasEl = document.getElementById("mainCanvas");
+    const anchorRect = modelDropdownBtn.getBoundingClientRect();
+    const availTop = Math.max(240, anchorRect.top - 22);
+    agentMatrixPopover.style.maxHeight = `${Math.min(620, Math.floor(availTop))}px`;
+    if (canvasEl) {
+      const cRect = canvasEl.getBoundingClientRect();
+      const targetW = Math.max(340, Math.min(486, Math.floor(cRect.width - 28)));
+      agentMatrixPopover.style.width = `${targetW}px`;
+      const popRect = agentMatrixPopover.getBoundingClientRect();
+      if (popRect.right > cRect.right - 12) {
+        const shift = popRect.right - (cRect.right - 12);
+        const maxShift = Math.max(0, anchorRect.left - (cRect.left + 12));
+        agentMatrixPopover.style.left = `${-Math.min(shift, maxShift)}px`;
+      }
+    }
+  }
+
   if (modelDropdownBtn && agentMatrixPopover) {
     modelDropdownBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       agentMatrixPopover.classList.toggle("open");
       if (agentMatrixPopover.classList.contains("open")) {
+        positionAgentMatrixPopover();
         updateGeminiUsageBadge();
         checkKaggleStatus();
         checkOllamaStatus();
+      }
+    });
+
+    window.addEventListener("resize", () => {
+      if (agentMatrixPopover.classList.contains("open")) {
+        positionAgentMatrixPopover();
       }
     });
 
@@ -3597,30 +4056,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  async function loadSystemConfig() {
-    try {
-      const res = await fetch("/api/config");
-      const config = await res.json();
-
-      if (config.remote_worker && config.remote_worker !== "Local API") {
-        kaggleUrlInput.value = config.remote_worker;
-      }
-
-      await checkKaggleStatus();
-      // Tự động kiểm tra lại khi người dùng quay lại tab trình duyệt
-      window.addEventListener("focus", () => {
-        checkKaggleStatus();
-        checkOllamaStatus();
-      });
-      // Ollama CPU Status Check & 1-Click Power Button
-      const ollamaToggleBtn = document.getElementById("ollamaToggleBtn");
-
-      // Heartbeat kiểm tra định kỳ mỗi 15 giây
-      setInterval(() => {
-        checkKaggleStatus();
-        checkOllamaStatus();
-      }, 15000);
-      checkOllamaStatus();
+  // Ollama CPU Status Check & 1-Click Power Button (top-level scope inside DOMContentLoaded)
+  const ollamaToggleBtn = document.getElementById("ollamaToggleBtn");
 
   async function checkOllamaStatus() {
     if (!ollamaToggleBtn) return false;
@@ -3651,6 +4088,7 @@ document.addEventListener("DOMContentLoaded", () => {
       return false;
     }
   }
+
   if (ollamaToggleBtn) {
     ollamaToggleBtn.addEventListener("click", async (e) => {
       e.stopPropagation();
@@ -3671,21 +4109,44 @@ document.addEventListener("DOMContentLoaded", () => {
           state.isOllamaOnline = true;
           updateModelOptionsAvailability(undefined, undefined, true);
           setAllAgentsMode("cpu_max");
-          alert(data.message || "Đã khởi động Ollama CPU thành công.");
+          showToast(data.message || "Đã khởi động Ollama CPU thành công.", "success");
         } else {
           ollamaToggleBtn.className = "split-action-btn offline";
           ollamaToggleBtn.innerHTML = '<span class="action-text">OFF</span>';
-          alert(data.message || "Chưa thể khởi động Ollama tự động. Vui lòng chạy lệnh 'ollama serve' trong terminal.");
+          showToast(data.message || "Chưa thể khởi động Ollama tự động. Hãy chạy 'ollama serve' trong terminal.", "warn", 4000);
         }
       } catch (err) {
         ollamaToggleBtn.className = "split-action-btn offline";
         ollamaToggleBtn.innerHTML = '<span class="action-text">OFF</span>';
-        alert("Lỗi khi yêu cầu bật Ollama: " + err.message);
+        showToast("Lỗi khi yêu cầu bật Ollama: " + err.message, "error", 3600);
       } finally {
         ollamaToggleBtn.disabled = false;
       }
     });
   }
+
+  async function loadSystemConfig() {
+    try {
+      const res = await fetch("/api/config");
+      const config = await res.json();
+
+      if (config.remote_worker && config.remote_worker !== "Local API") {
+        kaggleUrlInput.value = config.remote_worker;
+      }
+
+      await checkKaggleStatus();
+      // Tự động kiểm tra lại khi người dùng quay lại tab trình duyệt
+      window.addEventListener("focus", () => {
+        checkKaggleStatus();
+        checkOllamaStatus();
+      });
+
+      // Heartbeat kiểm tra định kỳ mỗi 15 giây
+      setInterval(() => {
+        checkKaggleStatus();
+        checkOllamaStatus();
+      }, 15000);
+      checkOllamaStatus();
 
 
       // Khôi phục cấu hình từng Agent (Tùy biến) nếu người dùng đã chỉnh tay, ngược lại khôi phục preset chung
@@ -3790,7 +4251,7 @@ document.addEventListener("DOMContentLoaded", () => {
     saveKaggleBtn.addEventListener("click", async () => {
       const url = kaggleUrlInput.value.trim();
       if (!url) {
-        alert("Vui lòng nhập đường link Ngrok (ví dụ: https://xxxx.ngrok-free.app)");
+        showToast("Vui lòng nhập link Cloudflare hoặc Ngrok (ví dụ: https://xxxx.trycloudflare.com)", "warn", 3200);
         return;
       }
 
@@ -3822,14 +4283,14 @@ document.addEventListener("DOMContentLoaded", () => {
           }
           const defaultOnlineMode = isGpuMaxActive ? "gpu_max" : "gpu_finetune";
           await setAllAgentsMode(defaultOnlineMode);
-          alert("Kết nối thành công!\n\nCụm Kaggle Dual Tesla T4 đã Online.\nChi tiết: " + (data.details || "2x GPU sẵn sàng."));
+          showToast("Kết nối Kaggle Dual T4 thành công! " + (data.details || "2x GPU sẵn sàng."), "success", 3500);
         } else {
           if (kaggleStatusBadge) {
             kaggleStatusBadge.textContent = "Offline";
             kaggleStatusBadge.className = "kaggle-status-badge";
           }
           syncModelLabelsFromDropdowns();
-          alert("Chưa thể kết nối đến Kaggle!\n\nChi tiết: " + (data.details || "Worker chưa phản hồi") + "\n\nNguyên nhân: Kaggle đang tải mô hình (khoảng 1-2 phút lần đầu). Vui lòng đợi một lát rồi bấm Lưu lại.");
+          showToast("Chưa thể kết nối đến Kaggle: " + (data.details || "Worker chưa phản hồi. Đợi mô hình nạp xong rồi bấm Lưu lại."), "warn", 4500);
         }
         saveKaggleBtn.textContent = "Đã lưu";
 
@@ -3839,7 +4300,7 @@ document.addEventListener("DOMContentLoaded", () => {
         }, 1800);
       } catch (err) {
         console.error("Save Kaggle URL Error:", err);
-        alert("Lỗi khi lưu URL: " + err.message);
+        showToast("Lỗi khi lưu URL: " + err.message, "error", 3600);
         saveKaggleBtn.textContent = "Lưu";
         saveKaggleBtn.disabled = false;
       }
@@ -4179,14 +4640,14 @@ document.addEventListener("DOMContentLoaded", () => {
       const mode = btn.dataset.mode;
       if (btn.classList.contains("mode-offline-dimmed") || (btn.parentElement && btn.parentElement.classList.contains("mode-offline-dimmed"))) {
         if (mode === "cpu_max") {
-          alert("⚠️ Máy chủ CPU Max (Ollama) đang TẮT [OFF]!\n\nVui lòng nhấn nút [OFF] màu đỏ bên cạnh để khởi động máy chủ Ollama trên localhost:11434 trước khi chọn.");
+          showToast("Máy chủ Ollama (CPU Max) đang tắt. Hãy bấm nút [OFF] ngay bên cạnh để bật.", "warn", 3500);
         } else if (mode.startsWith("gpu") || mode === "hybrid") {
-          alert("⚠️ Cụm Kaggle GPU chưa được kết nối [Offline]!\n\nVui lòng khởi chạy notebook trên Kaggle và nhập đường dẫn REMOTE_INFERENCE_URL vào ô cấu hình để kích hoạt các chế độ GPU.");
+          showToast("Cụm Kaggle GPU chưa kết nối. Hãy dán link Tunnel bên dưới và bấm Lưu.", "warn", 3500);
         }
         return;
       }
       if (btn.classList.contains("vram-locked-dimmed")) {
-        alert("⚠️ Chế độ này đang bị tạm khóa vì GPU Max 32B đang độc chiếm toàn bộ 32GB VRAM. Hãy bấm nút 'Đổi về 7 Mô Hình' trên thanh banner để giải phóng 32B trước!");
+        showToast("GPU Max 32B đang độc chiếm VRAM. Hãy bấm 'Đổi về 7 Mô Hình' trước.", "warn", 3500);
         return;
       }
       if (mode === "gpu_max" && !isGpuMaxActive) {
@@ -4438,8 +4899,9 @@ document.addEventListener("DOMContentLoaded", () => {
     html = html.replace(/([:\;])[ \t]+([0-9]+\.\s+(?:\*\*|<strong>|[A-ZÀ-ỸĐ]))/gi, '$1\n\n$2');
     html = html.replace(/([\.\!\?])[ \t]+(•\s+)/g, '$1\n$2');
 
-    // 6. Clean up extra whitespace before punctuation without destroying newlines
+    // 6. Clean up extra whitespace before punctuation and tidy orphan leading comma after display-math blocks
     html = html.replace(/[ \t]+([,\.])/g, '$1');
+    html = html.replace(/(@@MATHBLOCKD\d+@@)[ \t]*\n*[,;][ \t]+([a-zà-ỹ])/g, (_m, tok, ch) => `${tok}\n\n${ch.toUpperCase()}`);
 
     // 7. Structured List Parsing with Lookahead & Tag Symmetry
     const lines = html.split(/\r?\n/);
@@ -4670,7 +5132,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!response.ok) throw new Error("Logout failed");
       window.location.reload();
     } catch {
-      window.alert("Không thể đăng xuất. Hãy thử lại.");
+      showToast("Không thể đăng xuất. Hãy thử lại.", "error");
     }
   });
 
@@ -4838,11 +5300,12 @@ function initSlashCommandsAutosuggest({ textarea, container, onAction }) {
 
   function getBadgeClass(cat) {
     switch (cat) {
-      case "Ph\xc3\xa2n t\xc3\xadch": return "slash-badge-phan-tich";
-      case "K\xe1\xbb\xb9 thu\xe1\xba\xb7t": return "slash-badge-ky-thuat";
-      case "Ki\xe1\xbb\x83m ch\xe1\xbb\xa9ng": return "slash-badge-kiem-chung";
-      case "H\xe1\xbb\x8dc thu\xe1\xba\xadt": return "slash-badge-hoc-thuat";
-      case "H\xe1\xbb\x87 th\xe1\xbb\x91ng": return "slash-badge-he-thong";
+      case "Phân tích": return "slash-badge-phan-tich";
+      case "Kỹ thuật": return "slash-badge-ky-thuat";
+      case "Kiểm chứng": return "slash-badge-kiem-chung";
+      case "Khái niệm": return "slash-badge-khai-niem";
+      case "Học thuật": return "slash-badge-hoc-thuat";
+      case "Hệ thống": return "slash-badge-he-thong";
       default: return "slash-badge-he-thong";
     }
   }
@@ -4863,8 +5326,14 @@ function initSlashCommandsAutosuggest({ textarea, container, onAction }) {
     const listHtml = matches.map((m, idx) => `
       <li class="slash-command-item ${idx === activeIndex ? "active" : ""}" data-index="${idx}">
         <span class="slash-cmd-icon">${m.icon}</span>
-        <span class="slash-cmd-name">${m.cmd.replace(/^\//, "")}</span>
-        <span class="slash-cmd-desc">${m.desc}</span>
+        <div class="slash-cmd-main">
+          <div class="slash-cmd-top-row">
+            <span class="slash-cmd-name">${m.cmd}</span>
+            <span class="slash-cmd-label">${m.label}</span>
+            <span class="slash-cmd-badge ${getBadgeClass(m.category)}">${m.category}</span>
+          </div>
+          <span class="slash-cmd-desc">${m.desc}</span>
+        </div>
       </li>
     `).join("");
 
@@ -5012,24 +5481,25 @@ if (monoInputEl && monoDockEl) {
     textarea: monoInputEl,
     container: monoDockEl,
     onAction: async (action) => {
+      const notify = (msg, type = "info") => {
+        if (typeof window.showResearchDeskToast === "function") {
+          window.showResearchDeskToast(msg, type, 2800);
+        }
+      };
       if (action === "set_mode_cpu_min") {
-        if (typeof setAllAgentsMode === "function") {
-          setAllAgentsMode("cpu_min");
-        }
-        alert("🟢 Đã chuyển sang chế độ CPU Min (Siêu nhẹ, RAM < 100MB, tốc độ < 1s)");
+        const btn = document.querySelector('.quick-select-btn[data-mode="cpu_min"]');
+        if (btn) btn.click();
+        notify("Đã chuyển sang chế độ CPU Min (siêu nhẹ, phản hồi nhanh).", "success");
       } else if (action === "set_mode_cpu_max") {
-        if (typeof setAllAgentsMode === "function") {
-          setAllAgentsMode("cpu_max");
-        }
-        alert("🚀 Đã chuyển sang chế độ CPU Max (Đa tác nhân, Full Fact-checking, 100% benchmark)");
+        const btn = document.querySelector('.quick-select-btn[data-mode="cpu_max"]');
+        if (btn) btn.click();
       } else if (action === "export_report") {
-        const exportLink = document.querySelector(".export-link-ghost");
-        if (exportLink && exportLink.href) {
-          exportLink.click();
-        } else if (state && state.activeRunId) {
-          window.open("/api/runs/" + encodeURIComponent(state.activeRunId) + "/export?format=md", "_blank");
+        const exportBtns = document.querySelectorAll(".btn-export-md");
+        const latestExportBtn = exportBtns.length ? exportBtns[exportBtns.length - 1] : null;
+        if (latestExportBtn) {
+          latestExportBtn.click();
         } else {
-          alert("Chưa có báo cáo nào hoàn tất để tải xuống.");
+          notify("Chưa có báo cáo nào hoàn tất để tải xuống.", "warn");
         }
       } else if (action === "clear_input") {
         monoInputEl.value = "";
