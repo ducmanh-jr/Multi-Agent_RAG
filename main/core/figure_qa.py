@@ -793,9 +793,24 @@ def write_visual_answer(state: AgentState) -> dict:
     }
 
 
+_NON_VISUAL_STRUCTURED_QUERY_RE = re.compile(
+    r"(?:\b(?:table|tab\.?|bảng|bang|theorem|thm\.?|định\s+lý|dinh\s+ly|proposition|lemma|corollary|"
+    r"algorithm|alg\.?|thuật\s+toán|equation|eq\.?|formula|công\s+thức|phương\s+trình)\s*[A-Z]?\d+|\b(?:table|bảng)\b)",
+    re.IGNORECASE,
+)
+_APPENDIX_FIG_LABEL_RE = re.compile(r"\b(?:fig(?:ure)?\.?|hình)\s*[A-Z]\d+", re.IGNORECASE)
+
+
 def _illustrates_answer(figure: dict, spans: list, query_terms: set[str]) -> bool:
-    caption_terms = _tokens(figure["caption"] + " " + figure["embedded_text"])
-    number = _NUMBERED.findall(_fold(figure["label"]))
+    label = (figure.get("label") or "").strip()
+    # Never auto-attach unlabelled visual boxes / table borders (`label == ""`)
+    if not label:
+        return False
+    is_appendix_fig = bool(_APPENDIX_FIG_LABEL_RE.search(label))
+    doc_title_terms = _tokens(figure.get("doc_id") or "")
+    caption_terms = _tokens((figure.get("caption") or "") + " " + (figure.get("embedded_text") or "")) - doc_title_terms
+    number = _NUMBERED.findall(_fold(label))
+    fig_page = figure.get("page_no")
     for span in spans:
         if span.get("doc_id") != figure["doc_id"]:
             continue
@@ -806,7 +821,13 @@ def _illustrates_answer(figure: dict, spans: list, query_terms: set[str]) -> boo
         quote = span.get("quote") or span.get("text") or ""
         if number and number[0] in _NUMBERED.findall(_fold(quote)):
             return True
-        if len(caption_terms & query_terms & _tokens(quote)) >= 2:
+        if is_appendix_fig:
+            continue
+        span_page = span.get("page_no")
+        if isinstance(span_page, int) and isinstance(fig_page, int) and abs(span_page - fig_page) > 2:
+            continue
+        meaningful_overlap = (caption_terms & (query_terms - doc_title_terms) & _tokens(quote))
+        if len(meaningful_overlap) >= 2:
             return True
     return False
 
@@ -817,14 +838,17 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
         return result
     figures = context["figures"]
     if not context["explicit"]:
-        if state.get("answer_status") in {"NOT_FOUND_IN_DOCUMENT", "CLARIFICATION_NEEDED"}:
+        blocked_statuses = {"NOT_FOUND_IN_DOCUMENT", "CLARIFICATION_NEEDED", "INSUFFICIENT_EVIDENCE"}
+        if state.get("answer_status") in blocked_statuses or result.get("answer_status") in blocked_statuses:
             return result
         query = state.get("query", "")
+        if _NON_VISUAL_STRUCTURED_QUERY_RE.search(query) and not _VISUAL_UNAMBIGUOUS.search(_fold(query)):
+            return result
         terms = _tokens(query)
         for translation in expand_bilingual_tokens(query, set()):
             terms.update(_tokens(translation))
         spans = state.get("evidence_spans") or []
-        figures = [f for f in figures if _illustrates_answer(f, spans, terms)]
+        figures = [f for f in figures if _illustrates_answer(f, spans, terms)][:1]
     if not figures:
         return result
     attachments = [
@@ -837,8 +861,10 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
 
 _MATH_EQUATION_QUERY_RE = re.compile(
     r"(?:\b(?:equation|equations|eq\.?|formula|formulas|latex|loss\s+function|objective\s+function|"
-    r"mathematical\s+expression|algorithm\s*[A-Z]?\d+|pseudocode|update\s+rules?)\b|"
+    r"mathematical\s+expression|algorithm\s*[A-Z]?\d+|pseudocode|update\s+rules?|"
+    r"theorem\s*[A-Z]?\d+|proposition\s*[A-Z]?\d+|lemma\s*[A-Z]?\d+|corollary\s*[A-Z]?\d+|io-?complexity)\b|"
     r"công\s+thức|phương\s+trình|biểu\s+thức|hàm\s+mất\s+mát|hàm\s+mục\s+tiêu|"
+    r"định\s+lý\s*[A-Z]?\d+|mệnh\s+đề\s*[A-Z]?\d+|bổ\s+đề\s*[A-Z]?\d+|độ\s+phức\s+tạp|"
     r"thuật\s+toán\s*[A-Z]?\d+|quy\s+tắc\s+cập\s+nhật|các\s+bước\s+cập\s+nhật|mã\s+giả|p\s*\(\s*y\s*\|\s*x\s*\))",
     re.IGNORECASE,
 )

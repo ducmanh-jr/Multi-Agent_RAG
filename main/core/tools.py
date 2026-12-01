@@ -201,16 +201,19 @@ def _extract_page_equation_chunks(
 
 def _extract_page_text_layout_aware(page: Any) -> str:
     """
-    Extracts page text while preserving reading order on 2-column academic layouts.
+    Extracts page text while preserving reading order on 2-column academic layouts
+    and normalizing legacy PDF Symbol-font math operators (`þ` -> `+`, `¼` -> `=`) and ligatures.
     Falls back to standard page.get_text("text") on single-column pages so existing
     plain-text documents keep identical chunking behavior.
     """
+    from core.claim_semantics import normalize_pdf_symbol_font_text
+
     try:
         page_rect = page.rect
         page_w = float(page_rect.width) if page_rect else 0.0
         raw_blocks = page.get_text("blocks") or []
     except Exception:
-        return page.get_text("text") or ""
+        return normalize_pdf_symbol_font_text(page.get_text("text") or "")
 
     text_blocks = [
         (float(b[0]), float(b[1]), float(b[2]), float(b[3]), str(b[4]).strip())
@@ -218,7 +221,7 @@ def _extract_page_text_layout_aware(page: Any) -> str:
         if len(b) >= 7 and int(b[6]) == 0 and str(b[4]).strip()
     ]
     if page_w <= 0 or len(text_blocks) < 4:
-        return page.get_text("text") or ""
+        return normalize_pdf_symbol_font_text(page.get_text("text") or "")
 
     mid_x = page_w * 0.5
     left_col: list[tuple[float, float, float, float, str]] = []
@@ -239,7 +242,7 @@ def _extract_page_text_layout_aware(page: Any) -> str:
 
     # Only switch to column-sorted reading order when a genuine 2-column layout is present
     if len(left_col) < 2 or len(right_col) < 2:
-        return page.get_text("text") or ""
+        return normalize_pdf_symbol_font_text(page.get_text("text") or "")
 
     left_col.sort(key=lambda b: (b[1], b[0]))
     right_col.sort(key=lambda b: (b[1], b[0]))
@@ -252,7 +255,7 @@ def _extract_page_text_layout_aware(page: Any) -> str:
     mid_spanning = [b for b in spanning if b not in header_blocks and b not in footer_blocks]
 
     ordered = header_blocks + left_col + right_col + mid_spanning + footer_blocks
-    return "\n\n".join(b[4] for b in ordered if b[4])
+    return normalize_pdf_symbol_font_text("\n\n".join(b[4] for b in ordered if b[4]))
 
 
 def _extract_page_table_chunks(

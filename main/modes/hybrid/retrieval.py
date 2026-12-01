@@ -29,6 +29,7 @@ from agents.agent1_retrieval.tools.semantic_pipeline import (
     enhance_with_dense_and_rerank,
     extract_searchable_figure_chunks,
     find_referenced_table_chunks,
+    find_referenced_theorem_chunks,
 )
 from core.base_agent import BaseAgent
 from core.handoff_inputs import is_focused_retrieval
@@ -253,20 +254,24 @@ class HybridRetrievalAgent(BaseAgent):
         )
         raise_if_task_cancelled("hybrid_post_semantic")
 
-        # Priority reranking via required entities, intact tables & equations (honor focused Reader handoff queries)
+        # Priority reranking via required entities, intact tables, theorems & equations (Round 0 + focused handoffs)
         focused = is_focused_retrieval(state)
         boost_q = " ".join(dict.fromkeys([*sub_queries[:2], effective_q])) if focused and sub_queries else effective_q
         seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
-        if focused and active_pool:
-            targeted_tables = find_referenced_table_chunks(active_pool, search_queries, seen_ids)
-            if targeted_tables:
-                target_ids = {t.get("id") for t in targeted_tables}
-                fused = [*targeted_tables, *(d for d in fused if d.get("id") not in target_ids)]
-        # When the query asks for mathematical formulas/equations, rescue matching equation chunks
+        if active_pool:
+            anchor_queries = [effective_q, *search_queries]
+            targeted_tables = find_referenced_table_chunks(active_pool, anchor_queries, seen_ids if focused else set())
+            targeted_theorems = find_referenced_theorem_chunks(active_pool, anchor_queries, seen_ids if focused else set())
+            targeted_anchors = [*targeted_tables, *targeted_theorems]
+            if targeted_anchors:
+                target_ids = {t.get("id") for t in targeted_anchors}
+                fused = [*targeted_anchors, *(d for d in fused if d.get("id") not in target_ids)]
+        # When the query asks for mathematical formulas/equations/theorems, rescue matching equation chunks
         # on the top retrieved pages (which `page_diverse=True` would otherwise drop in favor of prose).
         is_math_q = bool(re.search(
-            r"(?:\b(?:equation|eq\.?|formula|formulas|latex|softmax|loss\s+function|objective\s+function)\b|"
-            r"công\s+thức|phương\s+trình|biểu\s+thức|hàm\s+mất\s+mát|p\s*\(\s*y\s*\|\s*x\s*\))",
+            r"(?:\b(?:equation|eq\.?|formula|formulas|latex|softmax|loss\s+function|objective\s+function|"
+            r"theorem\s*[A-Z]?\d+|proposition\s*[A-Z]?\d+|lemma\s*[A-Z]?\d+|io-?complexity)\b|"
+            r"công\s+thức|phương\s+trình|biểu\s+thức|hàm\s+mất\s+mát|định\s+lý\s*[A-Z]?\d+|độ\s+phức\s+tạp|p\s*\(\s*y\s*\|\s*x\s*\))",
             boost_q,
             re.IGNORECASE,
         ))

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 from typing import Any
 
 from agents.agent2_reader.tools.pdf_parser import parse_pdf_document
@@ -144,13 +145,24 @@ class GPUFinetuneReaderAgent(BaseAgent):
                         extracted_tables.append((p, tbl.strip(), None))
 
         # 3. Augment source units with extracted tables (strictly excluding parser failure messages)
+        canonical_primary_doc_id = ""
+        if primary_pdf:
+            primary_stem = re.sub(r"^[0-9a-f]{8}_", "", os.path.splitext(os.path.basename(primary_pdf))[0])
+            for u in ordered_units:
+                if u.doc_id:
+                    canonical_primary_doc_id = str(u.doc_id)
+                    break
+            if not canonical_primary_doc_id:
+                canonical_primary_doc_id = primary_stem or "extracted_tables"
+        else:
+            canonical_primary_doc_id = "extracted_tables"
         for t_idx, (page, tbl_str, tbbox) in enumerate(extracted_tables[:2]):
             if is_parser_error_text(tbl_str):
                 continue
             t_unit = SourceUnit(
                 id=f"table_layoutlmv3_{t_idx + 1}",
                 text=tbl_str,
-                doc_id=str(os.path.basename(primary_pdf) if primary_pdf else "extracted_tables"),
+                doc_id=canonical_primary_doc_id,
                 page_no=page,
                 bbox=tbbox,
                 character_offset=curr_offset,

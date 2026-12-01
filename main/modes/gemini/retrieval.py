@@ -22,6 +22,7 @@ from agents.agent1_retrieval.tools.semantic_pipeline import (
     enhance_with_dense_and_rerank,
     extract_searchable_figure_chunks,
     find_referenced_table_chunks,
+    find_referenced_theorem_chunks,
 )
 from core.base_agent import BaseAgent
 from core.handoff_inputs import is_focused_retrieval
@@ -123,15 +124,18 @@ class GeminiRetrievalAgent(BaseAgent):
             page_diverse=True,
         )
 
-        # 4. Entity & Intact-Table/Equation priority boost (honor focused Reader handoff queries)
+        # 4. Entity & Intact-Table/Theorem/Equation priority boost (Round 0 + focused handoffs)
         focused = is_focused_retrieval(state)
         boost_q = " ".join(dict.fromkeys([*sub_queries[:2], effective_q])) if focused and sub_queries else effective_q
         seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
-        if focused and active_pool:
-            targeted_tables = find_referenced_table_chunks(active_pool, search_queries, seen_ids)
-            if targeted_tables:
-                target_ids = {t.get("id") for t in targeted_tables}
-                fused = [*targeted_tables, *(d for d in fused if d.get("id") not in target_ids)]
+        if active_pool:
+            anchor_queries = [effective_q, *search_queries]
+            targeted_tables = find_referenced_table_chunks(active_pool, anchor_queries, seen_ids if focused else set())
+            targeted_theorems = find_referenced_theorem_chunks(active_pool, anchor_queries, seen_ids if focused else set())
+            targeted_anchors = [*targeted_tables, *targeted_theorems]
+            if targeted_anchors:
+                target_ids = {t.get("id") for t in targeted_anchors}
+                fused = [*targeted_anchors, *(d for d in fused if d.get("id") not in target_ids)]
         fused = boost_entities_and_tables(boost_q, fused, required_entities, top_k)
 
         fresh_docs = [d for d in fused if d.get("id") not in seen_ids]

@@ -149,7 +149,8 @@ async def compare_documents(
         if len(set(required_sources)) != len(plan.paths):
             raise ValueError("Selected documents have conflicting source identities.")
         blended = [pair for row in zip_longest(*(pairs for _, pairs, _ in reads)) for pair in row if pair is not None]
-        selected = blended[:top_k]
+        effective_top_k = min(24, max(top_k, len(plan.paths) * 5))
+        selected = blended[:effective_top_k]
         units = [unit for _, unit in selected if unit is not None]
         schema = {
             **(reads[0][2].get("document_schema") or {}),
@@ -177,7 +178,10 @@ async def compare_documents(
         retrieval_failed = any(
             task.id in retrieve_paths and outcomes[task.id].status != TaskStatus.COMPLETED for task in tasks
         )
-        refusal = incomplete_comparison("required_retrieval_incomplete" if retrieval_failed else "required_reading_incomplete")
+        refusal = incomplete_comparison(
+            "required_retrieval_incomplete" if retrieval_failed else "required_reading_incomplete",
+            doc_count=len(plan.paths),
+        )
         return {**refusal, "retrieved_docs": [], "source_units": [], "reasoning_trace": [*trace, *refusal["reasoning_trace"]]}
     return {**evidence, "reasoning_trace": trace}
 
@@ -249,10 +253,22 @@ async def review_comparison(
         if task.id == "summarize":
             claims = update.get("claims") or []
             keys = _claim_keys(claims)
-            if (not (update.get("answer") or "").strip() or not claims or not update.get("evidence_spans")
+            spans = update.get("evidence_spans") or []
+            covered_span_docs = {
+                str(sp.get("doc_id") or "")
+                for sp in spans
+                if isinstance(sp, dict) and sp.get("doc_id")
+            }
+            # Allow fact_check + audit_report to verify a multi-doc draft whenever all required sources
+            # already have verbatim evidence spans, even if the self-critic cautiously flagged rewrite/more_context.
+            critic_blocks = (
+                update.get("critic_action") in {"rewrite", "request_more_context"}
+                and not (bool(sources) and set(sources).issubset(covered_span_docs))
+            )
+            if (not (update.get("answer") or "").strip() or not claims or not spans
                     or len({claim_id for claim_id, _ in keys}) != len(claims) or not all(text for _, text in keys)
                     or is_terminal_answer(update) or update.get("answer_status") == "INSUFFICIENT_EVIDENCE"
-                    or update.get("critic_action") in {"rewrite", "request_more_context"}):
+                    or critic_blocks):
                 raise _ReviewStopped("synthesis_incomplete")
         elif task.id == "fact_check":
             verified = update.get("verified_claims") or []
@@ -297,7 +313,7 @@ async def review_comparison(
         if outcome.status in {TaskStatus.FAILED, TaskStatus.CANCELLED}:
             error = outcome.error
             reason = str(error) if isinstance(error, _ReviewStopped) else f"{task_id}_{outcome.status.value.lower()}"
-            refusal = incomplete_comparison(reason)
+            refusal = incomplete_comparison(reason, doc_count=len(sources) or 2)
             trace = [event for event in trace if event.get("action") not in {
                 "citation_audit", "answer_figures", "comparison_evidence_incomplete",
             }]
@@ -312,8 +328,9 @@ def comparison_schedule(trace: list[dict[str, Any]]) -> dict[str, Any] | None:
     return None
 
 
-def incomplete_comparison(reason: str) -> AgentState:
-    message = "Chưa đủ bằng chứng đã xác minh từ cả hai tài liệu để đưa ra kết luận so sánh."
+def incomplete_comparison(reason: str, *, doc_count: int = 2) -> AgentState:
+    scope_label = "cả hai tài liệu" if doc_count <= 2 else f"tất cả {doc_count} tài liệu đã chọn"
+    message = f"Chưa đủ bằng chứng đã xác minh từ {scope_label} để đưa ra kết luận so sánh."
     return {
         "answer_status": "INSUFFICIENT_EVIDENCE", "answer": message, "short_answer": message,
         "final_report": message, "confidence": "low", "verified_claims": [], "claims": [],

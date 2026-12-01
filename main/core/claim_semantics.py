@@ -70,6 +70,36 @@ def strip_html_tags_preserve_math(text: str) -> str:
     return s
 
 
+_PDF_LIGATURE_MAP = str.maketrans({
+    "\ufb00": "ff",
+    "\ufb01": "fi",
+    "\ufb02": "fl",
+    "\ufb03": "ffi",
+    "\ufb04": "ffl",
+})
+
+
+def normalize_pdf_symbol_font_text(text: str) -> str:
+    """
+    Normalizes legacy APS / Oxford / IOP / MathTime Symbol-font PDF extraction mojibake
+    and typographic ligatures while preserving ordinary prose:
+      - `þ` (U+00FE) in numeric/uncertainty contexts (`36þ5`, `0.09þ0.03`, ` þ5`) -> ` +`
+      - `¼` (U+00BC) as a mathematical equals sign (`z ¼ 0.09`, `SNR ¼ 24`) -> ` = `
+      - Standard PDF ligatures (`ﬁ` -> `fi`, `ﬂ` -> `fl`, `ﬀ` -> `ff`, `ﬃ` -> `ffi`, `ﬄ` -> `ffl`).
+    """
+    if not text:
+        return ""
+    s = text.translate(_PDF_LIGATURE_MAP)
+    if "þ" in s:
+        s = re.sub(r"(?<=[\d\)\]}])þ(?=[\d\(\[{.,])", " +", s)
+        s = re.sub(r"(?<=[\s(\[{=¼])þ(?=\s*\d)", "+", s)
+        s = re.sub(r"(?<=\d)\s+þ\s+(?=\d)", " + ", s)
+    if "¼" in s:
+        s = re.sub(r"(?<=[A-Za-zΑ-Ωα-ω\)\]}])\s*¼\s*(?=[−+\-\dA-Za-zΑ-Ωα-ω\(\[\{])", " = ", s)
+        s = re.sub(r"(?<=\s)¼(?=\s*[−+\-\dA-Za-zΑ-Ωα-ω\(\[\{])", "=", s)
+    return s
+
+
 def expand_unicode_scripts_preserving_role(text: str) -> str:
     """
     Expands Unicode superscripts (`x²` -> `x^2`) and subscripts (`x₂` -> `x_2`) BEFORE any
@@ -90,13 +120,14 @@ def expand_unicode_scripts_preserving_role(text: str) -> str:
 
 def normalize_math_preserving_structure(text: str) -> str:
     """
-    Normalizes PDF ligatures (`ﬁ` -> `fi`), Unicode math operators (`−` -> `-`, `×` -> `*`,
-    `≤` -> `<=`, `≥` -> `>=`, `≠` -> `!=`), and braces (`^{2}` -> `^2`, `_{2}` -> `_2`)
-    while strictly keeping superscripts (`^`) and subscripts (`_`) distinct.
+    Normalizes PDF ligatures (`ﬁ` -> `fi`), legacy Symbol-font math operators (`þ` -> `+`, `¼` -> `=`),
+    Unicode math operators (`−` -> `-`, `×` -> `*`, `≤` -> `<=`, `≥` -> `>=`, `≠` -> `!=`),
+    and braces (`^{2}` -> `^2`, `_{2}` -> `_2`) while strictly keeping superscripts (`^`) and
+    subscripts (`_`) distinct.
     """
     if not text:
         return ""
-    expanded = expand_unicode_scripts_preserving_role(text)
+    expanded = expand_unicode_scripts_preserving_role(normalize_pdf_symbol_font_text(text))
     nfkc = unicodedata.normalize("NFKC", expanded)
     nfkc = (
         nfkc.replace("−", "-")
@@ -208,6 +239,8 @@ def check_math_and_domain_consistency(claim_text: str, evidence_text: str) -> tu
 _MASK_NON_NEGATION_RE = re.compile(
     r"\b(?:"
     r"không\s+(?:khí|gian|hàng|lực|phận|độ|chỉ|những)|chân\s+không|"
+    r"(?:tổng\s+)?bằng\s+không|"
+    r"(?:tiến\s+(?:về|tới)|hội\s+tụ\s+về|về|gần|tại|lớn\s+hơn|nhỏ\s+hơn)\s+không|"
     r"not\s+only|non-?zero|khác\s+0|"
     r"(?:khi|nếu|nhánh|trường\s+hợp|if|when|on|branch)\s+['\"`]?(?:no|false|sai|không|khong|fail|invalid|reject)"
     r")\b"
@@ -216,6 +249,102 @@ _MASK_NON_NEGATION_RE = re.compile(
     r"|(?:!=|≠|\\neq|\\ne)\s*0\b",
     re.IGNORECASE,
 )
+
+_CONTRASTIVE_REFUTATION_RE = re.compile(
+    r"(?:,\s*|;\s*|\s+)(?:"
+    r"(?:chứ\s+)?không\s+phải(?:\s+là)?|"
+    r"thay\s+vì|"
+    r"rather\s+than|"
+    r"instead\s+of|"
+    r"(?:,\s*|;\s*)not(?=\s+(?:a|an|the|\d|[A-Z]))"
+    r")\s+(.+)$",
+    re.IGNORECASE,
+)
+
+_ABSENCE_CLAUSE_RE = re.compile(
+    r"(?:^|[,;.]\s*|\s+(?:và|nhưng|mà|and|but)\s+)"
+    r"(?:[^,;.]{0,48}?\s+)?(?:"
+    r"không\s+(?:sử\s+dụng|dùng|áp\s+dụng|chứa|bao\s+gồm|"
+    r"cung\s+cấp(?:\s+(?:dữ\s+liệu|kết\s+quả|thông\s+tin|số\s+liệu))?(?:\s+(?:cho|về))?|"
+    r"báo\s+cáo|liệt\s+kê|đánh\s+giá|trình\s+bày|đề\s+cập(?:\s+(?:đến|tới))?|"
+    r"có\s+(?:cơ\s+chế|dữ\s+liệu|thông\s+tin|kết\s+quả)(?:\s+(?:cho|về))?)|"
+    r"(?:does|do|did)\s+not\s+(?:use|employ|utilize|contain|include|"
+    r"provide(?:\s+(?:data|results?))?(?:\s+for)?|report|list|evaluate|mention)"
+    r")\s+([^,;.]+)",
+    re.IGNORECASE,
+)
+
+_REFUTATION_FILLER_WORDS = frozenset({
+    "the", "and", "for", "with", "from", "into", "that", "this", "these", "those",
+    "data", "result", "results", "value", "values", "score", "scores", "method", "methods",
+    "model", "models", "mechanism", "architecture", "algorithm", "algorithms", "metric", "metrics",
+    "table", "figure", "paper", "document", "using", "used", "only", "any", "all",
+    "các", "của", "cho", "với", "trên", "trong", "tại", "khi", "như", "hoặc", "hay",
+    "cơ", "chế", "dữ", "liệu", "kết", "quả", "thông", "tin", "số", "mô", "hình",
+    "phương", "pháp", "thuật", "toán", "kiến", "trúc", "giá", "trị", "chỉ", "bảng",
+})
+
+
+def _refuted_targets_absent_from_source(refuted_fragment: str, source_text: str) -> bool:
+    """
+    Returns True iff `refuted_fragment` contains at least one concrete numeric or entity target
+    and NONE of those targets appear in `source_text` (preventing false refutation of facts
+    that the source actually supports).
+    """
+    frag = (refuted_fragment or "").strip(" .!?;:()[]\"'")
+    if not frag or not source_text:
+        return False
+    src_low = source_text.lower()
+    nums = re.findall(r"\b\d+(?:[.,]\d+)?\b", frag)
+    if nums:
+        for n in nums:
+            norm_n = n.replace(",", ".")
+            if re.search(rf"(?<!\d){re.escape(norm_n)}(?!\d)", src_low.replace(",", ".")):
+                return False
+        return True
+    # Check multi-word hyphenated identifiers first (e.g., `Self-Attention`, `Vision-Transformer`)
+    hyphen_terms = re.findall(r"\b[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+\b", frag)
+    if hyphen_terms:
+        for ht in hyphen_terms:
+            ht_l = ht.lower()
+            ht_space = ht_l.replace("-", " ")
+            if ht_l in src_low or ht_space in src_low:
+                return False
+        return True
+    # Check salient tokens (acronyms like PPO/A2C/SAC or content terms >= 3 chars)
+    raw_toks = re.findall(r"[A-Za-z0-9À-ỹ]+", frag)
+    salient = [
+        t for t in raw_toks
+        if (t.lower() not in _REFUTATION_FILLER_WORDS)
+        and (len(t) >= 3 or (len(t) >= 2 and any(ch.isupper() or ch.isdigit() for ch in t)))
+    ]
+    if not salient:
+        return False
+    for tok in salient:
+        if re.search(rf"(?<!\w){re.escape(tok.lower())}(?!\w)", src_low):
+            return False
+    return True
+
+
+def strip_refuted_contrastive_clause(claim_text: str, source_text: str) -> str:
+    """
+    For contrastive false-premise refutations (`"U-Net đạt 0.7756, không phải 98.5%"`,
+    `"Uses CNNs, rather than Self-Attention"`), returns the affirmed positive clause ONLY when
+    the refuted target is demonstrably absent from `source_text`. Otherwise returns `claim_text`
+    untouched so deceptive claims (`"achieved 92%, not 85%"` when source says `85%`) still fail.
+    """
+    if not claim_text or not source_text:
+        return claim_text or ""
+    m = _CONTRASTIVE_REFUTATION_RE.search(claim_text)
+    if not m:
+        return claim_text
+    positive_part = claim_text[: m.start()].strip(" ,;:")
+    refuted_part = m.group(1).strip(" .!?;:")
+    if len(positive_part) < 12 or not refuted_part:
+        return claim_text
+    if _refuted_targets_absent_from_source(refuted_part, source_text):
+        return positive_part
+    return claim_text
 
 _NEGATION_CUE_RE = re.compile(
     r"\b(?:"
@@ -412,24 +541,88 @@ def check_sentence_entailment_guards(
     ):
         return True, "SUPPORT", "ok"
 
-    matching_sents = _find_matching_sentences(claim_text, source_text)
-    claim_neg = has_clause_negation(claim_text)
-    claim_cond = bool(_CONDITIONAL_FRAMING_RE.search(claim_text))
+    # Contrastive false-premise refutation (e.g. "đạt 0.7756, không phải 98.5%" where 98.5% is absent):
+    # strip ONLY the verified-absent refuted tail so the affirmed clause is still strictly audited.
+    effective_claim = strip_refuted_contrastive_clause(claim_text, source_text)
+
+    # Scope-absence clause (e.g. "không sử dụng Self-Attention", "không cung cấp dữ liệu cho PPO, A2C, SAC"):
+    # allow ONLY when the claimed-absent target terms genuinely do NOT appear anywhere in source_text.
+    if has_clause_negation(effective_claim):
+        m_abs = _ABSENCE_CLAUSE_RE.search(effective_claim)
+        if m_abs and _refuted_targets_absent_from_source(m_abs.group(1), source_text):
+            rem = (effective_claim[: m_abs.start()] + " " + effective_claim[m_abs.end() :]).strip(" ,;.")
+            if len(rem) < 12:
+                return True, "SUPPORT", "ok"
+            effective_claim = rem
+
+    c_low = effective_claim.lower()
+    matching_sents = _find_matching_sentences(effective_claim, source_text)
+    claim_neg = has_clause_negation(effective_claim)
+    claim_cond = bool(_CONDITIONAL_FRAMING_RE.search(effective_claim))
 
     c_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", c_low) if len(w) >= 3}
-    c_exp = _with_plural_stems(expand_bilingual_tokens(claim_text, c_toks))
-    c_markers = _extract_clause_markers(claim_text)
+    c_exp = _with_plural_stems(expand_bilingual_tokens(effective_claim, c_toks))
+    c_markers = _extract_clause_markers(effective_claim)
 
-    # Check if the top-matching sentence (or any tied top sentence) shares core tokens AND matching polarity
+    _pol_stop = _REFUTATION_FILLER_WORDS | {
+        "not", "never", "neither", "nor", "without", "cannot", "did", "does", "was", "were",
+        "are", "has", "have", "had", "can", "will", "would", "should", "could", "lack", "lacks",
+        "fail", "failed", "không", "chưa", "chẳng", "cần", "thêm", "phải", "được", "nhưng", "một",
+    }
+
+    # Check if the top-matching sentence (or any tied top sentence, OR another sentence in source_text
+    # sharing >= 2 non-stopword content tokens with the claim) has aligned polarity.
     has_aligned_polarity_sent = any(
         has_clause_negation(s) == claim_neg
         and (
-            len(c_exp & _with_plural_stems({w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", s.lower()) if len(w) >= 3})) >= (1 if idx == 0 else 2)
+            len(
+                c_exp
+                & _with_plural_stems({
+                    w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", s.lower())
+                    if len(w) >= 3 and (idx == 0 or w not in _pol_stop)
+                })
+            ) >= (1 if idx == 0 else 2)
             or c_low.strip(" .!?") in s.lower()
         )
         and (not c_markers or not _extract_clause_markers(s) or bool(c_markers & _extract_clause_markers(s)))
         for idx, s in enumerate(matching_sents)
     )
+    if not has_aligned_polarity_sent and claim_neg:
+        all_source_sents = _split_source_sentences(source_text)
+        m_neg_pos = _NEGATION_CUE_RE.search(_MASK_NON_NEGATION_RE.sub(" ", unicodedata.normalize("NFC", effective_claim)))
+        neg_tail = effective_claim[m_neg_pos.start() :] if m_neg_pos else effective_claim
+        neg_tail_toks = {
+            w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", neg_tail.lower())
+            if len(w) >= 3 and w not in _pol_stop
+        }
+        neg_tail_exp = _with_plural_stems(expand_bilingual_tokens(neg_tail, neg_tail_toks))
+        is_compound_or_xling = len(c_toks) >= 8 or (
+            bool(re.search(r"[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]", effective_claim, re.I))
+            != bool(re.search(r"[àáảãạăằắẳẵặâầấẩẫậđèéẻẽẹêềếểễệìíỉĩịòóỏõọôồốổỗộơờớởỡợùúủũụưừứửữựỳýỷỹỵ]", source_text, re.I))
+        )
+        has_adjunctive_without = bool(
+            re.search(r"(?:mà\s+không(?:\s+(?:cần|yêu\s+cầu|đòi\s+hỏi|phải))?|không\s+(?:cần|yêu\s+cầu|đòi\s+hỏi)|\bwithout\b)", effective_claim, re.I)
+            and m_neg_pos is not None
+            and len(effective_claim[: m_neg_pos.start()].strip()) >= 20
+        )
+        for s in all_source_sents:
+            if has_clause_negation(s) == claim_neg:
+                s_w = _with_plural_stems({
+                    w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", s.lower())
+                    if len(w) >= 3 and w not in _pol_stop
+                })
+                if not (not c_markers or not _extract_clause_markers(s) or bool(c_markers & _extract_clause_markers(s))):
+                    continue
+                if len(c_exp & s_w) >= 2 or (is_compound_or_xling and len(neg_tail_exp & s_w) >= 1):
+                    has_aligned_polarity_sent = True
+                    break
+                if (
+                    is_compound_or_xling
+                    and has_adjunctive_without
+                    and re.search(r"\b(?:without|no\s+(?:additional|extra|paired|need)|not\s+(?:require|requiring|need|needing))\b|không\s+(?:cần|yêu\s+cầu)", s, re.I)
+                ):
+                    has_aligned_polarity_sent = True
+                    break
 
     for sent in matching_sents:
         sent_neg = has_clause_negation(sent)
@@ -445,12 +638,12 @@ def check_sentence_entailment_guards(
             if c_bare and c_bare in sent.lower():
                 return False, "NOT_ENOUGH_INFO", f"conditional_clause_unconfirmed: ({sent[:120]})"
 
-        if _UNIVERSAL_QUANTIFIER_RE.search(claim_text) and _EXISTENTIAL_HEDGE_RE.search(sent) and not _UNIVERSAL_QUANTIFIER_RE.search(sent):
+        if _UNIVERSAL_QUANTIFIER_RE.search(effective_claim) and _EXISTENTIAL_HEDGE_RE.search(sent) and not _UNIVERSAL_QUANTIFIER_RE.search(sent):
             return False, "CONTRADICT", f"quantifier_overgeneralization: ({sent[:120]})"
 
     # Directed comparative check against explicit comparative sentences (when qualitative_comparatives=True)
     # and always against explicit numeric bindings in source (e.g. A = 81%, B = 92%)
-    claim_pairs = extract_directed_entity_pairs(claim_text)
+    claim_pairs = extract_directed_entity_pairs(effective_claim)
     if claim_pairs:
         source_pairs = extract_directed_entity_pairs(source_text) if qualitative_comparatives else []
         bindings = extract_entity_quantity_bindings(source_text)
@@ -523,32 +716,38 @@ _ORDERED_UNIT_RULES: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"^(?:liters?|litres?|lít|lit|l)$", re.I), "l"),
     (re.compile(r"^(?:milliliters?|ml)$", re.I), "ml"),
     (re.compile(r"^(?:kilometers?|kilomet|km)$", re.I), "km"),
-    (re.compile(r"^(?:meters?|mét|met|m)$", re.I), "m"),
+    (re.compile(r"^(?:meters?|mét|met)$", re.I), "m"),
+    (re.compile(r"^m$"), "m"),
+    (re.compile(r"^(?:M|millions?|triệu|trieu)$"), "million"),
+    (re.compile(r"^(?:millions?|triệu|trieu)$", re.I), "million"),
+    (re.compile(r"^(?:B|billions?|tỷ|tỉ|ty|ti)$"), "billion"),
+    (re.compile(r"^(?:billions?|tỷ|tỉ|ty|ti)$", re.I), "billion"),
     (re.compile(r"^(?:cm)$", re.I), "cm"),
     (re.compile(r"^(?:mm)$", re.I), "mm"),
     (re.compile(r"^(?:kg)$", re.I), "kg"),
     (re.compile(r"^(?:mg)$", re.I), "mg"),
-    (re.compile(r"^(?:g)$", re.I), "g"),
+    (re.compile(r"^g$"), "g"),
     (re.compile(r"^(?:gb)$", re.I), "gb"),
     (re.compile(r"^(?:mb)$", re.I), "mb"),
     (re.compile(r"^(?:layers?|lớp|lop|tầng|tang)$", re.I), "layer"),
 ]
 
 _QUANTITY_WITH_UNIT_RE = re.compile(
-    r"(?<![\w.,])([−+-]?\d+(?:[.,]\d+)?)"
-    r"(?:\s+(?:consecutive|clear|encoder|attention|total|full|additional))?\s*("
-    r"điểm\s+phần\s+trăm|diem\s+phan\s+tram|percentage\s+points?\b|pct\s+points?\b|\bpp\b|"
+    r"(?<![\w.,])([−+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?|[−+-]?\d+(?:[.,]\d+)?)"
+    r"(?:\s+(?i:consecutive|clear|encoder|attention|total|full|additional))?"
+    r"(?:(?<!\s)(M\b(?![⊙☉]|_\s*\\?odot)|B\b)|\s*("
+    r"(?i:điểm\s+phần\s+trăm|diem\s+phan\s+tram|percentage\s+points?\b|pct\s+points?\b|\bpp\b|"
     r"%|phần\s+trăm|phan\s+tram|\bpercent\b|\bpct\b|"
     r"km/h|kmh|kph|km/giờ|km/gio|m/h|m/giờ|m/gio|m/s|mps|m/giây|km/s|"
     r"tokens?/s|toks?/s|gb/s|gbps|mb/s|mbps|"
+    r"\bmillions?\b|\btriệu\b|\btrieu\b|\bbillions?\b|\btỷ\b|\btỉ\b|"
     r"\bmilliseconds?\b|\bms\b|\bseconds?\b|\bsecs?\b|\bgiây\b|\bminutes?\b|\bmins?\b|\bphút\b|"
     r"\bhours?\b|\bhrs?\b|\bgiờ\b|\bdays?\b|\bngày\b|\bngay\b|"
     r"\bliters?\b|\blitres?\b|\blít\b|\blit\b|\bmilliliters?\b|\bml\b|"
     r"\bkilometers?\b|\bkilomet\b|\bkm\b|\bmeters?\b|\bmét\b|\bmet\b|\bcm\b|\bmm\b|"
-    r"\bkg\b|\bmg\b|\bgb\b|\bmb\b|\blayers?\b|\blớp\b|\blop\b|\btầng\b|\btang\b|"
+    r"\bkg\b|\bmg\b|\bgb\b|\bmb\b|\blayers?\b|\blớp\b|\blop\b|\btầng\b|\btang\b)|"
     r"\bm\b|\bs\b|\bg\b|\bh\b|\bl\b"
-    r")?",
-    re.IGNORECASE,
+    r"))?"
 )
 
 _LOCATOR_CLEAN_RE = re.compile(
@@ -572,17 +771,25 @@ def canonicalize_unit_strict(raw_unit: Optional[str]) -> str:
 
 def extract_structured_quantities(text: str) -> list[tuple[float, str, str]]:
     """Returns `(float_value, canonical_unit, raw_number_str)` tuples from `text`."""
-    cleaned = _LOCATOR_CLEAN_RE.sub(" ", expand_unicode_scripts_preserving_role(text or ""))
+    cleaned = _LOCATOR_CLEAN_RE.sub(
+        " ",
+        expand_unicode_scripts_preserving_role(normalize_pdf_symbol_font_text(text or "")),
+    )
     # Ignore exponent/subscript numbers like ^2 or _2 when extracting measurement quantities
     cleaned = re.sub(r"[\^_]\s*\{?[A-Za-z0-9+-]+\}?", " ", cleaned)
     out: list[tuple[float, str, str]] = []
     for m in _QUANTITY_WITH_UNIT_RE.finditer(cleaned):
-        raw_num = m.group(1).replace("−", "-").replace(",", ".")
+        raw_tok = m.group(1).replace("−", "-")
+        if re.match(r"^[+-]?\d{1,3}(?:,\d{3})+(?:\.\d+)?$", raw_tok):
+            raw_num = raw_tok.replace(",", "")
+        else:
+            raw_num = raw_tok.replace(",", ".")
         try:
             val = float(raw_num)
         except ValueError:
             continue
-        unit = canonicalize_unit_strict(m.group(2))
+        raw_unit = m.group(2) or m.group(3)
+        unit = canonicalize_unit_strict(raw_unit)
         out.append((val, unit, raw_num))
     return out
 
