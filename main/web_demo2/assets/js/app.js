@@ -3024,7 +3024,16 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!firstMatchedSpan) firstMatchedSpan = sp;
     };
 
-    // Helper: group textLayer spans into visual horizontal lines (for table rows & equations)
+    const pdfScale = Math.max(
+      0.5,
+      parseFloat(textLayerDiv.style?.getPropertyValue?.("--scale-factor") || "") ||
+        (typeof currentPdfScale === "number" ? currentPdfScale : 1.0) ||
+        1.0
+    );
+    const sameLineTol = Math.max(4.5, 6.4 * pdfScale);
+    const paraGapLimit = Math.max(16, 22 * pdfScale);
+
+    // Helper: group textLayer spans into visual horizontal lines (scale-aware for table rows & equations)
     const buildVisualLines = () => {
       const items = spans
         .map(sp => {
@@ -3034,16 +3043,31 @@ document.addEventListener("DOMContentLoaded", () => {
           return { span: sp, text: t, norm: normPdfHighlightString(t), top: topVal, left: leftVal };
         })
         .filter(it => it.norm.length > 0);
-      items.sort((a, b) => (Math.abs(a.top - b.top) <= 6 ? a.left - b.left : a.top - b.top));
+      items.sort((a, b) => (a.top - b.top) || (a.left - b.left));
       const lines = [];
       for (const it of items) {
-        const last = lines[lines.length - 1];
-        if (last && Math.abs(last.top - it.top) <= 7) {
-          last.items.push(it);
+        let bestLine = null;
+        let bestDist = Infinity;
+        for (let li = lines.length - 1; li >= Math.max(0, lines.length - 4); li--) {
+          const d = Math.abs(lines[li].top - it.top);
+          if (d <= sameLineTol && d < bestDist) {
+            bestDist = d;
+            bestLine = lines[li];
+          }
+        }
+        if (bestLine) {
+          bestLine.items.push(it);
+          // Anchor line baseline using longer prose/token spans so isolated sub/superscripts don't skew `top`
+          if (it.text.length >= 3) {
+            bestLine.anchorTops.push(it.top);
+            bestLine.anchorTops.sort((x, y) => x - y);
+            bestLine.top = bestLine.anchorTops[Math.floor(bestLine.anchorTops.length / 2)];
+          }
         } else {
-          lines.push({ top: it.top, items: [it] });
+          lines.push({ top: it.top, anchorTops: [it.top], items: [it] });
         }
       }
+      lines.sort((a, b) => a.top - b.top);
       lines.forEach(ln => {
         ln.items.sort((a, b) => a.left - b.left);
         ln.text = ln.items.map(x => x.norm).join(" ");
@@ -3310,12 +3334,12 @@ document.addEventListener("DOMContentLoaded", () => {
           bestSingleHits = r1.anchorHits;
           bestSingle = [lines[i]];
         }
-        // Evaluate adjacent multi-line window ONLY when lines are tightly stacked (no paragraph break!)
+        // Evaluate adjacent multi-line window ONLY when lines are tightly stacked (scale-aware, no paragraph break!)
         for (let winLen = 2; winLen <= maxWin && i + winLen <= lines.length; winLen++) {
           const sliceLines = lines.slice(i, i + winLen);
           let hasParaGap = false;
           for (let g = 1; g < sliceLines.length; g++) {
-            if (sliceLines[g].top - sliceLines[g - 1].top > 26) {
+            if (sliceLines[g].top - sliceLines[g - 1].top > paraGapLimit) {
               hasParaGap = true;
               break;
             }
@@ -3343,7 +3367,70 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       if (chosenBand) {
-        chosenBand.forEach(ln => ln.items.forEach(it => markSpan(it.span)));
+        // Trim unrelated leading/trailing sentences on inline prose lines (e.g. `... g_t. Good default ... 10^-8. All operations...`)
+        const bandItems = chosenBand.flatMap(ln => ln.items);
+        const isSentenceEndSpan = (idx) => {
+          const txt = (bandItems[idx]?.text || "").trim();
+          const nextTxt = (bandItems[idx + 1]?.text || "").trim();
+          if (!txt) return false;
+          if (!/[.!?]$/.test(txt)) return false;
+          // Ignore decimal points (`0.`), abbreviations (`e.g.`, `al.`, `Fig.`, `Eq.`), or ellipses
+          if (/\d\.$/.test(txt) && /^\d/.test(nextTxt)) return false;
+          if (txt === "." && idx > 0 && /^\d+$/.test((bandItems[idx - 1]?.text || "").trim()) && /^\d/.test(nextTxt)) return false;
+          if (/(?:e\.g|i\.e|al|vs|eq|fig|sec|ref|dr|no)\.$/i.test(txt)) return false;
+          return !nextTxt || /^[A-ZÀ-Ỹ]/.test(nextTxt);
+        };
+        const isAnchorItem = (idx) => {
+          const it = bandItems[idx];
+          if (!it) return false;
+          const winCompact = bandItems
+            .slice(Math.max(0, idx - 1), Math.min(bandItems.length, idx + 2))
+            .map(x => x.norm)
+            .join(" ")
+            .replace(/(\d)\s*\.\s*(\d)/g, "$1.$2");
+          if (eqNumTok && it.norm.includes(eqNumTok)) return true;
+          for (const num of rawNums) {
+            if (it.norm.includes(num) || (num.includes(".") && winCompact.includes(num) && /[\d.]/.test(it.text))) return true;
+          }
+          for (const glyphs of mathGlyphGroups) {
+            if (glyphs.some(g => it.text.includes(g))) return true;
+          }
+          for (const kw of proseKeywords) {
+            const stem = kw.length >= 6 ? kw.slice(0, kw.length - 1) : kw;
+            if (it.norm.includes(kw) || (stem.length >= 5 && it.norm.includes(stem))) return true;
+          }
+          return false;
+        };
+
+        let firstAnchor = -1;
+        let lastAnchor = -1;
+        for (let k = 0; k < bandItems.length; k++) {
+          if (isAnchorItem(k)) {
+            if (firstAnchor === -1) firstAnchor = k;
+            lastAnchor = k;
+          }
+        }
+        let trimStart = 0;
+        let trimEnd = bandItems.length - 1;
+        if (firstAnchor !== -1 && lastAnchor !== -1) {
+          // Walk back from firstAnchor to right after the preceding sentence-ending period (if any)
+          for (let k = firstAnchor - 1; k >= 0; k--) {
+            if (isSentenceEndSpan(k)) {
+              trimStart = k + 1;
+              break;
+            }
+          }
+          // Walk forward from lastAnchor to the sentence-ending period closing this sentence (if any)
+          for (let k = lastAnchor; k < bandItems.length; k++) {
+            if (isSentenceEndSpan(k)) {
+              trimEnd = k;
+              break;
+            }
+          }
+        }
+        for (let k = trimStart; k <= trimEnd; k++) {
+          markSpan(bandItems[k].span);
+        }
         return { matchedCount: highlighted.size, firstMatchedSpan };
       }
     }
