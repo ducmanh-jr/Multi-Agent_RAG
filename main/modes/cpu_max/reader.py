@@ -13,6 +13,7 @@ import re
 from typing import Any
 
 from agents.agent2_reader.tools.pdf_parser import parse_pdf_document
+from agents.agent2_reader.node import build_source_units_from_chunks
 from core.base_agent import BaseAgent
 from core.state import AgentState, SourceUnit, deduplicate_and_merge_source_units
 
@@ -59,43 +60,29 @@ class CPUMaxReaderAgent(BaseAgent):
             f"(docs_count={len(pdf_paths)})"
         )
 
-        source_units: list[dict[str, Any]] = []
-        curr_offset = 0
-
-        # 1. Convert top ranked retrieved_docs into clean SourceUnits
-        for idx, doc in enumerate(retrieved_docs):
-            raw_text = str(doc.get("text") or doc.get("content") or "").strip()
-            if not raw_text:
-                continue
-            text = clean_source_text(raw_text)
-            if not text:
-                continue
-
-            doc_id = str(doc.get("doc_id") or doc.get("title") or f"doc_{idx + 1}")
-            page_no = int(doc.get("page_no") or doc.get("page") or 1)
-            unit = SourceUnit(
-                id=str(doc.get("id") or f"{doc_id}_p{page_no}_u{idx + 1}"),
-                text=text,
-                doc_id=doc_id,
-                page_no=page_no,
-                character_offset=curr_offset,
-            )
-            source_units.append(unit.to_dict())
-            curr_offset += len(text) + 1
+        # 1. Convert top ranked retrieved_docs into clean SourceUnits via shared Reader core
+        source_units, _, curr_offset = build_source_units_from_chunks(
+            retrieved_docs,
+            limit=None,
+            text_cleaner=clean_source_text,
+        )
 
         # 2. Fallback to direct PDF parsing if no chunks retrieved
         if not source_units and pdf_paths:
             for p in pdf_paths:
                 if p and os.path.exists(str(p)):
                     d_id = os.path.splitext(os.path.basename(str(p)))[0]
-                    p_units, _ = parse_pdf_document(str(p))
+                    _, p_units = parse_pdf_document(str(p))
                     for u in p_units:
-                        u_clean_text = clean_source_text(str(u.get("text", "")))
+                        u_dict = u.to_dict() if hasattr(u, "to_dict") else (u if isinstance(u, dict) else {})
+                        u_clean_text = clean_source_text(str(u_dict.get("text", "")))
+                        if not u_clean_text:
+                            continue
                         unit = SourceUnit(
-                            id=str(u.get("id") or f"{d_id}_p{u.get('page_no', 1)}"),
+                            id=str(u_dict.get("id") or f"{d_id}_p{u_dict.get('page_no', 1)}"),
                             text=u_clean_text,
                             doc_id=d_id,
-                            page_no=int(u.get("page_no", 1)),
+                            page_no=int(u_dict.get("page_no", 1)),
                             character_offset=curr_offset,
                         )
                         source_units.append(unit.to_dict())

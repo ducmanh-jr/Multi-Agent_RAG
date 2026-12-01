@@ -10,6 +10,7 @@ import unicodedata
 import re
 from collections import Counter
 from typing import Any
+from utils.logger import logger
 
 
 class SimpleBM25:

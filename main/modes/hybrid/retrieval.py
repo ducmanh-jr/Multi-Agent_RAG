@@ -7,13 +7,17 @@ Hierarchical Autonomous Resilience via ModelGateway (ZERO Gemini):
 
 from __future__ import annotations
 
-import json
-import os
 from typing import Any
 
+from agents.agent1_retrieval.core.corpus import load_corpus_into_searchers
+from agents.agent1_retrieval.core.lexical_rrf import (
+    apply_entity_priority_boost,
+    execute_lexical_rrf_search,
+)
+from agents.agent1_retrieval.core.searchers import build_active_searchers
+from agents.agent1_retrieval.core.seen_chunks import apply_seen_chunks_dedup
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
-from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
 from agents.agent1_retrieval.tools.perspective import generate_research_perspectives
 from core.base_agent import BaseAgent
 from core.model_gateway import model_gateway
@@ -36,21 +40,16 @@ class HybridRetrievalAgent(BaseAgent):
         self._load_corpus()
 
     def _load_corpus(self):
-        corpus_path = self.settings.CORPUS_PATH
-        docs = []
-        if os.path.exists(corpus_path):
-            try:
-                with open(corpus_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            docs.append(json.loads(line))
-            except Exception as e:
-                self.logger.warning(f"[Hybrid Retrieval] Corpus load failed: {e}")
-        self.corpus_docs = docs
-        if docs:
-            self.fts5_searcher.fit(docs)
-            self.bm25_fallback.fit(docs)
+        try:
+            count = load_corpus_into_searchers(
+                self.settings.CORPUS_PATH,
+                self.fts5_searcher,
+                self.bm25_fallback,
+            )
+            self.corpus_docs = list(self.bm25_fallback.docs) if count else []
+        except Exception as e:
+            self.logger.warning(f"[Hybrid Retrieval] Corpus load failed: {e}")
+            self.corpus_docs = []
 
     def run(self, state: AgentState) -> dict[str, Any]:
         query = state.get("query") or state.get("question", "")
@@ -98,69 +97,60 @@ class HybridRetrievalAgent(BaseAgent):
         sub_queries = sub_queries[:5]
 
         # =====================================================================
-        # Scope strictly to user-selected PDF(s) if provided
+        # Scope strictly to user-selected PDF(s) via shared Searcher Builder
         # =====================================================================
-        pdf_chunks = []
-        for p in pdf_paths:
-            if p:
-                chunks = load_or_parse_selected_pdf(p)
-                if chunks:
-                    pdf_chunks.extend(chunks)
-        if pdf_chunks:
-            active_fts = SQLiteFTS5Searcher()
-            active_bm25 = SimpleBM25()
-            active_fts.fit(pdf_chunks)
-            active_bm25.fit(pdf_chunks)
-            active_pool = pdf_chunks
-        else:
-            active_fts = self.fts5_searcher
-            active_bm25 = self.bm25_fallback
-            active_pool = self.corpus_docs
+        searcher_res = build_active_searchers(
+            pdf_path=pdf_path,
+            pdf_paths=state.get("pdf_paths"),
+            default_fts5=self.fts5_searcher,
+            default_bm25=self.bm25_fallback,
+            pdf_loader=load_or_parse_selected_pdf,
+            index_cache=None,
+        )
+        active_fts = searcher_res["fts5"]
+        active_bm25 = searcher_res["bm25"]
+        pdf_chunks = searcher_res["pdf_chunks"]
+        active_pool = (
+            self.corpus_docs
+            if searcher_res["pdf_status"] == "NO_SELECTION"
+            else pdf_chunks
+        )
 
-        # Multi-query FTS5 + BM25 search with weighted RRF
-        all_lists = []
-        list_weights = []
+        # Multi-query FTS5 + BM25 search with weighted RRF via shared Lexical RRF engine
         lexical_weight = max(0.1, 1.0 - alpha)
-        expansion_weight = max(0.1, alpha)
+        fused = execute_lexical_rrf_search(
+            active_fts,
+            active_bm25,
+            sub_queries,
+            top_k=top_k,
+            rrf_top_n=top_k + 4,
+            rrf_k=60,
+            list_weight=lexical_weight,
+            max_queries=5,
+            empty_fallback_pool=active_pool,
+            empty_fallback_limit=top_k,
+        )
 
-        for q in sub_queries:
-            res_fts = active_fts.search(q, top_k=top_k)
-            res_bm25 = active_bm25.search(q, top_k=top_k)
-            if res_fts:
-                all_lists.append(res_fts)
-                list_weights.append(lexical_weight)
-            if res_bm25:
-                all_lists.append(res_bm25)
-                list_weights.append(lexical_weight)
+        # Priority reranking via required entities (weight=0.40)
+        fused = apply_entity_priority_boost(
+            fused,
+            required_entities,
+            weight=0.40,
+            limit=top_k,
+        )
 
-        fused = reciprocal_rank_fusion(all_lists, top_n=top_k + 4, weights=list_weights) if all_lists else []
-        if not fused and active_pool:
-            fused = active_pool[: min(top_k, len(active_pool))]
-
-        # Priority reranking via required entities
-        if fused and required_entities:
-            def _score_fn(idx_doc: tuple[int, dict[str, Any]]) -> float:
-                r_idx, d = idx_doc
-                txt_l = str(d.get("text", "")).lower()
-                ent_hits = sum(1 for e in required_entities if e.lower() in txt_l)
-                return (1.0 / (r_idx + 1)) + 0.40 * ent_hits
-
-            indexed = list(enumerate(fused))
-            indexed.sort(key=_score_fn, reverse=True)
-            fused = [d for _, d in indexed[:top_k]]
-        else:
-            fused = fused[:top_k]
-
-        seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
-        fresh_docs = [d for d in fused if d.get("id") not in seen_ids]
-        no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
-
-        merged_docs = list(fresh_docs) if fresh_docs else list(fused[:top_k])
-        for sc in seen_chunks:
-            if isinstance(sc, dict) and sc.get("id") not in {d.get("id") for d in merged_docs}:
-                merged_docs.append(sc)
-
-        all_seen = list(seen_chunks) + [d for d in fresh_docs if d.get("id") not in seen_ids]
+        dedup_res = apply_seen_chunks_dedup(
+            seen_chunks,
+            fused,
+            top_k=top_k,
+            retry_count=retry_count,
+            merge_seen_into_output=True,
+            output_limit=top_k + 4,
+        )
+        merged_docs = dedup_res["retrieved_docs"]
+        fresh_docs = dedup_res["fresh_docs"]
+        no_new_evidence = dedup_res["no_new_evidence"]
+        all_seen = dedup_res["seen_chunks"]
 
         trace = self.log_action(
             f"Truy hồi FTS5 + BM25 ({planning_backend}) kết nối {len(merged_docs)} đoạn trích",

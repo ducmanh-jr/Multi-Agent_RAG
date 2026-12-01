@@ -9,14 +9,15 @@ Features:
 
 from __future__ import annotations
 
-import json
-import os
 import re
 from typing import Any
 
+from agents.agent1_retrieval.core.corpus import load_corpus_into_searchers
+from agents.agent1_retrieval.core.lexical_rrf import execute_lexical_rrf_search
+from agents.agent1_retrieval.core.searchers import build_active_searchers
+from agents.agent1_retrieval.core.seen_chunks import apply_seen_chunks_dedup
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
-from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
 from core.base_agent import BaseAgent
 from core.state import AgentState
 from core.supervisor import supervisor_planner
@@ -31,46 +32,36 @@ class CPUMinRetrievalAgent(BaseAgent):
         self.fts5_searcher = SQLiteFTS5Searcher()
         self.bm25_fallback = SimpleBM25()
         self.corpus_docs: list[dict[str, Any]] = []
-        self._doc_index_cache: dict[str, tuple[SQLiteFTS5Searcher, SimpleBM25, list[dict[str, Any]]]] = {}
+        self._doc_index_cache: dict[Any, tuple[SQLiteFTS5Searcher, SimpleBM25]] = {}
         self._load_corpus()
 
     def _load_corpus(self):
-        corpus_path = self.settings.CORPUS_PATH
-        docs = []
-        if os.path.exists(corpus_path):
-            try:
-                with open(corpus_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            docs.append(json.loads(line))
-            except Exception as e:
-                self.logger.warning(f"[CPU Min] Error loading corpus: {e}")
-
-        self.corpus_docs = docs
-        if docs:
-            self.fts5_searcher.fit(docs)
-            self.bm25_fallback.fit(docs)
-            self.logger.info(f"[CPU Min Retrieval] Indexed {len(docs)} corpus chunks into FTS5 + BM25.")
+        try:
+            count = load_corpus_into_searchers(
+                self.settings.CORPUS_PATH,
+                self.fts5_searcher,
+                self.bm25_fallback,
+            )
+            self.corpus_docs = list(self.bm25_fallback.docs) if count else []
+        except Exception as e:
+            self.logger.warning(f"[CPU Min] Error loading corpus: {e}")
+            self.corpus_docs = []
 
     def _search_index(
         self,
         queries: list[str],
-        fts: SQLiteFTS5Searcher,
-        bm25: SimpleBM25,
+        fts: SQLiteFTS5Searcher | None,
+        bm25: SimpleBM25 | None,
         top_k: int = 6,
     ) -> list[dict[str, Any]]:
-        candidate_lists: list[list[dict[str, Any]]] = []
-        for q in queries:
-            res_fts = fts.search(q, top_k=top_k)
-            res_bm25 = bm25.search(q, top_k=top_k)
-            if res_fts:
-                candidate_lists.append(res_fts)
-            if res_bm25:
-                candidate_lists.append(res_bm25)
-        if not candidate_lists:
-            return []
-        return reciprocal_rank_fusion(candidate_lists, top_n=top_k)
+        return execute_lexical_rrf_search(
+            fts,
+            bm25,
+            queries,
+            top_k=top_k,
+            rrf_top_n=top_k,
+            rrf_k=60,
+        )
 
     def run(self, state: AgentState) -> dict[str, Any]:
         query = state.get("query", "")
@@ -104,32 +95,22 @@ class CPUMinRetrievalAgent(BaseAgent):
             f"PDFs={len(pdf_paths)} | IsSummary={is_summary_query} | Retry={retry_count}"
         )
 
-        # 1. Scope strictly to user-selected PDF(s) if provided, else global corpus
-        pdf_chunks: list[dict[str, Any]] = []
-        for p in pdf_paths:
-            if p and os.path.exists(p):
-                chunks = load_or_parse_selected_pdf(p)
-                if chunks:
-                    pdf_chunks.extend(chunks)
-
-        if pdf_chunks:
-            # Cache active index by chunk bounds to avoid rebuilding FTS5/BM25 on every retry loop
-            cache_key = f"{len(pdf_chunks)}::{pdf_chunks[0].get('id')}::{pdf_chunks[-1].get('id')}"
-            if cache_key in self._doc_index_cache:
-                active_fts, active_bm25, active_pool = self._doc_index_cache[cache_key]
-            else:
-                active_fts = SQLiteFTS5Searcher()
-                active_bm25 = SimpleBM25()
-                active_fts.fit(pdf_chunks)
-                active_bm25.fit(pdf_chunks)
-                active_pool = pdf_chunks
-                if len(self._doc_index_cache) >= 8:
-                    self._doc_index_cache.pop(next(iter(self._doc_index_cache)))
-                self._doc_index_cache[cache_key] = (active_fts, active_bm25, active_pool)
-        else:
-            active_fts = self.fts5_searcher
-            active_bm25 = self.bm25_fallback
+        # 1. Scope strictly to user-selected PDF(s) via shared Searcher Builder (with FIFO cache)
+        searcher_res = build_active_searchers(
+            pdf_path=pdf_path,
+            pdf_paths=state.get("pdf_paths"),
+            default_fts5=self.fts5_searcher,
+            default_bm25=self.bm25_fallback,
+            pdf_loader=load_or_parse_selected_pdf,
+            index_cache=self._doc_index_cache,
+            max_cache_size=8,
+        )
+        active_fts = searcher_res["fts5"]
+        active_bm25 = searcher_res["bm25"]
+        if searcher_res["pdf_status"] == "NO_SELECTION":
             active_pool = self.corpus_docs
+        else:
+            active_pool = searcher_res["pdf_chunks"]
 
         # 2. Retrieval Strategy:
         # If this is a general summary/overview query: sample chunks distributed across ALL pages of ALL documents!
@@ -194,14 +175,17 @@ class CPUMinRetrievalAgent(BaseAgent):
         if not results and active_pool and is_summary_query:
             results = active_pool[: min(top_k, len(active_pool))]
 
-        # 4. Deduplicate against seen_chunks across outer retries
-        seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
-        fresh_docs = [d for d in results if d.get("id") not in seen_ids]
-        no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
-        if not fresh_docs and results:
-            fresh_docs = results[: max(top_k, 10)]
-
-        all_seen = list(seen_chunks) + [d for d in fresh_docs if d.get("id") not in seen_ids]
+        # 4. Deduplicate against seen_chunks via shared seen_chunks engine
+        dedup_res = apply_seen_chunks_dedup(
+            seen_chunks,
+            results,
+            top_k=top_k,
+            retry_count=retry_count,
+            output_limit=max(top_k, 20) if is_summary_query else max(top_k, 10),
+        )
+        fresh_docs = dedup_res["retrieved_docs"]
+        no_new_evidence = dedup_res["no_new_evidence"]
+        all_seen = dedup_res["seen_chunks"]
 
         trace = self.log_action(
             "cpu_min_agentic_retrieval_completed",

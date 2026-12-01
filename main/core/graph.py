@@ -134,7 +134,7 @@ def direct_assistant_node(state: AgentState) -> dict[str, Any]:
         "Không giả vờ trích dẫn tài liệu nội bộ khi trả lời kiến thức chung."
     )
     try:
-        active_mode = state.get("mode") or getattr(settings, "EXECUTION_MODE", "gpu_finetune")
+        active_mode = state.get("mode") or state.get("execution_mode") or getattr(settings, "EXECUTION_MODE", "gpu_finetune")
         answer = llm_client.generate(
             prompt=query,
             system_instruction=system_prompt,
@@ -206,8 +206,8 @@ def direct_assistant_node(state: AgentState) -> dict[str, Any]:
         "final_report": answer,
         "processing_status": "SUCCESS",
         "evidence_status": "NOT_APPLICABLE",
-        "fact_check_label": map_evidence_to_legacy_fact_check_label("NOT_APPLICABLE"),
-        "confidence": "high",
+        "fact_check_label": "not_enough_info",
+        "confidence": "low",
         "reasoning_trace": [trace],
     }
 
@@ -432,9 +432,12 @@ def fact_checker_node(state: AgentState) -> dict[str, Any]:
 def retry_loop_node(state: AgentState) -> dict[str, Any]:
     """
     Node trung gian xử lý vòng lặp tự sửa lỗi (Two-Tier Self-Correction):
-    Tăng retry_count += 1 và sinh bộ sub_queries bù lỗ hổng thông tin (Gap-Driven Re-Query).
+    1. Tăng retry_count += 1 và gọi `supervisor_planner.plan_query()` để điều chỉnh chiến lược (top_k, alpha, sub_queries).
+    2. Reset toàn bộ Attempt State (giữ Request State & Cumulative Retry Context: seen_chunks, retry_count, reasoning_trace).
     """
-    current_retry = state.get("retry_count", 0) + 1
+    from core.state import build_attempt_reset_state
+
+    current_retry = int(state.get("retry_count", 0) or 0) + 1
     query = state.get("query", "")
     gaps = state.get("evidence_gaps") or []
     raw_critic = state.get("critic_feedback")
@@ -447,29 +450,52 @@ def retry_loop_node(state: AgentState) -> dict[str, Any]:
     ] + list(critic_fb.get("missing_key_points") or [])
     unsupported = list(critic_fb.get("unsupported_claims") or [])
 
-    new_sub_queries = supervisor_planner.build_gap_requeries(
+    plan = supervisor_planner.plan_query(
+        query=query,
+        evidence_gaps=gaps,
+        retry_count=current_retry,
+        pdf_path=state.get("pdf_path"),
+        pdf_paths=state.get("pdf_paths"),
+        auto_scout=bool(state.get("auto_scout", False)),
+    )
+    gap_requeries = supervisor_planner.build_gap_requeries(
         original_query=query,
         missing_points=missing_points,
         unsupported_claims=unsupported,
     )
+    final_sub_queries = list(dict.fromkeys([q for q in (gap_requeries + list(plan.sub_queries)) if q]))[:5]
+
+    prev_top_k = int(state.get("top_k") or 0)
+    new_top_k = min(12, max(plan.top_k, prev_top_k + 2))
+    prev_alpha = float(state.get("alpha") if state.get("alpha") is not None else plan.alpha)
+    new_alpha = 0.30 if prev_alpha >= 0.50 else 0.70
 
     logger.warning(
         f"[Orchestrator Self-Correction] Kích hoạt vòng tìm kiếm bổ sung {current_retry}/{settings.MAX_ORCHESTRATOR_RETRY} "
-        f"với sub_queries={new_sub_queries}"
+        f"với top_k={new_top_k}, alpha={new_alpha}, sub_queries={final_sub_queries}"
     )
 
     max_loops = state.get("max_reflection_loops") or state.get("max_iterations") or settings.MAX_ORCHESTRATOR_RETRY
     trace = {
         "node": "Orchestrator_SelfCorrection",
         "stage": "Reflection",
-        "action": f"Kích hoạt vòng tự sửa sai ({current_retry}/{max_loops}): Tự động phát hiện lỗ hổng & truy hồi bù khuyết cho {len(missing_points)} điểm thiếu",
+        "action": (
+            f"Kích hoạt vòng tự sửa sai ({current_retry}/{max_loops}): "
+            f"Planner điều chỉnh top_k={new_top_k}, alpha={new_alpha}, truy hồi bù khuyết cho {len(missing_points)} điểm thiếu"
+        ),
         "new_retry_count": current_retry,
-        "new_sub_queries": new_sub_queries,
+        "new_sub_queries": final_sub_queries,
+        "new_top_k": new_top_k,
+        "new_alpha": new_alpha,
     }
+    reset_state = build_attempt_reset_state()
     return {
+        **reset_state,
         "retry_count": current_retry,
-        "sub_queries": new_sub_queries,
-        "critic_action": "approve",  # Reset flag before re-entering retrieval
+        "sub_queries": final_sub_queries,
+        "top_k": new_top_k,
+        "alpha": new_alpha,
+        "retrieval_strategy": f"gap_driven_retry_r{current_retry}",
         "reasoning_trace": [trace],
     }
 
@@ -576,9 +602,9 @@ def route_after_summarizer(
     no_new_evidence = state.get("no_new_evidence", False)
     max_loops = state.get("max_reflection_loops") or state.get("max_iterations") or settings.MAX_ORCHESTRATOR_RETRY
 
-    if processing_status == "VERIFICATION_FAILED" or critic_action == "verification_failed":
+    if processing_status in ("VERIFICATION_FAILED", "EXTRACTION_FAILED", "PARSING_FAILED", "LLM_FAILED", "RETRIEVAL_FAILED") or critic_action == "verification_failed":
         logger.warning(
-            "[Routing] Inner Critic VERIFICATION_FAILED -> Fail-closed sang EscalationNode (không phê duyệt)."
+            f"[Routing] Unrecoverable/Verification failure ({processing_status}, {critic_action}) -> EscalationNode."
         )
         return "escalation_node"
 
@@ -606,8 +632,24 @@ def route_after_fact_check(state: AgentState) -> Literal["writer_node", "retry_l
     no_new_evidence = state.get("no_new_evidence", False)
     max_loops = state.get("max_reflection_loops") or state.get("max_iterations") or settings.MAX_ORCHESTRATOR_RETRY
 
+    processing_status = str(state.get("processing_status") or "").upper()
     evidence_status = str(state.get("evidence_status") or "").upper()
     verified_claims = state.get("verified_claims") or []
+
+    if processing_status in ("EXTRACTION_FAILED", "PARSING_FAILED", "LLM_FAILED", "RETRIEVAL_FAILED"):
+        logger.warning(f"[Routing] Non-retrievable error ({processing_status}) -> EscalationNode.")
+        return "escalation_node"
+
+    if processing_status == "VERIFICATION_FAILED" or evidence_status == "CONFLICTING_EVIDENCE" or label == "contradict":
+        if retry_count >= max_loops or no_new_evidence:
+            logger.warning(
+                f"[Routing] Verification failed/conflicting ({processing_status}, {evidence_status}) -> Escalation."
+            )
+            return "escalation_node"
+        logger.info(
+            f"[Routing] Verification failed/conflicting ({processing_status}, {evidence_status}, retry {retry_count}/{max_loops}) -> retry_loop_node."
+        )
+        return "retry_loop_node"
 
     if label in ["support", "supported"] or evidence_status == "FOUND":
         logger.info("[Routing] Fact-check: SUPPORT/FOUND -> Tiến hành viết báo cáo cuối cùng.")
@@ -620,9 +662,8 @@ def route_after_fact_check(state: AgentState) -> Literal["writer_node", "retry_l
         logger.info(f"[Routing] Fact-check: PARTIAL với {len(verified_claims)} mệnh đề đã xác minh -> Chuyển sang WriterNode.")
         return "writer_node"
 
-    primary_intent = state.get("primary_intent", "")
-    if primary_intent == "MIXED_QA" or state.get("is_out_of_domain"):
-        logger.info(f"[Routing] {primary_intent or 'Out-of-Domain'}: Không lặp tìm kiếm nội bộ vô nghĩa -> Chuyển thẳng sang WriterNode.")
+    if state.get("is_out_of_domain"):
+        logger.info("[Routing] Out-of-Domain: Không lặp tìm kiếm nội bộ vô nghĩa -> Chuyển thẳng sang WriterNode.")
         return "writer_node"
 
     if retry_count >= max_loops or no_new_evidence:

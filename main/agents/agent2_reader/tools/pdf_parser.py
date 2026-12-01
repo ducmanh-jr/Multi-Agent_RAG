@@ -206,30 +206,30 @@ def parse_pdf_document(file_path: str) -> tuple[dict[str, Any], list[SourceUnit]
             doc.close()
 
     except (ImportError, Exception) as fitz_err:
-        if not isinstance(fitz_err, ImportError):
-            logger.warning(f"PyMuPDF failed to parse {file_path} ({fitz_err}). Falling back to raw text parser.")
-        logger.warning("PyMuPDF (fitz) is not installed. Using raw text fallback parser.")
-        try:
-            with open(file_path, "r", encoding="utf-8", errors="ignore") as f:
-                content = f.read()
-        except Exception:
-            content = "Binary PDF content unable to decode with plain text fallback."
+        if isinstance(fitz_err, ImportError):
+            logger.error(f"PyMuPDF (fitz) is not installed; cannot parse binary PDF {file_path}.")
+            err_msg = "PyMuPDF (fitz) is not installed."
+        else:
+            logger.warning(f"PyMuPDF failed to parse {file_path}: {fitz_err}")
+            err_msg = f"Corrupted or unreadable PDF: {fitz_err}"
 
-        unit = SourceUnit(
-            id=f"{doc_id}_p1_b0",
-            text=content[:2500],
-            doc_id=doc_id,
-            page_no=1,
-            character_offset=0,
-        )
-        source_units.append(unit)
-        sections.append({"unit_id": unit.id, "category": "paragraph", "page_no": 1, "bbox": None})
+        return {
+            "doc_id": os.path.basename(file_path),
+            "total_units": 0,
+            "total_pages": 0,
+            "pages": [],
+            "sections": [],
+            "error": err_msg,
+            "parse_status": "PARSING_FAILED",
+        }, []
 
     document_schema = {
         "doc_id": os.path.basename(file_path),
         "total_units": len(source_units),
+        "total_pages": total_pages if "total_pages" in locals() else 0,
         "pages": pages_meta if "pages_meta" in locals() else [],
         "sections": sections,
+        "parse_status": "NO_TEXT" if len(source_units) == 0 else "SUCCESS",
     }
 
     return document_schema, source_units

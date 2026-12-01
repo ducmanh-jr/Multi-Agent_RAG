@@ -8,13 +8,17 @@ Features:
 
 from __future__ import annotations
 
-import json
-import os
 from typing import Any
 
+from agents.agent1_retrieval.core.corpus import load_corpus_into_searchers
+from agents.agent1_retrieval.core.lexical_rrf import (
+    apply_entity_priority_boost,
+    execute_lexical_rrf_search,
+)
+from agents.agent1_retrieval.core.searchers import build_active_searchers
+from agents.agent1_retrieval.core.seen_chunks import apply_seen_chunks_dedup
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
-from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
 from core.base_agent import BaseAgent
 from core.schemas import RouterPlanOutput
 from core.state import AgentState
@@ -34,21 +38,16 @@ class GPUMaxRetrievalAgent(BaseAgent):
         self._load_corpus()
 
     def _load_corpus(self):
-        corpus_path = self.settings.CORPUS_PATH
-        docs = []
-        if os.path.exists(corpus_path):
-            try:
-                with open(corpus_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            docs.append(json.loads(line))
-            except Exception as e:
-                self.logger.warning(f"[GPU Max Retrieval] Corpus load failed: {e}")
-        self.corpus_docs = docs
-        if docs:
-            self.fts5_searcher.fit(docs)
-            self.bm25_fallback.fit(docs)
+        try:
+            count = load_corpus_into_searchers(
+                self.settings.CORPUS_PATH,
+                self.fts5_searcher,
+                self.bm25_fallback,
+            )
+            self.corpus_docs = list(self.bm25_fallback.docs) if count else []
+        except Exception as e:
+            self.logger.warning(f"[GPU Max Retrieval] Corpus load failed: {e}")
+            self.corpus_docs = []
 
     def run(self, state: AgentState) -> dict[str, Any]:
         query = state.get("query") or state.get("question", "")
@@ -84,33 +83,23 @@ class GPUMaxRetrievalAgent(BaseAgent):
             except Exception as exc:
                 self.logger.info(f"[GPU Max Retrieval] Using local Supervisor sub_queries ({exc})")
 
-        # 1. Scope strictly to user-selected PDF(s) if provided
-        pdf_chunks: list[dict[str, Any]] = []
-        for p in pdf_paths:
-            if p and os.path.exists(p):
-                chunks = load_or_parse_selected_pdf(p)
-                if chunks:
-                    pdf_chunks.extend(chunks)
-        if pdf_chunks:
-            active_fts = SQLiteFTS5Searcher()
-            active_bm25 = SimpleBM25()
-            active_fts.fit(pdf_chunks)
-            active_bm25.fit(pdf_chunks)
-            active_pool = pdf_chunks
-        else:
-            active_fts = self.fts5_searcher
-            active_bm25 = self.bm25_fallback
-            active_pool = self.corpus_docs
-
-        # 2. Multi-query hybrid search
-        all_lists = []
-        for q in sub_queries[:4]:
-            res_fts = active_fts.search(q, top_k=top_k)
-            res_bm25 = active_bm25.search(q, top_k=top_k)
-            if res_fts:
-                all_lists.append(res_fts)
-            if res_bm25:
-                all_lists.append(res_bm25)
+        # 1. Scope strictly to user-selected PDF(s) via shared Searcher Builder
+        searcher_res = build_active_searchers(
+            pdf_path=pdf_path,
+            pdf_paths=state.get("pdf_paths"),
+            default_fts5=self.fts5_searcher,
+            default_bm25=self.bm25_fallback,
+            pdf_loader=load_or_parse_selected_pdf,
+            index_cache=None,
+        )
+        active_fts = searcher_res["fts5"]
+        active_bm25 = searcher_res["bm25"]
+        pdf_chunks = searcher_res["pdf_chunks"]
+        active_pool = (
+            self.corpus_docs
+            if searcher_res["pdf_status"] == "NO_SELECTION"
+            else pdf_chunks
+        )
 
         is_summary_query = any(
             w in query.lower()
@@ -122,31 +111,37 @@ class GPUMaxRetrievalAgent(BaseAgent):
             ]
         ) or bool(state.get("is_comparative_query") or state.get("intent") == "compare")
 
-        fused = reciprocal_rank_fusion(all_lists, top_n=top_k + 2) if all_lists else []
-        if not fused and active_pool and is_summary_query:
-            fused = active_pool[: min(top_k, len(active_pool))]
+        # 2. Multi-query hybrid search via shared Lexical RRF engine
+        fused = execute_lexical_rrf_search(
+            active_fts,
+            active_bm25,
+            sub_queries,
+            top_k=top_k,
+            rrf_top_n=top_k + 2,
+            rrf_k=60,
+            max_queries=4,
+            empty_fallback_pool=active_pool if is_summary_query else None,
+            empty_fallback_limit=top_k,
+        )
 
-        # 3. Entity priority boost
-        if fused and required_entities:
-            def _score_fn(idx_doc: tuple[int, dict[str, Any]]) -> float:
-                r_idx, d = idx_doc
-                txt_l = str(d.get("text", "")).lower()
-                ent_hits = sum(1 for e in required_entities if e.lower() in txt_l)
-                return (1.0 / (r_idx + 1)) + 0.35 * ent_hits
+        # 3. Entity priority boost (weight=0.35)
+        fused = apply_entity_priority_boost(
+            fused,
+            required_entities,
+            weight=0.35,
+            limit=top_k,
+        )
 
-            indexed = list(enumerate(fused))
-            indexed.sort(key=_score_fn, reverse=True)
-            fused = [d for _, d in indexed[:top_k]]
-        else:
-            fused = fused[:top_k]
-
-        seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
-        fresh_docs = [d for d in fused if d.get("id") not in seen_ids]
-        no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
-        if not fresh_docs and fused:
-            fresh_docs = fused[:top_k]
-
-        all_seen = list(seen_chunks) + [d for d in fresh_docs if d.get("id") not in seen_ids]
+        dedup_res = apply_seen_chunks_dedup(
+            seen_chunks,
+            fused,
+            top_k=top_k,
+            retry_count=retry_count,
+            output_limit=top_k,
+        )
+        fresh_docs = dedup_res["retrieved_docs"]
+        no_new_evidence = dedup_res["no_new_evidence"]
+        all_seen = dedup_res["seen_chunks"]
 
         trace = self.log_action(
             "gpu_max_retrieval_completed",

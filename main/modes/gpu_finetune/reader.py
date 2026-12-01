@@ -12,6 +12,7 @@ from __future__ import annotations
 import os
 from typing import Any
 
+from agents.agent2_reader.node import build_source_units_from_chunks
 from agents.agent2_reader.tools.pdf_parser import parse_pdf_document
 from core.base_agent import BaseAgent
 from core.state import AgentState, SourceUnit, deduplicate_and_merge_source_units
@@ -34,28 +35,9 @@ class GPUFinetuneReaderAgent(BaseAgent):
             f"(pdf_path={os.path.basename(pdf_path) if pdf_path else 'None'})"
         )
 
-        source_units: list[dict[str, Any]] = []
         document_schema: dict[str, Any] = {}
-        curr_offset = 0
-        pages_covered: set[int] = set()
-
-        # 1. Build SourceUnits from retrieved chunks
-        for idx, d in enumerate(retrieved_docs[:10]):
-            t = str(d.get("text") or d.get("content") or "").strip()
-            if not t:
-                continue
-            d_id = str(d.get("doc_id") or d.get("title") or f"doc_{idx + 1}")
-            p_no = int(d.get("page_no") or d.get("page") or 1)
-            pages_covered.add(p_no)
-            unit = SourceUnit(
-                id=str(d.get("id") or f"{d_id}_p{p_no}_u{idx + 1}"),
-                text=t,
-                doc_id=d_id,
-                page_no=p_no,
-                character_offset=curr_offset,
-            )
-            curr_offset += len(t) + 1
-            source_units.append(unit.to_dict())
+        # 1. Build SourceUnits from retrieved chunks via shared Reader core
+        source_units, pages_covered, curr_offset = build_source_units_from_chunks(retrieved_docs, limit=10)
 
         # 2. LayoutLMv3 Document Layout Analysis
         extracted_tables = []

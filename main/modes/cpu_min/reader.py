@@ -12,6 +12,7 @@ import os
 import re
 from typing import Any
 
+from agents.agent2_reader.node import build_source_units_from_chunks
 from core.base_agent import BaseAgent
 from core.state import AgentState, SourceUnit, deduplicate_and_merge_source_units
 from core.tools import extract_table_or_equations_tool, load_or_parse_selected_pdf
@@ -43,30 +44,13 @@ class CPUMinReaderAgent(BaseAgent):
             f"(docs_count={len(pdf_paths)})"
         )
 
-        source_units: list[dict[str, Any]] = []
-        curr_offset = 0
-        pages_covered: set[int] = set()
-
-        # 1. Convert top retrieved chunks into SourceUnits
-        for idx, doc in enumerate(retrieved_docs[:16]):
-            raw_text = str(doc.get("text") or doc.get("content") or "").strip()
-            clean_text = sanitize_unit_text(raw_text)
-            if not clean_text:
-                continue
-            doc_id = str(doc.get("doc_id") or doc.get("title") or f"doc_{idx + 1}")
-            page_no = int(doc.get("page_no") or doc.get("page") or 1)
-            pages_covered.add(page_no)
-            orig_offset = doc.get("character_offset") or doc.get("start_offset") or doc.get("offset")
-            unit_offset = int(orig_offset) if orig_offset is not None else curr_offset
-            unit = SourceUnit(
-                id=str(doc.get("id") or f"{doc_id}_p{page_no}_u{idx + 1}"),
-                text=clean_text,
-                doc_id=doc_id,
-                page_no=page_no,
-                character_offset=unit_offset,
-            )
-            source_units.append(unit.to_dict())
-            curr_offset = unit_offset + len(clean_text) + 1
+        # 1. Convert top retrieved chunks into SourceUnits via shared Reader core
+        source_units, pages_covered, curr_offset = build_source_units_from_chunks(
+            retrieved_docs,
+            limit=16,
+            text_cleaner=sanitize_unit_text,
+            preserve_offset=True,
+        )
 
         # 2. Fallback if retrieved_docs was empty but pdf_paths exist
         if not source_units and pdf_paths:

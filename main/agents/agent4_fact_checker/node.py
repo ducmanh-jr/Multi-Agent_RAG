@@ -44,11 +44,16 @@ class FactCheckerAgent(BaseAgent):
         self.logger.info(f"[{self.name}] Khởi tạo FactCheckerAgent hoàn tất.")
 
     def run(self, state: AgentState) -> dict[str, Any]:
+        from core.state import normalize_seen_chunks
+
         answer = state.get("answer", "")
         raw_claims = state.get("claims", [])
         evidence_spans = state.get("evidence_spans", [])
         retrieved_docs = state.get("retrieved_docs", [])
-        seen_chunks = state.get("seen_chunks", []) or []
+        seen_chunks = [
+            c for c in normalize_seen_chunks(state.get("seen_chunks"))
+            if not c.get("_legacy_id_only") and str(c.get("text") or c.get("content") or "").strip()
+        ]
         retry_count = state.get("retry_count", 0)
         query = state.get("query", "")
         source_units = state.get("source_units", []) or []
@@ -73,7 +78,7 @@ class FactCheckerAgent(BaseAgent):
                 "rejected_claims": [],
                 "evidence_gaps": [EvidenceGap(missing_aspect="Nội dung trống", suggested_query=query).to_dict()],
                 "evidence_status": "NOT_FOUND",
-                "processing_status": "SUCCESS",
+                "processing_status": "VERIFICATION_FAILED",
                 "fact_check_label": "not_enough_info",
                 "reasoning_trace": [trace],
             }
@@ -133,31 +138,48 @@ class FactCheckerAgent(BaseAgent):
             if not num_dates_ok and not date_reason:
                 date_reason = f"Năm không khớp nguồn: {', '.join(missing_nums)}"
 
-            # Provenance check for spans linked to this claim (or overall spans when unlinked)
+            # Provenance check strictly scoped to spans linked to this specific claim
             if span_provenance_results:
-                relevant_spans = [
-                    r for r in span_provenance_results
-                    if not linked_ev_ids
-                    or str(r[0].get("id") or "") in linked_ev_ids
-                    or str(r[0].get("source_unit_id") or r[0].get("unit_id") or "") in linked_ev_ids
-                ]
+                if linked_ev_ids:
+                    relevant_spans = [
+                        r for r in span_provenance_results
+                        if str(r[0].get("id") or "") in linked_ev_ids
+                        or str(r[0].get("source_unit_id") or r[0].get("unit_id") or "") in linked_ev_ids
+                    ]
+                else:
+                    c_tokens = set(re.findall(r"\w+", c_text.lower()))
+                    relevant_spans = []
+                    for r in span_provenance_results:
+                        q_txt = str(r[0].get("quote") or r[0].get("text") or "").lower()
+                        q_tokens = set(re.findall(r"\w+", q_txt))
+                        if q_txt and (
+                            q_txt in c_text.lower()
+                            or c_text.lower() in q_txt
+                            or (c_tokens and q_tokens and len(c_tokens & q_tokens) / max(1, min(len(c_tokens), len(q_tokens))) >= 0.4)
+                        ):
+                            relevant_spans.append(r)
+
                 if not relevant_spans:
-                    relevant_spans = span_provenance_results
-                provenance_ok = any(r[1] for r in relevant_spans)
-                prov_reason = (
-                    "Citation provenance verified."
-                    if provenance_ok
-                    else "; ".join(r[2] for r in relevant_spans[:2])
-                )
+                    provenance_ok = False
+                    prov_reason = "No evidence_span linked to this claim."
+                else:
+                    provenance_ok = any(r[1] for r in relevant_spans)
+                    prov_reason = (
+                        "Citation provenance verified."
+                        if provenance_ok
+                        else "; ".join(r[2] for r in relevant_spans[:2])
+                    )
             else:
-                # No explicit evidence spans supplied -> cannot claim citation provenance is verified
-                provenance_ok = bool(source_units) and not bool(evidence_spans)
-                prov_reason = "No evidence_spans provided; checked against source_units."
+                # No explicit evidence spans supplied -> fail-closed provenance
+                provenance_ok = False
+                prov_reason = "No evidence_spans provided for claim provenance verification."
 
             # NLI evaluation
             eval_res = self.judge.judge_claim(c_text, ev_texts, context_corpus)
             raw_status = str(eval_res.get("status") or "not_enough_info").lower()
             status = raw_status if raw_status in ("support", "contradict", "not_enough_info") else "not_enough_info"
+            judge_reason = str(eval_res.get("reasoning") or eval_res.get("reason") or "")
+            eval_res["reasoning"] = judge_reason
 
             if status == "contradict":
                 nli_contradictions += 1
@@ -167,17 +189,17 @@ class FactCheckerAgent(BaseAgent):
             if not nums_ok:
                 if status == "support":
                     status = "not_enough_info"
-                eval_res["reasoning"] = f"{eval_res.get('reasoning', '')} | {num_reason}"
+                eval_res["reasoning"] = f"{eval_res.get('reasoning', '')} | {num_reason}".strip(" |")
 
             if not dates_ok:
                 if status == "support":
                     status = "not_enough_info"
-                eval_res["reasoning"] = f"{eval_res.get('reasoning', '')} | {date_reason}"
+                eval_res["reasoning"] = f"{eval_res.get('reasoning', '')} | {date_reason}".strip(" |")
 
-            if span_provenance_results and not provenance_ok:
+            if not provenance_ok:
                 if status == "support":
                     status = "not_enough_info"
-                eval_res["reasoning"] = f"{eval_res.get('reasoning', '')} | {prov_reason}"
+                eval_res["reasoning"] = f"{eval_res.get('reasoning', '')} | {prov_reason}".strip(" |")
 
             statuses.append(status)
             claim_result = {
@@ -289,6 +311,12 @@ class FactCheckerAgent(BaseAgent):
             source_units=source_units,
         )
 
+        processing_status = (
+            "VERIFICATION_FAILED"
+            if evidence_status == "CONFLICTING_EVIDENCE"
+            else "SUCCESS"
+        )
+
         return {
             "answer": answer,
             "claims": [{"id": f"claim_{i+1}", "text": c} for i, c in enumerate(claims_to_check)],
@@ -296,7 +324,7 @@ class FactCheckerAgent(BaseAgent):
             "rejected_claims": rejected_claims,
             "evidence_gaps": evidence_gaps,
             "evidence_status": evidence_status,
-            "processing_status": "SUCCESS",
+            "processing_status": processing_status,
             "fact_check_label": overall_label,
             "answer_status": status_category,
             "short_answer": short_ans,

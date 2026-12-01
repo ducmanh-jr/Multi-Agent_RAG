@@ -10,17 +10,18 @@ import json
 import re
 from typing import Any
 
-from agents.agent3_summarizer.components.critic import (
-    build_verification_failed_state,
-    evaluate_critic_contract,
-)
+from agents.agent3_summarizer.components.critic import build_verification_failed_state
 from agents.agent3_summarizer.components.generator import pack_context_with_coverage
+from agents.agent3_summarizer.core import (
+    finalize_summarizer_answer,
+    run_fail_closed_critic_gate,
+    run_out_of_domain_guard,
+)
 from core.base_agent import BaseAgent
 from core.schemas import SummarizerCriticOutput
 from core.state import AgentState, AtomicClaim, EvidenceSpan
-from core.verifier import ensure_inline_citations, evaluate_inner_critic_fast
+from core.verifier import evaluate_inner_critic_fast
 from utils.llm_client import llm_client
-from utils.domain_guard import check_out_of_domain, build_out_of_domain_response
 
 
 class GeminiSummarizerAgent(BaseAgent):
@@ -35,13 +36,15 @@ class GeminiSummarizerAgent(BaseAgent):
         required_entities = state.get("required_entities", []) or []
 
         clean_q = query.strip()
-        is_ood, ood_reason = check_out_of_domain(clean_q, source_units)
-        if is_ood:
-            self.logger.info(f"[Gemini Summarizer] Zero-Hallucination Guard triggered: {ood_reason}")
-            res = build_out_of_domain_response(clean_q, model_family="gemini_flash")
-            trace = self.log_action("gemini_summarization_completed", {"status": "out_of_domain", "reason": ood_reason})
-            res["reasoning_trace"] = [trace]
-            return res
+        ood_res = run_out_of_domain_guard(
+            clean_q,
+            source_units,
+            model_family="gemini_flash",
+            trace_fn=lambda reason: self.log_action("gemini_summarization_completed", {"status": "out_of_domain", "reason": reason}),
+        )
+        if ood_res is not None:
+            self.logger.info("[Gemini Summarizer] Zero-Hallucination Guard triggered.")
+            return ood_res
 
         self.logger.info(f"[Gemini Summarizer] Calling Gemini Flash for: '{query[:65]}' ({len(source_units)} units)")
 
@@ -169,23 +172,19 @@ YÊU CẦU TRẢ VỀ ĐÚNG ĐỊNH DẠNG JSON HỢP LỆ (không kèm markdow
                 if isinstance(data, dict)
                 else ""
             )
-            critic_res = evaluate_critic_contract(
+            failed_state, critic_res = run_fail_closed_critic_gate(
                 ans_candidate,
                 list(data.get("claims") or []) if isinstance(data, dict) else [],
                 list(data.get("evidence_spans") or []) if isinstance(data, dict) else [],
+                context_coverage=context_coverage,
+                model_family="gemini_flash",
                 precomputed_critic_data=data if (isinstance(data, dict) and ans_candidate) else {"error": "invalid_gemini_schema"},
+                trace_fn=lambda reason: self.log_action("gemini_critic_schema_invalid", {"error": reason}),
+                fallback_answer=ans_candidate or clean_json,
             )
-            if critic_res["processing_status"] == "VERIFICATION_FAILED":
-                reason = critic_res["error_message"] or f"Gemini response violated Critic schema (fail-closed): {data!r}"
-                self.logger.error(f"[Gemini Summarizer] {reason}")
-                fail_trace = self.log_action("gemini_critic_schema_invalid", {"error": reason})
-                return build_verification_failed_state(
-                    answer=ans_candidate or clean_json,
-                    reason=reason,
-                    context_coverage=context_coverage,
-                    model_family="gemini_flash",
-                    trace=fail_trace,
-                )
+            if failed_state is not None:
+                self.logger.error(f"[Gemini Summarizer] {failed_state.get('error_message')}")
+                return failed_state
 
             answer = ans_candidate
             raw_spans = data.get("evidence_spans", []) or []
@@ -242,8 +241,7 @@ YÊU CẦU TRẢ VỀ ĐÚNG ĐỊNH DẠNG JSON HỢP LỆ (không kèm markdow
                         ).to_dict()
                     )
 
-        answer = ensure_inline_citations(answer, source_units, evidence_spans)
-        answer = re.sub(r"[,;\s]*\[\s*$", "", answer).strip()
+        answer = finalize_summarizer_answer(answer, source_units, evidence_spans)
 
         trace = self.log_action(
             "gemini_summarization_completed",

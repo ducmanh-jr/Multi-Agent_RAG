@@ -13,7 +13,7 @@ import re
 from typing import Any
 from core.base_agent import BaseAgent
 from core.state import AgentState
-from agents.agent5_writer.components.report_builder import build_academic_report
+from agents.agent5_writer.node import compile_academic_report_payload
 from utils.llm_client import llm_client
 
 
@@ -165,16 +165,16 @@ class GPUFinetuneWriterAgent(BaseAgent):
             except Exception as e:
                 self.logger.warning(f"[GPU Finetune Writer] Remote DoRA writer fallback to local report builder ({e})")
 
-        # 2. Local Academic Report Builder fallback
+        # 2. Local Academic Report Builder fallback (via shared Writer core)
+        norm_state = {
+            **state,
+            "verified_claims": verified_claims,
+            "rejected_claims": rejected_claims,
+            "retrieved_docs": retrieved_docs,
+            "evidence_spans": evidence_spans,
+        }
         if not final_report:
-            final_report, report_data = build_academic_report(
-                query=query,
-                verified_claims=verified_claims,
-                rejected_claims=rejected_claims,
-                retrieved_docs=retrieved_docs,
-                answer=answer,
-                evidence_spans=evidence_spans,
-            )
+            final_report, report_data = compile_academic_report_payload(norm_state)  # type: ignore[arg-type]
 
         # Strip raw doc_<hex>_..._pN_cM identifiers from final_report prose & references
         final_report = re.sub(
@@ -185,14 +185,7 @@ class GPUFinetuneWriterAgent(BaseAgent):
 
         # 3. Ensure references metadata is populated for audit and citation tracking
         if not report_data.get("references"):
-            _, fallback_data = build_academic_report(
-                query=query,
-                verified_claims=verified_claims,
-                rejected_claims=rejected_claims,
-                retrieved_docs=retrieved_docs,
-                answer=answer,
-                evidence_spans=evidence_spans,
-            )
+            _, fallback_data = compile_academic_report_payload(norm_state)  # type: ignore[arg-type]
             if fallback_data.get("references"):
                 report_data["references"] = fallback_data["references"]
 
