@@ -457,6 +457,125 @@ def create_initial_state(query: str, **overrides: Any) -> AgentState:
     return base
 
 
+def normalize_seen_chunks(raw_seen: Any) -> list[dict[str, Any]]:
+    """
+    Normalizes `seen_chunks` into a deduplicated list[dict[str, Any]] across all modes.
+    - Valid chunk dicts are preserved and deduplicated stably by `id`, then `context_hash`.
+    - Legacy string IDs are wrapped with `_legacy_id_only=True` for dedup only (never as evidence text).
+    - None, non-iterables, empty strings, or invalid items are safely skipped.
+    """
+    if not isinstance(raw_seen, (list, tuple, set)):
+        return []
+
+    normalized: list[dict[str, Any]] = []
+    seen_keys: set[str] = set()
+
+    for item in raw_seen:
+        if isinstance(item, dict):
+            key = str(item.get("id") or item.get("context_hash") or "").strip()
+            if key:
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+            normalized.append(dict(item))
+        elif isinstance(item, str):
+            cid = item.strip()
+            if not cid or cid in seen_keys:
+                continue
+            seen_keys.add(cid)
+            normalized.append({"id": cid, "_legacy_id_only": True})
+
+    return normalized
+
+
+def merge_seen_chunks(existing: Any, new_docs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Merges `new_docs` into normalized `seen_chunks`, deduplicating stably by `id` or `context_hash`."""
+    merged = normalize_seen_chunks(existing)
+    seen_keys: set[str] = set()
+    for item in merged:
+        k = str(item.get("id") or item.get("context_hash") or "").strip()
+        if k:
+            seen_keys.add(k)
+
+    for doc in new_docs or []:
+        if not isinstance(doc, dict):
+            continue
+        k = str(doc.get("id") or doc.get("context_hash") or "").strip()
+        if k:
+            if k in seen_keys:
+                continue
+            seen_keys.add(k)
+        merged.append(dict(doc))
+
+    return merged
+
+
+ATTEMPT_STATE_RESET_FIELDS: tuple[str, ...] = (
+    "retrieved_docs",
+    "source_units",
+    "context_coverage",
+    "answer",
+    "evidence_spans",
+    "claims",
+    "critic_action",
+    "critic_feedback",
+    "thinking_trace",
+    "verified_claims",
+    "rejected_claims",
+    "evidence_gaps",
+    "fact_check_label",
+    "statistical_audit",
+    "code_verification",
+    "final_report",
+    "short_answer",
+    "answer_status",
+    "written_report_data",
+    "citations",
+    "processing_status",
+    "evidence_status",
+    "error_stage",
+    "error_code",
+    "error_message",
+    "no_new_evidence",
+)
+
+
+def build_attempt_reset_state() -> dict[str, Any]:
+    """
+    Returns clean Attempt State defaults before starting a retry attempt.
+    Preserves Request State (query, pdf_path, mode, ...) and Cumulative Retry Context
+    (retry_count, seen_chunks, reasoning_trace).
+    """
+    return {
+        "retrieved_docs": [],
+        "source_units": [],
+        "context_coverage": {},
+        "answer": "",
+        "evidence_spans": [],
+        "claims": [],
+        "critic_action": "approve",
+        "critic_feedback": {},
+        "thinking_trace": "",
+        "verified_claims": [],
+        "rejected_claims": [],
+        "evidence_gaps": [],
+        "fact_check_label": "not_enough_info",
+        "statistical_audit": None,
+        "code_verification": None,
+        "final_report": "",
+        "short_answer": None,
+        "answer_status": None,
+        "written_report_data": {},
+        "citations": None,
+        "processing_status": "RUNNING",
+        "evidence_status": "NOT_FOUND",
+        "error_stage": None,
+        "error_code": None,
+        "error_message": None,
+        "no_new_evidence": False,
+    }
+
+
 def validate_state_contract(state: dict[str, Any]) -> list[str]:
     """
     Validates status values present in an AgentState dict against the 4-group contract.

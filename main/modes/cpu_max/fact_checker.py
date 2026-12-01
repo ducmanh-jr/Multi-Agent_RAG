@@ -9,6 +9,11 @@ Full Scientific NLI Verification:
 from __future__ import annotations
 
 from typing import Any
+from agents.agent4_fact_checker.core import (
+    build_empty_answer_fact_check_result,
+    build_honest_refusal_fact_check_result,
+    is_honest_refusal_response,
+)
 from core.base_agent import BaseAgent
 from core.state import AgentState, EvidenceGap
 from core.verifier import (
@@ -42,32 +47,18 @@ class CPUMaxFactCheckerAgent(BaseAgent):
 
         if not answer or not answer.strip():
             trace = self.log_action("fact_check_aborted", {"reason": "Empty answer"})
-            return {
-                "claims": [],
-                "verified_claims": [],
-                "rejected_claims": [],
-                "evidence_gaps": [EvidenceGap(missing_aspect="Nội dung trống", suggested_query=query).to_dict()],
-                "evidence_status": "NOT_FOUND",
-                "processing_status": "SUCCESS",
-                "fact_check_label": "not_enough_info",
-                "reasoning_trace": [trace],
-            }
+            return build_empty_answer_fact_check_result(
+                query,
+                missing_aspect="Nội dung trống",
+                include_empty_claims=True,
+                reasoning_trace=[trace],
+            )
 
         # Zero Hallucination: honest refusal verification
-        critic_fb = state.get("critic_feedback", {}) or {}
-        if (
-            critic_fb.get("reason") == "out_of_domain"
-            or "hoàn toàn không được đề cập" in answer
-            or "không được đề cập" in answer
-            or "Đánh giá tương quan:" in answer
-            or "không cùng một hệ quy chiếu" in answer
-        ):
+        if is_honest_refusal_response(answer, state):
             trace = self.log_action("out_of_domain_verified", {"status": "support"})
-            return {
-                "evidence_status": "NOT_FOUND",
-                "processing_status": "SUCCESS",
-                "fact_check_label": "support",
-                "verified_claims": [
+            return build_honest_refusal_fact_check_result(
+                verified_claims=[
                     {
                         "claim": "Tài liệu nguồn không đề cập đến thông tin câu hỏi.",
                         "text": "Tài liệu nguồn không đề cập đến thông tin câu hỏi.",
@@ -76,10 +67,8 @@ class CPUMaxFactCheckerAgent(BaseAgent):
                         "confidence": 1.0,
                     }
                 ],
-                "rejected_claims": [],
-                "evidence_gaps": [],
-                "reasoning_trace": [trace],
-            }
+                reasoning_trace=[trace],
+            )
 
         ev_texts = [e.get("quote", "") if isinstance(e, dict) else str(e) for e in evidence_spans]
         all_sources = list(retrieved_docs) + [c for c in seen_chunks if c not in retrieved_docs]

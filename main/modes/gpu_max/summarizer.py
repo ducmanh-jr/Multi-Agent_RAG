@@ -10,25 +10,25 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from agents.agent3_summarizer.components.critic import (
-    build_verification_failed_state,
-    evaluate_critic_contract,
-)
 from agents.agent3_summarizer.components.generator import (
     generate_summary_and_claims,
     pack_context_with_coverage,
+)
+from agents.agent3_summarizer.core import (
+    finalize_summarizer_answer,
+    run_cpu_extractive_fallback,
+    run_fail_closed_critic_gate,
+    run_out_of_domain_guard,
 )
 from core.base_agent import BaseAgent
 from core.schemas import SummarizerCriticOutput
 from core.state import AgentState, AtomicClaim, EvidenceSpan
 from core.verifier import (
-    ensure_inline_citations,
     evaluate_inner_critic_fast,
     find_best_supporting_unit,
     split_answer_into_atomic_claims,
 )
 from utils.llm_client import llm_client
-from utils.domain_guard import check_out_of_domain, build_out_of_domain_response
 from modes.cpu_min.summarizer import CPUMinSummarizerAgent
 
 
@@ -45,14 +45,16 @@ class GPUMaxSummarizerAgent(BaseAgent):
         required_entities = state.get("required_entities", []) or []
 
         clean_q = query.strip()
-        is_ood, ood_reason = check_out_of_domain(clean_q, source_units)
-        if is_ood:
-            self.logger.info(f"[GPU Max Summarizer] Zero-Hallucination Guard triggered: {ood_reason}")
-            res = build_out_of_domain_response(clean_q, model_family="qwen3_32b_awq")
-            res["thinking_trace"] = f"<think>Phát hiện câu hỏi nằm ngoài phạm vi tài liệu ({ood_reason}). Kích hoạt phản hồi Zero-Hallucination Honest Refusal.</think>"
-            trace = self.log_action("gpu_max_summarization_completed", {"status": "out_of_domain", "reason": ood_reason})
-            res["reasoning_trace"] = [trace]
-            return res
+        ood_res = run_out_of_domain_guard(
+            clean_q,
+            source_units,
+            model_family="qwen3_32b_awq",
+            thinking_trace="<think>Phát hiện câu hỏi nằm ngoài phạm vi tài liệu ({ood_reason}). Kích hoạt phản hồi Zero-Hallucination Honest Refusal.</think>",
+            trace_fn=lambda reason: self.log_action("gpu_max_summarization_completed", {"status": "out_of_domain", "reason": reason}),
+        )
+        if ood_res is not None:
+            self.logger.info("[GPU Max Summarizer] Zero-Hallucination Guard triggered.")
+            return ood_res
 
         self.logger.info(f"[GPU Max Summarizer] 32B /think CoT reasoning on Dual T4 for: '{query[:65]}'")
 
@@ -108,23 +110,19 @@ YÊU CẦU TRẢ VỀ ĐÚNG ĐỊNH DẠNG JSON:
                     if isinstance(parsed, dict)
                     else ""
                 )
-                critic_res = evaluate_critic_contract(
+                failed_state, critic_res = run_fail_closed_critic_gate(
                     ans_candidate,
                     list(parsed.get("claims") or []) if isinstance(parsed, dict) else [],
                     list(parsed.get("evidence_spans") or []) if isinstance(parsed, dict) else [],
+                    context_coverage=context_coverage,
+                    model_family="qwen3_32b_awq",
                     precomputed_critic_data=parsed if (isinstance(parsed, dict) and ans_candidate) else {"error": "invalid_32b_schema"},
+                    trace_fn=lambda reason: self.log_action("gpu_max_critic_schema_invalid", {"error": reason}),
+                    fallback_answer=ans_candidate or str(res_32b.get("text") or ""),
                 )
-                if critic_res["processing_status"] == "VERIFICATION_FAILED":
-                    reason = critic_res["error_message"] or f"GPU Max 32B returned invalid JSON/Critic schema: {parsed!r}"
-                    self.logger.error(f"[GPU Max Summarizer] {reason}")
-                    fail_trace = self.log_action("gpu_max_critic_schema_invalid", {"error": reason})
-                    return build_verification_failed_state(
-                        answer=ans_candidate or str(res_32b.get("text") or ""),
-                        reason=reason,
-                        context_coverage=context_coverage,
-                        model_family="qwen3_32b_awq",
-                        trace=fail_trace,
-                    )
+                if failed_state is not None:
+                    self.logger.error(f"[GPU Max Summarizer] {failed_state.get('error_message')}")
+                    return failed_state
 
                 answer = ans_candidate
                 raw_spans = parsed.get("evidence_spans", []) or []
@@ -134,10 +132,12 @@ YÊU CẦU TRẢ VỀ ĐÚNG ĐỊNH DẠNG JSON:
         is_remote_failed = bool(res_32b.get("is_fallback") or not answer or len(answer.strip()) < 50)
         if is_remote_failed:
             self.logger.warning("[GPU Max Summarizer] Remote 32B GPU offline/timeout, falling back to High-Precision CPU Engine.")
-            res = self.cpu_engine.run(state)
-            res["generator_model_family"] = "gpu_max_cpu_fallback"
-            res.setdefault("context_coverage", context_coverage)
-            return res
+            return run_cpu_extractive_fallback(
+                self.cpu_engine,
+                state,
+                model_family="gpu_max_cpu_fallback",
+                context_coverage=context_coverage,
+            )
 
         evidence_spans: list[dict[str, Any]] = []
         for idx, sp in enumerate(raw_spans[:6]):
@@ -156,7 +156,7 @@ YÊU CẦU TRẢ VỀ ĐÚNG ĐỊNH DẠNG JSON:
             )
 
         claims = split_answer_into_atomic_claims(answer, source_units, existing_claims=raw_claims)
-        answer = ensure_inline_citations(answer, source_units, evidence_spans)
+        answer = finalize_summarizer_answer(answer, source_units, evidence_spans)
 
         trace = self.log_action(
             "gpu_max_summarization_completed",

@@ -12,24 +12,24 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from agents.agent3_summarizer.components.critic import (
-    build_verification_failed_state,
-    evaluate_critic_contract,
-)
 from agents.agent3_summarizer.components.generator import (
     generate_summary_and_claims,
     pack_context_with_coverage,
+)
+from agents.agent3_summarizer.core import (
+    finalize_summarizer_answer,
+    run_cpu_extractive_fallback,
+    run_fail_closed_critic_gate,
+    run_out_of_domain_guard,
 )
 from core.base_agent import BaseAgent
 from core.schemas import SummarizerCriticOutput, SummarizerGeneratorOutput
 from core.state import AgentState, EvidenceSpan
 from core.verifier import (
-    ensure_inline_citations,
     find_best_supporting_unit,
     split_answer_into_atomic_claims,
 )
 from utils.llm_client import llm_client
-from utils.domain_guard import check_out_of_domain, build_out_of_domain_response
 from modes.cpu_min.summarizer import CPUMinSummarizerAgent
 
 
@@ -392,13 +392,15 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
         # In MIXED_QA, the query purposefully compares target document concepts with external techniques.
         # Zero-Hallucination Guard should allow the synthesis rather than false-alarming on the outside concepts!
         if primary_intent != "MIXED_QA":
-            is_ood, ood_reason = check_out_of_domain(clean_q, source_units)
-            if is_ood:
-                self.logger.info(f"[GPU Finetune Summarizer] Zero-Hallucination Guard triggered: {ood_reason}")
-                res = build_out_of_domain_response(clean_q, model_family="gpu_finetune_guard")
-                trace = self.log_action("gpu_finetune_summarization_completed", {"status": "out_of_domain", "reason": ood_reason})
-                res["reasoning_trace"] = [trace]
-                return res
+            ood_res = run_out_of_domain_guard(
+                clean_q,
+                source_units,
+                model_family="gpu_finetune_guard",
+                trace_fn=lambda reason: self.log_action("gpu_finetune_summarization_completed", {"status": "out_of_domain", "reason": reason}),
+            )
+            if ood_res is not None:
+                self.logger.info("[GPU Finetune Summarizer] Zero-Hallucination Guard triggered.")
+                return ood_res
 
         prioritized_units = _prioritize_units_for_query(clean_q, source_units)
         _, _, context_coverage = pack_context_with_coverage(prioritized_units, max_tokens=2600)
@@ -576,16 +578,16 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                     c if isinstance(c, dict) else {"id": f"claim_{i+1}", "text": str(c)}
                     for i, c in enumerate(current_claims)
                 ]
-                critic_res = evaluate_critic_contract(current_answer, norm_claims, current_spans_raw)
-                if critic_res["processing_status"] == "VERIFICATION_FAILED":
-                    fail_trace = self.log_action("gpu_finetune_local_critic_failed", {"error": critic_res["error_message"]})
-                    return build_verification_failed_state(
-                        answer=current_answer,
-                        reason=critic_res["error_message"] or "Local critic verification failed",
-                        context_coverage=context_coverage,
-                        model_family="gpu_finetune_dual_qlora",
-                        trace=fail_trace,
-                    )
+                failed_state, critic_res = run_fail_closed_critic_gate(
+                    current_answer,
+                    norm_claims,
+                    current_spans_raw,
+                    context_coverage=context_coverage,
+                    model_family="gpu_finetune_dual_qlora",
+                    trace_fn=lambda err: self.log_action("gpu_finetune_local_critic_failed", {"error": err}),
+                )
+                if failed_state is not None:
+                    return failed_state
                 current_claims = critic_res["claims"]
                 critic_action = critic_res["critic_action"]
                 critique_text = critic_res["critic_feedback"].get("critique_rationale", "")
@@ -611,10 +613,12 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
         # Fallback to CPU engine if generation was completely empty
         if not current_answer or len(current_answer.strip()) < 50:
             self.logger.warning("[GPU Finetune Summarizer] Output insufficient, running CPU Engine fallback.")
-            res = self.cpu_engine.run(state)
-            res["generator_model_family"] = "gpu_finetune_cpu_fallback"
-            res.setdefault("context_coverage", context_coverage)
-            return res
+            return run_cpu_extractive_fallback(
+                self.cpu_engine,
+                state,
+                model_family="gpu_finetune_cpu_fallback",
+                context_coverage=context_coverage,
+            )
 
         # Clean raw chunk/doc IDs and ensure inline citations
         current_answer = _sanitize_answer_prose(current_answer)
@@ -642,8 +646,7 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                 )
                 if len(current_spans_raw) >= 6:
                     break
-        cited_answer = ensure_inline_citations(current_answer, prioritized_units, current_spans_raw)
-        cited_answer = re.sub(r"[,;\s]*\[\s*$", "", cited_answer).strip()
+        cited_answer = finalize_summarizer_answer(current_answer, prioritized_units, current_spans_raw)
         refined_spans = current_spans_raw
 
         trace = self.log_action(

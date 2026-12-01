@@ -14,6 +14,40 @@ from core.state import AgentState
 from agents.agent5_writer.components.report_builder import build_academic_report
 
 
+def compile_academic_report_payload(
+    state: AgentState,
+    *,
+    engine: str | None = None,
+    include_audit_fields: bool = False,
+) -> tuple[str, dict[str, Any]]:
+    """Shared Writer core: builds academic report and metadata from AgentState."""
+    query = state.get("query") or state.get("question", "")
+    verified_claims = state.get("verified_claims", []) or []
+    rejected_claims = state.get("rejected_claims", []) or []
+    retrieved_docs = state.get("retrieved_docs", []) or []
+    answer = state.get("answer", "")
+    evidence_spans = state.get("evidence_spans", []) or []
+
+    kwargs: dict[str, Any] = {
+        "query": query,
+        "verified_claims": verified_claims,
+        "rejected_claims": rejected_claims,
+        "retrieved_docs": retrieved_docs,
+        "answer": answer,
+        "evidence_spans": evidence_spans,
+    }
+    if include_audit_fields:
+        kwargs["answer_status"] = state.get("answer_status")
+        kwargs["short_answer"] = state.get("short_answer")
+        kwargs["statistical_audit"] = state.get("statistical_audit")
+        kwargs["code_verification"] = state.get("code_verification")
+
+    final_report, report_data = build_academic_report(**kwargs)
+    if engine:
+        report_data["engine"] = engine
+    return final_report, report_data
+
+
 class WriterAgent(BaseAgent):
     """Writer Agent responsible for final report generation and citation formatting."""
 
@@ -31,24 +65,9 @@ class WriterAgent(BaseAgent):
             f"WriterAgent compiling final report: {len(verified_claims)} verified claims, {len(rejected_claims)} rejected."
         )
 
-        answer_status = state.get("answer_status")
-        short_answer = state.get("short_answer")
-        evidence_spans = state.get("evidence_spans", []) or []
-
-        statistical_audit = state.get("statistical_audit")
-        code_verification = state.get("code_verification")
-
-        final_report, report_data = build_academic_report(
-            query=query,
-            verified_claims=verified_claims,
-            rejected_claims=rejected_claims,
-            retrieved_docs=retrieved_docs,
-            answer=answer,
-            answer_status=answer_status,
-            short_answer=short_answer,
-            evidence_spans=evidence_spans,
-            statistical_audit=statistical_audit,
-            code_verification=code_verification,
+        final_report, report_data = compile_academic_report_payload(
+            state,
+            include_audit_fields=True,
         )
 
         trace = self.log_action(

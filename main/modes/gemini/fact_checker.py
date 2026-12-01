@@ -10,6 +10,11 @@ import json
 import re
 from typing import Any
 
+from agents.agent4_fact_checker.core import (
+    build_empty_answer_fact_check_result,
+    build_honest_refusal_fact_check_result,
+    is_honest_refusal_response,
+)
 from core.base_agent import BaseAgent
 from core.state import AgentState, ClaimCheckResult, EvidenceGap
 from core.verifier import (
@@ -36,16 +41,11 @@ class GeminiFactCheckerAgent(BaseAgent):
         retrieved_docs = state.get("retrieved_docs", []) or []
 
         if not answer.strip():
-            return {
-                "evidence_status": "NOT_FOUND",
-                "processing_status": "SUCCESS",
-                "fact_check_label": "not_enough_info",
-                "verified_claims": [],
-                "rejected_claims": [],
-                "evidence_gaps": [EvidenceGap(missing_aspect=query, suggested_query=query).to_dict()],
-                "verifier_model_family": "gemini_flash",
-                "reasoning_trace": [self.log_action("aborted", {"reason": "empty_answer"})],
-            }
+            return build_empty_answer_fact_check_result(
+                query,
+                verifier_model_family="gemini_flash",
+                reasoning_trace=[self.log_action("aborted", {"reason": "empty_answer"})],
+            )
 
         # Zero Hallucination: honest refusal and thematic comparison verification
         ans_clean = answer.strip().lower()
@@ -53,21 +53,16 @@ class GeminiFactCheckerAgent(BaseAgent):
             "đánh giá tương quan:" in ans_clean
             or "không cùng một hệ quy chiếu" in ans_clean
             or (
-                (
-                    "hoàn toàn không được đề cập" in ans_clean
-                    or "hoàn toàn không đề cập" in ans_clean
-                    or "không tìm thấy thông tin" in ans_clean
-                    or "tài liệu hiện tại không cung cấp đủ thông tin" in ans_clean
+                is_honest_refusal_response(
+                    answer,
+                    extra_markers=("không tìm thấy thông tin", "tài liệu hiện tại không cung cấp đủ thông tin"),
                 )
                 and len(ans_clean.split()) < 60
             )
         )
         if is_honest_refusal:
-            return {
-                "evidence_status": "NOT_FOUND",
-                "processing_status": "SUCCESS",
-                "fact_check_label": "support",
-                "verified_claims": [
+            return build_honest_refusal_fact_check_result(
+                verified_claims=[
                     ClaimCheckResult(
                         claim_id="claim_1",
                         claim_text="Tài liệu được chọn đối chiếu khách quan phạm vi và nội dung cốt lõi của từng tài liệu.",
@@ -76,11 +71,9 @@ class GeminiFactCheckerAgent(BaseAgent):
                         confidence_score=1.0,
                     ).to_dict()
                 ],
-                "rejected_claims": [],
-                "evidence_gaps": [],
-                "verifier_model_family": "gemini_flash",
-                "reasoning_trace": [self.log_action("thematic_comparison_verified", {"status": "support"})],
-            }
+                verifier_model_family="gemini_flash",
+                reasoning_trace=[self.log_action("thematic_comparison_verified", {"status": "support"})],
+            )
 
         combined_units = list(source_units) if source_units else list(retrieved_docs)
         claims = split_answer_into_atomic_claims(answer, combined_units, existing_claims=raw_claims)
@@ -163,34 +156,59 @@ YÊU CẦU TRẢ VỀ ĐÚNG ĐỊNH DẠNG JSON HỢP LỆ:
                 self.logger.warning(f"[Gemini FactChecker] Batch NLI call fallback to deterministic verifier ({exc})")
 
             if isinstance(batch_parsed, dict) and isinstance(batch_parsed.get("results"), list):
-                res_map = {
-                    str(item.get("claim_id", "")): item
-                    for item in batch_parsed["results"]
-                    if isinstance(item, dict)
-                }
+                res_map: dict[str, dict[str, Any]] = {}
+                dup_ids: set[str] = set()
+                for item in batch_parsed["results"]:
+                    if not isinstance(item, dict):
+                        continue
+                    r_cid = str(item.get("claim_id") or "").strip()
+                    if not r_cid:
+                        continue
+                    if r_cid in res_map:
+                        dup_ids.add(r_cid)
+                    else:
+                        res_map[r_cid] = item
+
                 for c in pending_for_batch:
-                    cid = str(c.get("id", ""))
+                    cid = str(c.get("id") or "").strip()
                     ctext = str(c.get("text", ""))
-                    item = res_map.get(cid, {})
-                    raw_status = str(item.get("status", "SUPPORT")).upper()
-                    rationale = str(item.get("rationale", "Được hỗ trợ bởi tài liệu ngữ cảnh."))
-                    if "SUPPORT" in raw_status:
+                    if not cid or cid in dup_ids or cid not in res_map:
+                        rejected.append(
+                            ClaimCheckResult(
+                                claim_id=cid or "missing_claim_id",
+                                claim_text=ctext,
+                                status="NOT_ENOUGH_INFO",
+                                reason="Verdict missing or ambiguous claim_id (fail-closed).",
+                            ).to_dict()
+                        )
+                        gaps.append(
+                            EvidenceGap(
+                                missing_aspect=ctext[:100],
+                                suggested_query=f"{query} {ctext[:50]}".strip(),
+                            ).to_dict()
+                        )
+                        continue
+
+                    item = res_map[cid]
+                    raw_status = str(item.get("status") or "").strip().upper()
+                    rationale = str(item.get("rationale") or "").strip()
+                    if raw_status == "SUPPORT":
                         verified.append(
                             ClaimCheckResult(
                                 claim_id=cid,
                                 claim_text=ctext,
                                 status="SUPPORT",
-                                reason=rationale,
+                                reason=rationale or "Được hỗ trợ bởi tài liệu ngữ cảnh.",
                             ).to_dict()
                         )
                     else:
-                        status_norm = "CONTRADICT" if "CONTRA" in raw_status else "NOT_ENOUGH_INFO"
+                        status_norm = "CONTRADICT" if raw_status in ("CONTRADICT", "REFUTE", "REFUTED") else "NOT_ENOUGH_INFO"
                         rejected.append(
                             ClaimCheckResult(
                                 claim_id=cid,
                                 claim_text=ctext,
                                 status=status_norm,
-                                reason=rationale,
+                                reason=rationale or f"Verdict không hợp lệ hoặc thiếu bằng chứng: {raw_status!r} (fail-closed).",
                             ).to_dict()
                         )
                         gaps.append(

@@ -9,14 +9,17 @@ Maximal local performance on Lenovo ThinkBook 14 G8+ AHP (AMD Ryzen 7 H 255 + Ra
 
 from __future__ import annotations
 
-import json
-import os
-import re
 from typing import Any
 
+from agents.agent1_retrieval.core.corpus import load_corpus_into_searchers
+from agents.agent1_retrieval.core.lexical_rrf import (
+    apply_entity_priority_boost,
+    execute_lexical_rrf_search,
+)
+from agents.agent1_retrieval.core.searchers import build_active_searchers
+from agents.agent1_retrieval.core.seen_chunks import apply_seen_chunks_dedup
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
-from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
 from agents.agent1_retrieval.tools.perspective import generate_research_perspectives
 from core.base_agent import BaseAgent
 from core.state import AgentState
@@ -35,23 +38,16 @@ class CPUMaxRetrievalAgent(BaseAgent):
         self._load_corpus()
 
     def _load_corpus(self):
-        corpus_path = self.settings.CORPUS_PATH
-        docs = []
-        if os.path.exists(corpus_path):
-            try:
-                with open(corpus_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            docs.append(json.loads(line))
-            except Exception as e:
-                self.logger.warning(f"[CPU Max Retrieval] Corpus load failed: {e}")
-
-        self.corpus_docs = docs
-        if docs:
-            self.fts5_searcher.fit(docs)
-            self.bm25_fallback.fit(docs)
-            self.logger.info(f"[CPU Max Retrieval] Indexed {len(docs)} documents into C-Speed FTS5.")
+        try:
+            count = load_corpus_into_searchers(
+                self.settings.CORPUS_PATH,
+                self.fts5_searcher,
+                self.bm25_fallback,
+            )
+            self.corpus_docs = list(self.bm25_fallback.docs) if count else []
+        except Exception as e:
+            self.logger.warning(f"[CPU Max Retrieval] Corpus load failed: {e}")
+            self.corpus_docs = []
 
     def run(self, state: AgentState) -> dict[str, Any]:
         query = state.get("query", "")
@@ -87,24 +83,21 @@ class CPUMaxRetrievalAgent(BaseAgent):
             f"(Retry={retry_count}, PDFs={len(pdf_paths)}, IsSummary={is_summary_query})"
         )
 
-        # 1. Scope strictly to all user-selected PDFs if provided
-        pdf_chunks: list[dict[str, Any]] = []
-        for p in pdf_paths:
-            if p and os.path.exists(str(p)):
-                chunks = load_or_parse_selected_pdf(p)
-                if chunks:
-                    pdf_chunks.extend(chunks)
-
-        if pdf_chunks:
-            active_fts = SQLiteFTS5Searcher()
-            active_bm25 = SimpleBM25()
-            active_fts.fit(pdf_chunks)
-            active_bm25.fit(pdf_chunks)
-            active_pool = pdf_chunks
-        else:
-            active_fts = self.fts5_searcher
-            active_bm25 = self.bm25_fallback
+        # 1. Scope strictly to all user-selected PDFs via shared Searcher Builder
+        searcher_res = build_active_searchers(
+            pdf_path=pdf_path,
+            pdf_paths=state.get("pdf_paths"),
+            default_fts5=self.fts5_searcher,
+            default_bm25=self.bm25_fallback,
+            pdf_loader=load_or_parse_selected_pdf,
+            index_cache=None,
+        )
+        active_fts = searcher_res["fts5"]
+        active_bm25 = searcher_res["bm25"]
+        if searcher_res["pdf_status"] == "NO_SELECTION":
             active_pool = self.corpus_docs
+        else:
+            active_pool = searcher_res["pdf_chunks"]
 
         # 2. Retrieval Strategy:
         # If this is a general summary/overview query: sample chunks distributed across representative pages!
@@ -154,44 +147,40 @@ class CPUMaxRetrievalAgent(BaseAgent):
                     combined_queries.append(q_cand)
             combined_queries = combined_queries[:5]
 
-            # Multi-query FTS5 + BM25 search
-            all_candidate_lists = []
-            for q in combined_queries:
-                fts5_res = active_fts.search(q, top_k=top_k)
-                bm25_res = active_bm25.search(q, top_k=top_k)
-                if fts5_res:
-                    all_candidate_lists.append(fts5_res)
-                if bm25_res:
-                    all_candidate_lists.append(bm25_res)
-
-            fused = reciprocal_rank_fusion(all_candidate_lists, top_n=top_k + 3) if all_candidate_lists else []
-
-            # Only fallback to first chunks if it's a summary query (never for specific questions, to avoid hallucinations!)
-            if not fused and active_pool and is_summary_query:
-                fused = active_pool[: min(top_k, len(active_pool))]
+            # Multi-query FTS5 + BM25 search via shared Lexical RRF engine
+            fused = execute_lexical_rrf_search(
+                active_fts,
+                active_bm25,
+                combined_queries,
+                top_k=top_k,
+                rrf_top_n=top_k + 3,
+                rrf_k=60,
+                max_queries=5,
+                empty_fallback_pool=active_pool if is_summary_query else None,
+                empty_fallback_limit=top_k,
+            )
 
         # 3. Cross-Encoder style Entity & Numeric Reranking on fused candidates
         if fused and required_entities and not is_summary_query:
-            def _rerank_score(idx_and_doc: tuple[int, dict[str, Any]]) -> float:
-                rank_idx, d = idx_and_doc
-                base_rrf = 1.0 / (rank_idx + 1)
-                txt_l = str(d.get("text", "")).lower()
-                ent_matches = sum(1 for e in required_entities if e.lower() in txt_l)
-                return base_rrf + 0.35 * ent_matches
-
-            indexed_fused = list(enumerate(fused))
-            indexed_fused.sort(key=_rerank_score, reverse=True)
-            fused = [d for _, d in indexed_fused[:top_k]]
+            fused = apply_entity_priority_boost(
+                fused,
+                required_entities,
+                weight=0.35,
+                limit=top_k,
+            )
         else:
             fused = fused[: max(top_k, 8)]
 
-        seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
-        fresh_docs = [d for d in fused if d.get("id") not in seen_ids]
-        no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
-        if not fresh_docs and fused:
-            fresh_docs = fused[:top_k]
-
-        all_seen = list(seen_chunks) + [d for d in fresh_docs if d.get("id") not in seen_ids]
+        dedup_res = apply_seen_chunks_dedup(
+            seen_chunks,
+            fused,
+            top_k=top_k,
+            retry_count=retry_count,
+            output_limit=max(top_k, 8) if (is_summary_query or not required_entities) else top_k,
+        )
+        fresh_docs = dedup_res["retrieved_docs"]
+        no_new_evidence = dedup_res["no_new_evidence"]
+        all_seen = dedup_res["seen_chunks"]
 
         trace = self.log_action(
             "cpu_max_retrieval_completed",

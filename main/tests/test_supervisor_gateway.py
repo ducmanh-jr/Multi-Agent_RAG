@@ -117,21 +117,22 @@ def test_gateway_rate_limiting_cloudflare_ip(client):
     gw.worker_manager.transition_state = "ready"
     gw.worker_manager.active_worker = "gpu_finetune"
 
-    with patch.object(gw, "RATE_LIMIT_REQUESTS", 2):
-        with patch.object(gw, "RATE_LIMIT_WINDOW", 60.0):
-            gw._client_request_history.clear()
-            headers = {"cf-connecting-ip": "198.51.100.42"}
+    with patch.object(gw, "INFERENCE_API_KEY", "test_client_key"):
+        with patch.object(gw, "RATE_LIMIT_REQUESTS", 2):
+            with patch.object(gw, "RATE_LIMIT_WINDOW", 60.0):
+                gw._client_request_history.clear()
+                headers = {"cf-connecting-ip": "198.51.100.42", "x-api-key": "test_client_key"}
 
-            # Request 1 & 2 pass rate limit
-            resp1 = client.post("/api/router", json={"query": "1"}, headers=headers)
-            resp2 = client.post("/api/router", json={"query": "2"}, headers=headers)
-            assert resp1.status_code != 429
-            assert resp2.status_code != 429
+                # Request 1 & 2 pass rate limit
+                resp1 = client.post("/api/router", json={"query": "1"}, headers=headers)
+                resp2 = client.post("/api/router", json={"query": "2"}, headers=headers)
+                assert resp1.status_code != 429
+                assert resp2.status_code != 429
 
-            # Request 3 is blocked by rate limit
-            resp3 = client.post("/api/router", json={"query": "3"}, headers=headers)
-            assert resp3.status_code == 429
-            assert "Too Many Requests" in resp3.text
+                # Request 3 is blocked by rate limit
+                resp3 = client.post("/api/router", json={"query": "3"}, headers=headers)
+                assert resp3.status_code == 429
+                assert "Too Many Requests" in resp3.text
 
 
 def test_gateway_switch_mode_async_accepted(client):
@@ -185,15 +186,16 @@ def test_gateway_switch_mode_rejects_invalid_mode(client):
 
 def test_gateway_proxy_rejects_with_503_during_transition(client):
     """Verify reverse proxy returns 503 while worker is in transition."""
-    for state in ["stopping", "reclaiming_vram", "spawning", "draining"]:
-        gw.worker_manager.transition_state = state
-        gw.worker_manager.transition_id = "test_trans_id"
+    with patch.object(gw, "INFERENCE_API_KEY", "test_client_key"):
+        for state in ["stopping", "reclaiming_vram", "spawning", "draining"]:
+            gw.worker_manager.transition_state = state
+            gw.worker_manager.transition_id = "test_trans_id"
 
-        resp = client.post("/api/router", json={"query": "test"})
-        assert resp.status_code == 503
-        data = resp.json()
-        assert "GPU đang trong quá trình chuyển chế độ" in data["error"]
-        assert data["transition_state"] == state
+            resp = client.post("/api/router", json={"query": "test"}, headers={"x-api-key": "test_client_key"})
+            assert resp.status_code == 503
+            data = resp.json()
+            assert "GPU đang trong quá trình chuyển chế độ" in data["error"]
+            assert data["transition_state"] == state
 
     gw.worker_manager.transition_state = "ready"
 
@@ -203,10 +205,11 @@ def test_gateway_proxy_acquires_lease_and_catches_switching_error(client):
     gw.worker_manager.transition_state = "ready"
     gw.worker_manager.active_worker = "gpu_finetune"
 
-    with patch.object(gw.worker_manager, "acquire_worker_lease", side_effect=WorkerSwitchingError("Lease rejected: switching")):
-        resp = client.post("/api/router", json={"query": "test"})
-        assert resp.status_code == 503
-        assert "Lease rejected" in resp.json()["error"]
+    with patch.object(gw, "INFERENCE_API_KEY", "test_client_key"):
+        with patch.object(gw.worker_manager, "acquire_worker_lease", side_effect=WorkerSwitchingError("Lease rejected: switching")):
+            resp = client.post("/api/router", json={"query": "test"}, headers={"x-api-key": "test_client_key"})
+            assert resp.status_code == 503
+            assert "Lease rejected" in resp.json()["error"]
 
 
 def test_gateway_proxy_adapts_payload_for_gpu_max_vllm(client):
@@ -223,20 +226,21 @@ def test_gateway_proxy_adapts_payload_for_gpu_max_vllm(client):
         "choices": [{"message": {"content": '{"intent": "academic_research", "sub_queries": []}'}}]
     }
 
-    with patch.object(gw._http_client, "post", new_callable=AsyncMock, return_value=mock_vllm_response) as mock_post:
-        resp = client.post("/api/router", json={"query": "Explain attention mechanism"})
-        assert resp.status_code == 200
-        data = resp.json()
-        assert data["model"] == "Qwen2.5-32B-Instruct-AWQ"
-        assert '{"intent": "academic_research"' in data["text"]
+    with patch.object(gw, "INFERENCE_API_KEY", "test_client_key"):
+        with patch.object(gw._http_client, "post", new_callable=AsyncMock, return_value=mock_vllm_response) as mock_post:
+            resp = client.post("/api/router", json={"query": "Explain attention mechanism"}, headers={"x-api-key": "test_client_key"})
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["model"] == "Qwen2.5-32B-Instruct-AWQ"
+            assert '{"intent": "academic_research"' in data["text"]
 
-        # Verify format sent to vLLM
-        mock_post.assert_called_once()
-        args, kwargs = mock_post.call_args
-        assert "/v1/chat/completions" in args[0]
-        payload = kwargs["json"]
-        assert payload["model"] == "Qwen/Qwen2.5-32B-Instruct-AWQ"
-        assert "Explain attention mechanism" in payload["messages"][1]["content"]
+            # Verify format sent to vLLM
+            mock_post.assert_called_once()
+            args, kwargs = mock_post.call_args
+            assert "/v1/chat/completions" in args[0]
+            payload = kwargs["json"]
+            assert payload["model"] == "Qwen/Qwen2.5-32B-Instruct-AWQ"
+            assert "Explain attention mechanism" in payload["messages"][1]["content"]
 
 
 def test_gateway_proxy_preserves_generator_and_critic_and_writer_payloads(client):
@@ -250,30 +254,31 @@ def test_gateway_proxy_preserves_generator_and_critic_and_writer_payloads(client
         "choices": [{"message": {"content": '{"action": "accept", "critique": "All good", "issues_found": []}'}}]
     }
 
-    with patch.object(gw._http_client, "post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
-        # Critic
-        client.post("/api/summarize/critic", json={
-            "query": "Q",
-            "answer": "A",
-            "context": "Context 123",
-            "claims": [{"claim_text": "C1"}]
-        })
-        payload = mock_post.call_args[1]["json"]
-        content = payload["messages"][1]["content"]
-        assert "Context 123" in content
-        assert "C1" in content
-        assert "Generated Answer: A" in content
+    with patch.object(gw, "INFERENCE_API_KEY", "test_client_key"):
+        with patch.object(gw._http_client, "post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
+            # Critic
+            client.post("/api/summarize/critic", json={
+                "query": "Q",
+                "answer": "A",
+                "context": "Context 123",
+                "claims": [{"claim_text": "C1"}]
+            }, headers={"x-api-key": "test_client_key"})
+            payload = mock_post.call_args[1]["json"]
+            content = payload["messages"][1]["content"]
+            assert "Context 123" in content
+            assert "C1" in content
+            assert "Generated Answer: A" in content
 
-    # Writer
-    mock_resp.json.return_value = {
-        "choices": [{"message": {"content": "# Academic Report\nText"}}]
-    }
-    with patch.object(gw._http_client, "post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
-        resp = client.post("/api/writer", json={
-            "query": "Q",
-            "answer": "Summary A",
-            "claims": [{"claim_text": "Claim 1"}]
-        })
+        # Writer
+        mock_resp.json.return_value = {
+            "choices": [{"message": {"content": "# Academic Report\nText"}}]
+        }
+        with patch.object(gw._http_client, "post", new_callable=AsyncMock, return_value=mock_resp) as mock_post:
+            resp = client.post("/api/writer", json={
+                "query": "Q",
+                "answer": "Summary A",
+                "claims": [{"claim_text": "Claim 1"}]
+            }, headers={"x-api-key": "test_client_key"})
         payload = mock_post.call_args[1]["json"]
         content = payload["messages"][1]["content"]
         assert "Summary A" in content

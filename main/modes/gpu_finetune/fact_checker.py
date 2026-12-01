@@ -11,11 +11,16 @@ from __future__ import annotations
 
 from typing import Any
 
+from agents.agent4_fact_checker.core import (
+    build_empty_answer_fact_check_result,
+    build_honest_refusal_fact_check_result,
+    filter_claims_with_deterministic_guard,
+    is_honest_refusal_response,
+)
 from core.base_agent import BaseAgent
 from core.state import AgentState, ClaimCheckResult, EvidenceGap
 from core.verifier import (
     TRAINING_LAB_CRITIC_SYSTEM_PROMPT,
-    check_numerical_and_date_consistency,
     deterministic_verify_claims,
     finalize_fact_check_contract,
     split_answer_into_atomic_claims,
@@ -38,28 +43,19 @@ class GPUFinetuneFactCheckerAgent(BaseAgent):
         retrieved_docs = state.get("retrieved_docs", []) or []
 
         if not answer.strip():
-            return {
-                "evidence_status": "NOT_FOUND",
-                "processing_status": "SUCCESS",
-                "fact_check_label": "not_enough_info",
-                "verified_claims": [],
-                "rejected_claims": [],
-                "evidence_gaps": [EvidenceGap(missing_aspect=query, suggested_query=query).to_dict()],
-                "verifier_model_family": "gpu_finetune_bge_nli_head",
-                "reasoning_trace": [self.log_action("aborted", {"reason": "empty_answer"})],
-            }
+            return build_empty_answer_fact_check_result(
+                query,
+                verifier_model_family="gpu_finetune_bge_nli_head",
+                reasoning_trace=[self.log_action("aborted", {"reason": "empty_answer"})],
+            )
 
         # Zero Hallucination: honest refusal and thematic comparison verification
-        if (
-            "hoàn toàn không được đề cập" in answer
-            or "không được đề cập" in answer
-            or "Đánh giá tương quan:" in answer
-            or "không tồn tại trang" in answer.lower()
-            or ("chỉ có" in answer.lower() and "trang" in answer.lower())
-            or state.get("critic_action") == "out_of_domain"
-            or state.get("is_out_of_domain")
-            or state.get("answer_status") == "NOT_FOUND_IN_DOCUMENT"
-        ):
+        ans_lower = answer.lower()
+        if is_honest_refusal_response(
+            answer,
+            state,
+            extra_markers=("không tồn tại trang",),
+        ) or ("chỉ có" in ans_lower and "trang" in ans_lower):
             verified = [
                 ClaimCheckResult(
                     claim_text=c.get("text") or c.get("claim_text") or str(c) if isinstance(c, dict) else str(c),
@@ -69,16 +65,11 @@ class GPUFinetuneFactCheckerAgent(BaseAgent):
                 for c in (raw_claims or [answer[:80]])
             ]
             trace = self.log_action("gpu_finetune_fact_check_completed", {"label": "support", "verified_count": len(verified), "mode": "honest_refusal"})
-            return {
-                "evidence_status": "NOT_FOUND",
-                "processing_status": "SUCCESS",
-                "fact_check_label": "support",
-                "verified_claims": verified,
-                "rejected_claims": [],
-                "evidence_gaps": [],
-                "verifier_model_family": "gpu_finetune_bge_nli_head",
-                "reasoning_trace": [trace],
-            }
+            return build_honest_refusal_fact_check_result(
+                verified_claims=verified,
+                verifier_model_family="gpu_finetune_bge_nli_head",
+                reasoning_trace=[trace],
+            )
 
         combined_units = list(source_units) if source_units else list(retrieved_docs)
         claims = split_answer_into_atomic_claims(answer, combined_units, existing_claims=raw_claims)
@@ -88,48 +79,11 @@ class GPUFinetuneFactCheckerAgent(BaseAgent):
         self.logger.info(f"[GPU Finetune FactChecker] Auditing {len(claims)} claims via Fine-Tuned BGE NLI Head.")
 
         full_context = "\n\n".join(str(u.get("text", "")) for u in combined_units)
-        rejected: list[dict[str, Any]] = []
-        unverified_claims: list[dict[str, Any]] = []
-        evidence_gaps: list[dict[str, Any]] = []
 
         # 1. Deterministic Prompt-Leak & Numerical/Date Guard
-        for c in claims:
-            c_text = c.get("claim_text") or c.get("text") or c.get("claim") or str(c) if isinstance(c, dict) else str(c)
-            c_id = c.get("id") or "claim" if isinstance(c, dict) else "claim"
-            low_c = c_text.lower()
-            if (
-                "đọc hiểu ngữ cảnh (context)" in low_c
-                or "trả lời câu hỏi (question)" in low_c
-                or "quy tắc bắt buộc" in low_c
-                or "academic rag summarizer" in low_c
-            ):
-                rejected.append(
-                    ClaimCheckResult(
-                        claim_id=c_id,
-                        claim_text=c_text,
-                        status="NOT_ENOUGH_INFO",
-                        reason="Phát hiện rò rỉ câu lệnh huấn luyện (prompt-leak), không phải nội dung từ tài liệu.",
-                        numerical_passed=False,
-                        dates_passed=False,
-                    ).to_dict()
-                )
-                evidence_gaps.append(EvidenceGap(missing_aspect=c_text[:100], suggested_query=query).to_dict())
-                continue
-            num_ok, date_ok, missing_nums = check_numerical_and_date_consistency(c_text, full_context)
-            if not (num_ok and date_ok):
-                rejected.append(
-                    ClaimCheckResult(
-                        claim_id=c_id,
-                        claim_text=c_text,
-                        status="NOT_ENOUGH_INFO",
-                        reason=f"Sai lệch số liệu/thời gian không khớp ngữ cảnh: {', '.join(missing_nums)}",
-                        numerical_passed=num_ok,
-                        dates_passed=date_ok,
-                    ).to_dict()
-                )
-                evidence_gaps.append(EvidenceGap(missing_aspect=c_text[:100], suggested_query=f"{query} {' '.join(missing_nums)}".strip()).to_dict())
-            else:
-                unverified_claims.append(c if isinstance(c, dict) else {"text": c_text, "id": c_id})
+        unverified_claims, rejected, evidence_gaps = filter_claims_with_deterministic_guard(
+            claims, full_context, query, check_prompt_leak=True
+        )
 
         verified: list[dict[str, Any]] = []
 

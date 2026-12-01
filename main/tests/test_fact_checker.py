@@ -103,6 +103,14 @@ def test_fact_checker_partial_vs_not_found_vs_conflicting():
     assert out_partial["fact_check_label"] == "not_enough_info"
 
     # Case 2: 2 supported + 1 minor contradict -> PARTIAL (1 claim alone does not force full CONFLICTING_EVIDENCE)
+    span2 = {
+        "id": "ev_2",
+        "quote": "Model B was evaluated on dataset X.",
+        "source_unit_id": "u1",
+        "doc_id": "paper_a",
+        "page_no": 1,
+        "context_hash": compute_context_hash("Model B was evaluated on dataset X.", "paper_a", 1),
+    }
     statuses_mixed = iter(["support", "support", "contradict"])
     fc_mixed = _make_fc_with_judge(
         lambda c, ev, ctx: {"status": next(statuses_mixed), "confidence": 0.85, "evidence": "", "reasoning": "ok"}
@@ -112,11 +120,11 @@ def test_fact_checker_partial_vs_not_found_vs_conflicting():
             "query": "Compare A and B",
             "answer": "Three claims",
             "claims": [
-                {"id": "c1", "text": "Model A achieves 88% accuracy."},
-                {"id": "c2", "text": "Model B was evaluated on dataset X."},
+                {"id": "c1", "text": "Model A achieves 88% accuracy.", "evidence_ids": ["ev_1"]},
+                {"id": "c2", "text": "Model B was evaluated on dataset X.", "evidence_ids": ["ev_2"]},
                 {"id": "c3", "text": "Model B fails on dataset X."},
             ],
-            "evidence_spans": [span],
+            "evidence_spans": [span, span2],
             "source_units": [u1],
         }
     )

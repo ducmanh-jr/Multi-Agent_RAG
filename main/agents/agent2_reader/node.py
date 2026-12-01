@@ -9,10 +9,82 @@ Combines:
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Callable
 from core.base_agent import BaseAgent
 from core.state import AgentState, SourceUnit, compute_content_hash
+from core.tools import extract_table_or_equations_tool
 from agents.agent2_reader.tools.pdf_parser import parse_pdf_document
+
+
+def build_source_units_from_chunks(
+    retrieved_docs: list[dict[str, Any]],
+    *,
+    limit: int | None = None,
+    text_cleaner: Callable[[str], str] | None = None,
+    preserve_offset: bool = False,
+) -> tuple[list[dict[str, Any]], set[int], int]:
+    """Shared Reader core: converts retrieved chunks into SourceUnit dicts with page/offset tracking."""
+    docs = retrieved_docs[:limit] if limit is not None else retrieved_docs
+    source_units: list[dict[str, Any]] = []
+    pages_covered: set[int] = set()
+    curr_offset = 0
+
+    for idx, d in enumerate(docs):
+        if not isinstance(d, dict):
+            continue
+        raw_text = str(d.get("text") or d.get("content") or "").strip()
+        text = text_cleaner(raw_text) if text_cleaner is not None else raw_text
+        if not text:
+            continue
+        d_id = str(d.get("doc_id") or d.get("title") or f"doc_{idx + 1}")
+        p_no = int(d.get("page_no") or d.get("page") or 1)
+        pages_covered.add(p_no)
+        if preserve_offset:
+            orig_offset = d.get("character_offset") or d.get("start_offset") or d.get("offset")
+            unit_offset = int(orig_offset) if orig_offset is not None else curr_offset
+        else:
+            unit_offset = curr_offset
+        unit = SourceUnit(
+            id=str(d.get("id") or f"{d_id}_p{p_no}_u{idx + 1}"),
+            text=text,
+            doc_id=d_id,
+            page_no=p_no,
+            character_offset=unit_offset,
+        )
+        source_units.append(unit.to_dict())
+        curr_offset = unit_offset + len(text) + 1
+
+    return source_units, pages_covered, curr_offset
+
+
+def extract_local_tables_for_pages(
+    pdf_paths: list[str],
+    pages_covered: set[int],
+    *,
+    max_pages: int = 3,
+    start_offset: int = 0,
+) -> tuple[list[dict[str, Any]], int]:
+    """Shared Reader helper: extracts Markdown tables on top hit pages via extract_table_or_equations_tool."""
+    import os
+
+    table_units: list[dict[str, Any]] = []
+    curr_offset = start_offset
+    for p_path in pdf_paths:
+        if p_path and os.path.exists(str(p_path)):
+            doc_id = os.path.splitext(os.path.basename(str(p_path)))[0]
+            for p_no in sorted(list(pages_covered))[:max_pages]:
+                table_md = extract_table_or_equations_tool(p_path, p_no)
+                if table_md and ("Bảng" in table_md and "|" in table_md):
+                    unit = SourceUnit(
+                        id=f"{doc_id}_p{p_no}_table",
+                        text=table_md,
+                        doc_id=doc_id,
+                        page_no=p_no,
+                        character_offset=curr_offset,
+                    )
+                    table_units.append(unit.to_dict())
+                    curr_offset += len(table_md) + 1
+    return table_units, curr_offset
 
 
 class ReaderAgent(BaseAgent):

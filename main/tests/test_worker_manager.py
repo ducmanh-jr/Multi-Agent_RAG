@@ -863,14 +863,19 @@ def test_finetune_critic_endpoint_fails_closed_on_malformed_json():
     """
     from kaggle import kaggle_finetune_server as srv
 
-    with patch.object(srv, "generate_with_qwen", return_value="I am the critic and I had an internal error: <corrupted>"):
+    with patch.object(
+        srv,
+        "run_llm",
+        new_callable=AsyncMock,
+        return_value=("I am the critic and I had an internal error: <corrupted>", {"total_tokens": 0}),
+    ):
         req = srv.CriticRequest(
             query="What is transformer?",
             answer="A machine learning model.",
             context="Transformers were introduced in 2017.",
             claims=["Transformers introduced in 2017."]
         )
-        res = srv.summarize_critic(req)
+        res = asyncio.run(srv.summarize_critic(req))
         assert res["action"] == "rewrite"
         assert "critic_malformed_json_response" in res["issues_found"]
         assert "Không thể phân tích phản hồi JSON" in res["critique"]

@@ -10,7 +10,7 @@ from __future__ import annotations
 from typing import Any
 from core.base_agent import BaseAgent
 from core.state import AgentState
-from agents.agent5_writer.components.report_builder import build_academic_report
+from agents.agent5_writer.node import compile_academic_report_payload
 
 
 class CPUMaxWriterAgent(BaseAgent):
@@ -20,25 +20,13 @@ class CPUMaxWriterAgent(BaseAgent):
         super().__init__(name="CPUMaxWriterAgent", max_internal_retry=max_internal_retry)
 
     def run(self, state: AgentState) -> dict[str, Any]:
-        query = state.get("query", "")
         verified_claims = state.get("verified_claims", []) or []
         rejected_claims = state.get("rejected_claims", []) or []
-        retrieved_docs = state.get("retrieved_docs", []) or []
-        answer = state.get("answer", "")
-        evidence_spans = state.get("evidence_spans", []) or []
-
         self.logger.info(
             f"[CPU Max Writer] Compiling report: {len(verified_claims)} verified, {len(rejected_claims)} rejected."
         )
 
-        final_report, report_data = build_academic_report(
-            query=query,
-            verified_claims=verified_claims,
-            rejected_claims=rejected_claims,
-            retrieved_docs=retrieved_docs,
-            answer=answer,
-            evidence_spans=evidence_spans,
-        )
+        final_report, report_data = compile_academic_report_payload(state)
 
         trace = self.log_action(
             "cpu_max_report_written",

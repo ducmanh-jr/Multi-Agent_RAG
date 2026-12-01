@@ -10,14 +10,18 @@ Leverages Remote GPU Worker powered by:
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from typing import Any
 
+from agents.agent1_retrieval.core import (
+    apply_seen_chunks_dedup,
+    build_active_searchers,
+    execute_lexical_rrf_search,
+    load_corpus_into_searchers,
+)
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
-from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
 from core.base_agent import BaseAgent
 from core.schemas import RouterPlanOutput
 from core.state import AgentState
@@ -40,30 +44,30 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
         self.fts5_searcher = SQLiteFTS5Searcher()
         self.bm25_fallback = SimpleBM25()
         self.corpus_docs: list[dict[str, Any]] = []
+        self._pdf_index_cache: dict[str, dict[str, Any]] = {}
         self._load_corpus()
 
     def _load_corpus(self):
-        corpus_path = self.settings.CORPUS_PATH
-        docs = []
-        if os.path.exists(corpus_path):
-            try:
-                with open(corpus_path, "r", encoding="utf-8") as f:
-                    for line in f:
-                        line = line.strip()
-                        if line:
-                            docs.append(json.loads(line))
-            except Exception as e:
-                self.logger.warning(f"[GPU Finetune Retrieval] Corpus load failed: {e}")
-        self.corpus_docs = docs
-        if docs:
-            self.fts5_searcher.fit(docs)
-            self.bm25_fallback.fit(docs)
+        try:
+            load_corpus_into_searchers(
+                self.settings.CORPUS_PATH,
+                self.fts5_searcher,
+                self.bm25_fallback,
+            )
+            self.corpus_docs = list(getattr(self.bm25_fallback, "documents", []) or [])
+        except Exception as e:
+            self.logger.warning(f"[GPU Finetune Retrieval] Corpus load failed: {e}")
+            self.corpus_docs = []
 
     def run(self, state: AgentState) -> dict[str, Any]:
+        from agents.agent1_retrieval.core.searchers import resolve_pdf_paths
+        from core.state import normalize_seen_chunks, merge_seen_chunks
+
         query = state.get("query", "")
         pdf_path = state.get("pdf_path")
+        pdf_paths = state.get("pdf_paths")
         retry_count = state.get("retry_count", 0)
-        seen_chunks = state.get("seen_chunks", []) or []
+        seen_chunks = normalize_seen_chunks(state.get("seen_chunks"))
 
         # 1. Start with local Supervisor plan, enrich with fine-tuned Router QLoRA
         local_plan = supervisor_planner.plan_query(query, state.get("evidence_gaps"), retry_count)
@@ -98,8 +102,26 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
             except Exception as e:
                 self.logger.warning(f"[GPU Finetune Retrieval] Remote router fallback to Supervisor ({e})")
 
-        # 2. Scope strictly to user-selected PDF if provided
-        pdf_chunks = load_or_parse_selected_pdf(pdf_path) if pdf_path else []
+        # 2. Scope strictly to user-selected PDF(s) if provided (supports both pdf_path & pdf_paths)
+        searcher_state = build_active_searchers(
+            pdf_path=pdf_path,
+            pdf_paths=pdf_paths,
+            default_fts5=self.fts5_searcher,
+            default_bm25=self.bm25_fallback,
+            pdf_loader=load_or_parse_selected_pdf,
+            index_cache=self._pdf_index_cache,
+        )
+        pdf_chunks = searcher_state["pdf_chunks"]
+        active_fts = searcher_state["fts5"]
+        active_bm25 = searcher_state["bm25"]
+        if not pdf_chunks and searcher_state["missing_paths"]:
+            for p in searcher_state["missing_paths"]:
+                pdf_chunks.extend(load_or_parse_selected_pdf(p) or [])
+            if pdf_chunks:
+                active_fts = SQLiteFTS5Searcher()
+                active_bm25 = SimpleBM25()
+                active_fts.fit(pdf_chunks)
+                active_bm25.fit(pdf_chunks)
         if pdf_chunks:
             # 2.1 Explicit Target Page Routing & Out-of-Bounds Detection:
             page_match = re.search(r"\b(?:trang|page)\s*(\d+)\b", query, re.IGNORECASE)
@@ -143,30 +165,20 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                         "reasoning_trace": [trace],
                     }
 
-            active_fts = SQLiteFTS5Searcher()
-            active_bm25 = SimpleBM25()
-            active_fts.fit(pdf_chunks)
-            active_bm25.fit(pdf_chunks)
-            active_pool = pdf_chunks
-        else:
-            active_fts = self.fts5_searcher
-            active_bm25 = self.bm25_fallback
-            active_pool = self.corpus_docs
+        active_pool = pdf_chunks if pdf_chunks else self.corpus_docs
 
-        # 3. Multi-query hybrid search over FTS5 + BM25
-        candidate_lists = []
-        for sq in sub_queries[:4]:
-            res_fts = active_fts.search(sq, top_k=top_k)
-            res_bm25 = active_bm25.search(sq, top_k=top_k)
-            if res_fts:
-                candidate_lists.append(res_fts)
-            if res_bm25:
-                candidate_lists.append(res_bm25)
-
-        # 4. Hybrid Reciprocal Rank Fusion (RRF)
-        fused_docs = reciprocal_rank_fusion(candidate_lists, k=60) if candidate_lists else []
-        if not fused_docs and active_pool:
-            fused_docs = active_pool[:top_k]
+        # 3-4. Multi-query hybrid search over FTS5 + BM25 + RRF
+        fused_docs = execute_lexical_rrf_search(
+            active_fts,
+            active_bm25,
+            sub_queries,
+            top_k=top_k,
+            rrf_top_n=None,
+            rrf_k=60,
+            max_queries=4,
+            empty_fallback_pool=active_pool,
+            empty_fallback_limit=top_k,
+        )
 
         # 4.1 Explicit Target Page Boost:
         # If the query targets a specific valid page (e.g. trang 12), ensure that page's chunks are at position #1!
@@ -228,12 +240,17 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                 fused_docs = target_page_chunks
                 self.logger.info(f"[GPU Finetune Retrieval] Strictly scoped to {len(fused_docs)} chunks from target page {req_page}")
 
-        # Deduplicate seen chunks
-        new_docs = [d for d in fused_docs if d.get("id") not in seen_chunks]
-        no_new_evidence = bool(retry_count > 0 and len(new_docs) == 0)
-        final_docs = (new_docs if new_docs else fused_docs)[:top_k]
-
-        new_seen = list(set(seen_chunks + [d.get("id") for d in final_docs if d.get("id")]))
+        # Deduplicate seen chunks via shared seen_chunks engine
+        dedup_res = apply_seen_chunks_dedup(
+            seen_chunks,
+            fused_docs,
+            top_k=top_k,
+            retry_count=retry_count,
+            output_limit=top_k,
+        )
+        final_docs = dedup_res["retrieved_docs"]
+        no_new_evidence = dedup_res["no_new_evidence"]
+        new_seen = dedup_res["seen_chunks"]
 
         trace = self.log_action(
             "gpu_finetune_retrieval_completed",

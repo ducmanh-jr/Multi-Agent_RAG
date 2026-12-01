@@ -10,6 +10,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
+from agents.agent4_fact_checker.core import (
+    build_empty_answer_fact_check_result,
+    build_honest_refusal_fact_check_result,
+    is_honest_refusal_response,
+)
 from core.base_agent import BaseAgent
 from core.state import AgentState, ClaimCheckResult, EvidenceGap
 from core.verifier import (
@@ -36,25 +41,16 @@ class GPUMaxFactCheckerAgent(BaseAgent):
         retrieved_docs = state.get("retrieved_docs", []) or []
 
         if not answer.strip():
-            return {
-                "evidence_status": "NOT_FOUND",
-                "processing_status": "SUCCESS",
-                "fact_check_label": "not_enough_info",
-                "verified_claims": [],
-                "rejected_claims": [],
-                "evidence_gaps": [EvidenceGap(missing_aspect=query, suggested_query=query).to_dict()],
-                "verifier_model_family": "qwen3_32b_awq",
-                "reasoning_trace": [self.log_action("aborted", {"reason": "empty_answer"})],
-            }
+            return build_empty_answer_fact_check_result(
+                query,
+                verifier_model_family="qwen3_32b_awq",
+                reasoning_trace=[self.log_action("aborted", {"reason": "empty_answer"})],
+            )
 
         # Zero-Hallucination Honest Refusal & Disparate Thematic Approval Guard
-        ans_lower = answer.lower()
-        if (
-            "hoàn toàn không được đề cập" in ans_lower
-            or "không được đề cập" in ans_lower
-            or "bài báo độc lập" in ans_lower
-            or "không có mối liên hệ" in ans_lower
-            or "hai lĩnh vực độc lập" in ans_lower
+        if is_honest_refusal_response(
+            answer,
+            extra_markers=("bài báo độc lập", "không có mối liên hệ", "hai lĩnh vực độc lập"),
         ):
             verified = [
                 ClaimCheckResult(
@@ -65,16 +61,11 @@ class GPUMaxFactCheckerAgent(BaseAgent):
                     confidence_score=1.0,
                 ).to_dict()
             ]
-            return {
-                "evidence_status": "NOT_FOUND",
-                "processing_status": "SUCCESS",
-                "fact_check_label": "support",
-                "verified_claims": verified,
-                "rejected_claims": [],
-                "evidence_gaps": [],
-                "verifier_model_family": "qwen3_32b_awq",
-                "reasoning_trace": [self.log_action("honest_refusal_approved", {"status": "SUPPORT"})],
-            }
+            return build_honest_refusal_fact_check_result(
+                verified_claims=verified,
+                verifier_model_family="qwen3_32b_awq",
+                reasoning_trace=[self.log_action("honest_refusal_approved", {"status": "SUPPORT"})],
+            )
 
         combined_units = list(source_units) if source_units else list(retrieved_docs)
         claims = split_answer_into_atomic_claims(answer, combined_units, existing_claims=raw_claims)
@@ -132,20 +123,44 @@ class GPUMaxFactCheckerAgent(BaseAgent):
                 )
                 parsed = res_32b.get("parsed") or {}
                 if isinstance(parsed, dict) and isinstance(parsed.get("results"), list):
-                    rmap = {str(r.get("claim_id", "")): r for r in parsed["results"] if isinstance(r, dict)}
+                    rmap: dict[str, dict[str, Any]] = {}
+                    dup_ids: set[str] = set()
+                    for r in parsed["results"]:
+                        if not isinstance(r, dict):
+                            continue
+                        r_cid = str(r.get("claim_id") or "").strip()
+                        if not r_cid:
+                            continue
+                        if r_cid in rmap:
+                            dup_ids.add(r_cid)
+                        else:
+                            rmap[r_cid] = r
+
                     for c in pending_claims:
-                        cid = str(c.get("id", ""))
+                        cid = str(c.get("id") or "").strip()
                         ctext = str(c.get("text", ""))
-                        item = rmap.get(cid, {})
-                        st = str(item.get("status", "SUPPORT")).upper()
-                        rat = str(item.get("rationale", "Verified by Qwen3-32B-AWQ Judge"))
-                        if "SUPPORT" in st:
-                            verified.append(ClaimCheckResult(claim_id=cid, claim_text=ctext, status="SUPPORT", reason=rat).to_dict())
-                        elif "CONTRA" in st:
-                            rejected.append(ClaimCheckResult(claim_id=cid, claim_text=ctext, status="CONTRADICT", reason=rat).to_dict())
+                        if not cid or cid in dup_ids or cid not in rmap:
+                            rejected.append(
+                                ClaimCheckResult(
+                                    claim_id=cid or "missing_claim_id",
+                                    claim_text=ctext,
+                                    status="NOT_ENOUGH_INFO",
+                                    reason="Verdict missing or ambiguous claim_id (fail-closed).",
+                                ).to_dict()
+                            )
+                            gaps.append(EvidenceGap(missing_aspect=ctext[:90], suggested_query=f"{query} {ctext[:45]}").to_dict())
+                            continue
+
+                        item = rmap[cid]
+                        st = str(item.get("status") or "").strip().upper()
+                        rat = str(item.get("rationale") or "").strip()
+                        if st == "SUPPORT":
+                            verified.append(ClaimCheckResult(claim_id=cid, claim_text=ctext, status="SUPPORT", reason=rat or "Verified by Qwen3-32B-AWQ Judge").to_dict())
+                        elif st in ("CONTRADICT", "REFUTE", "REFUTED"):
+                            rejected.append(ClaimCheckResult(claim_id=cid, claim_text=ctext, status="CONTRADICT", reason=rat or "Contradicts source evidence.").to_dict())
                             gaps.append(EvidenceGap(missing_aspect=ctext[:90], suggested_query=f"{query} {ctext[:45]}").to_dict())
                         else:
-                            rejected.append(ClaimCheckResult(claim_id=cid, claim_text=ctext, status="NOT_ENOUGH_INFO", reason=rat).to_dict())
+                            rejected.append(ClaimCheckResult(claim_id=cid, claim_text=ctext, status="NOT_ENOUGH_INFO", reason=rat or f"Invalid or missing verdict status: {st!r} (fail-closed).").to_dict())
                             gaps.append(EvidenceGap(missing_aspect=ctext[:90], suggested_query=f"{query} {ctext[:45]}").to_dict())
                 else:
                     det_v, det_r, det_g = deterministic_verify_claims(pending_claims, combined_units, query=query)

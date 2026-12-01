@@ -689,9 +689,13 @@ def ensure_inline_citations(
 ) -> str:
     """
     Ensures the synthesized answer contains explicit inline citations [1], [2]
-    linked to source units, and appends a compact 'Nguồn trích dẫn' footer if missing.
+    linked to genuinely supporting source units, and strips non-existent indices.
     """
     if not answer or not source_units:
+        return answer
+
+    valid_units = [u for u in source_units if isinstance(u, dict) and str(u.get("text") or u.get("content") or "").strip()]
+    if not valid_units:
         return answer
 
     # Clean any dangling unclosed trailing bracket like ", [" or "[" from generation cutoff
@@ -702,21 +706,43 @@ def ensure_inline_citations(
     # Normalize comma lists [1, 2] -> [1], [2]
     text_out = re.sub(r"\[(\d+(?:\s*,\s*\d+)+)\]", lambda m: ", ".join(f"[{n.strip()}]" for n in m.group(1).split(",")), text_out)
 
+    # Strip out-of-range citation indices (e.g. [99] when only len(valid_units) sources exist)
+    max_idx = len(valid_units)
+    def _filter_idx(m: re.Match[str]) -> str:
+        idx_val = int(m.group(1))
+        return m.group(0) if 1 <= idx_val <= max_idx else ""
+
+    text_out = re.sub(r"\[(\d+)\]", _filter_idx, text_out)
+    text_out = re.sub(r"[ \t]{2,}", " ", text_out).strip()
+
     has_brackets = bool(re.search(r"\[\d+\]", text_out))
 
-    if not has_brackets and source_units:
-        # Attach [1], [2] to bullet points or paragraphs based on best matching unit
-        unit_id_to_idx = {u.get("id", f"u{i+1}"): i + 1 for i, u in enumerate(source_units[:8])}
+    if not has_brackets and valid_units:
+        # Attach [idx] ONLY when a paragraph has genuine lexical/numeric support in the unit
+        candidate_units = valid_units[:8]
         paragraphs = text_out.split("\n\n")
         updated_paras: list[str] = []
+        _cit_stop = {
+            "the", "and", "for", "with", "that", "this", "from", "are", "was", "were", "uses", "use",
+            "của", "và", "cho", "với", "như", "được", "trong", "các", "những", "này", "đó", "từ", "là",
+        }
         for p in paragraphs:
             p_strip = p.strip()
-            if len(p_strip) > 35 and not p_strip.startswith("#") and not p_strip.startswith(""):
-                best_u = find_best_supporting_unit(p_strip, source_units[:8])
-                if best_u:
-                    idx = unit_id_to_idx.get(best_u.get("id", "u1"), 1)
-                    if not p_strip.endswith(f"[{idx}]"):
-                        p = f"{p_strip} [{idx}]"
+            if len(p_strip) > 35 and not p_strip.startswith("#") and not p_strip.startswith("|"):
+                best_u = find_best_supporting_unit(p_strip, candidate_units)
+                if best_u is not None:
+                    u_text = str(best_u.get("text") or best_u.get("content") or "")
+                    p_tokens = {t for t in re.findall(r"\w+", p_strip.lower()) if len(t) >= 3 and t not in _cit_stop}
+                    u_tokens = {t for t in re.findall(r"\w+", u_text.lower()) if len(t) >= 3 and t not in _cit_stop}
+                    shared = p_tokens & u_tokens
+                    overlap_ratio = len(shared) / max(len(p_tokens), 1)
+                    if len(shared) >= 2 and overlap_ratio >= 0.30:
+                        idx = next(
+                            (i + 1 for i, cand in enumerate(candidate_units) if cand is best_u or (cand.get("id") and cand.get("id") == best_u.get("id"))),
+                            1,
+                        )
+                        if f"[{idx}]" not in p_strip:
+                            p = f"{p_strip} [{idx}]"
             updated_paras.append(p)
         text_out = "\n\n".join(updated_paras)
 
@@ -739,6 +765,7 @@ def finalize_fact_check_contract(
     context_coverage: Optional[dict[str, Any]] = None,
     verifier_model_family: str = "unknown",
     reasoning_trace: Optional[list[dict[str, Any]]] = None,
+    processing_status: Optional[str] = None,
 ) -> dict[str, Any]:
     """
     Unified Fact-Checking Contract Enforcer shared across ALL 6 execution modes:
@@ -794,17 +821,34 @@ def finalize_fact_check_contract(
             linked_ids.add(str(c_dict["unit_id"]))
 
         if span_prov_results:
-            rel_spans = [
-                r for r in span_prov_results
-                if not linked_ids
-                or str(r[0].get("id") or "") in linked_ids
-                or str(r[0].get("source_unit_id") or r[0].get("unit_id") or "") in linked_ids
-            ] or span_prov_results
-            provenance_ok = any(r[1] for r in rel_spans)
-            prov_msg = "Citation provenance verified." if provenance_ok else "; ".join(r[2] for r in rel_spans[:2])
+            if linked_ids:
+                rel_spans = [
+                    r for r in span_prov_results
+                    if str(r[0].get("id") or "") in linked_ids
+                    or str(r[0].get("source_unit_id") or r[0].get("unit_id") or "") in linked_ids
+                ]
+            else:
+                c_tokens = set(re.findall(r"\w+", c_text.lower()))
+                rel_spans = []
+                for r in span_prov_results:
+                    q_txt = str(r[0].get("quote") or r[0].get("text") or "").lower()
+                    q_tokens = set(re.findall(r"\w+", q_txt))
+                    if q_txt and (
+                        q_txt in c_text.lower()
+                        or c_text.lower() in q_txt
+                        or (c_tokens and q_tokens and len(c_tokens & q_tokens) / max(1, min(len(c_tokens), len(q_tokens))) >= 0.4)
+                    ):
+                        rel_spans.append(r)
+
+            if not rel_spans:
+                provenance_ok = False
+                prov_msg = "No evidence_span linked to this claim."
+            else:
+                provenance_ok = any(r[1] for r in rel_spans)
+                prov_msg = "Citation provenance verified." if provenance_ok else "; ".join(r[2] for r in rel_spans[:2])
         else:
-            provenance_ok = bool(units) and not bool(spans)
-            prov_msg = "Checked against source_units."
+            provenance_ok = False
+            prov_msg = "No evidence_spans provided for claim provenance verification."
 
         # Determine canonical per-claim status: support | contradict | not_enough_info
         if bucket == "support" and "SUPPORT" in raw_st:
@@ -827,7 +871,7 @@ def finalize_fact_check_contract(
             if status == "support":
                 status = "not_enough_info"
             reason_str = f"{reason_str} | Năm/thời gian không khớp nguồn: {', '.join(missing_nums)}".strip(" |")
-        if span_prov_results and not provenance_ok:
+        if not provenance_ok:
             if status == "support":
                 status = "not_enough_info"
             reason_str = f"{reason_str} | {prov_msg}".strip(" |")
@@ -879,13 +923,18 @@ def finalize_fact_check_contract(
         evidence_status = "NOT_FOUND"
 
     fact_check_label = map_evidence_to_legacy_fact_check_label(evidence_status)
+    resolved_processing_status = processing_status or (
+        "VERIFICATION_FAILED"
+        if evidence_status == "CONFLICTING_EVIDENCE"
+        else "SUCCESS"
+    )
 
     out: dict[str, Any] = {
         "verified_claims": final_verified,
         "rejected_claims": final_rejected,
         "evidence_gaps": final_gaps,
         "evidence_status": evidence_status,
-        "processing_status": "SUCCESS",
+        "processing_status": resolved_processing_status,
         "fact_check_label": fact_check_label,
         "verifier_model_family": verifier_model_family,
     }

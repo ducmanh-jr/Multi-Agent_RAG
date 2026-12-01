@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from agents.agent5_writer.components.report_builder import build_academic_report
+from agents.agent5_writer.node import compile_academic_report_payload
 from core.base_agent import BaseAgent
 from core.state import AgentState
 
@@ -20,26 +20,17 @@ class GeminiWriterAgent(BaseAgent):
 
     def run(self, state: AgentState) -> dict[str, Any]:
         query = state.get("query", "")
-        answer = state.get("answer", "")
         verified_claims = state.get("verified_claims", []) or []
-        rejected_claims = state.get("rejected_claims", []) or []
-        retrieved_docs = state.get("retrieved_docs", []) or []
-        evidence_spans = state.get("evidence_spans", []) or []
 
         self.logger.info(
             f"[Gemini Writer] Compiling verified academic report for: '{query[:60]}' "
             f"({len(verified_claims)} verified claims)"
         )
 
-        final_report, report_data = build_academic_report(
-            query=query,
-            verified_claims=verified_claims,
-            rejected_claims=rejected_claims,
-            retrieved_docs=retrieved_docs,
-            answer=answer,
-            evidence_spans=evidence_spans,
+        final_report, report_data = compile_academic_report_payload(
+            state,
+            engine="Gemini_Cloud_Agentic",
         )
-        report_data["engine"] = "Gemini_Cloud_Agentic"
 
         trace = self.log_action(
             "gemini_report_written",
