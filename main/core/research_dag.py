@@ -262,17 +262,23 @@ def build_research_dag_plan(
     )
 
 
+MIN_FULL_REPLAN_SLOTS = 4  # 1 gap_investigate + 1 merge + 1 synthesize + 1 verify
+
+
 def replan_research_dag_for_gaps(
     existing_manifest: Mapping[str, Any] | None,
     evidence_gaps: Sequence[Mapping[str, Any]],
     *,
     budget: ResearchDAGBudget | None = None,
+    token_budget_remaining: int | None = None,
+    time_budget_remaining: float | None = None,
+    provider_budget_exhausted: bool = False,
 ) -> dict[str, Any]:
     """
-    Appends a new gap-driven research round subgraph to an existing DAG manifest while
-    enforcing total task budget, deduplicating previously attempted queries, and preserving
-    prior round nodes intact (creating round-scoped merge -> synthesize -> verify nodes
-    and re-pointing the pending write node to the new round's verify node).
+    Atomically appends a COMPLETE gap-driven research round (`gap_investigate(1..k) -> merge -> synthesize -> verify`)
+    while enforcing task-slot, token, time, and provider budgets.
+    NEVER emits a half-round lacking `synthesize` or `verify`!
+    Separates orthogonal lifecycle flags: `budget_exhausted`, `verification_incomplete`, and `research_completed`.
     """
     manifest = dict(existing_manifest or {})
     cfg = budget if budget is not None else _budget_from_manifest(manifest.get("budget"))
@@ -285,15 +291,25 @@ def replan_research_dag_for_gaps(
     seen_sigs = {_query_signature(str(n.get("query") or "")) for n in existing_nodes if n.get("query")}
     remaining_slots = max(0, cfg.max_tasks - len(existing_nodes))
 
+    exhaustion_reasons: list[str] = []
+    if remaining_slots < MIN_FULL_REPLAN_SLOTS:
+        exhaustion_reasons.append(f"insufficient_task_slots:{remaining_slots}<{MIN_FULL_REPLAN_SLOTS}")
+    if token_budget_remaining is not None and int(token_budget_remaining) <= 0:
+        exhaustion_reasons.append("token_budget_exhausted")
+    if time_budget_remaining is not None and float(time_budget_remaining) <= 0.0:
+        exhaustion_reasons.append("time_budget_exhausted")
+    if provider_budget_exhausted:
+        exhaustion_reasons.append("provider_budget_exhausted")
+
+    can_replan_full_round = len(exhaustion_reasons) == 0
     new_round_nodes: list[dict[str, Any]] = []
     added_gap_tasks = 0
-    if remaining_slots >= 2:
-        # Reserve 2 downstream slots for r{next_round}_synthesize and r{next_round}_verify when budget allows,
-        # while still honoring tight 2-3 slot budgets in explicit budget boundary tests.
-        pipeline_reserve = 2 if remaining_slots >= 4 else 0
+
+    if can_replan_full_round:
+        # Atomically reserve 3 downstream slots (`merge`, `synthesize`, `verify`), leaving >= 1 for `gap_investigate`.
         max_new_investigations = min(
             cfg.max_parallel_subqueries,
-            max(1, remaining_slots - 1 - pipeline_reserve),
+            max(1, remaining_slots - 3),
         )
         prev_verify = next(
             (n["id"] for n in reversed(existing_nodes) if n.get("kind") == "verify"),
@@ -335,6 +351,8 @@ def replan_research_dag_for_gaps(
 
         if gap_ids:
             merge_id = make_dag_node_id(next_round, "merge")
+            synth_id = make_dag_node_id(next_round, "synthesize")
+            verify_id = make_dag_node_id(next_round, "verify")
             new_round_nodes.append(
                 {
                     "id": merge_id,
@@ -348,54 +366,72 @@ def replan_research_dag_for_gaps(
                     "status": str(TaskStatus.PENDING),
                 }
             )
+            new_round_nodes.append(
+                {
+                    "id": synth_id,
+                    "kind": "synthesize",
+                    "round_index": next_round,
+                    "branch_index": None,
+                    "query": "",
+                    "depends_on_success": [merge_id],
+                    "depends_on_terminal": [],
+                    "metadata": {"round_index": next_round},
+                    "status": str(TaskStatus.PENDING),
+                }
+            )
+            new_round_nodes.append(
+                {
+                    "id": verify_id,
+                    "kind": "verify",
+                    "round_index": next_round,
+                    "branch_index": None,
+                    "query": "",
+                    "depends_on_success": [synth_id],
+                    "depends_on_terminal": [],
+                    "metadata": {"round_index": next_round},
+                    "status": str(TaskStatus.PENDING),
+                }
+            )
             added_gap_tasks = len(gap_ids) + 1
-
-            if pipeline_reserve >= 2:
-                synth_id = make_dag_node_id(next_round, "synthesize")
-                verify_id = make_dag_node_id(next_round, "verify")
-                new_round_nodes.append(
-                    {
-                        "id": synth_id,
-                        "kind": "synthesize",
-                        "round_index": next_round,
-                        "branch_index": None,
-                        "query": "",
-                        "depends_on_success": [merge_id],
-                        "depends_on_terminal": [],
-                        "metadata": {"round_index": next_round},
-                        "status": str(TaskStatus.PENDING),
-                    }
-                )
-                new_round_nodes.append(
-                    {
-                        "id": verify_id,
-                        "kind": "verify",
-                        "round_index": next_round,
-                        "branch_index": None,
-                        "query": "",
-                        "depends_on_success": [synth_id],
-                        "depends_on_terminal": [],
-                        "metadata": {"round_index": next_round},
-                        "status": str(TaskStatus.PENDING),
-                    }
-                )
-                # Re-point any pending write node to wait on this new round's verify stage
-                for existing in reversed(existing_nodes):
-                    if existing.get("kind") == "write" and str(existing.get("status")) == str(TaskStatus.PENDING):
-                        existing["depends_on_success"] = [verify_id]
-                        existing["round_index"] = next_round
-                        meta = dict(existing.get("metadata") or {})
-                        meta["round_index"] = next_round
-                        existing["metadata"] = meta
-                        break
+            # Re-point any pending write node to wait on this new round's verify stage
+            for existing in reversed(existing_nodes):
+                if existing.get("kind") == "write" and str(existing.get("status")) == str(TaskStatus.PENDING):
+                    existing["depends_on_success"] = [verify_id]
+                    existing["round_index"] = next_round
+                    meta = dict(existing.get("metadata") or {})
+                    meta["round_index"] = next_round
+                    existing["metadata"] = meta
+                    break
 
     all_nodes = [*existing_nodes, *new_round_nodes]
+    budget_exhausted = not can_replan_full_round
+    if new_round_nodes:
+        replan_status = "REPLANNED_FULL_ROUND"
+    elif budget_exhausted and bool(evidence_gaps):
+        replan_status = "BUDGET_EXHAUSTED_NO_REPLAN"
+    elif budget_exhausted:
+        replan_status = "BUDGET_EXHAUSTED"
+    else:
+        replan_status = "NO_UNIQUE_GAPS"
+
+    verification_incomplete = bool(new_round_nodes) or (budget_exhausted and bool(evidence_gaps))
+    dag_lifecycle_state = (
+        "BUDGET_EXHAUSTED"
+        if budget_exhausted
+        else ("REPLAN_PENDING_VERIFICATION" if new_round_nodes else str(manifest.get("dag_lifecycle_state") or "IN_PROGRESS"))
+    )
     return {
         "round_index": next_round if new_round_nodes else prior_round,
         "total_tasks": len(all_nodes),
         "added_gap_tasks": added_gap_tasks,
         "added_round_tasks": len(new_round_nodes),
-        "budget_exhausted": remaining_slots < 2 or (bool(evidence_gaps) and added_gap_tasks == 0 and remaining_slots < 4),
+        "budget_exhausted": budget_exhausted,
+        "budget_exhaustion_reasons": exhaustion_reasons,
+        "replan_status": replan_status,
+        "verification_incomplete": verification_incomplete,
+        "research_completed": False if (verification_incomplete or budget_exhausted) else bool(manifest.get("research_completed", False)),
+        "dag_lifecycle_state": dag_lifecycle_state,
+        "untracked_stage_events": list(manifest.get("untracked_stage_events") or []),
         "budget": cfg.to_dict(),
         "nodes": all_nodes,
     }
@@ -1162,23 +1198,32 @@ def sync_dag_manifest_from_retrieval(
         or ("branches" in trace_event)
         or ("task_outcomes" in trace_event)
     )
+    node_id_set = {str(n.get("id") or "") for n in nodes if n.get("id")}
     task_by_id: dict[str, Mapping[str, Any]] = {}
+    task_by_query_sig: dict[str, Mapping[str, Any]] = {}
     if isinstance(trace_event, Mapping):
         for t in trace_event.get("tasks") or []:
             if isinstance(t, Mapping) and t.get("id"):
-                task_by_id[str(t["id"])] = t
+                tid = str(t["id"])
+                task_by_id[tid] = t
+                if tid not in node_id_set and t.get("query"):
+                    task_by_query_sig[_query_signature(str(t["query"]))] = t
         if not task_by_id:
             for b in trace_event.get("branches") or []:
                 if isinstance(b, Mapping):
                     bid = b.get("id") or b.get("task_id")
                     if bid:
-                        task_by_id[str(bid)] = {
+                        entry = {
                             "id": str(bid),
                             "status": b.get("status"),
                             "attempts": b.get("attempts", 1),
                             "hits": b.get("hits", b.get("retrieved_count", 0)),
                             "error": b.get("error"),
+                            "query": b.get("target_query") or b.get("query") or "",
                         }
+                        task_by_id[str(bid)] = entry
+                        if str(bid) not in node_id_set and entry["query"]:
+                            task_by_query_sig[_query_signature(str(entry["query"]))] = entry
         if not task_by_id and isinstance(trace_event.get("task_outcomes"), Mapping):
             for tid, st in (trace_event.get("task_outcomes") or {}).items():
                 if tid:
@@ -1196,7 +1241,7 @@ def sync_dag_manifest_from_retrieval(
         str(TaskStatus.CANCELLED),
     }
 
-    # Pass 1: Update investigation nodes strictly by exact task_id when a task event payload is present.
+    # Pass 1: Update investigation nodes by exact task_id (or TaskProposal subtask matching the exact planned query).
     for node in nodes:
         node_round = int(node.get("round_index", node.get("metadata", {}).get("round_index", 0)))
         node["round_index"] = node_round
@@ -1209,12 +1254,16 @@ def sync_dag_manifest_from_retrieval(
         if kind in {"investigate", "gap_investigate"}:
             nid = str(node.get("id") or "")
             matched = task_by_id.get(nid)
+            if matched is None and node.get("query"):
+                matched = task_by_query_sig.get(_query_signature(str(node["query"])))
             meta = dict(node.get("metadata") or {})
             if matched is not None:
                 st = str(matched.get("status") or TaskStatus.COMPLETED)
                 node["status"] = st
                 meta["attempts"] = int(matched.get("attempts") or 1)
                 meta["hits"] = int(matched.get("hits") or 0)
+                if matched.get("id") and str(matched["id"]) != nid:
+                    meta["executed_subtask_id"] = str(matched["id"])
                 if matched.get("error"):
                     meta["error"] = matched["error"]
                 node["metadata"] = meta
@@ -1338,11 +1387,48 @@ def mark_dag_stage_status(
             updated["last_verify_outcome"] = outcome_str
         node["metadata"] = meta
         nodes[target_idx] = node
+    else:
+        untracked = list(updated.get("untracked_stage_events") or [])
+        untracked.append({
+            "kind": str(kind),
+            "round_index": round_index,
+            "node_id": node_id,
+            "status": str(TaskStatus(status)),
+            "review_outcome": str(review_outcome) if review_outcome is not None else None,
+        })
+        updated["untracked_stage_events"] = untracked
 
     updated["nodes"] = nodes
     updated["completed_tasks"] = sum(
         1 for n in nodes if str(n.get("status")) == str(TaskStatus.COMPLETED)
     )
+    active_round = int(updated.get("round_index", 0) or 0)
+    verify_nodes = [n for n in nodes if n.get("kind") == "verify" and int(n.get("round_index", 0) or 0) == active_round]
+    write_nodes = [n for n in nodes if n.get("kind") == "write"]
+    verify_passed = bool(verify_nodes) and all(
+        str(n.get("status")) == str(TaskStatus.COMPLETED) and str(n.get("review_outcome") or "") == "PASSED"
+        for n in verify_nodes
+    )
+    write_done = bool(write_nodes) and all(str(n.get("status")) == str(TaskStatus.COMPLETED) for n in write_nodes)
+    budget_exhausted = bool(updated.get("budget_exhausted"))
+    if verify_passed:
+        updated["verification_incomplete"] = False
+    elif kind == "verify" and review_outcome is not None and str(review_outcome) != "PASSED":
+        updated["verification_incomplete"] = True
+
+    verif_incomplete = bool(updated.get("verification_incomplete", not verify_passed))
+    if budget_exhausted:
+        updated["dag_lifecycle_state"] = "BUDGET_EXHAUSTED"
+        updated["research_completed"] = False
+    elif verif_incomplete:
+        updated["dag_lifecycle_state"] = "VERIFICATION_INCOMPLETE"
+        updated["research_completed"] = False
+    elif verify_passed and write_done:
+        updated["dag_lifecycle_state"] = "COMPLETED"
+        updated["research_completed"] = True
+    else:
+        updated["dag_lifecycle_state"] = "IN_PROGRESS"
+        updated["research_completed"] = False
     return updated
 
 

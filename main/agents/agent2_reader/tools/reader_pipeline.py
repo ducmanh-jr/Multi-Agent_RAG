@@ -8,10 +8,16 @@ Provides:
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
-from typing import Any, Callable, Iterable, Optional
+from typing import Any, Callable, Iterable, Mapping, Optional
 
+from agents.agent1_retrieval.tools.semantic_pipeline import (
+    DocExtractionStatus,
+    canonical_doc_path,
+    classify_unextracted_pdf,
+)
 from core.coordination import AgentDecision
 from core.pdf_ingest import is_parser_error_text
 from core.state import SourceUnit, compute_content_hash
@@ -20,6 +26,374 @@ from utils.logger import logger
 
 TextCleaner = Callable[[str], str]
 PdfChunkLoader = Callable[[str], list[dict[str, Any]]]
+
+
+def _normalized_stem(raw: str | None) -> str:
+    if not raw:
+        return ""
+    stem = os.path.splitext(os.path.basename(str(raw)))[0]
+    stem = re.sub(r"^[0-9a-f]{8}_", "", stem, flags=re.IGNORECASE)
+    return stem.strip().lower()
+
+
+def _safe_file_sha256(path: str, cache: dict[str, str]) -> str:
+    c_path = canonical_doc_path(path)
+    if c_path in cache:
+        return cache[c_path]
+    digest = ""
+    if path and os.path.isfile(path):
+        try:
+            h = hashlib.sha256()
+            with open(path, "rb") as fh:
+                for blk in iter(lambda: fh.read(65536), b""):
+                    h.update(blk)
+            digest = h.hexdigest()
+        except Exception:
+            digest = ""
+    cache[c_path] = digest
+    return digest
+
+
+def _parse_document_scope(document_scope: Any) -> dict[str, str]:
+    """Maps explicit document_scope IDs -> canonical file paths when provided by caller/state."""
+    scope_id_to_canon: dict[str, str] = {}
+    if isinstance(document_scope, Mapping):
+        for k, v in document_scope.items():
+            if isinstance(v, str) and v.strip():
+                scope_id_to_canon[str(k).strip()] = canonical_doc_path(v)
+            elif isinstance(v, Mapping):
+                p = v.get("source_path") or v.get("path") or v.get("file_path")
+                if isinstance(p, str) and p.strip():
+                    scope_id_to_canon[str(k).strip()] = canonical_doc_path(p)
+    elif isinstance(document_scope, (list, tuple)):
+        for entry in document_scope:
+            if isinstance(entry, Mapping):
+                sid = str(entry.get("doc_id") or entry.get("document_scope_id") or entry.get("id") or "").strip()
+                p = entry.get("source_path") or entry.get("path") or entry.get("file_path")
+                if sid and isinstance(p, str) and p.strip():
+                    scope_id_to_canon[sid] = canonical_doc_path(p)
+    return scope_id_to_canon
+
+
+def resolve_covered_pdf_paths(
+    pdf_paths: Iterable[str],
+    units: Iterable[SourceUnit | Mapping[str, Any]],
+    *,
+    document_scope: Any = None,
+) -> set[str]:
+    """
+    Identifies which required PDF paths are covered by `units` using strict identity priority:
+      1. Explicit `document_scope` ID
+      2. Canonical normalized `source_path`
+      3. File content `document_sha256`
+      4. `SourceUnit.provenance` entries (scope ID -> source_path -> sha256 -> unambiguous stem)
+      5. `doc_id` / filename stem fallback ONLY when unambiguous across `pdf_paths`
+    """
+    ordered_paths = [str(p) for p in pdf_paths if isinstance(p, str) and p.strip()]
+    if not ordered_paths:
+        return set()
+
+    canon_to_path: dict[str, str] = {}
+    stem_counts: dict[str, int] = {}
+    for p in ordered_paths:
+        canon_to_path[canonical_doc_path(p)] = p
+        st = _normalized_stem(p)
+        if st:
+            stem_counts[st] = stem_counts.get(st, 0) + 1
+    unambiguous_stem_to_path: dict[str, str] = {
+        _normalized_stem(p): p
+        for p in ordered_paths
+        if _normalized_stem(p) and stem_counts.get(_normalized_stem(p), 0) == 1
+    }
+    scope_id_to_canon = _parse_document_scope(document_scope)
+    scope_id_to_path: dict[str, str] = {
+        sid: canon_to_path[cpath]
+        for sid, cpath in scope_id_to_canon.items()
+        if cpath in canon_to_path
+    }
+    sha_cache: dict[str, str] = {}
+    sha_to_paths: dict[str, list[str]] | None = None
+
+    def _ensure_sha_index() -> dict[str, list[str]]:
+        nonlocal sha_to_paths
+        if sha_to_paths is None:
+            sha_to_paths = {}
+            for p in ordered_paths:
+                dig = _safe_file_sha256(p, sha_cache)
+                if dig:
+                    sha_to_paths.setdefault(dig, []).append(p)
+        return sha_to_paths
+
+    covered: set[str] = set()
+
+    def _match_record(
+        *,
+        scope_id: str = "",
+        source_path: str = "",
+        doc_sha: str = "",
+        doc_id: str = "",
+    ) -> bool:
+        # 1. Explicit document_scope ID
+        if scope_id and scope_id in scope_id_to_path:
+            covered.add(scope_id_to_path[scope_id])
+            return True
+        if doc_id and doc_id in scope_id_to_path:
+            covered.add(scope_id_to_path[doc_id])
+            return True
+        # 2. Canonical normalized source_path
+        if source_path:
+            c_src = canonical_doc_path(source_path)
+            if c_src in canon_to_path:
+                covered.add(canon_to_path[c_src])
+                return True
+        # 3. File SHA-256
+        if doc_sha:
+            matches = _ensure_sha_index().get(doc_sha.strip())
+            if matches:
+                # Only auto-cover unique SHA match unless all share identical bytes
+                for mp in matches:
+                    covered.add(mp)
+                return True
+        # 5. Unambiguous stem fallback ONLY when stem is unique across pdf_paths
+        if doc_id:
+            st = _normalized_stem(doc_id)
+            if st and st in unambiguous_stem_to_path:
+                covered.add(unambiguous_stem_to_path[st])
+                return True
+        return False
+
+    for u in units or ():
+        if isinstance(u, SourceUnit):
+            meta = u.metadata if isinstance(u.metadata, Mapping) else {}
+            u_scope_id = str(meta.get("document_scope_id") or "").strip()
+            u_src = str(u.source_path or "").strip()
+            u_sha = str(u.document_sha256 or "").strip()
+            u_doc = str(u.doc_id or "").strip()
+            prov = u.provenance if isinstance(u.provenance, list) else []
+        elif isinstance(u, Mapping):
+            meta = u.get("metadata") if isinstance(u.get("metadata"), Mapping) else {}
+            u_scope_id = str(u.get("document_scope_id") or meta.get("document_scope_id") or "").strip()
+            u_src = str(u.get("source_path") or "").strip()
+            u_sha = str(u.get("document_sha256") or "").strip()
+            u_doc = str(u.get("doc_id") or "").strip()
+            prov = u.get("provenance") if isinstance(u.get("provenance"), list) else []
+        else:
+            continue
+
+        _match_record(scope_id=u_scope_id, source_path=u_src, doc_sha=u_sha, doc_id=u_doc)
+        # 4. Also inspect multi-source provenance entries (crucial when identical text was deduplicated across PDFs!)
+        for p_entry in prov:
+            if not isinstance(p_entry, Mapping):
+                continue
+            _match_record(
+                scope_id=str(p_entry.get("document_scope_id") or "").strip(),
+                source_path=str(p_entry.get("source_path") or "").strip(),
+                doc_sha=str(p_entry.get("document_sha256") or "").strip(),
+                doc_id=str(p_entry.get("doc_id") or "").strip(),
+            )
+
+    return covered
+
+
+def find_uncovered_pdf_paths(
+    pdf_paths: Iterable[str],
+    units: Iterable[SourceUnit | Mapping[str, Any]],
+    *,
+    document_scope: Any = None,
+) -> list[str]:
+    """Returns required PDF paths not yet represented in `units`, preserving deterministic order."""
+    ordered_paths = [str(p) for p in pdf_paths if isinstance(p, str) and p.strip()]
+    if not ordered_paths:
+        return []
+    covered = resolve_covered_pdf_paths(ordered_paths, units, document_scope=document_scope)
+    return [p for p in ordered_paths if p not in covered]
+
+
+def _select_round_robin_docs(
+    retrieved_docs: list[dict[str, Any]],
+    *,
+    limit: int,
+) -> list[dict[str, Any]]:
+    """
+    When ranked docs span multiple PDFs and exceed `limit`, selects chunks in round-robin
+    passes across documents so no single PDF crowds out sibling PDFs within `limit`.
+    """
+    docs = [d for d in (retrieved_docs or []) if isinstance(d, dict)]
+    if len(docs) <= limit:
+        return docs
+
+    buckets: dict[str, list[dict[str, Any]]] = {}
+    bucket_order: list[str] = []
+    for idx, d in enumerate(docs):
+        src = str(d.get("source_path") or "").strip()
+        sha = str(d.get("document_sha256") or "").strip()
+        did = str(d.get("doc_id") or d.get("title") or f"doc_{idx}").strip()
+        key = f"path:{canonical_doc_path(src)}" if src else (f"sha:{sha}" if sha else f"id:{did.lower()}")
+        if key not in buckets:
+            buckets[key] = []
+            bucket_order.append(key)
+        buckets[key].append(d)
+
+    if len(bucket_order) <= 1:
+        return docs[:limit]
+
+    selected: list[dict[str, Any]] = []
+    depth = 0
+    while len(selected) < limit:
+        progressed = False
+        for key in bucket_order:
+            grp = buckets[key]
+            if depth < len(grp):
+                selected.append(grp[depth])
+                progressed = True
+                if len(selected) >= limit:
+                    break
+        if not progressed:
+            break
+        depth += 1
+    return selected
+
+
+def default_ocr_pdf_fallback(path: str, max_pages: int = 5) -> list[dict[str, Any]]:
+    """
+    Attempts Reader-stage OCR / figure text extraction for scanned PDFs (`OCR_REQUIRED`)
+    whose native text extraction returned 0 chunks.
+    """
+    if not path or not os.path.isfile(path):
+        return []
+    chunks: list[dict[str, Any]] = []
+    try:
+        from agents.agent1_retrieval.tools.semantic_pipeline import extract_searchable_figure_chunks
+
+        fig_chunks = extract_searchable_figure_chunks([path])
+        if fig_chunks:
+            chunks.extend(fig_chunks)
+    except Exception as exc:
+        logger.debug("[ReaderPipeline] Figure OCR fallback skipped for '%s': %s", path, exc)
+
+    if chunks:
+        return chunks
+
+    try:
+        import fitz
+        from core.tools import ocr_pdf_page_if_needed
+
+        doc_title = _normalized_stem(path) or "scanned_doc"
+        sha = _safe_file_sha256(path, {})
+        with fitz.open(path) as pdf_doc:
+            for p_idx in range(min(len(pdf_doc), max_pages)):
+                page = pdf_doc[p_idx]
+                page_no = p_idx + 1
+                ocr_info = ocr_pdf_page_if_needed(page, doc_sha256=sha or doc_title, page_no=page_no)
+                ocr_txt = str((ocr_info or {}).get("text") or "").strip()
+                if ocr_txt:
+                    chunks.append({
+                        "id": f"{doc_title}_p{page_no}_reader_ocr",
+                        "chunk_id": f"{doc_title}_p{page_no}_reader_ocr",
+                        "doc_id": doc_title,
+                        "document_sha256": sha,
+                        "page_no": page_no,
+                        "text": ocr_txt,
+                        "content": ocr_txt,
+                        "source_path": str(path),
+                        "unit_type": "ocr_scan",
+                        "ocr_engine": (ocr_info or {}).get("engine", "reader_ocr_fallback"),
+                        "ocr_confidence": (ocr_info or {}).get("confidence", 0.85),
+                    })
+    except Exception as exc:
+        logger.debug("[ReaderPipeline] Page OCR fallback failed for '%s': %s", path, exc)
+    return chunks
+
+
+def build_coverage_report(
+    pdf_paths: Iterable[str],
+    ordered_units: Iterable[SourceUnit | Mapping[str, Any]],
+    failed_pdfs: Iterable[Mapping[str, Any]] = (),
+    *,
+    doc_statuses: Optional[list[dict[str, Any]]] = None,
+    document_scope: Any = None,
+    query: str = "",
+    required_entities: Optional[Iterable[str]] = None,
+    sub_queries: Optional[Iterable[str]] = None,
+) -> dict[str, Any]:
+    """
+    Separates `document_coverage` (fraction of required PDFs represented by >=1 SourceUnit)
+    from `evidence_coverage` (fraction of query target entities/terms present in extracted units).
+    """
+    ordered_paths = [str(p) for p in pdf_paths if isinstance(p, str) and p.strip()]
+    units_list = list(ordered_units or ())
+    covered_set = resolve_covered_pdf_paths(ordered_paths, units_list, document_scope=document_scope)
+    covered_pdfs = [p for p in ordered_paths if p in covered_set]
+    uncovered_pdfs = [p for p in ordered_paths if p not in covered_set]
+    doc_coverage = round(len(covered_pdfs) / float(len(ordered_paths)), 4) if ordered_paths else 1.0
+
+    # Build normalized evidence text blob from all extracted SourceUnits
+    unit_texts: list[str] = []
+    for u in units_list:
+        txt = u.text if isinstance(u, SourceUnit) else str(u.get("text") or u.get("content") or "")
+        if txt.strip():
+            unit_texts.append(txt.lower())
+    evidence_blob = "\n".join(unit_texts)
+
+    req_ents = [
+        str(e).strip()
+        for e in (required_entities or ())
+        if isinstance(e, str) and len(str(e).strip()) >= 2
+    ]
+    if req_ents:
+        targets = list(dict.fromkeys(req_ents))
+    else:
+        combined_q = " ".join([str(query or ""), *(str(sq) for sq in (sub_queries or ()) if sq)])
+        targets = sorted(_content_tokens(combined_q))[:12]
+
+    matched_targets: list[str] = []
+    missing_targets: list[str] = []
+    if not unit_texts:
+        missing_targets = list(targets)
+        evidence_coverage = 0.0
+    elif not targets:
+        evidence_coverage = 1.0
+    else:
+        for tgt in targets:
+            tgt_low = tgt.lower()
+            if tgt_low in evidence_blob:
+                matched_targets.append(tgt)
+            else:
+                toks = [t for t in re.findall(r"[a-zA-ZÀ-ỹ0-9_-]{3,}", tgt_low)]
+                if toks and all(t in evidence_blob for t in toks):
+                    matched_targets.append(tgt)
+                else:
+                    missing_targets.append(tgt)
+        evidence_coverage = round(len(matched_targets) / float(len(targets)), 4)
+
+    return {
+        "required_pdf_count": len(ordered_paths),
+        "covered_pdf_count": len(covered_pdfs),
+        "document_coverage": doc_coverage,
+        "evidence_coverage": evidence_coverage,
+        "covered_pdfs": covered_pdfs,
+        "uncovered_pdfs": uncovered_pdfs,
+        "failed_pdfs": [dict(f) for f in (failed_pdfs or ()) if isinstance(f, Mapping)],
+        "doc_statuses": list(doc_statuses or []),
+        "matched_targets": matched_targets,
+        "missing_targets": missing_targets,
+    }
+
+
+def merge_reader_document_schema(
+    state: Mapping[str, Any],
+    base_schema: dict[str, Any],
+    coverage_report: dict[str, Any],
+) -> dict[str, Any]:
+    """Preserves prior `document_schema` metadata (e.g. `retrieval_scope`) and merges Reader coverage."""
+    existing = dict(state.get("document_schema") or {}) if isinstance(state.get("document_schema"), Mapping) else {}
+    existing.update(base_schema)
+    existing["coverage_report"] = coverage_report
+    existing["document_coverage"] = coverage_report["document_coverage"]
+    existing["evidence_coverage"] = coverage_report["evidence_coverage"]
+    if coverage_report.get("doc_statuses"):
+        existing["doc_statuses"] = coverage_report["doc_statuses"]
+    return existing
 
 
 def collect_unique_pdf_paths(
@@ -64,9 +438,11 @@ def build_source_units_from_docs(
     limit: int = 16,
     text_cleaner: Optional[TextCleaner] = None,
     deduplicate: bool = True,
+    required_pdf_paths: Optional[Iterable[str]] = None,
 ) -> tuple[list[SourceUnit], dict[str, SourceUnit], set[int], int, int]:
     """
-    Converts ranked retrieved chunks into SourceUnits with optional exact-text deduplication
+    Converts ranked retrieved chunks into SourceUnits with optional exact-text deduplication,
+    round-robin per-PDF quota preservation (when multiple PDFs compete for `limit` slots),
     and multi-source provenance preservation.
     Returns (ordered_units, units_by_content_hash, pages_covered, merged_duplicates, next_offset).
     """
@@ -76,7 +452,14 @@ def build_source_units_from_docs(
     merged_count = 0
     curr_offset = 0
 
-    for idx, doc in enumerate((retrieved_docs or [])[:limit]):
+    raw_docs = list(retrieved_docs or [])
+    req_list = [p for p in (required_pdf_paths or ()) if isinstance(p, str) and p.strip()]
+    if deduplicate and len(raw_docs) > limit and (len(req_list) != 1):
+        selected_docs = _select_round_robin_docs(raw_docs, limit=limit)
+    else:
+        selected_docs = raw_docs[:limit]
+
+    for idx, doc in enumerate(selected_docs):
         if not isinstance(doc, dict):
             continue
         raw_text = str(doc.get("text") or doc.get("content") or "").strip()
@@ -103,7 +486,11 @@ def build_source_units_from_docs(
 
         extra_meta = {
             k: doc[k]
-            for k in ("latex", "equation", "equation_number", "variable_definitions", "domain_constraints", "equation_components", "table_metadata", "diagram_metadata", "figure_id", "ocr_engine", "ocr_confidence")
+            for k in (
+                "document_scope_id", "latex", "equation", "equation_number", "variable_definitions",
+                "domain_constraints", "equation_components", "table_metadata", "diagram_metadata",
+                "figure_id", "ocr_engine", "ocr_confidence",
+            )
             if k in doc and doc[k] is not None
         }
         unit = SourceUnit(
@@ -143,31 +530,86 @@ def ingest_pdf_fallbacks(
     text_cleaner: Optional[TextCleaner] = None,
     max_units_per_pdf: int = 10,
     deduplicate: bool = True,
+    ocr_fallback_loader: Optional[PdfChunkLoader] = None,
+    doc_statuses: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[list[dict[str, str]], int, int]:
     """
-    Resiliently ingests multiple PDFs when retrieved_docs is empty (or needs direct fallback).
-    A corrupted or unreadable PDF is recorded in `failed_pdfs` without discarding units
-    extracted from remaining valid PDFs.
+    Resiliently ingests uncovered PDFs with 5-state per-document lifecycle tracking:
+      - `TEXT_EXTRACTED`: native text extracted.
+      - `OCR_REQUIRED` -> attempts OCR/Vision fallback -> transitions to `OCR_COMPLETED` or `OCR_FAILED`.
+      - `PARSE_ERROR`: missing or corrupted PDF recorded in `failed_pdfs` without aborting valid siblings.
     Returns (failed_pdfs, merged_duplicates, next_offset).
     """
     failed_pdfs: list[dict[str, str]] = []
     merged_count = 0
+    sha_cache: dict[str, str] = {}
+    effective_ocr_loader = ocr_fallback_loader or default_ocr_pdf_fallback
+
+    def _record_status(path_str: str, status: DocExtractionStatus, reason: str, unit_count: int = 0) -> None:
+        if doc_statuses is None:
+            return
+        c_path = canonical_doc_path(path_str)
+        for existing in doc_statuses:
+            if existing.get("canonical_path") == c_path:
+                existing["status"] = status.value
+                existing["reason"] = reason
+                existing["unit_count"] = unit_count
+                return
+        doc_statuses.append({
+            "path": path_str,
+            "canonical_path": c_path,
+            "status": status.value,
+            "reason": reason,
+            "unit_count": unit_count,
+        })
 
     for path in pdf_paths:
-        if not path or not os.path.exists(str(path)):
-            failed_pdfs.append({"path": str(path), "error": "file_not_found"})
-            continue
-        try:
-            chunks = chunk_loader(str(path))
-            if not chunks:
-                failed_pdfs.append({"path": str(path), "error": "no_extractable_text"})
-                continue
-        except Exception as exc:
-            logger.warning("[ReaderPipeline] Failed to parse PDF '%s': %s", path, exc)
-            failed_pdfs.append({"path": str(path), "error": str(exc)})
+        path_str = str(path or "")
+        if not path_str or not os.path.exists(path_str):
+            failed_pdfs.append({"path": path_str, "error": "file_not_found", "status": DocExtractionStatus.PARSE_ERROR.value})
+            _record_status(path_str, DocExtractionStatus.PARSE_ERROR, "file_not_found")
             continue
 
-        fallback_doc_id = os.path.splitext(os.path.basename(str(path)))[0]
+        used_ocr = False
+        try:
+            chunks = chunk_loader(path_str)
+        except Exception as exc:
+            logger.warning("[ReaderPipeline] Failed to parse PDF '%s': %s", path_str, exc)
+            failed_pdfs.append({"path": path_str, "error": str(exc), "status": DocExtractionStatus.PARSE_ERROR.value})
+            _record_status(path_str, DocExtractionStatus.PARSE_ERROR, f"loader_error:{type(exc).__name__}")
+            continue
+
+        if not chunks:
+            cls_status, cls_reason = classify_unextracted_pdf(path_str)
+            if cls_status == DocExtractionStatus.OCR_REQUIRED:
+                try:
+                    ocr_chunks = effective_ocr_loader(path_str)
+                except Exception as exc:
+                    logger.warning("[ReaderPipeline] OCR fallback failed for '%s': %s", path_str, exc)
+                    ocr_chunks = []
+                if ocr_chunks:
+                    chunks = ocr_chunks
+                    used_ocr = True
+                else:
+                    failed_pdfs.append({
+                        "path": path_str,
+                        "error": "ocr_fallback_yielded_no_text",
+                        "status": DocExtractionStatus.OCR_FAILED.value,
+                    })
+                    _record_status(path_str, DocExtractionStatus.OCR_FAILED, "ocr_fallback_yielded_no_text")
+                    continue
+            else:
+                failed_pdfs.append({
+                    "path": path_str,
+                    "error": cls_reason or "no_extractable_text",
+                    "status": DocExtractionStatus.PARSE_ERROR.value,
+                })
+                _record_status(path_str, DocExtractionStatus.PARSE_ERROR, cls_reason or "parse_error")
+                continue
+
+        fallback_doc_id = os.path.splitext(os.path.basename(path_str))[0]
+        file_sha = _safe_file_sha256(path_str, sha_cache)
+        added_or_merged = 0
         for idx, ch in enumerate(chunks[:max_units_per_pdf]):
             if isinstance(ch, SourceUnit):
                 raw_text = ch.text
@@ -197,12 +639,17 @@ def ingest_pdf_fallbacks(
             fb_meta = (
                 {
                     k: ch[k]
-                    for k in ("latex", "equation", "equation_number", "variable_definitions", "domain_constraints", "equation_components", "table_metadata", "diagram_metadata", "figure_id", "ocr_engine", "ocr_confidence")
+                    for k in (
+                        "document_scope_id", "latex", "equation", "equation_number", "variable_definitions",
+                        "domain_constraints", "equation_components", "table_metadata", "diagram_metadata",
+                        "figure_id", "ocr_engine", "ocr_confidence",
+                    )
                     if k in ch and ch[k] is not None
                 }
                 if isinstance(ch, dict)
                 else dict(getattr(ch, "metadata", None) or {})
             )
+            ch_sha = str(ch.get("document_sha256") if isinstance(ch, dict) else getattr(ch, "document_sha256", "")) or file_sha
             unit = SourceUnit(
                 id=uid,
                 text=clean_text,
@@ -210,10 +657,10 @@ def ingest_pdf_fallbacks(
                 page_no=page_no,
                 bbox=bbox,
                 character_offset=unit_offset,
-                unit_type=str(ch.get("unit_type") if isinstance(ch, dict) else getattr(ch, "unit_type", "text")) or "text",
-                document_sha256=str(ch.get("document_sha256") if isinstance(ch, dict) else getattr(ch, "document_sha256", "")) or "",
+                unit_type=str(ch.get("unit_type") if isinstance(ch, dict) else getattr(ch, "unit_type", "text")) or ("ocr_scan" if used_ocr else "text"),
+                document_sha256=ch_sha,
                 page_rotation=int((ch.get("page_rotation") if isinstance(ch, dict) else getattr(ch, "page_rotation", 0)) or 0),
-                source_path=str(path),
+                source_path=path_str,
                 metadata=fb_meta,
             )
             if deduplicate:
@@ -221,7 +668,25 @@ def ingest_pdf_fallbacks(
                     merged_count += 1
             else:
                 ordered_units.append(unit)
+            added_or_merged += 1
             curr_offset = unit_offset + len(clean_text) + 1
+
+        if added_or_merged > 0:
+            is_ocr_status = used_ocr or all(
+                str((c.get("unit_type") if isinstance(c, dict) else getattr(c, "unit_type", "")) or "").lower() == "ocr_scan"
+                for c in chunks[:max_units_per_pdf]
+            )
+            _record_status(
+                path_str,
+                DocExtractionStatus.OCR_COMPLETED if is_ocr_status else DocExtractionStatus.TEXT_EXTRACTED,
+                "reader_ocr_fallback_ok" if is_ocr_status else "reader_fallback_ok",
+                added_or_merged,
+            )
+        else:
+            st = DocExtractionStatus.OCR_FAILED if used_ocr else DocExtractionStatus.PARSE_ERROR
+            err = "ocr_fallback_yielded_no_valid_units" if used_ocr else "no_valid_units_after_sanitization"
+            failed_pdfs.append({"path": path_str, "error": err, "status": st.value})
+            _record_status(path_str, st, err)
 
     return failed_pdfs, merged_count, curr_offset
 

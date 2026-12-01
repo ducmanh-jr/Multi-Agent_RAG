@@ -7,6 +7,7 @@ from typing import Optional
 from pydantic import BaseModel, Field
 
 from core.comparison_plan import resolve_comparison_timeout_seconds
+from core.task_scheduler import ParallelPolicy
 
 
 class CreateRunRequest(BaseModel):
@@ -15,7 +16,8 @@ class CreateRunRequest(BaseModel):
     document_ids: Optional[list[str]] = None
     document_id: Optional[str] = None
     auto_scout: bool = False
-    parallel_retrieval: bool = False
+    parallel_retrieval: bool | None = None
+    parallel_policy: ParallelPolicy = ParallelPolicy.AUTO
     comparison_plan: bool = False
     comparison_timeout_seconds: float = Field(default_factory=resolve_comparison_timeout_seconds, gt=0, allow_inf_nan=False)
     token_budget: int | None = Field(default=None, gt=0, strict=True)
@@ -40,7 +42,8 @@ class DirectResearchRequest(BaseModel):
     pdf_path: Optional[str] = None
     document_ids: list[str] | None = None
     auto_scout: bool = True
-    parallel_retrieval: bool = False
+    parallel_retrieval: bool | None = None
+    parallel_policy: ParallelPolicy = ParallelPolicy.AUTO
     comparison_plan: bool = False
     comparison_timeout_seconds: float = Field(default_factory=resolve_comparison_timeout_seconds, gt=0, allow_inf_nan=False)
     token_budget: int | None = Field(default=None, gt=0, strict=True)

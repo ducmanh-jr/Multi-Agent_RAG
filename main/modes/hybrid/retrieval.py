@@ -26,10 +26,13 @@ from agents.agent1_retrieval.tools.semantic_pipeline import (
     boost_entities_tables_and_equations,
     build_cached_pdf_lexical_pool,
     build_cross_lingual_subqueries,
+    build_retrieval_scope_metadata,
     enhance_with_dense_and_rerank,
     extract_searchable_figure_chunks,
     find_referenced_table_chunks,
     find_referenced_theorem_chunks,
+    merge_retrieval_scope_into_schema,
+    resolve_scoped_retrieval_pool,
 )
 from core.base_agent import BaseAgent
 from core.handoff_inputs import is_focused_retrieval
@@ -180,24 +183,22 @@ class HybridRetrievalAgent(BaseAgent):
         sub_queries = sub_queries[:5]
 
         # =====================================================================
-        # Scope strictly to user-selected PDF(s) if provided (with shared index cache)
+        # Scope strictly to user-selected PDF(s) if provided (NEVER leak global corpus when scoped!)
         # =====================================================================
         raise_if_task_cancelled("hybrid_pdf_pool")
-        if pdf_paths:
-            cached_lexical = build_cached_pdf_lexical_pool(pdf_paths, loader=load_or_parse_selected_pdf)
-            if cached_lexical is not None:
-                active_pool, active_fts, active_bm25 = cached_lexical
-                pdf_chunks = active_pool
-            else:
-                active_fts = SQLiteFTS5Searcher()
-                active_bm25 = SimpleBM25()
-                active_pool = []
-                pdf_chunks = []
-        else:
-            pdf_chunks = []
-            active_fts = self.fts5_searcher
-            active_bm25 = self.bm25_fallback
-            active_pool = self.corpus_docs
+        scope = resolve_scoped_retrieval_pool(
+            pdf_paths,
+            global_fts=self.fts5_searcher,
+            global_bm25=self.bm25_fallback,
+            global_pool=self.corpus_docs,
+            loader=load_or_parse_selected_pdf,
+            include_figures=True,
+        )
+        active_fts = scope["active_fts"]
+        active_bm25 = scope["active_bm25"]
+        active_pool = scope["active_pool"]
+        pdf_chunks = scope["pdf_chunks"]
+        scope_meta = build_retrieval_scope_metadata(scope)
 
         # Cross-lingual bilingual query bridging (Vietnamese <-> English)
         effective_q = str(state.get("resolved_query") or query).strip() or query
@@ -352,7 +353,8 @@ class HybridRetrievalAgent(BaseAgent):
                 "strategy_used": strategy_used,
                 "fallback_chain": fallback_chain,
                 "top_k": top_k,
-                "scoped_to_selected_pdf": bool(pdf_chunks),
+                "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
+                "retrieval_scope": scope_meta,
                 "sub_queries": search_queries,
                 "cross_lingual_queries": bridged,
                 "dense": dense_trace,
@@ -379,5 +381,6 @@ class HybridRetrievalAgent(BaseAgent):
             "seen_chunks": all_seen,
             "no_new_evidence": no_new_evidence,
             "tools_used": tools_used,
+            "document_schema": merge_retrieval_scope_into_schema(state, scope),
             "reasoning_trace": [trace],
         }

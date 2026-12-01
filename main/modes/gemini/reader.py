@@ -11,11 +11,14 @@ from typing import Any
 
 from agents.agent2_reader.tools.pdf_parser import parse_pdf_document
 from agents.agent2_reader.tools.reader_pipeline import (
+    build_coverage_report,
     build_source_units_from_docs,
     collect_unique_pdf_paths,
     evaluate_reader_table_completeness,
+    find_uncovered_pdf_paths,
     ingest_pdf_fallbacks,
     merge_or_append_unit,
+    merge_reader_document_schema,
 )
 from core.base_agent import BaseAgent
 from core.state import AgentState, SourceUnit
@@ -39,11 +42,17 @@ class GeminiReaderAgent(BaseAgent):
 
         ordered_units, by_hash, pages_covered, merged_dups, curr_offset = build_source_units_from_docs(
             retrieved_docs,
-            limit=12,
+            limit=max(12, len(pdf_paths) * 3) if pdf_paths else 12,
             deduplicate=True,
+            required_pdf_paths=pdf_paths,
         )
         document_schema: dict[str, Any] = {}
         failed_pdfs: list[dict[str, str]] = []
+        doc_statuses = [
+            dict(item)
+            for item in (((state.get("document_schema") or {}).get("retrieval_scope") or {}).get("doc_statuses") or [])
+            if isinstance(item, dict)
+        ]
 
         # 2. Extract Markdown tables from top hit pages across all selected PDFs
         for p_path in pdf_paths:
@@ -61,14 +70,20 @@ class GeminiReaderAgent(BaseAgent):
                             doc_id=doc_id,
                             page_no=p_no,
                             character_offset=curr_offset,
+                            source_path=str(p_path),
                         )
                         if merge_or_append_unit(unit, by_hash, ordered_units):
                             merged_dups += 1
                         curr_offset += len(table_md) + 1
 
-        if not ordered_units and pdf_paths:
+        uncovered_pdfs = find_uncovered_pdf_paths(
+            pdf_paths,
+            ordered_units,
+            document_scope=state.get("document_scope"),
+        )
+        if uncovered_pdfs:
             failed_pdfs, extra_merged, curr_offset = ingest_pdf_fallbacks(
-                pdf_paths,
+                uncovered_pdfs,
                 ordered_units=ordered_units,
                 units_by_content_hash=by_hash,
                 pages_covered=pages_covered,
@@ -76,11 +91,22 @@ class GeminiReaderAgent(BaseAgent):
                 chunk_loader=load_or_parse_selected_pdf,
                 max_units_per_pdf=8,
                 deduplicate=True,
+                doc_statuses=doc_statuses,
             )
             merged_dups += extra_merged
 
         source_units = [u.to_dict() for u in ordered_units]
         reader_decision, unresolved_tables = evaluate_reader_table_completeness(state, source_units)
+        coverage_report = build_coverage_report(
+            pdf_paths,
+            ordered_units,
+            failed_pdfs,
+            doc_statuses=doc_statuses,
+            document_scope=state.get("document_scope"),
+            query=str(state.get("resolved_query") or state.get("query") or ""),
+            required_entities=state.get("required_entities"),
+            sub_queries=state.get("sub_queries"),
+        )
 
         if not document_schema:
             document_schema = {
@@ -91,6 +117,7 @@ class GeminiReaderAgent(BaseAgent):
                 "dedup_merged_count": merged_dups,
             }
         document_schema["unresolved_table_references"] = unresolved_tables
+        document_schema = merge_reader_document_schema(state, document_schema, coverage_report)
 
         trace = self.log_action(
             "gemini_reading_completed",
@@ -102,6 +129,8 @@ class GeminiReaderAgent(BaseAgent):
                 "dedup_merged_count": merged_dups,
                 "failed_pdf_count": len(failed_pdfs),
                 "failed_pdfs": failed_pdfs,
+                "document_coverage": coverage_report["document_coverage"],
+                "evidence_coverage": coverage_report["evidence_coverage"],
                 "proposed_handoff": reader_decision.action if reader_decision else None,
                 "unresolved_table_references": unresolved_tables,
             },

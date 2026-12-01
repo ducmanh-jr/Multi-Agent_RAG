@@ -16,11 +16,14 @@ from typing import Any
 
 from agents.agent2_reader.tools.pdf_parser import parse_pdf_document
 from agents.agent2_reader.tools.reader_pipeline import (
+    build_coverage_report,
     build_source_units_from_docs,
     collect_unique_pdf_paths,
     evaluate_reader_table_completeness,
+    find_uncovered_pdf_paths,
     ingest_pdf_fallbacks,
     merge_or_append_unit,
+    merge_reader_document_schema,
 )
 from core.base_agent import BaseAgent
 from core.pdf_ingest import is_parser_error_text
@@ -47,21 +50,23 @@ class GPUFinetuneReaderAgent(BaseAgent):
 
         ordered_units, by_hash, pages_covered, merged_dups, curr_offset = build_source_units_from_docs(
             retrieved_docs,
-            limit=12,
+            limit=max(12, len(pdf_paths) * 3) if pdf_paths else 12,
             deduplicate=True,
+            required_pdf_paths=pdf_paths,
         )
         document_schema: dict[str, Any] = {}
         failed_pdfs: list[dict[str, str]] = []
-
-        covered_stems = {
-            os.path.splitext(os.path.basename(str(u.doc_id or "")))[0].lower()
-            for u in ordered_units
-            if u.doc_id
-        }
-        uncovered_pdfs = [
-            p for p in pdf_paths
-            if os.path.splitext(os.path.basename(str(p)))[0].lower() not in covered_stems
+        doc_statuses = [
+            dict(item)
+            for item in (((state.get("document_schema") or {}).get("retrieval_scope") or {}).get("doc_statuses") or [])
+            if isinstance(item, dict)
         ]
+
+        uncovered_pdfs = find_uncovered_pdf_paths(
+            pdf_paths,
+            ordered_units,
+            document_scope=state.get("document_scope"),
+        )
         if uncovered_pdfs:
             failed_pdfs, extra_merged, curr_offset = ingest_pdf_fallbacks(
                 uncovered_pdfs,
@@ -72,6 +77,7 @@ class GPUFinetuneReaderAgent(BaseAgent):
                 chunk_loader=load_or_parse_selected_pdf,
                 max_units_per_pdf=10,
                 deduplicate=True,
+                doc_statuses=doc_statuses,
             )
             merged_dups += extra_merged
 
@@ -175,7 +181,19 @@ class GPUFinetuneReaderAgent(BaseAgent):
 
         source_units = [u.to_dict() for u in ordered_units]
         reader_decision, unresolved_tables = evaluate_reader_table_completeness(state, source_units)
+        coverage_report = build_coverage_report(
+            pdf_paths,
+            ordered_units,
+            failed_pdfs,
+            doc_statuses=doc_statuses,
+            document_scope=state.get("document_scope"),
+            query=str(state.get("resolved_query") or state.get("query") or ""),
+            required_entities=state.get("required_entities"),
+            sub_queries=state.get("sub_queries"),
+        )
         document_schema["unresolved_table_references"] = unresolved_tables
+        document_schema["failed_pdfs"] = failed_pdfs
+        document_schema = merge_reader_document_schema(state, document_schema, coverage_report)
 
         trace = self.log_action(
             "gpu_finetune_reader_completed",
@@ -186,6 +204,8 @@ class GPUFinetuneReaderAgent(BaseAgent):
                 "dedup_merged_count": merged_dups,
                 "failed_pdf_count": len(failed_pdfs),
                 "failed_pdfs": failed_pdfs,
+                "document_coverage": coverage_report["document_coverage"],
+                "evidence_coverage": coverage_report["evidence_coverage"],
                 "proposed_handoff": reader_decision.action if reader_decision else None,
                 "unresolved_table_references": unresolved_tables,
             },

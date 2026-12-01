@@ -56,30 +56,43 @@ class SourceUnit:
             "unit_id": self.id,
             "context_hash": self.context_hash,
         }
+        if self.source_path:
+            primary["source_path"] = self.source_path
+        if self.document_sha256:
+            primary["document_sha256"] = self.document_sha256
         if not self.provenance:
             self.provenance = [primary]
         else:
-            keys = {(p.get("doc_id"), p.get("page_no"), p.get("unit_id")) for p in self.provenance if isinstance(p, dict)}
-            if (self.doc_id, self.page_no, self.id) not in keys:
+            keys = {
+                (p.get("doc_id"), p.get("page_no"), p.get("unit_id"), p.get("source_path"))
+                for p in self.provenance
+                if isinstance(p, dict)
+            }
+            if (self.doc_id, self.page_no, self.id, self.source_path) not in keys:
                 self.provenance.insert(0, primary)
 
     def merge_provenance(self, other: "SourceUnit") -> None:
         """Retains provenance pointers from another identical-text SourceUnit without altering primary context_hash."""
         existing_keys = {
-            (p.get("doc_id"), p.get("page_no"), p.get("unit_id"))
+            (p.get("doc_id"), p.get("page_no"), p.get("unit_id"), p.get("source_path"))
             for p in self.provenance
             if isinstance(p, dict)
         }
-        other_entries = other.provenance or [{
+        fallback_entry: dict[str, Any] = {
             "doc_id": other.doc_id,
             "page_no": other.page_no,
             "unit_id": other.id,
             "context_hash": other.context_hash,
-        }]
+        }
+        if other.source_path:
+            fallback_entry["source_path"] = other.source_path
+        if other.document_sha256:
+            fallback_entry["document_sha256"] = other.document_sha256
+        other_entries = other.provenance or [fallback_entry]
         for entry in other_entries:
             if not isinstance(entry, dict):
                 continue
-            key = (entry.get("doc_id"), entry.get("page_no"), entry.get("unit_id"))
+            key = (entry.get("doc_id"), entry.get("page_no"), entry.get("unit_id"), entry.get("source_path"))
             if key not in existing_keys:
                 existing_keys.add(key)
                 self.provenance.append(dict(entry))
@@ -325,6 +338,7 @@ class AgentState(TypedDict, total=False):
     # 5. Fact-Checking & Cross-Model Verification Stage
     verified_claims: list[dict[str, Any]]
     rejected_claims: list[dict[str, Any]]
+    unverified_claims: list[dict[str, Any]]
     evidence_gaps: list[dict[str, Any]]
     fact_check_label: Literal["support", "contradict", "not_enough_info"]
     statistical_audit: Optional[dict[str, Any]]
@@ -336,6 +350,7 @@ class AgentState(TypedDict, total=False):
     short_answer: Optional[str]
     answer_status: Optional[str]
     written_report_data: dict[str, Any]
+    publication_policy: Literal["strict", "partial_verified"]
 
     # 7. Orchestration & Budget Controls
     run_id: Optional[str]
@@ -350,9 +365,14 @@ class AgentState(TypedDict, total=False):
     handoff_budget_limits: dict[str, int]
     dag_round_index: int
     draft_revision_needed: bool
+    budget_exhausted: bool
+    verification_incomplete: bool
+    research_completed: bool
     agent_decision: Optional[dict[str, Any]]
     supervisor_mode: str  # "pipeline" | "hub"
     pending_tasks: list[dict[str, Any]]
+    committed_task_commits: dict[str, dict[str, Any]]
+    task_proposals: list[dict[str, Any]]
     last_result: dict[str, Any]
     agent_messages: Annotated[list[dict[str, Any]], operator.add]
     chat_history: list[dict[str, str]]

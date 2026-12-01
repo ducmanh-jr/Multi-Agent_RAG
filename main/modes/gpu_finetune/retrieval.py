@@ -29,7 +29,10 @@ from agents.agent1_retrieval.tools.semantic_pipeline import (
     _select_dense_candidate_pool,
     boost_entities_tables_and_equations,
     build_cross_lingual_subqueries,
+    build_retrieval_scope_metadata,
     extract_searchable_figure_chunks,
+    merge_retrieval_scope_into_schema,
+    resolve_scoped_retrieval_pool,
 )
 from core.base_agent import BaseAgent
 from core.schemas import RouterPlanOutput
@@ -156,27 +159,20 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
             except Exception as e:
                 self.logger.warning(f"[GPU Finetune Retrieval] Remote router fallback to Supervisor ({e})")
 
-        # 2. Scope strictly to user-selected PDF if provided
-        pdf_chunks = []
-        for path in dict.fromkeys(pdf_paths):
-            raise_if_task_cancelled("gpu_finetune_pdf_parse")
-            pdf_chunks.extend(load_or_parse_selected_pdf(path))
-        raise_if_task_cancelled("gpu_finetune_figure_chunks")
-        figure_chunks = extract_searchable_figure_chunks(pdf_paths)
-        if figure_chunks:
-            existing_cids = {c.get("id") for c in pdf_chunks if isinstance(c, dict)}
-            pdf_chunks.extend(fc for fc in figure_chunks if fc.get("id") not in existing_cids)
-        if pdf_paths:
-            raise_if_task_cancelled("gpu_finetune_index_fit")
-            active_fts = SQLiteFTS5Searcher()
-            active_bm25 = SimpleBM25()
-            active_fts.fit(pdf_chunks)
-            active_bm25.fit(pdf_chunks)
-            active_pool = pdf_chunks
-        else:
-            active_fts = self.fts5_searcher
-            active_bm25 = self.bm25_fallback
-            active_pool = self.corpus_docs
+        # 2. Scope strictly to user-selected PDF if provided (NEVER leak global corpus when scoped!)
+        scope = resolve_scoped_retrieval_pool(
+            pdf_paths,
+            global_fts=self.fts5_searcher,
+            global_bm25=self.bm25_fallback,
+            global_pool=self.corpus_docs,
+            loader=load_or_parse_selected_pdf,
+            include_figures=True,
+        )
+        active_fts = scope["active_fts"]
+        active_bm25 = scope["active_bm25"]
+        active_pool = scope["active_pool"]
+        pdf_chunks = scope["pdf_chunks"]
+        scope_meta = build_retrieval_scope_metadata(scope)
 
         # 3. Multi-query hybrid search over FTS5 + BM25 (with VI<->EN & structural bridging)
         effective_query = str(state.get("resolved_query") or query).strip() or query
@@ -197,7 +193,7 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
         fused_docs = reciprocal_rank_fusion(candidate_lists, k=60, top_n=candidate_limit) if candidate_lists else []
         dense_trace = {"status": "disabled"}
         sparse_hashes = None
-        if self.dense is not None:
+        if self.dense is not None and active_pool:
             raise_if_task_cancelled("gpu_finetune_dense")
             try:
                 if not self.settings.REMOTE_INFERENCE_URL:
@@ -303,6 +299,8 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                 "cross_lingual_queries": bridged_queries,
                 "strategy_used": strategy_used,
                 "fallback_chain": fallback_chain,
+                "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
+                "retrieval_scope": scope_meta,
                 "alpha": alpha,
                 "top_k": top_k,
                 "dense": dense_trace,
@@ -317,5 +315,6 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
             "alpha": alpha,
             "top_k": top_k,
             "seen_chunks": new_seen,
+            "document_schema": merge_retrieval_scope_into_schema(state, scope),
             "reasoning_trace": [trace],
         }

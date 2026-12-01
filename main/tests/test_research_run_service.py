@@ -92,7 +92,10 @@ def test_run_reloads_all_sources_in_order_and_keeps_versions(client, research_te
     assert [source["sha256"] for source in result["documents"]] == [
         hashlib.sha256(paths[identifier].read_bytes()).hexdigest() for identifier in ("second", "first")
     ]
-    assert research_team == [[str(paths["second"].resolve()), str(paths["first"].resolve())]]
+    # Under Phase 5 tri-state ParallelPolicy.AUTO, >=2 independent documents fan out via TaskScheduler
+    observed_paths = [p for call in research_team for p in call]
+    assert set(observed_paths) == {str(paths["second"].resolve()), str(paths["first"].resolve())}
+    assert len(observed_paths) == 2
     manifest = result["run_manifest"]
     assert manifest["documents"] == result["documents"] == queued["run_manifest"]["documents"]
     assert manifest["configuration"]["auto_scout_requested"] is True
