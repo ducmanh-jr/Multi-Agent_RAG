@@ -216,6 +216,7 @@ class AgentDecision:
         decision_id: str | None = None,
         task_id: str | None = None,
         signature: str | None = None,
+        task_proposal: Mapping[str, Any] | None = None,
     ):
         self.source_agent: Sender = source_agent
         self.status = str(status or "completed")
@@ -271,6 +272,7 @@ class AgentDecision:
         self.signature = signature or self.canonical_signature
         self.decision_id = decision_id or f"dec_{self.canonical_signature[:12]}"
         self.task_id: str | None = str(task_id or params.get("task_id") or "").strip() or None
+        self.task_proposal: dict[str, Any] | None = dict(task_proposal) if isinstance(task_proposal, Mapping) else None
 
     def compute_canonical_signature(self) -> str:
         """Recompute the canonical Supervisor anti-loop signature from immutable decision fields."""
@@ -312,6 +314,8 @@ class AgentDecision:
         }
         if self.task_id:
             payload["task_id"] = self.task_id
+        if self.task_proposal is not None:
+            payload["task_proposal"] = dict(self.task_proposal)
         return payload
 
 

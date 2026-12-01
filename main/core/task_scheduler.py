@@ -6,12 +6,144 @@ import math
 import socket
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from enum import Enum
 from threading import Event, Lock
 from types import MappingProxyType
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from core.research_tasks import DependencyStatus, ResearchPlan, ResearchTask, TaskStatus
+
+
+MAX_PER_RUN_CONCURRENT_TASKS = 3
+MAX_PROCESS_CONCURRENT_TASKS = 8
+
+
+class ParallelPolicy(str, Enum):
+    """Tri-state controlled concurrency policy for multi-agent parallel dispatch."""
+
+    AUTO = "AUTO"
+    ENABLED = "ENABLED"
+    DISABLED = "DISABLED"
+
+
+def resolve_parallel_policy(
+    parallel_retrieval: bool | None = None,
+    parallel_policy: ParallelPolicy | str | None = None,
+) -> ParallelPolicy:
+    """
+    Resolves tri-state parallel policy while preserving strict backwards compatibility
+    with legacy boolean `parallel_retrieval=False` / `True` callers:
+      - `parallel_retrieval=False` -> `DISABLED`
+      - `parallel_retrieval=True`  -> `ENABLED`
+      - `parallel_retrieval=None`  -> `parallel_policy` (default `AUTO`)
+    """
+    if parallel_retrieval is False:
+        return ParallelPolicy.DISABLED
+    if parallel_retrieval is True:
+        return ParallelPolicy.ENABLED
+    if isinstance(parallel_policy, ParallelPolicy):
+        return parallel_policy
+    if isinstance(parallel_policy, str) and parallel_policy.strip():
+        raw = parallel_policy.strip().upper()
+        if raw in {p.value for p in ParallelPolicy}:
+            return ParallelPolicy(raw)
+    return ParallelPolicy.AUTO
+
+
+def should_enable_parallel_dispatch(
+    policy: ParallelPolicy | str,
+    *,
+    independent_task_count: int,
+    budget_remaining: int = 4,
+    budget_exhausted: bool = False,
+) -> bool:
+    """Determines whether parallel batch execution should trigger under the resolved policy and budget."""
+    resolved = policy if isinstance(policy, ParallelPolicy) else resolve_parallel_policy(None, policy)
+    if resolved == ParallelPolicy.DISABLED:
+        return False
+    if budget_exhausted or independent_task_count < 2:
+        return False
+    if resolved == ParallelPolicy.ENABLED:
+        return True
+    # AUTO: activate ONLY when >=2 independent tasks exist and sufficient budget remains
+    return int(budget_remaining) >= 2
+
+
+@runtime_checkable
+class ConcurrencyLimiter(Protocol):
+    """Pluggable concurrency limiter interface (single-process default; swappable for multi-worker Redis/etc.)."""
+
+    @property
+    def max_slots(self) -> int: ...
+
+    @property
+    def active_count(self) -> int: ...
+
+    def slot(self) -> Any: ...
+
+
+class ProcessConcurrencyLimiter:
+    """
+    Event-loop-agnostic process-wide concurrency limiter enforcing `MAX_PROCESS_CONCURRENT_TASKS`
+    across concurrent runs with guaranteed `try/finally` release on timeout, cancellation, or error.
+    """
+
+    def __init__(self, max_slots: int = MAX_PROCESS_CONCURRENT_TASKS):
+        if type(max_slots) is not int or max_slots < 1:
+            raise ValueError("max_slots must be a positive integer.")
+        self._max_slots = max_slots
+        self._lock = Lock()
+        self._active = 0
+        self._peak_active = 0
+
+    @property
+    def max_slots(self) -> int:
+        return self._max_slots
+
+    @property
+    def active_count(self) -> int:
+        with self._lock:
+            return self._active
+
+    @property
+    def peak_active_count(self) -> int:
+        with self._lock:
+            return self._peak_active
+
+    def reset_peak(self) -> None:
+        with self._lock:
+            self._peak_active = self._active
+
+    def _try_acquire(self) -> bool:
+        with self._lock:
+            if self._active < self._max_slots:
+                self._active += 1
+                if self._active > self._peak_active:
+                    self._peak_active = self._active
+                return True
+            return False
+
+    def _release(self) -> None:
+        with self._lock:
+            if self._active > 0:
+                self._active -= 1
+
+    @asynccontextmanager
+    async def slot(self):
+        acquired = False
+        try:
+            while not self._try_acquire():
+                await asyncio.sleep(0.005)
+            acquired = True
+            yield
+        finally:
+            if acquired:
+                self._release()
+
+
+GLOBAL_PROCESS_CONCURRENCY_LIMITER = ProcessConcurrencyLimiter(MAX_PROCESS_CONCURRENT_TASKS)
 
 
 def _extract_httpcore_limits(pool: Any) -> Any:
@@ -861,11 +993,13 @@ class TaskScheduler:
         self, tasks: Iterable[ResearchTask], *, max_concurrency: int,
         task_policies: Mapping[str, TaskPolicy] | None = None,
         run_timeout_seconds: float | None = None,
+        concurrency_limiter: ConcurrencyLimiter | None = None,
     ):
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency must be a positive integer.")
         self._plan = ResearchPlan(tasks)
         self._max_concurrency = max_concurrency
+        self._concurrency_limiter = concurrency_limiter
         self._default_policy = TaskPolicy()
         self._task_policies = dict(task_policies or {})
         self._run_timeout = (
@@ -920,17 +1054,36 @@ class TaskScheduler:
                             dependencies = MappingProxyType({key: self._outcomes[key] for key in task.dependencies})
                             running = self._plan.transition(task_id, TaskStatus.RUNNING)
                             policy = self._task_policies.get(task_id, self._default_policy)
-                            future = group.create_task(
-                                _execute(
+                            limiter = self._concurrency_limiter
+
+                            async def _run_guarded(
+                                _running=running,
+                                _deps=dependencies,
+                                _policy=policy,
+                                _limiter=limiter,
+                            ) -> TaskOutcome:
+                                if _limiter is not None:
+                                    async with _limiter.slot():
+                                        return await _execute(
+                                            executor,
+                                            _running,
+                                            _deps,
+                                            _policy,
+                                            attempt_counts,
+                                            run_deadline_monotonic=run_deadline_mono,
+                                            schedule_control=schedule_control,
+                                        )
+                                return await _execute(
                                     executor,
-                                    running,
-                                    dependencies,
-                                    policy,
+                                    _running,
+                                    _deps,
+                                    _policy,
                                     attempt_counts,
                                     run_deadline_monotonic=run_deadline_mono,
                                     schedule_control=schedule_control,
                                 )
-                            )
+
+                            future = group.create_task(_run_guarded())
                             active[future] = task_id
                             del pending[task_id]
 

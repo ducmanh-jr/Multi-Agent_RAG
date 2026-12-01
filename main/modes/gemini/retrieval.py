@@ -19,10 +19,13 @@ from agents.agent1_retrieval.tools.semantic_pipeline import (
     boost_entities_and_tables,
     build_cached_pdf_lexical_pool,
     build_cross_lingual_subqueries,
+    build_retrieval_scope_metadata,
     enhance_with_dense_and_rerank,
     extract_searchable_figure_chunks,
     find_referenced_table_chunks,
     find_referenced_theorem_chunks,
+    merge_retrieval_scope_into_schema,
+    resolve_scoped_retrieval_pool,
 )
 from core.base_agent import BaseAgent
 from core.handoff_inputs import is_focused_retrieval
@@ -80,17 +83,20 @@ class GeminiRetrievalAgent(BaseAgent):
         )
 
         pdf_paths = state.get("pdf_paths") or ([pdf_path] if pdf_path else [])
-        # 1. Scope strictly to user-selected PDF(s) if provided (with shared index cache)
-        existing_paths = [p for p in pdf_paths if p and os.path.exists(p)]
-        cached_lexical = build_cached_pdf_lexical_pool(existing_paths, loader=load_or_parse_selected_pdf) if existing_paths else None
-        if cached_lexical is not None:
-            active_pool, active_fts, active_bm25 = cached_lexical
-            pdf_chunks = active_pool
-        else:
-            pdf_chunks = []
-            active_fts = self.fts5_searcher
-            active_bm25 = self.bm25_fallback
-            active_pool = self.corpus_docs
+        # 1. Scope strictly to user-selected PDF(s) if provided (NEVER leak global corpus when scoped!)
+        scope = resolve_scoped_retrieval_pool(
+            pdf_paths,
+            global_fts=self.fts5_searcher,
+            global_bm25=self.bm25_fallback,
+            global_pool=self.corpus_docs,
+            loader=load_or_parse_selected_pdf,
+            include_figures=True,
+        )
+        active_fts = scope["active_fts"]
+        active_bm25 = scope["active_bm25"]
+        active_pool = scope["active_pool"]
+        pdf_chunks = scope["pdf_chunks"]
+        scope_meta = build_retrieval_scope_metadata(scope)
 
         # 2. Cross-lingual bilingual bridging + multi-query hybrid search over FTS5 + BM25
         effective_q = str(state.get("resolved_query") or query).strip() or query
@@ -155,7 +161,8 @@ class GeminiRetrievalAgent(BaseAgent):
         trace = self.log_action(
             "gemini_retrieval_completed",
             {
-                "scoped_to_selected_pdf": bool(pdf_chunks),
+                "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
+                "retrieval_scope": scope_meta,
                 "top_k": top_k,
                 "strategy_used": strategy_used,
                 "fallback_chain": fallback_chain,
@@ -173,5 +180,6 @@ class GeminiRetrievalAgent(BaseAgent):
             "retrieved_docs": fresh_docs,
             "seen_chunks": all_seen,
             "no_new_evidence": no_new_evidence,
+            "document_schema": merge_retrieval_scope_into_schema(state, scope),
             "reasoning_trace": [trace],
         }

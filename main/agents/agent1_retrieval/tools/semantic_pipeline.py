@@ -11,6 +11,7 @@ Provides:
 from __future__ import annotations
 
 from collections import OrderedDict
+from enum import Enum
 import math
 import os
 import re
@@ -172,6 +173,254 @@ def build_cached_pdf_lexical_pool(
         while len(_LEXICAL_INDEX_CACHE) > 8:
             _LEXICAL_INDEX_CACHE.popitem(last=False)
     return entry
+
+
+class DocExtractionStatus(str, Enum):
+    """Per-document extraction lifecycle status distinguishing scanned PDFs from genuinely broken PDFs."""
+
+    TEXT_EXTRACTED = "TEXT_EXTRACTED"
+    OCR_REQUIRED = "OCR_REQUIRED"
+    PARSE_ERROR = "PARSE_ERROR"
+    OCR_COMPLETED = "OCR_COMPLETED"
+    OCR_FAILED = "OCR_FAILED"
+
+
+def canonical_doc_path(raw_path: str | None) -> str:
+    if not raw_path:
+        return ""
+    return os.path.normcase(os.path.normpath(os.path.abspath(str(raw_path))))
+
+
+def classify_unextracted_pdf(path: str | None) -> tuple[DocExtractionStatus, str]:
+    """
+    Distinguishes a valid image/scanned PDF (`OCR_REQUIRED`) from a corrupt or missing PDF (`PARSE_ERROR`)
+    so scanned documents are NEVER discarded as parse failures before Reader/OCR/Vision runs.
+    """
+    raw = str(path or "").strip()
+    if not raw or not os.path.exists(raw):
+        return DocExtractionStatus.PARSE_ERROR, "file_not_found"
+    if not raw.lower().endswith(".pdf"):
+        return DocExtractionStatus.PARSE_ERROR, "unsupported_non_pdf_empty"
+    try:
+        import fitz
+
+        with fitz.open(raw) as doc:
+            if len(doc) <= 0:
+                return DocExtractionStatus.PARSE_ERROR, "empty_pdf_zero_pages"
+            has_visual_content = False
+            for idx in range(min(len(doc), 5)):
+                pg = doc[idx]
+                if pg.get_images(full=True) or pg.get_drawings():
+                    has_visual_content = True
+                    break
+            if has_visual_content:
+                return DocExtractionStatus.OCR_REQUIRED, "scanned_pdf_no_text_layer"
+            # Readable PDF page structure without embedded text layer -> still allow Reader/OCR fallback
+            return DocExtractionStatus.OCR_REQUIRED, "no_text_layer_ocr_required"
+    except Exception as exc:
+        return DocExtractionStatus.PARSE_ERROR, f"parse_error:{type(exc).__name__}"
+
+
+def resolve_scoped_retrieval_pool(
+    pdf_paths: Iterable[str | None],
+    *,
+    global_fts: Any,
+    global_bm25: Any,
+    global_pool: list[dict[str, Any]],
+    loader: Any | None = None,
+    include_figures: bool = True,
+) -> dict[str, Any]:
+    """
+    Enforces strict per-document scope isolation across all retrieval modes:
+      - If NO `pdf_paths` are provided -> uses global corpus (`GLOBAL_CORPUS`).
+      - If `pdf_paths` ARE provided -> NEVER falls back to `global_pool` / `global_fts` / `global_bm25`!
+        Every selected PDF is classified individually as `TEXT_EXTRACTED`, `OCR_REQUIRED`, or `PARSE_ERROR`.
+        * Text-extracted PDFs build a strictly scoped lexical index.
+        * Scanned PDFs (`OCR_REQUIRED`) are queued in `ocr_required_pdfs` (NOT `failed_pdfs`) for Reader/OCR.
+        * Corrupt/missing PDFs (`PARSE_ERROR`) are recorded in `failed_pdfs` without aborting valid siblings.
+    """
+    from agents.agent1_retrieval.tools.bm25 import SimpleBM25
+    from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
+    from core.tools import load_or_parse_selected_pdf
+
+    selected = [str(p).strip() for p in dict.fromkeys(p for p in (pdf_paths or ()) if isinstance(p, str) and p.strip())]
+    if not selected:
+        return {
+            "is_pdf_scoped": False,
+            "scope_violation_blocked": False,
+            "retrieval_status": "GLOBAL_CORPUS",
+            "active_fts": global_fts,
+            "active_bm25": global_bm25,
+            "active_pool": list(global_pool or []),
+            "pdf_chunks": [],
+            "doc_statuses": [],
+            "ocr_required_pdfs": [],
+            "failed_pdfs": [],
+            "partial_failure": False,
+        }
+
+    effective_loader = loader or load_or_parse_selected_pdf
+    pdf_chunks: list[dict[str, Any]] = []
+    doc_statuses: list[dict[str, Any]] = []
+    ocr_required_pdfs: list[dict[str, Any]] = []
+    failed_pdfs: list[dict[str, Any]] = []
+    extracted_paths: list[str] = []
+
+    for p in selected:
+        raise_if_task_cancelled("scoped_retrieval_pdf_parse")
+        c_path = canonical_doc_path(p)
+        chunks: list[dict[str, Any]] = []
+        load_err = ""
+        try:
+            loaded = effective_loader(p)
+            if isinstance(loaded, list):
+                chunks = [c for c in loaded if isinstance(c, dict)]
+        except TaskCancelledError:
+            raise
+        except Exception as exc:
+            load_err = f"loader_error:{type(exc).__name__}"
+            logger.warning("[ScopedRetrieval] Loader failed for '%s': %s", p, exc)
+
+        if chunks:
+            pdf_chunks.extend(chunks)
+            extracted_paths.append(p)
+            is_pure_ocr = all(str(c.get("unit_type") or "").lower() == "ocr_scan" for c in chunks)
+            doc_status = DocExtractionStatus.OCR_COMPLETED if is_pure_ocr else DocExtractionStatus.TEXT_EXTRACTED
+            doc_statuses.append({
+                "path": p,
+                "canonical_path": c_path,
+                "status": doc_status.value,
+                "chunk_count": len(chunks),
+                "reason": "tier1_ocr_extracted" if is_pure_ocr else "ok",
+            })
+        else:
+            if load_err:
+                status, reason = DocExtractionStatus.PARSE_ERROR, load_err
+            else:
+                status, reason = classify_unextracted_pdf(p)
+            entry = {
+                "path": p,
+                "canonical_path": c_path,
+                "status": status.value,
+                "chunk_count": 0,
+                "reason": reason,
+            }
+            doc_statuses.append(entry)
+            if status == DocExtractionStatus.OCR_REQUIRED:
+                ocr_required_pdfs.append(entry)
+            else:
+                failed_pdfs.append({"path": p, "canonical_path": c_path, "error": reason, "status": status.value})
+
+    if include_figures:
+        raise_if_task_cancelled("scoped_retrieval_figure_chunks")
+        figure_chunks = extract_searchable_figure_chunks(selected)
+        if figure_chunks:
+            existing_cids = {c.get("id") for c in pdf_chunks if isinstance(c, dict)}
+            added_figs = [fc for fc in figure_chunks if fc.get("id") not in existing_cids]
+            if added_figs:
+                pdf_chunks.extend(added_figs)
+                # Promote any `OCR_REQUIRED` doc that yielded OCR/figure chunks directly
+                fig_paths = {canonical_doc_path(fc.get("source_path")) for fc in added_figs if fc.get("source_path")}
+                if fig_paths:
+                    still_ocr: list[dict[str, Any]] = []
+                    for ds in doc_statuses:
+                        if ds["status"] == DocExtractionStatus.OCR_REQUIRED.value and ds["canonical_path"] in fig_paths:
+                            ds["status"] = DocExtractionStatus.OCR_COMPLETED.value
+                            ds["reason"] = "figure_or_scan_ocr_indexed"
+                            ds["chunk_count"] = sum(
+                                1 for fc in added_figs if canonical_doc_path(fc.get("source_path")) == ds["canonical_path"]
+                            )
+                    for item in ocr_required_pdfs:
+                        if item["canonical_path"] not in fig_paths:
+                            still_ocr.append(item)
+                    ocr_required_pdfs = still_ocr
+
+    if pdf_chunks:
+        # Use cached lexical index keyed by loader + per-file chunk identity/count
+        sig_parts: list[Any] = [id(effective_loader), len(pdf_chunks), pdf_chunks[0].get("id"), pdf_chunks[-1].get("id")]
+        for ds in doc_statuses:
+            sig_parts.append((ds["canonical_path"], ds["status"], ds["chunk_count"]))
+        cache_key = tuple(sig_parts)
+        with _LEXICAL_INDEX_LOCK:
+            cached = _LEXICAL_INDEX_CACHE.get(cache_key)
+            if cached is not None:
+                _LEXICAL_INDEX_CACHE.move_to_end(cache_key)
+                active_pool, active_fts, active_bm25 = cached
+            else:
+                active_fts = None
+                active_bm25 = None
+                active_pool = pdf_chunks
+        if active_fts is None:
+            raise_if_task_cancelled("scoped_retrieval_lexical_fit")
+            active_fts = SQLiteFTS5Searcher()
+            active_bm25 = SimpleBM25()
+            active_fts.fit(pdf_chunks)
+            active_bm25.fit(pdf_chunks)
+            active_pool = pdf_chunks
+            with _LEXICAL_INDEX_LOCK:
+                _LEXICAL_INDEX_CACHE[cache_key] = (active_pool, active_fts, active_bm25)
+                _LEXICAL_INDEX_CACHE.move_to_end(cache_key)
+                while len(_LEXICAL_INDEX_CACHE) > 8:
+                    _LEXICAL_INDEX_CACHE.popitem(last=False)
+
+        partial_failure = bool(failed_pdfs)
+        if partial_failure:
+            r_status = "SCOPED_PARTIAL_FAILURE"
+        elif ocr_required_pdfs:
+            r_status = "SCOPED_PARTIAL_OCR_PENDING"
+        else:
+            r_status = "SCOPED_OK"
+        return {
+            "is_pdf_scoped": True,
+            "scope_violation_blocked": False,
+            "retrieval_status": r_status,
+            "active_fts": active_fts,
+            "active_bm25": active_bm25,
+            "active_pool": active_pool,
+            "pdf_chunks": pdf_chunks,
+            "doc_statuses": doc_statuses,
+            "ocr_required_pdfs": ocr_required_pdfs,
+            "failed_pdfs": failed_pdfs,
+            "partial_failure": partial_failure,
+        }
+
+    # ZERO chunks extracted from selected PDF(s): NEVER fall back to global_pool!
+    empty_fts = SQLiteFTS5Searcher()
+    empty_bm25 = SimpleBM25()
+    r_status = "NO_TEXT_CHUNKS_NEED_READER_FALLBACK" if ocr_required_pdfs else "DOCUMENT_PARSE_FAILED"
+    return {
+        "is_pdf_scoped": True,
+        "scope_violation_blocked": True,
+        "retrieval_status": r_status,
+        "active_fts": empty_fts,
+        "active_bm25": empty_bm25,
+        "active_pool": [],
+        "pdf_chunks": [],
+        "doc_statuses": doc_statuses,
+        "ocr_required_pdfs": ocr_required_pdfs,
+        "failed_pdfs": failed_pdfs,
+        "partial_failure": bool(failed_pdfs and ocr_required_pdfs),
+    }
+
+
+def build_retrieval_scope_metadata(scope: dict[str, Any]) -> dict[str, Any]:
+    """Extracts JSON-serializable scope status metadata for `document_schema` and `reasoning_trace`."""
+    return {
+        "is_pdf_scoped": bool(scope.get("is_pdf_scoped")),
+        "scope_violation_blocked": bool(scope.get("scope_violation_blocked")),
+        "retrieval_status": str(scope.get("retrieval_status") or "GLOBAL_CORPUS"),
+        "doc_statuses": list(scope.get("doc_statuses") or []),
+        "ocr_required_pdfs": list(scope.get("ocr_required_pdfs") or []),
+        "failed_pdfs": list(scope.get("failed_pdfs") or []),
+        "partial_failure": bool(scope.get("partial_failure")),
+    }
+
+
+def merge_retrieval_scope_into_schema(state: dict[str, Any], scope: dict[str, Any]) -> dict[str, Any]:
+    """Merges `retrieval_scope` metadata into `state["document_schema"]` without clobbering existing fields."""
+    existing = dict(state.get("document_schema") or {}) if isinstance(state.get("document_schema"), dict) else {}
+    existing["retrieval_scope"] = build_retrieval_scope_metadata(scope)
+    return existing
 
 
 def _select_dense_candidate_pool(

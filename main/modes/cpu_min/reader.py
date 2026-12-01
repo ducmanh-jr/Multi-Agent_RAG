@@ -13,10 +13,13 @@ import re
 from typing import Any, Callable
 
 from agents.agent2_reader.tools.reader_pipeline import (
+    build_coverage_report,
     build_source_units_from_docs,
     collect_unique_pdf_paths,
     evaluate_reader_table_completeness,
+    find_uncovered_pdf_paths,
     ingest_pdf_fallbacks,
+    merge_reader_document_schema,
 )
 from core.base_agent import BaseAgent
 from core.citation_audit import citation_location, evidence_quote
@@ -74,6 +77,11 @@ class CPUMinReaderAgent(BaseAgent):
             f"(docs_count={len(pdf_paths)})"
         )
 
+        prior_doc_statuses = [
+            dict(item)
+            for item in (((state.get("document_schema") or {}).get("retrieval_scope") or {}).get("doc_statuses") or [])
+            if isinstance(item, dict)
+        ]
         # Keep 1:1 chunk traceability for single-doc comparison reader; dedup in unified multi-PDF mode
         dedup = bool(allow_pdf_fallback)
         read_ctx: dict[str, Any] = {
@@ -83,6 +91,8 @@ class CPUMinReaderAgent(BaseAgent):
             "merged_dups": 0,
             "curr_offset": 0,
             "failed_pdfs": [],
+            "uncovered_pdfs": [],
+            "doc_statuses": prior_doc_statuses,
             "source_units": [],
             "reader_decision": None,
             "unresolved_tables": [],
@@ -91,9 +101,10 @@ class CPUMinReaderAgent(BaseAgent):
         def _tool_sanitize_source_units() -> int:
             ordered_u, by_h, pages_c, merged_d, offset = build_source_units_from_docs(
                 retrieved_docs,
-                limit=16,
+                limit=max(16, len(pdf_paths) * 3) if pdf_paths else 16,
                 text_cleaner=sanitize_unit_text,
                 deduplicate=dedup,
+                required_pdf_paths=pdf_paths,
             )
             read_ctx.update(
                 ordered_units=ordered_u,
@@ -105,8 +116,9 @@ class CPUMinReaderAgent(BaseAgent):
             return len(ordered_u)
 
         def _tool_pdf_fallback_ingest() -> int:
+            targets = read_ctx.get("uncovered_pdfs") or pdf_paths
             failed, extra_merged, offset = ingest_pdf_fallbacks(
-                pdf_paths,
+                targets,
                 ordered_units=read_ctx["ordered_units"],
                 units_by_content_hash=read_ctx["by_hash"],
                 pages_covered=read_ctx["pages_covered"],
@@ -115,6 +127,7 @@ class CPUMinReaderAgent(BaseAgent):
                 text_cleaner=sanitize_unit_text,
                 max_units_per_pdf=10,
                 deduplicate=True,
+                doc_statuses=read_ctx["doc_statuses"],
             )
             read_ctx["failed_pdfs"] = failed
             read_ctx["merged_dups"] += extra_merged
@@ -134,8 +147,15 @@ class CPUMinReaderAgent(BaseAgent):
             if step_idx == 0:
                 return ("sanitize_source_units", {})
             last_tool = history[-1]["tool"] if history else ""
-            if last_tool == "sanitize_source_units" and allow_pdf_fallback and not read_ctx["ordered_units"] and pdf_paths:
-                return ("pdf_fallback_ingest", {})
+            if last_tool == "sanitize_source_units" and allow_pdf_fallback and pdf_paths:
+                uncovered = find_uncovered_pdf_paths(
+                    pdf_paths,
+                    read_ctx["ordered_units"],
+                    document_scope=state.get("document_scope"),
+                )
+                if uncovered:
+                    read_ctx["uncovered_pdfs"] = uncovered
+                    return ("pdf_fallback_ingest", {})
             if last_tool in {"sanitize_source_units", "pdf_fallback_ingest"}:
                 return ("table_completeness_audit", {})
             return None
@@ -156,16 +176,30 @@ class CPUMinReaderAgent(BaseAgent):
         source_units = read_ctx["source_units"]
         reader_decision = read_ctx["reader_decision"]
         unresolved_tables = read_ctx["unresolved_tables"]
+        coverage_report = build_coverage_report(
+            pdf_paths,
+            read_ctx["ordered_units"],
+            failed_pdfs,
+            doc_statuses=read_ctx["doc_statuses"],
+            document_scope=state.get("document_scope"),
+            query=str(state.get("resolved_query") or state.get("query") or ""),
+            required_entities=state.get("required_entities"),
+            sub_queries=state.get("sub_queries"),
+        )
 
-        document_schema = {
-            "doc_id": source_units[0]["doc_id"] if source_units else "unknown",
-            "pages_covered": sorted(list(pages_covered)),
-            "engine": "Sanitized_SourceUnit_Pipeline",
-            "total_units": len(source_units),
-            "failed_pdfs": failed_pdfs,
-            "dedup_merged_count": merged_dups,
-            "unresolved_table_references": unresolved_tables,
-        }
+        document_schema = merge_reader_document_schema(
+            state,
+            {
+                "doc_id": source_units[0]["doc_id"] if source_units else "unknown",
+                "pages_covered": sorted(list(pages_covered)),
+                "engine": "Sanitized_SourceUnit_Pipeline",
+                "total_units": len(source_units),
+                "failed_pdfs": failed_pdfs,
+                "dedup_merged_count": merged_dups,
+                "unresolved_table_references": unresolved_tables,
+            },
+            coverage_report,
+        )
 
         trace = self.log_action(
             "cpu_min_reading_completed",
@@ -177,6 +211,8 @@ class CPUMinReaderAgent(BaseAgent):
                 "dedup_merged_count": merged_dups,
                 "failed_pdf_count": len(failed_pdfs),
                 "failed_pdfs": failed_pdfs,
+                "document_coverage": coverage_report["document_coverage"],
+                "evidence_coverage": coverage_report["evidence_coverage"],
                 "proposed_handoff": reader_decision.action if reader_decision else None,
                 "unresolved_table_references": unresolved_tables,
             },

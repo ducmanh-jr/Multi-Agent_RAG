@@ -169,6 +169,35 @@ def test_focused_evidence_window_centers_around_late_page_formula():
     assert window in full_page
 
 
+def test_focused_evidence_window_strict_max_chars_edge_cases():
+    from core.citation_audit import _contains, _normalized
+    from core.verifier import _extract_focused_evidence_window
+
+    # 1. Oversized single unbroken token > max_chars -> Priority #1 (hard cap <= max_chars)
+    giant_token = "A" * 120 + "TARGET42" + "B" * 120
+    w_giant = _extract_focused_evidence_window("TARGET42", giant_token, max_chars=80)
+    assert len(w_giant) <= 80
+    assert "TARGET42" in w_giant
+
+    # 2. Vietnamese Unicode text with claim at very start and very end
+    vi_head = "Độ chính xác trung bình đạt 94.6% trên tập kiểm thử độc lập."
+    vi_body = (" Phân tích bổ sung về phương pháp lượng tử hóa và bộ nhớ đệm." * 25)
+    vi_tail = " Giá trị năng lượng bức xạ đo được là 3.0 ± 0.5 M⊙c2 ở khoảng cách 410 Mpc."
+    vi_page = vi_head + vi_body + vi_tail
+    w_start = _extract_focused_evidence_window(vi_head, vi_page, max_chars=240)
+    assert len(w_start) <= 240 and vi_head in w_start and _contains(_normalized(vi_page), _normalized(w_start))
+    w_end = _extract_focused_evidence_window("410 Mpc", vi_page, max_chars=240)
+    assert len(w_end) <= 240 and "410 Mpc" in w_end and _contains(_normalized(vi_page), _normalized(w_end))
+
+    # 3. Cut falling right inside a word at exact max_chars boundary stays <= max_chars AND whole-word
+    spaced = " ".join(f"word{i:03d}" for i in range(100))
+    for cap in (50, 77, 100, 123):
+        w = _extract_focused_evidence_window("word050", spaced, max_chars=cap)
+        assert len(w) <= cap
+        assert "word050" in w
+        assert _contains(_normalized(spaced), _normalized(w))
+
+
 def test_remote_dense_retriever_deduplicates_concurrent_passage_embedding():
     import concurrent.futures
     import json

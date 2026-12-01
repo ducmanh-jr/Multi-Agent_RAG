@@ -19,6 +19,12 @@ def _isolate_local_env_tokens(monkeypatch):
             monkeypatch.setattr(gw, "ADMIN_TOKEN", None, raising=False)
             monkeypatch.setattr(gw, "INFERENCE_TOKEN", None, raising=False)
             monkeypatch.setattr(gw, "PUBLIC_TUNNEL", False, raising=False)
+    for mod_name in ("utils.llm_client", "main.utils.llm_client"):
+        lc_mod = sys.modules.get(mod_name)
+        if lc_mod is not None and hasattr(lc_mod, "llm_client"):
+            cooldowns = getattr(lc_mod.llm_client, "_quota_cooldown_until", None)
+            if isinstance(cooldowns, dict):
+                cooldowns.clear()
 
 
 @pytest.fixture

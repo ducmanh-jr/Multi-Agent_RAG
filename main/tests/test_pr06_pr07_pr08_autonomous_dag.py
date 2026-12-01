@@ -88,7 +88,7 @@ def test_pr07_replan_for_gaps_deduplicates_and_enforces_task_budget():
     dag = build_research_dag_plan(base_plan, budget=ResearchDAGBudget(max_tasks=8))
     initial_manifest = dag.to_manifest()
     initial_count = initial_manifest["total_tasks"]
-    max_tasks = initial_count + 3
+    max_tasks = initial_count + 5  # 2 unique gap tasks + 1 merge + 1 synthesize + 1 verify (atomic full round)
 
     gaps = [
         {"missing_aspect": "MCTS rollouts", "suggested_query": "AlphaGo Zero MCTS simulation count"},

@@ -51,14 +51,18 @@ from core.research_dag import (
 )
 from core.research_tasks import ResearchTask, TaskStatus
 from core.task_scheduler import (
+    GLOBAL_PROCESS_CONCURRENCY_LIMITER,
+    MAX_PER_RUN_CONCURRENT_TASKS,
+    ParallelPolicy,
     TaskOutcome,
     TaskPolicy,
     TaskScheduler,
     is_task_cancelled,
     raise_if_task_cancelled,
+    resolve_parallel_policy,
     run_in_thread_cancellable,
 )
-from core.schemas import RouterPlanOutput
+from core.schemas import RouterPlanOutput, VerificationResult, canonical_claim_id
 from core.state import AgentState
 from core.supervisor import supervisor_planner
 from core.supervisor_hub import route_from_supervisor_hub, supervisor_hub_step
@@ -391,11 +395,105 @@ def escalation_node(state: AgentState) -> dict[str, Any]:
     return _write_escalated_report(state, _get_fallback_agents()["writer"].run)
 
 
+def apply_publication_gate(
+    state: AgentState,
+    *,
+    is_escalation: bool = False,
+) -> tuple[AgentState, dict[str, Any]]:
+    """
+    Hard Publication Gate enforced on ALL terminal publication paths (`writer_node`, `_writer_node`,
+    `_write_escalated_report`, and `escalate_or_finalize`).
+    Physically filters `verified_claims` down to ONLY `VerificationResult.verified_claim_ids`
+    (excluding rejected and unverified claims) so Writer literally cannot publish unverified claims
+    as verified regardless of prompt phrasing.
+    """
+    vr = VerificationResult.from_state(dict(state))
+    policy = str(state.get("publication_policy") or "strict").strip().lower()
+    if policy not in {"strict", "partial_verified"}:
+        policy = "strict"
+
+    allowed_ids = set(vr.verified_claim_ids) - set(vr.rejected_claim_ids)
+    raw_verified = list(state.get("verified_claims") or [])
+    filtered_verified: list[Any] = []
+    blocked_claim_ids: list[str] = []
+    unverified_pool: list[Any] = []
+
+    for idx, clm in enumerate(raw_verified):
+        cid = canonical_claim_id(clm, fallback_index=idx)
+        if cid in allowed_ids:
+            filtered_verified.append(clm)
+        else:
+            blocked_claim_ids.append(cid)
+            unverified_pool.append(clm)
+
+    for idx, clm in enumerate(state.get("claims") or []):
+        cid = canonical_claim_id(clm, fallback_index=idx)
+        if cid not in allowed_ids:
+            if cid not in blocked_claim_ids:
+                blocked_claim_ids.append(cid)
+            unverified_pool.append(clm)
+
+    doc_schema = dict(state.get("document_schema") or {}) if isinstance(state.get("document_schema"), dict) else {}
+    dag_meta = doc_schema.get("research_dag") if isinstance(doc_schema.get("research_dag"), dict) else {}
+
+    budget_exhausted = bool(vr.budget_exhausted or state.get("budget_exhausted") or dag_meta.get("budget_exhausted"))
+    verification_incomplete = bool(
+        (not vr.verification_complete)
+        or state.get("verification_incomplete")
+        or dag_meta.get("verification_incomplete")
+    )
+    research_completed = bool(
+        (not verification_incomplete)
+        and (not budget_exhausted)
+        and (not is_escalation)
+        and str(state.get("answer_status") or "").strip().upper() not in {"INSUFFICIENT_EVIDENCE", "REFUSED_BY_POLICY", "COMPARISON_INCOMPLETE"}
+    )
+
+    gated: dict[str, Any] = dict(state)
+    gated["verified_claims"] = filtered_verified
+    gated["unverified_claims"] = unverified_pool
+    gated["budget_exhausted"] = budget_exhausted
+    gated["verification_incomplete"] = verification_incomplete
+    gated["research_completed"] = research_completed
+
+    # Strict gate: when verification is incomplete AND zero verified claims exist alongside unverified claims
+    # or budget exhaustion, physically prevent any unverified draft from passing as a verified report.
+    blocked_unverified_draft = False
+    if verification_incomplete:
+        gated["confidence"] = "low"
+        if not filtered_verified and (vr.unverified_claim_ids or budget_exhausted):
+            blocked_unverified_draft = True
+            if not str(gated.get("answer_status") or "").strip():
+                gated["answer_status"] = "INSUFFICIENT_EVIDENCE"
+            if policy == "strict":
+                gated["answer"] = ""
+
+    gate_audit = {
+        "node": "PublicationGate",
+        "action": "publication_gate_applied",
+        "policy": policy,
+        "is_escalation": is_escalation,
+        "allowed_claim_ids": [canonical_claim_id(c, idx) for idx, c in enumerate(filtered_verified)],
+        "blocked_claim_ids": blocked_claim_ids,
+        "blocked_unverified_draft": blocked_unverified_draft,
+        "verification_complete": vr.verification_complete,
+        "verification_incomplete": verification_incomplete,
+        "budget_exhausted": budget_exhausted,
+        "research_completed": research_completed,
+        "reason": vr.reason,
+    }
+    doc_schema["verification_result"] = vr.to_dict()
+    doc_schema["publication_gate"] = gate_audit
+    gated["document_schema"] = doc_schema
+    return gated, gate_audit  # type: ignore[return-value]
+
+
 def _write_escalated_report(
     state: AgentState, write: Callable[[AgentState], dict[str, Any]]
 ) -> dict[str, Any]:
     logger.warning("[Escalation] Bằng chứng chưa đủ sau khi thẩm định. Chuyển sang Writer với độ tin cậy thấp.")
-    state_copy = state.copy()
+    gated_state, gate_audit = apply_publication_gate(state, is_escalation=True)
+    state_copy = gated_state.copy()
     state_copy["confidence"] = "low"
 
     def write_or_warn(writer_state: AgentState) -> dict[str, Any]:
@@ -415,12 +513,20 @@ def _write_escalated_report(
 
     result = write_with_citation_audit(state_copy, write_or_warn)
     result["confidence"] = "low"
+    result["budget_exhausted"] = bool(gate_audit["budget_exhausted"])
+    result["verification_incomplete"] = bool(gate_audit["verification_incomplete"])
+    result["research_completed"] = False
+    result["document_schema"] = {
+        **(gated_state.get("document_schema") or {}),
+        **(result.get("document_schema") or {}),
+    }
     banner = localized_status_message(
         "LOW_CONFIDENCE_BANNER",
         language=str(state.get("answer_language") or ""),
         query=str(state.get("query") or ""),
     )
     result["final_report"] = f"{banner}\n\n" + (result.get("final_report") or "")
+    result["reasoning_trace"].append(gate_audit)
     result["reasoning_trace"].append({
         "node": "EscalationNode", "action": "unresolved_review", "retry_count": state.get("retry_count", 0),
     })
@@ -428,9 +534,24 @@ def _write_escalated_report(
 
 
 def writer_node(state: AgentState) -> dict[str, Any]:
-    res = write_with_citation_audit(state, _get_fallback_agents()["writer"].run)
+    gated_state, gate_audit = apply_publication_gate(state, is_escalation=False)
+    res = write_with_citation_audit(gated_state, _get_fallback_agents()["writer"].run)
     if "confidence" not in res:
-        res["confidence"] = "high" if state.get("verified_claims") else "low"
+        res["confidence"] = (
+            "high"
+            if (gated_state.get("verified_claims") and not gate_audit["verification_incomplete"])
+            else "low"
+        )
+    elif gate_audit["verification_incomplete"]:
+        res["confidence"] = "low"
+    res["budget_exhausted"] = bool(gate_audit["budget_exhausted"])
+    res["verification_incomplete"] = bool(gate_audit["verification_incomplete"])
+    res["research_completed"] = bool(gate_audit["research_completed"])
+    res["document_schema"] = {
+        **(gated_state.get("document_schema") or {}),
+        **(res.get("document_schema") or {}),
+    }
+    res["reasoning_trace"] = [*(res.get("reasoning_trace") or []), gate_audit]
     return res
 
 
@@ -590,7 +711,9 @@ _agents: dict[str, Any] = {}
 def build_research_rag_graph(
     mode: Optional[str] = None, *, run_config: RunConfig | None = None, auto_scout: bool = True,
     allow_scout_handoff: Optional[bool] = None,
-    parallel_retrieval: bool = False, comparison_plan: bool = False,
+    parallel_retrieval: bool | None = False,
+    parallel_policy: ParallelPolicy | str | None = None,
+    comparison_plan: bool = False,
     planner_llm_fn: Optional[Callable[[str], Any]] = None,
     arbiter_llm_fn: Optional[Callable[[str], Any]] = None,
     start_at_node: Optional[str] = None,
@@ -599,6 +722,8 @@ def build_research_rag_graph(
     disabled_agent_handoffs: Optional[list[str]] = None,
 ):
     """Build a run-local team supporting both `hub` (default Hub-and-Spoke) and `pipeline` (legacy baseline) modes."""
+    resolved_par_policy = resolve_parallel_policy(parallel_retrieval, parallel_policy)
+    effective_parallel_enabled = resolved_par_policy != ParallelPolicy.DISABLED
     run_config = run_config or RunConfig.capture()
     effective_supervisor_mode = str(
         supervisor_mode
@@ -646,7 +771,7 @@ def build_research_rag_graph(
                     return False
             return True
         agent_modes = resolve_agent_modes(run_config, mode)
-        pilot_enabled = parallel_retrieval and agent_modes["retrieval"] == "cpu_min"
+        pilot_enabled = effective_parallel_enabled and agent_modes["retrieval"] == "cpu_min"
         is_cpu_min_team = set(agent_modes.values()) == {"cpu_min"}
         comparison_enabled = bool(comparison_plan)
     if comparison_enabled:
@@ -979,7 +1104,7 @@ def build_research_rag_graph(
             update = run_comparison_step(role, inputs, comparison, previous)
         elif pilot_enabled and role == "retrieval" and _accepts_kwarg(run_agents[role], "parallel_search"):
             update = run_agents[role](inputs, parallel_search=True)
-        elif (parallel_retrieval or bool(gap_queries)) and role == "retrieval":
+        elif (effective_parallel_enabled or bool(gap_queries)) and role == "retrieval":
             sub_queries = list(dict.fromkeys(
                 q.strip() for q in (inputs.get("sub_queries") or [])
                 if isinstance(q, str) and q.strip()
@@ -1028,7 +1153,7 @@ def build_research_rag_graph(
                     if dag_trace:
                         fallback_trace.insert(0, dag_trace)
                     update = {**fallback_update, "reasoning_trace": fallback_trace}
-            elif parallel_retrieval and len(selected_pdfs) >= 2:
+            elif effective_parallel_enabled and len(selected_pdfs) >= 2:
                 def _run_doc_branch(doc_path: str) -> dict[str, Any]:
                     branch_state = {
                         **inputs,
@@ -1284,6 +1409,7 @@ def build_research_rag_graph(
                         "rejected_count": len(reviewed_snapshot.get("rejected_claims") or []),
                     },
                 )
+            schema["verification_result"] = VerificationResult.from_state(reviewed_snapshot).to_dict()
             update["document_schema"] = schema
 
         # Every specialist computes its own mandatory `AgentDecision` via `decide_for_role`.
@@ -1317,14 +1443,27 @@ def build_research_rag_graph(
                         replanned = replan_research_dag_for_gaps(schema.get("research_dag"), gaps)
                         schema["research_dag"] = replanned
                         update["dag_round_index"] = int(replanned.get("round_index", current_dag_round))
-                        if replanned.get("added_gap_tasks", 0) > 0:
+                        if replanned.get("budget_exhausted"):
+                            update["budget_exhausted"] = True
+                            update["verification_incomplete"] = True
+                            update["research_completed"] = False
+                            trace.append({
+                                "agent": "task_scheduler",
+                                "action": "research_dag_budget_exhausted",
+                                "round_index": replanned["round_index"],
+                                "replan_status": replanned.get("replan_status"),
+                                "reasons": replanned.get("budget_exhaustion_reasons") or [],
+                            })
+                        elif replanned.get("added_gap_tasks", 0) > 0:
                             trace.append({
                                 "agent": "task_scheduler",
                                 "action": "research_dag_replanned",
                                 "round_index": replanned["round_index"],
                                 "added_gap_tasks": replanned["added_gap_tasks"],
+                                "added_round_tasks": replanned.get("added_round_tasks", 0),
                                 "total_tasks": replanned["total_tasks"],
                             })
+                    schema["verification_result"] = VerificationResult.from_state({**reviewed_snapshot, "document_schema": schema}).to_dict()
                     update["document_schema"] = schema
                 if decision is not None:
                     attempt = state.get("retry_count", 0) + 1
@@ -1377,8 +1516,17 @@ def build_research_rag_graph(
     def _writer_node(state: AgentState, *, inline_handoff: bool | None = None) -> dict[str, Any]:
         use_inline_handoff = (not hub_mode) if inline_handoff is None else bool(inline_handoff)
         task = _active_task_for(state, "writer") if hub_mode else None
-        writer = write_visual_answer if figure_context(state).get("explicit") else run_agents["writer"]
-        result = write_with_citation_audit(state, writer)
+        gated_state, gate_audit = apply_publication_gate(state, is_escalation=False)
+        writer = write_visual_answer if figure_context(gated_state).get("explicit") else run_agents["writer"]
+        result = write_with_citation_audit(gated_state, writer)
+        result["document_schema"] = {
+            **(gated_state.get("document_schema") or {}),
+            **(result.get("document_schema") or {}),
+        }
+        result["budget_exhausted"] = bool(gate_audit["budget_exhausted"])
+        result["verification_incomplete"] = bool(gate_audit["verification_incomplete"])
+        result["research_completed"] = bool(gate_audit["research_completed"])
+        result["reasoning_trace"] = [*(result.get("reasoning_trace") or []), gate_audit]
         comparison = comparison_schedule(state.get("reasoning_trace") or []) if comparison_enabled else None
         if comparison:
             references = get_citation_audit(result["reasoning_trace"]).get("references", [])
@@ -1386,10 +1534,10 @@ def build_research_rag_graph(
             if not cited.issuperset(comparison["required_sources"]):
                 inc = incomplete_comparison("missing_audited_source")
                 return _attach_protocol_envelope("writer", state, inc, task)
-        if state.get("critic_action") == "lower_confidence":
+        if state.get("critic_action") == "lower_confidence" or gate_audit["verification_incomplete"]:
             result["confidence"] = "low"
         else:
-            result.setdefault("confidence", "high" if state.get("verified_claims") else "low")
+            result.setdefault("confidence", "high" if gated_state.get("verified_claims") else "low")
 
         writer_decision = decide_for_role("writer", state, result, task.to_dict() if task else None)
         if use_inline_handoff:
@@ -1636,11 +1784,11 @@ def build_research_rag_graph(
             )
             if requested_conc is not None:
                 try:
-                    max_conc = max(1, min(int(requested_conc), len(ordered_tasks), 4))
+                    max_conc = max(1, min(int(requested_conc), len(ordered_tasks), MAX_PER_RUN_CONCURRENT_TASKS))
                 except (TypeError, ValueError):
-                    max_conc = min(2, len(ordered_tasks))
+                    max_conc = min(2, len(ordered_tasks), MAX_PER_RUN_CONCURRENT_TASKS)
             else:
-                max_conc = min(2, len(ordered_tasks))
+                max_conc = min(2, len(ordered_tasks), MAX_PER_RUN_CONCURRENT_TASKS)
 
             all_explicit_deadlines = all(
                 t.deadline_seconds is not None and float(t.deadline_seconds) > 0 for t in ordered_tasks
@@ -1658,6 +1806,7 @@ def build_research_rag_graph(
                 max_concurrency=max_conc,
                 task_policies=policies,
                 run_timeout_seconds=run_timeout_s,
+                concurrency_limiter=GLOBAL_PROCESS_CONCURRENCY_LIMITER,
             )
 
             async def _exec(rtask: ResearchTask, _deps: Any) -> dict[str, Any]:
@@ -1884,13 +2033,42 @@ def build_research_rag_graph(
                 "branches": branch_summaries,
             }
         )
+        batch_no_new = bool(no_new_ev and prev_seen_list)
+        batch_trace_entries: list[dict[str, Any]] = [*branch_schedule_traces, canonical_dag_trace, batch_trace]
+        lead_task = ordered_tasks[0]
+        lead_meta = lead_task.metadata or {}
+        if lead_task.sender != "supervisor" and lead_meta.get("signature"):
+            handoff_receipt = {
+                "action": "agent_handoff_received",
+                "agent": "retrieval",
+                "sender": lead_task.sender,
+                "recipient": "retrieval",
+                "reason": lead_task.reason,
+                "signature": lead_meta.get("signature"),
+                "retry_count": lead_task.round_index,
+                "task_id": batch_id,
+            }
+            if lead_meta.get("decision_id"):
+                handoff_receipt["decision_id"] = lead_meta["decision_id"]
+            handoff_outcome = {
+                "action": "handoff_outcome_recorded",
+                "agent": "retrieval",
+                "sender": lead_task.sender,
+                "recipient": "retrieval",
+                "signature": lead_meta.get("signature"),
+                "decision_id": lead_meta.get("decision_id"),
+                "task_id": batch_id,
+                "outcome_status": "no_new_evidence" if batch_no_new else "evidence_retrieved",
+            }
+            batch_trace_entries = [handoff_receipt, *batch_trace_entries, handoff_outcome]
+
         batch_update: dict[str, Any] = {
             "retrieved_docs": merged_docs,
             "seen_chunks": merged_seen,
-            "no_new_evidence": bool(no_new_ev and prev_seen_list),
+            "no_new_evidence": batch_no_new,
             "tools_used": branch_tools_used,
             "agent_messages": branch_messages,
-            "reasoning_trace": [*branch_schedule_traces, canonical_dag_trace, batch_trace],
+            "reasoning_trace": batch_trace_entries,
         }
         existing_schema = dict(state.get("document_schema") or {})
         if batch_kind == "document":
@@ -2018,6 +2196,7 @@ def build_research_rag_graph(
                 comparison_plan=comparison_enabled,
                 allow_scout_handoff=_effective_scout_handoff_allowed(scoped),
                 parallel_retrieval=parallel_retrieval,
+                parallel_policy=resolved_par_policy,
                 arbiter_llm_fn=arbiter_llm_fn,
                 execution_mode=mode,
             )

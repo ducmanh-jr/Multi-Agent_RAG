@@ -8,11 +8,14 @@ inspects its own output and emits a mandatory, structured `AgentDecision` to the
 
 from __future__ import annotations
 
+import json
 import re
 from typing import Any, Callable, Mapping
 
+from core.agent_protocol import ProposedSubTask, TaskProposal
 from core.citation_audit import get_citation_audit
 from core.coordination import (
+    ALLOWED_HANDOFF_TARGETS,
     AgentDecision,
     _coerce_explicit_decision,
     _focus,
@@ -216,6 +219,42 @@ def decide_retrieval(
         for e in (state.get("reasoning_trace") or [])
     )
 
+    # 0. Strict scoped-retrieval status routing (scanned PDF -> Reader/OCR fallback; corrupt PDF -> explicit status)
+    doc_schema = update.get("document_schema") if isinstance(update.get("document_schema"), Mapping) else (
+        state.get("document_schema") if isinstance(state.get("document_schema"), Mapping) else {}
+    )
+    retrieval_scope = doc_schema.get("retrieval_scope") if isinstance(doc_schema, Mapping) else None
+    if isinstance(retrieval_scope, Mapping) and retrieval_scope.get("scope_violation_blocked"):
+        r_status = str(retrieval_scope.get("retrieval_status") or "")
+        if r_status == "NO_TEXT_CHUNKS_NEED_READER_FALLBACK":
+            return AgentDecision(
+                source_agent="retrieval",
+                action="proceed",
+                target_agent="reader",
+                reason="ocr_fallback_required",
+                parameters={
+                    "retrieval_status": r_status,
+                    "ocr_required_pdfs": list(retrieval_scope.get("ocr_required_pdfs") or []),
+                },
+                round_index=round_idx,
+                status="completed",
+                task_id=tid,
+            )
+        if r_status == "DOCUMENT_PARSE_FAILED":
+            return AgentDecision(
+                source_agent="retrieval",
+                action="proceed",
+                target_agent="reader",
+                reason="document_parse_failed",
+                parameters={
+                    "retrieval_status": r_status,
+                    "failed_pdfs": list(retrieval_scope.get("failed_pdfs") or []),
+                },
+                round_index=round_idx,
+                status="insufficient_evidence",
+                task_id=tid,
+            )
+
     # 1. Corpus genuinely exhausted (empty docs + `no_new_evidence=True`) -> autonomously request Scout if enabled
     #    When `docs` is non-empty, always pass them to Reader/Summarizer/Fact-Checker first so Fact-Checker
     #    can formulate a gap-specific Scout query if needed.
@@ -298,6 +337,21 @@ def decide_reader(
     query = str(merged.get("resolved_query") or merged.get("query") or "").strip()
 
     if ("source_units" in update) and not units and state.get("enable_reader_handoff") is not False:
+        doc_schema = merged.get("document_schema") if isinstance(merged.get("document_schema"), Mapping) else {}
+        cov_report = doc_schema.get("coverage_report") if isinstance(doc_schema.get("coverage_report"), Mapping) else {}
+        failed_pdfs = cov_report.get("failed_pdfs") or doc_schema.get("failed_pdfs") or []
+        req_count = int(cov_report.get("required_pdf_count") or 0)
+        if req_count > 0 and len(failed_pdfs) >= req_count:
+            return AgentDecision(
+                source_agent="reader",
+                action="proceed",
+                target_agent="summarizer",
+                reason="all_selected_pdfs_failed",
+                parameters={"failed_pdfs": list(failed_pdfs)},
+                round_index=round_idx,
+                status="insufficient_evidence",
+                task_id=tid,
+            )
         unread = _unread_chunks(merged)
         if unread:
             return AgentDecision(
@@ -697,17 +751,214 @@ ROLE_DECIDERS: dict[str, Callable[[Mapping[str, Any], Mapping[str, Any], Mapping
     "writer": decide_writer,
 }
 
+ROLE_DECISION_TARGETS: dict[str, set[str]] = ALLOWED_HANDOFF_TARGETS
+DEFAULT_MAX_REPLAN_ROUNDS = 3
+
+
+def _count_role_proposal_loops(state: Mapping[str, Any], role: str, target_role: str, round_index: int) -> int:
+    """Anti-loop guard counting prior corrective dispatches by `(role -> target_role)` in the current round."""
+    count = 0
+    for ev in (state.get("reasoning_trace") or []):
+        if not isinstance(ev, Mapping):
+            continue
+        raw_r = ev.get("round_index")
+        if raw_r is None:
+            raw_r = ev.get("retry_count")
+        try:
+            ev_round = int(raw_r) if raw_r is not None else -1
+        except (TypeError, ValueError):
+            ev_round = -1
+        if (
+            ev.get("action") in {"agent_handoff", "task_proposal_evaluated"}
+            and str(ev.get("sender") or ev.get("agent") or "").strip().lower() == role
+            and str(ev.get("recipient") or ev.get("target_role") or "").strip().lower() == target_role
+            and ev_round == round_index
+        ):
+            count += 1
+    return count
+
+
+def build_policy_driven_task_proposal(
+    role: str,
+    state: Mapping[str, Any],
+    update: Mapping[str, Any],
+    decision: AgentDecision,
+    *,
+    task: Mapping[str, Any] | None = None,
+    max_replan_rounds: int = DEFAULT_MAX_REPLAN_ROUNDS,
+) -> TaskProposal | None:
+    """
+    Tier 1 Specialist Planning (Default): policy-driven autonomous task decomposition.
+    Translates specialist gaps/issues into structured `ProposedSubTask`s with deterministic
+    `subtask_id`s, bounded by `ROLE_DECISION_TARGETS`, `max_replan_rounds`, and Writer/Summarizer
+    anti-loop guards.
+    """
+    if decision.action in {"proceed", "escalate_or_finalize"} or not decision.target_agent:
+        return None
+    if decision.round_index >= max_replan_rounds:
+        return None
+
+    target_role = str(decision.target_agent).strip().lower()
+    if target_role not in ROLE_DECISION_TARGETS.get(role, set()):
+        return None
+
+    if role in {"writer", "summarizer"} and _count_role_proposal_loops(state, role, target_role, decision.round_index) >= 1:
+        return None
+
+    merged = {**state, **update}
+    run_id = str(merged.get("source_run_id") or merged.get("run_id") or "").strip() or None
+    parent_tid = _task_id(task) or decision.task_id
+    round_idx = decision.round_index
+    prop_meta_base = {"run_id": run_id, "parent_task_id": parent_tid}
+
+    proposed: list[ProposedSubTask] = []
+    if role == "fact_checker" and target_role == "retrieval":
+        gaps = [g for g in (merged.get("evidence_gaps") or []) if isinstance(g, Mapping)]
+        for idx, gap in enumerate(gaps[:3]):
+            sq = str(gap.get("suggested_query") or gap.get("missing_aspect") or "").strip()
+            if not sq:
+                continue
+            aspect = str(gap.get("missing_aspect") or sq).strip()
+            target_doc = str(gap.get("target_doc_id") or gap.get("source_path") or "").strip() or None
+            proposed.append(
+                ProposedSubTask(
+                    objective=f"Retrieve missing evidence for gap: {aspect[:180]}",
+                    target_role="retrieval",
+                    target_doc_id=target_doc,
+                    target_query=sq[:220],
+                    priority=max(1, 10 - idx),
+                    budget_cost=1,
+                    deadline_seconds=60.0,
+                    metadata={**prop_meta_base, "gap_index": idx},
+                )
+            )
+        if not proposed and decision.focus:
+            for idx, fq in enumerate(decision.focus[:2]):
+                proposed.append(
+                    ProposedSubTask(
+                        objective=f"Targeted evidence retrieval: {fq[:180]}",
+                        target_role="retrieval",
+                        target_query=fq[:220],
+                        priority=max(1, 8 - idx),
+                        budget_cost=1,
+                        deadline_seconds=60.0,
+                        metadata={**prop_meta_base, "focus_index": idx},
+                    )
+                )
+    elif role == "reader" and target_role == "retrieval":
+        suggested = list((decision.parameters or {}).get("suggested_queries") or decision.focus or ())
+        for idx, sq in enumerate(suggested[:2]):
+            proposed.append(
+                ProposedSubTask(
+                    objective=f"Fetch missing table/section evidence: {str(sq)[:180]}",
+                    target_role="retrieval",
+                    target_query=str(sq)[:220],
+                    priority=max(1, 9 - idx),
+                    budget_cost=1,
+                    deadline_seconds=60.0,
+                    metadata={**prop_meta_base, "reader_request": True},
+                )
+            )
+    else:
+        focus_label = "; ".join(decision.focus[:2]) if decision.focus else decision.reason
+        proposed.append(
+            ProposedSubTask(
+                objective=f"[{role}->{target_role}] {focus_label[:200]}",
+                target_role=target_role,
+                target_query=decision.focus[0] if (target_role == "retrieval" and decision.focus) else None,
+                priority=5,
+                budget_cost=1,
+                deadline_seconds=60.0,
+                metadata={**prop_meta_base, "action": decision.action},
+            )
+        )
+
+    if not proposed:
+        return None
+
+    return TaskProposal(
+        agent=role,
+        objective=f"Address {decision.reason or decision.action}",
+        proposed_tasks=tuple(proposed),
+        expected_output=f"Grounded updates from {target_role} resolving {decision.reason or decision.action}",
+        confidence=0.8,
+        reason=decision.reason or decision.action,
+        planning_mode="policy_driven",
+        run_id=run_id,
+        parent_task_id=parent_tid,
+        round_index=round_idx,
+    )
+
+
+def build_llm_assisted_task_proposal(
+    role: str,
+    state: Mapping[str, Any],
+    decision: AgentDecision,
+    *,
+    specialist_planner_fn: Callable[[str], Any],
+    task: Mapping[str, Any] | None = None,
+) -> TaskProposal | None:
+    """
+    Tier 2 Specialist Planning (Optional, opt-in): LLM-assisted specialist planning.
+    Outputs MUST still pass deterministic Supervisor Gatekeeper `validate_task_proposal()`.
+    """
+    allowed = sorted(ROLE_DECISION_TARGETS.get(role, set()))
+    if not allowed:
+        return None
+    doc_scope = [
+        str(d.get("path") or d.get("source_path") or d.get("doc_id") or "")
+        for d in (state.get("document_scope") or [])
+        if isinstance(d, Mapping)
+    ]
+    prompt = json.dumps(
+        {
+            "role": role,
+            "query": str(state.get("query") or "")[:240],
+            "decision_action": decision.action,
+            "decision_reason": decision.reason,
+            "focus": list(decision.focus),
+            "allowed_target_roles": allowed,
+            "document_scope": doc_scope[:8],
+            "round_index": decision.round_index,
+        },
+        ensure_ascii=False,
+    )
+    try:
+        raw = specialist_planner_fn(prompt)
+        parsed = json.loads(raw) if isinstance(raw, str) else raw
+        if not isinstance(parsed, Mapping):
+            return None
+        tasks_raw = parsed.get("proposed_tasks")
+        if not isinstance(tasks_raw, list) or not tasks_raw:
+            return None
+        return TaskProposal(
+            agent=role,
+            objective=str(parsed.get("objective") or decision.reason or decision.action),
+            proposed_tasks=tuple(tasks_raw),  # type: ignore[arg-type]
+            expected_output=str(parsed.get("expected_output") or ""),
+            confidence=float(parsed.get("confidence", 0.7)),
+            reason=str(parsed.get("reason") or decision.reason or decision.action),
+            planning_mode="llm_assisted",
+            run_id=str(state.get("source_run_id") or state.get("run_id") or "").strip() or None,
+            parent_task_id=_task_id(task) or decision.task_id,
+            round_index=decision.round_index,
+        )
+    except Exception:
+        return None
+
 
 def decide_for_role(
     role: str,
     state: Mapping[str, Any],
     update: Mapping[str, Any],
     task: Mapping[str, Any] | None = None,
+    *,
+    specialist_planner_fn: Callable[[str], Any] | None = None,
 ) -> AgentDecision:
-    """Dispatch to the role-owned autonomous decision engine for any of the 6 specialist roles."""
+    """Dispatch to role-owned autonomous decision engine with 2-tier TaskProposal attachment."""
     fn = ROLE_DECIDERS.get(role)
     if fn is None:
-        return AgentDecision(
+        decision = AgentDecision(
             source_agent=role,  # type: ignore[arg-type]
             action="proceed",
             reason="completed",
@@ -715,4 +966,17 @@ def decide_for_role(
             status="completed",
             task_id=_task_id(task),
         )
-    return fn(state, update, task)
+    else:
+        decision = fn(state, update, task)
+
+    if decision.task_proposal is None and decision.action not in {"proceed", "escalate_or_finalize"}:
+        proposal: TaskProposal | None = None
+        if specialist_planner_fn is not None:
+            proposal = build_llm_assisted_task_proposal(
+                role, state, decision, specialist_planner_fn=specialist_planner_fn, task=task
+            )
+        if proposal is None:
+            proposal = build_policy_driven_task_proposal(role, state, update, decision, task=task)
+        if proposal is not None:
+            decision.task_proposal = proposal.to_dict()
+    return decision

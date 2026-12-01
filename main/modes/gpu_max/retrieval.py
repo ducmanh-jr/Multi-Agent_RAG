@@ -18,7 +18,10 @@ from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
 from agents.agent1_retrieval.tools.semantic_pipeline import (
     boost_entities_tables_and_equations,
     build_cross_lingual_subqueries,
+    build_retrieval_scope_metadata,
     extract_searchable_figure_chunks,
+    merge_retrieval_scope_into_schema,
+    resolve_scoped_retrieval_pool,
 )
 from core.base_agent import BaseAgent
 from core.schemas import RouterPlanOutput
@@ -89,27 +92,20 @@ class GPUMaxRetrievalAgent(BaseAgent):
             except Exception as exc:
                 self.logger.info(f"[GPU Max Retrieval] Using local Supervisor sub_queries ({exc})")
 
-        # 1. Scope strictly to user-selected PDF(s) if provided
-        pdf_chunks: list[dict[str, Any]] = []
-        for p in pdf_paths:
-            if p and os.path.exists(p):
-                chunks = load_or_parse_selected_pdf(p)
-                if chunks:
-                    pdf_chunks.extend(chunks)
-        figure_chunks = extract_searchable_figure_chunks(pdf_paths)
-        if figure_chunks:
-            existing_cids = {c.get("id") for c in pdf_chunks if isinstance(c, dict)}
-            pdf_chunks.extend(fc for fc in figure_chunks if fc.get("id") not in existing_cids)
-        if pdf_chunks:
-            active_fts = SQLiteFTS5Searcher()
-            active_bm25 = SimpleBM25()
-            active_fts.fit(pdf_chunks)
-            active_bm25.fit(pdf_chunks)
-            active_pool = pdf_chunks
-        else:
-            active_fts = self.fts5_searcher
-            active_bm25 = self.bm25_fallback
-            active_pool = self.corpus_docs
+        # 1. Scope strictly to user-selected PDF(s) if provided (NEVER leak global corpus when scoped!)
+        scope = resolve_scoped_retrieval_pool(
+            pdf_paths,
+            global_fts=self.fts5_searcher,
+            global_bm25=self.bm25_fallback,
+            global_pool=self.corpus_docs,
+            loader=load_or_parse_selected_pdf,
+            include_figures=True,
+        )
+        active_fts = scope["active_fts"]
+        active_bm25 = scope["active_bm25"]
+        active_pool = scope["active_pool"]
+        pdf_chunks = scope["pdf_chunks"]
+        scope_meta = build_retrieval_scope_metadata(scope)
 
         # 2. Multi-query hybrid search (with cross-lingual VI<->EN & structural bridging)
         effective_q = str(state.get("resolved_query") or query).strip() or query
@@ -160,7 +156,8 @@ class GPUMaxRetrievalAgent(BaseAgent):
                 "cross_lingual_queries": bridged,
                 "dense": {"status": "disabled"},
                 "rerank": {"status": "disabled"},
-                "scoped_to_selected_pdf": bool(pdf_chunks),
+                "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
+                "retrieval_scope": scope_meta,
                 "sub_queries": search_queries,
                 "retrieved_count": len(fresh_docs),
             },
@@ -172,6 +169,7 @@ class GPUMaxRetrievalAgent(BaseAgent):
             "retrieved_docs": fresh_docs,
             "seen_chunks": all_seen,
             "no_new_evidence": no_new_evidence,
+            "document_schema": merge_retrieval_scope_into_schema(state, scope),
             "reasoning_trace": [trace],
         }
 

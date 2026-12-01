@@ -20,7 +20,13 @@ from typing import Any, Callable, Mapping, Optional
 
 from langgraph.graph import END
 
-from core.agent_protocol import AgentTask, make_agent_message
+from core.agent_protocol import (
+    AgentTask,
+    TaskProposal,
+    TaskProposalValidationResult,
+    make_agent_message,
+    validate_task_proposal,
+)
 from core.comparison_plan import comparison_schedule
 from core.config import agent_inference_mode, get_run_settings
 from core.coordination import (
@@ -34,6 +40,7 @@ from core.figure_qa import figure_context
 from core.provider_router import is_gemini_permitted
 from core.research_dag import replan_research_dag_for_gaps
 from core.state import AgentState
+from core.task_scheduler import ParallelPolicy, resolve_parallel_policy, should_enable_parallel_dispatch
 from utils.logger import logger
 
 
@@ -289,12 +296,108 @@ def _next_default_role(
     return END
 
 
+def _collect_document_scope_ids(state: Mapping[str, Any]) -> list[str]:
+    scope_ids: list[str] = []
+    for item in (state.get("document_scope") or []):
+        if isinstance(item, Mapping):
+            for k in ("doc_id", "document_scope_id", "id", "path", "source_path"):
+                v = str(item.get(k) or "").strip()
+                if v and v not in scope_ids:
+                    scope_ids.append(v)
+        elif isinstance(item, str) and item.strip() and item.strip() not in scope_ids:
+            scope_ids.append(item.strip())
+    for p in (state.get("pdf_paths") or []):
+        if isinstance(p, str) and p.strip() and p.strip() not in scope_ids:
+            scope_ids.append(p.strip())
+    single = str(state.get("pdf_path") or "").strip()
+    if single and single not in scope_ids:
+        scope_ids.append(single)
+    return scope_ids
+
+
+def evaluate_task_proposal(
+    proposal: TaskProposal | Mapping[str, Any],
+    state: Mapping[str, Any],
+    *,
+    remaining_budget: int | None = None,
+    parent_task_id: str | None = None,
+    correlation_id: str | None = None,
+    budget_category: str | None = None,
+) -> tuple[TaskProposalValidationResult, list[AgentTask], dict[str, Any]]:
+    """
+    Supervisor Gatekeeper evaluator for specialist `TaskProposal`s.
+    Validates role permissions, document_scope isolation, cycle-free dependencies,
+    deduplication, and remaining task budget -> returns `(verdict, approved_agent_tasks, audit_trace)`.
+    """
+    prop = proposal if isinstance(proposal, TaskProposal) else TaskProposal.from_dict(proposal)
+    scope_ids = _collect_document_scope_ids(state)
+
+    existing_ids: set[str] = set()
+    for tid in (state.get("committed_task_commits") or {}).keys():
+        existing_ids.add(str(tid))
+    dag_meta = (state.get("document_schema") or {}).get("research_dag") if isinstance(state.get("document_schema"), Mapping) else None
+    if isinstance(dag_meta, Mapping):
+        for n in (dag_meta.get("nodes") or []):
+            if isinstance(n, Mapping) and n.get("id"):
+                existing_ids.add(str(n["id"]))
+
+    if remaining_budget is None:
+        if isinstance(dag_meta, Mapping):
+            b_cfg = dag_meta.get("budget") if isinstance(dag_meta.get("budget"), Mapping) else {}
+            max_t = int(b_cfg.get("max_tasks", 16) or 16)
+            total_t = int(dag_meta.get("total_tasks", len(dag_meta.get("nodes") or [])) or 0)
+            remaining_budget = max(0, max_t - total_t)
+        else:
+            remaining_budget = 6
+
+    verdict = validate_task_proposal(
+        prop,
+        document_scope_ids=scope_ids,
+        existing_task_ids=existing_ids,
+        remaining_budget=remaining_budget,
+    )
+
+    run_id = prop.run_id or (str(state.get("run_id") or "").strip() or None)
+    approved_tasks = [
+        st.to_agent_task(
+            sender=prop.agent,
+            reason=prop.reason or "task_proposal_approved",
+            round_index=prop.round_index,
+            parent_task_id=parent_task_id or prop.parent_task_id,
+            correlation_id=correlation_id or prop.proposal_id,
+            run_id=run_id,
+            proposal_id=prop.proposal_id,
+            budget_category=budget_category,
+        )
+        for st in verdict.approved_tasks
+    ]
+
+    audit_trace = {
+        "node": "SupervisorHub",
+        "agent": prop.agent,
+        "action": "task_proposal_evaluated",
+        "proposal_id": prop.proposal_id,
+        "planning_mode": prop.planning_mode,
+        "verdict": verdict.decision,
+        "approved_count": len(approved_tasks),
+        "rejected_count": len(verdict.rejected_tasks),
+        "approved_task_ids": [t.task_id for t in approved_tasks],
+        "rejected_tasks": list(verdict.rejected_tasks),
+        "budget_consumed": verdict.budget_consumed,
+        "remaining_budget": remaining_budget,
+        "reasons": list(verdict.reasons),
+        "round_index": prop.round_index,
+    }
+    return verdict, approved_tasks, audit_trace
+
+
 def supervisor_hub_step(
     state: AgentState,
     *,
     comparison_plan: bool = False,
     allow_scout_handoff: bool = False,
-    parallel_retrieval: bool = False,
+    parallel_retrieval: bool | None = False,
+    parallel_policy: ParallelPolicy | str | None = None,
     arbiter_llm_fn: Optional[Callable[[str], Any]] = None,
     execution_mode: Optional[str] = None,
 ) -> dict[str, Any]:
@@ -526,22 +629,104 @@ def supervisor_hub_step(
                 schema["research_dag"] = replanned
                 updates["document_schema"] = schema
                 updates["dag_round_index"] = int(replanned.get("round_index", state.get("dag_round_index") or 0))
-                if replanned.get("added_gap_tasks", 0) > 0:
+                if replanned.get("budget_exhausted"):
+                    updates["budget_exhausted"] = True
+                    updates["verification_incomplete"] = True
+                    updates["research_completed"] = False
+                    trace.append({
+                        "agent": "task_scheduler",
+                        "action": "research_dag_budget_exhausted",
+                        "round_index": replanned["round_index"],
+                        "replan_status": replanned.get("replan_status"),
+                        "reasons": replanned.get("budget_exhaustion_reasons") or [],
+                    })
+                elif replanned.get("added_gap_tasks", 0) > 0:
                     trace.append({
                         "agent": "task_scheduler",
                         "action": "research_dag_replanned",
                         "round_index": replanned["round_index"],
                         "added_gap_tasks": replanned["added_gap_tasks"],
+                        "added_round_tasks": replanned.get("added_round_tasks", 0),
                         "total_tasks": replanned["total_tasks"],
                     })
+
+        # Evaluate structured `TaskProposal` if attached to specialist's approved decision
+        raw_proposal = raw_decision.get("task_proposal") if isinstance(raw_decision, Mapping) else None
+        dispatched_tasks: list[AgentTask] = [next_task]
+        dispatched_next_node = _ROLE_TO_NODE[next_role]
+        if isinstance(raw_proposal, Mapping):
+            prop_verdict, prop_tasks, prop_audit = evaluate_task_proposal(
+                raw_proposal,
+                state,
+                parent_task_id=parent_task_id,
+                correlation_id=correlation_id,
+                budget_category=budget_cat,
+            )
+            trace.append(prop_audit)
+            messages.append(make_agent_message(
+                sender="supervisor",
+                recipient=last_role,
+                kind="decision_approved" if prop_verdict.decision != "rejected" else "decision_rejected",
+                action="task_proposal_evaluated",
+                reason=prop_verdict.decision,
+                task_id=parent_task_id,
+                parent_task_id=parent_task_id,
+                correlation_id=correlation_id,
+                run_id=run_id,
+                summary={
+                    "proposal_id": prop_verdict.proposal_id,
+                    "verdict": prop_verdict.decision,
+                    "approved_count": len(prop_tasks),
+                    "rejected_count": len(prop_verdict.rejected_tasks),
+                },
+                round_index=attempt,
+            ))
+            existing_props = list(state.get("task_proposals") or [])
+            existing_props.append(prop_audit)
+            updates["task_proposals"] = existing_props
+            resolved_prop_par_policy = resolve_parallel_policy(parallel_retrieval, parallel_policy)
+            if (
+                resolved_prop_par_policy != ParallelPolicy.DISABLED
+                and len(prop_tasks) >= 2
+                and all(pt.role == "retrieval" for pt in prop_tasks)
+                and next_role == "retrieval"
+            ):
+                dispatched_tasks = [
+                    AgentTask(
+                        task_id=pt.task_id,
+                        role=pt.role,
+                        objective=pt.objective,
+                        sender=last_role,
+                        reason=approved_handoff.reason,
+                        focus=pt.focus or approved_handoff.focus,
+                        source_ids=pt.source_ids,
+                        budget_category=budget_cat,
+                        round_index=attempt,
+                        metadata={**pt.metadata, **task_meta, "parallel_batch": True, "batch_kind": "sub_query"},
+                        parent_task_id=parent_task_id,
+                        correlation_id=correlation_id,
+                        run_id=run_id,
+                        dependencies=pt.dependencies,
+                        depends_on_success=pt.depends_on_success,
+                        depends_on_terminal=pt.depends_on_terminal,
+                        priority=pt.priority,
+                        deadline_seconds=pt.deadline_seconds or 60.0,
+                        deadline_at=pt.deadline_at,
+                    )
+                    for pt in prop_tasks
+                ]
+                dispatched_next_node = "parallel_dispatch_node"
+            elif len(prop_tasks) == 1 and prop_tasks[0].role == next_role:
+                task_meta["proposal_id"] = prop_verdict.proposal_id
+                task_meta["approved_subtask_id"] = prop_tasks[0].task_id
 
         handoff_trace = {
             **approved_handoff.as_trace(),
             "agent": last_role,
             "retry_count": attempt,
             "budget_category": budget_cat,
-            "task_id": next_task.task_id,
-            "parent_task_id": next_task.parent_task_id,
+            "task_id": dispatched_tasks[0].task_id,
+            "parent_task_id": dispatched_tasks[0].parent_task_id,
         }
         if origin_task_id:
             handoff_trace["origin_task_id"] = origin_task_id
@@ -552,32 +737,34 @@ def supervisor_hub_step(
             "node": "SupervisorHub",
             "action": "supervisor_hub_dispatched",
             "next_role": next_role,
-            "next_node": _ROLE_TO_NODE[next_role],
+            "next_node": dispatched_next_node,
             "reason": approved_handoff.reason,
-            "policy_source": "agent_decision",
-            "task_id": next_task.task_id,
-            "parent_task_id": next_task.parent_task_id,
-            "correlation_id": next_task.correlation_id,
+            "policy_source": "task_proposal_approved" if dispatched_next_node == "parallel_dispatch_node" else "agent_decision",
+            "task_id": dispatched_tasks[0].task_id,
+            "task_ids": [t.task_id for t in dispatched_tasks],
+            "parent_task_id": dispatched_tasks[0].parent_task_id,
+            "correlation_id": dispatched_tasks[0].correlation_id,
             "round_index": attempt,
         })
-        messages.append(make_agent_message(
-            sender="supervisor",
-            recipient=next_role,
-            kind="task_assigned",
-            action=str((raw_decision or {}).get("action") or approved_handoff.reason),
-            reason=approved_handoff.reason,
-            task_id=next_task.task_id,
-            parent_task_id=next_task.parent_task_id,
-            correlation_id=next_task.correlation_id,
-            run_id=run_id,
-            focus=approved_handoff.focus,
-            summary={"retry_count": attempt, "budget_category": budget_cat},
-            round_index=attempt,
-        ))
+        for dtask in dispatched_tasks:
+            messages.append(make_agent_message(
+                sender="supervisor",
+                recipient=dtask.role,
+                kind="task_assigned",
+                action=str((raw_decision or {}).get("action") or approved_handoff.reason),
+                reason=approved_handoff.reason,
+                task_id=dtask.task_id,
+                parent_task_id=dtask.parent_task_id,
+                correlation_id=dtask.correlation_id,
+                run_id=run_id,
+                focus=dtask.focus or approved_handoff.focus,
+                summary={"retry_count": attempt, "budget_category": budget_cat},
+                round_index=attempt,
+            ))
         updates.update({
             "retry_count": attempt,
             "handoff_budgets": updated_budgets,
-            "pending_tasks": [next_task.to_dict()],
+            "pending_tasks": [t.to_dict() for t in dispatched_tasks],
             "agent_messages": messages,
             "reasoning_trace": trace,
         })
@@ -749,10 +936,12 @@ def supervisor_hub_step(
             }
             handoff_budget_cat = "revise"
 
-    # Controlled parallel multi-task dispatch from Supervisor Hub when `parallel_retrieval=True`
-    # and initial retrieval fans out across ≥2 independent documents or ≥2 independent sub-queries.
+    # Controlled parallel multi-task dispatch from Supervisor Hub under tri-state `ParallelPolicy`
+    # (`AUTO` / `ENABLED` / `DISABLED`) when >=2 independent documents or >=2 independent sub-queries exist
+    # and budget has not been exhausted.
+    resolved_par_policy = resolve_parallel_policy(parallel_retrieval, parallel_policy)
     if (
-        parallel_retrieval
+        resolved_par_policy != ParallelPolicy.DISABLED
         and not comparison_plan
         and next_role == "retrieval"
         and round_idx == 0
@@ -766,10 +955,22 @@ def supervisor_hub_step(
             q.strip() for q in (state.get("sub_queries") or [])
             if isinstance(q, str) and q.strip()
         ))
+        dag_info = (state.get("document_schema") or {}).get("research_dag") if isinstance(state.get("document_schema"), Mapping) else {}
+        dag_budget = dag_info.get("budget") if isinstance(dag_info, Mapping) and isinstance(dag_info.get("budget"), Mapping) else {}
+        rem_budget = max(0, int(dag_budget.get("max_tasks", 16) or 16) - int(dag_info.get("total_tasks", 0) or 0)) if isinstance(dag_info, Mapping) else 6
+        indep_count = max(len(sub_queries), len(selected_pdfs))
+        can_parallel = should_enable_parallel_dispatch(
+            resolved_par_policy,
+            independent_task_count=indep_count,
+            budget_remaining=rem_budget,
+            budget_exhausted=bool(state.get("budget_exhausted") or (dag_info.get("budget_exhausted") if isinstance(dag_info, Mapping) else False)),
+        )
         parallel_tasks: list[AgentTask] = []
         batch_kind = ""
         batch_id = ""
-        if len(sub_queries) >= 2:
+        if not can_parallel:
+            pass
+        elif len(sub_queries) >= 2:
             batch_kind = "sub_query"
             selected_subs = sub_queries[:3]
             batch_hash = hashlib.sha256(

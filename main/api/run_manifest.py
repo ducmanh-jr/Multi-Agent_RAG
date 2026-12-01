@@ -5,6 +5,7 @@ from typing import Any
 from core.config import RunConfig, use_run_config
 from core.comparison_plan import COMPARISON_SCHEDULE
 from core.coordination import reflection_limit
+from core.task_scheduler import ParallelPolicy, resolve_parallel_policy
 from core.token_usage import TOKEN_BUDGET_EXHAUSTED, TOKEN_USAGE_ACTION
 from core.worker_observations import PROVIDER_INFERENCE_ACTION, WORKER_INFERENCE_ACTION
 from modes.registry import normalize_mode, resolve_agent_modes
@@ -15,7 +16,10 @@ RUN_MANIFEST_ACTION = "run_manifest"
 
 def manifest_event(
     config: RunConfig, *, mode: str | None, auto_scout: bool, scout_enabled: bool,
-    reflection_loops: int | None, parallel_retrieval: bool = False, comparison_plan: bool = False,
+    reflection_loops: int | None, parallel_retrieval: bool | None = False,
+    parallel_policy: ParallelPolicy | str | None = None,
+    independent_task_count: int = 1,
+    comparison_plan: bool = False,
     token_budget: int | None = None,
     supervisor_mode: str | None = None,
 ) -> dict[str, Any]:
@@ -31,12 +35,17 @@ def manifest_event(
         ).strip().lower() == "pipeline"
         else "hub"
     )
+    resolved_policy = resolve_parallel_policy(parallel_retrieval, parallel_policy)
+    effective_parallel = (
+        resolved_policy == ParallelPolicy.ENABLED
+        or (resolved_policy == ParallelPolicy.AUTO and int(independent_task_count) >= 2)
+    )
     agent_modes = resolve_agent_modes(config, mode)
-    parallel_pilot_enabled = bool(parallel_retrieval and agent_modes["retrieval"] == "cpu_min")
+    parallel_pilot_enabled = bool(effective_parallel and agent_modes["retrieval"] == "cpu_min")
     parallel_mode = (
         "cpu_min_pilot"
         if parallel_pilot_enabled
-        else ("research_dag" if parallel_retrieval else "disabled")
+        else ("research_dag" if effective_parallel else "disabled")
     )
     # Allowlist replay metadata. RunConfig also contains provider credentials and private paths.
     return {
@@ -63,8 +72,9 @@ def manifest_event(
                 "reranker": config.RERANKER_MODEL,
             },
             "retrieval": {
-                "parallel_requested": bool(parallel_retrieval),
-                "parallel_enabled": bool(parallel_retrieval),
+                "parallel_policy": resolved_policy.value,
+                "parallel_requested": bool(effective_parallel),
+                "parallel_enabled": bool(effective_parallel),
                 "parallel_mode": parallel_mode,
                 "parallel_pilot_cpu_min": parallel_pilot_enabled,
                 "dense_enabled": config.GPU_FINETUNE_DENSE_ENABLED,

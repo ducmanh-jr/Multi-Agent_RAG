@@ -25,7 +25,7 @@ from core.comparison_plan import (
 from core.config import RunConfig
 from core.graph import build_research_rag_graph, resolve_next_node_after_checkpoint
 from core.supervisor import supervisor_planner
-from core.task_scheduler import ScheduleTimeoutError
+from core.task_scheduler import ParallelPolicy, ScheduleTimeoutError, resolve_parallel_policy, should_enable_parallel_dispatch
 from core.token_usage import RunTokenLedger, capture_token_usage
 from core.worker_observations import capture_worker_observations, drain_worker_observations
 from utils.language import localized_status_message, resolve_language_bundle
@@ -63,6 +63,12 @@ CHECKPOINT_STATE_KEYS = (
     "handoff_budget_limits",
     "dag_round_index",
     "draft_revision_needed",
+    "budget_exhausted",
+    "verification_incomplete",
+    "research_completed",
+    "publication_policy",
+    "committed_task_commits",
+    "task_proposals",
     "supervisor_mode",
     "enable_retrieval_strategy_switch",
     "pending_tasks",
@@ -166,7 +172,8 @@ class ResearchRequest:
     max_reflection_loops: int | None = None
     chat_history: list[dict[str, str]] = field(default_factory=list)
     session_id: str | None = None
-    parallel_retrieval: bool = False
+    parallel_retrieval: bool | None = None
+    parallel_policy: ParallelPolicy = ParallelPolicy.AUTO
     comparison_plan: bool = False
     comparison_timeout_seconds: float = field(default_factory=resolve_comparison_timeout_seconds)
     token_budget: int | None = None
@@ -299,7 +306,14 @@ class ResearchRunService:
         comparison_plan = bool(manifest_cfg.get("comparison_plan_requested", False))
         retrieval_cfg = manifest_cfg.get("retrieval") if isinstance(manifest_cfg.get("retrieval"), dict) else {}
         limits_cfg = manifest_cfg.get("limits") if isinstance(manifest_cfg.get("limits"), dict) else {}
-        parallel_retrieval = bool(retrieval_cfg.get("parallel_requested", True))
+        saved_policy = resolve_parallel_policy(
+            retrieval_cfg.get("parallel_requested") if "parallel_policy" not in retrieval_cfg else None,
+            retrieval_cfg.get("parallel_policy"),
+        )
+        parallel_retrieval = (
+            True if saved_policy == ParallelPolicy.ENABLED
+            else (False if saved_policy == ParallelPolicy.DISABLED else None)
+        )
         auto_scout = bool(manifest_cfg.get("auto_scout_requested", False))
         max_reflection_loops = limits_cfg.get("requested_reflection_loops")
         if max_reflection_loops is None and "max_reflection_loops" in ckpt_state:
@@ -332,6 +346,7 @@ class ResearchRunService:
             max_reflection_loops=max_reflection_loops,
             chat_history=saved_chat_history,
             parallel_retrieval=parallel_retrieval,
+            parallel_policy=saved_policy,
             comparison_plan=comparison_plan,
             comparison_timeout_seconds=comparison_timeout_seconds,
             token_budget=token_budget,
@@ -372,9 +387,16 @@ class ResearchRunService:
             ).strip().lower() == "pipeline"
             else "hub"
         )
+        resolved_parallel_policy = resolve_parallel_policy(request.parallel_retrieval, request.parallel_policy)
+        initial_independent_count = max(
+            len(sources),
+            len(supervisor_planner.plan_query(request.query).sub_queries),
+        )
         admission = manifest_event(
             request.config, mode=request.mode, auto_scout=request.auto_scout, scout_enabled=scout_enabled,
             reflection_loops=request.max_reflection_loops, parallel_retrieval=request.parallel_retrieval,
+            parallel_policy=resolved_parallel_policy,
+            independent_task_count=initial_independent_count,
             comparison_plan=request.comparison_plan,
             token_budget=request.token_budget,
             supervisor_mode=effective_supervisor_mode,
@@ -553,11 +575,19 @@ class ResearchRunService:
                     request.resume_start_at_node not in {END, "__end__"}
                     and await asyncio.to_thread(db.run_is_processing, run_id)
                 ):
+                    resolved_par_policy = resolve_parallel_policy(request.parallel_retrieval, request.parallel_policy)
+                    effective_par_flag = should_enable_parallel_dispatch(
+                        resolved_par_policy,
+                        independent_task_count=max(
+                            len(paths),
+                            len(supervisor_planner.plan_query(request.query).sub_queries),
+                        ),
+                    )
                     graph_kwargs: dict[str, Any] = {
                         "mode": request.mode,
                         "run_config": request.config,
                         "auto_scout": request.auto_scout and not sources,
-                        "parallel_retrieval": request.parallel_retrieval,
+                        "parallel_retrieval": effective_par_flag if request.parallel_retrieval is not None else request.parallel_retrieval,
                         "comparison_plan": request.comparison_plan,
                     }
                     try:
@@ -565,10 +595,18 @@ class ResearchRunService:
                         _accepts_sup = "supervisor_mode" in _sig_params or any(
                             p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig_params.values()
                         )
+                        _accepts_pol = "parallel_policy" in _sig_params or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in _sig_params.values()
+                        )
                     except (TypeError, ValueError):
                         _accepts_sup = False
+                        _accepts_pol = False
                     if _accepts_sup:
                         graph_kwargs["supervisor_mode"] = state.get("supervisor_mode") or effective_supervisor_mode
+                    if _accepts_pol:
+                        graph_kwargs["parallel_policy"] = resolved_par_policy
+                    else:
+                        graph_kwargs["parallel_retrieval"] = effective_par_flag
                     if request.auto_scout and sources:
                         graph_kwargs["allow_scout_handoff"] = True
                     if request.resume_start_at_node:

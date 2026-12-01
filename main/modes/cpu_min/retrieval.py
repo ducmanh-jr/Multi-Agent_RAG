@@ -22,9 +22,12 @@ from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
 from agents.agent1_retrieval.tools.semantic_pipeline import (
     boost_entities_tables_and_equations,
     build_cross_lingual_subqueries,
+    build_retrieval_scope_metadata,
     extract_searchable_figure_chunks,
     find_referenced_table_chunks,
     find_referenced_theorem_chunks,
+    merge_retrieval_scope_into_schema,
+    resolve_scoped_retrieval_pool,
 )
 from core.base_agent import BaseAgent
 from core.comparison_plan import (
@@ -231,51 +234,20 @@ class CPUMinRetrievalAgent(BaseAgent):
             f"PDFs={len(pdf_paths)} | IsSummary={is_summary_query} | Retry={retry_count}"
         )
 
-        # 1. Scope strictly to user-selected PDF(s) if provided, else global corpus
-        pdf_chunks: list[dict[str, Any]] = []
-        for p in pdf_paths:
-            raise_if_task_cancelled("cpu_min_pdf_parse")
-            if p and os.path.exists(p):
-                chunks = load_or_parse_selected_pdf(p)
-                if chunks:
-                    pdf_chunks.extend(chunks)
-        raise_if_task_cancelled("cpu_min_figure_chunks")
-        figure_chunks = extract_searchable_figure_chunks(pdf_paths)
-        if figure_chunks:
-            existing_cids = {c.get("id") for c in pdf_chunks if isinstance(c, dict)}
-            pdf_chunks.extend(fc for fc in figure_chunks if fc.get("id") not in existing_cids)
-
-        if pdf_chunks:
-            # Cache active index by resolved file paths + content hashes to guarantee zero cross-run leakage
-            # even when two concurrent runs inspect distinct PDFs sharing the same filename.
-            path_sig = "|".join(os.path.abspath(str(p)) for p in pdf_paths if p)
-            sha_sig = "|".join(
-                dict.fromkeys(str(c.get("document_sha256") or "") for c in pdf_chunks if isinstance(c, dict))
-            )
-            cache_key = f"{path_sig}::{sha_sig}::{len(pdf_chunks)}::{pdf_chunks[0].get('id')}::{pdf_chunks[-1].get('id')}"
-            with self._cache_lock:
-                cached_entry = self._doc_index_cache.get(cache_key)
-            if cached_entry is not None:
-                active_fts, active_bm25, active_pool = cached_entry
-            else:
-                raise_if_task_cancelled("cpu_min_index_fit")
-                built_fts = SQLiteFTS5Searcher()
-                built_bm25 = SimpleBM25()
-                built_fts.fit(pdf_chunks)
-                built_bm25.fit(pdf_chunks)
-                with self._cache_lock:
-                    if cache_key in self._doc_index_cache:
-                        active_fts, active_bm25, active_pool = self._doc_index_cache[cache_key]
-                        built_fts.close()
-                    else:
-                        if len(self._doc_index_cache) >= 8:
-                            self._doc_index_cache.pop(next(iter(self._doc_index_cache)))
-                        self._doc_index_cache[cache_key] = (built_fts, built_bm25, pdf_chunks)
-                        active_fts, active_bm25, active_pool = built_fts, built_bm25, pdf_chunks
-        else:
-            active_fts = self.fts5_searcher
-            active_bm25 = self.bm25_fallback
-            active_pool = self.corpus_docs
+        # 1. Scope strictly to user-selected PDF(s) if provided, else global corpus (NEVER leak global corpus when scoped!)
+        scope = resolve_scoped_retrieval_pool(
+            pdf_paths,
+            global_fts=self.fts5_searcher,
+            global_bm25=self.bm25_fallback,
+            global_pool=self.corpus_docs,
+            loader=load_or_parse_selected_pdf,
+            include_figures=True,
+        )
+        active_fts = scope["active_fts"]
+        active_bm25 = scope["active_bm25"]
+        active_pool = scope["active_pool"]
+        pdf_chunks = scope["pdf_chunks"]
+        scope_meta = build_retrieval_scope_metadata(scope)
 
         schedules = []
 
@@ -439,6 +411,8 @@ class CPUMinRetrievalAgent(BaseAgent):
                 "tools_used": tool_loop["tools_used"],
                 "top_k": top_k,
                 "docs_scoped": len(pdf_paths),
+                "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
+                "retrieval_scope": scope_meta,
                 "is_summary_query": is_summary_query,
                 "cross_lingual_queries": build_cross_lingual_subqueries(str(state.get("resolved_query") or clean_q), active_pool),
                 "dense": {"status": "disabled"},
@@ -455,5 +429,6 @@ class CPUMinRetrievalAgent(BaseAgent):
             "seen_chunks": all_seen,
             "no_new_evidence": no_new_evidence,
             "tools_used": tool_loop["tools_used"],
+            "document_schema": merge_retrieval_scope_into_schema(state, scope),
             "reasoning_trace": [*schedules, trace],
         }

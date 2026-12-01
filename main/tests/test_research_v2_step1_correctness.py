@@ -60,7 +60,10 @@ def _strip_runtime_timing(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         item = {
             k: v for k, v in ev.items()
-            if k not in {"duration", "duration_sec", "timestamp", "elapsed_ms", "run_id", "correlation_id"}
+            if k not in {
+                "duration", "duration_sec", "timestamp", "elapsed_ms",
+                "run_id", "correlation_id", "proposal_id", "approved_task_ids",
+            }
         }
         cleaned.append(item)
     return cleaned

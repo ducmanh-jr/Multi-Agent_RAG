@@ -2645,54 +2645,138 @@ def specialist_nli(pairs, client, *, finetuned):
     return ordered_results
 
 
-def _snap_slice_to_word_boundaries(text: str, start: int, end: int) -> str:
-    """Adjusts `[start:end]` so it never begins or ends mid-word (preserving verbatim `(?<!\\w)...(?!\\w)` matches)."""
+def _snap_slice_to_word_boundaries(
+    text: str,
+    start: int,
+    end: int,
+    *,
+    max_chars: int | None = None,
+    anchor_start: int | None = None,
+    anchor_end: int | None = None,
+) -> str:
+    """
+    Adjusts `[start:end]` to clean word boundaries while strictly honoring priority order:
+      1. NEVER exceed `max_chars` (hard invariant when `max_chars` is provided).
+      2. Preserve the matched claim/numeric anchor (`anchor_start..anchor_end`) whenever it fits.
+      3. Snap to word boundaries so verbatim `(?<!\\w)...(?!\\w)` checks never fail on mid-word cuts.
+      4. If a single unbroken token exceeds `max_chars`, hard-truncate cleanly to `max_chars`.
+    """
     n = len(text)
+    if n == 0:
+        return ""
+    limit = max(1, int(max_chars)) if max_chars is not None else None
     s = max(0, min(start, n))
     e = max(s, min(end, n))
-    if s > 0 and s < n and text[s].isalnum() and text[s - 1].isalnum():
-        # Snap left up to 24 chars to start of the word; otherwise advance right past partial word
+    if limit is not None and (e - s) > limit:
+        if anchor_start is not None:
+            a_s = max(0, min(anchor_start, n))
+            a_e = max(a_s, min(anchor_end if anchor_end is not None else a_s, n))
+            if (a_e - a_s) >= limit:
+                s, e = a_s, min(n, a_s + limit)
+            else:
+                pad = (limit - (a_e - a_s)) // 2
+                s = max(0, a_s - pad)
+                e = min(n, s + limit)
+                s = max(0, e - limit)
+        else:
+            e = min(n, s + limit)
+
+    # 1. Handle leading mid-word cut
+    if 0 < s < n and text[s].isalnum() and text[s - 1].isalnum():
         back = s
         while back > 0 and (s - back) < 24 and text[back - 1].isalnum():
             back -= 1
-        if back == 0 or not text[back - 1].isalnum():
+        word_start_clean = back == 0 or not text[back - 1].isalnum()
+        fwd_s = s
+        while fwd_s < e and text[fwd_s].isalnum():
+            fwd_s += 1
+        anchor_inside_left = anchor_start is not None and back <= anchor_start < fwd_s
+        if word_start_clean and (anchor_inside_left or limit is None or (e - back) <= limit):
             s = back
-        else:
-            while s < e and text[s].isalnum():
+        elif fwd_s < e:
+            s = fwd_s
+            while s < e and text[s].isspace():
                 s += 1
+
+    # 2. Handle trailing mid-word cut
     if 0 < e < n and text[e - 1].isalnum() and text[e].isalnum():
         fwd = e
         while fwd < n and (fwd - e) < 24 and text[fwd].isalnum():
             fwd += 1
-        if fwd == n or not text[fwd].isalnum():
+        word_end_clean = fwd == n or not text[fwd].isalnum()
+        back_e = e
+        while back_e > s and text[back_e - 1].isalnum():
+            back_e -= 1
+        anchor_inside_right = anchor_end is not None and back_e < anchor_end <= fwd
+        if word_end_clean and (anchor_inside_right or limit is None or (fwd - s) <= limit):
             e = fwd
-        else:
-            while e > s and text[e - 1].isalnum():
-                e -= 1
-    return text[s:e].strip()
+        elif back_e > s:
+            e = back_e
+
+    # 3. Trim back within `limit` on word boundaries if anchor-preserving snap exceeded `limit`
+    if limit is not None and (e - s) > limit:
+        a_s = max(s, min(anchor_start, e)) if anchor_start is not None else s
+        a_e = max(a_s, min(anchor_end if anchor_end is not None else a_s, e)) if anchor_start is not None else s
+        # Trim the side farther from the anchor first along word boundaries
+        if (a_s - s) >= (e - a_e):
+            # Trim left side rightward until `(e - s) <= limit`
+            min_s = e - limit
+            cand_s = min(min_s, a_s)
+            while cand_s < e and cand_s > 0 and text[cand_s].isalnum() and text[cand_s - 1].isalnum():
+                cand_s += 1
+            while cand_s < e and text[cand_s].isspace():
+                cand_s += 1
+            if cand_s < e:
+                s = cand_s
+        if (e - s) > limit:
+            max_e = s + limit
+            cand_e = max(max_e, a_e) if (a_e - s) <= limit else max_e
+            cand_e = min(cand_e, s + limit)
+            while cand_e > s and cand_e < n and text[cand_e - 1].isalnum() and text[cand_e].isalnum():
+                cand_e -= 1
+            if cand_e > s:
+                e = cand_e
+
+    out = text[s:e].strip()
+    if limit is not None and len(out) > limit:
+        # Priority #4: single oversized token > max_chars -> hard cap while preserving anchor start
+        if anchor_start is not None and s <= anchor_start < e:
+            rel_a = max(0, anchor_start - s)
+            if rel_a + limit <= len(out):
+                return out[rel_a : rel_a + limit]
+        return out[:limit]
+    return out
 
 
 def _extract_focused_evidence_window(claim_text: str, full_evidence: str, max_chars: int = 900) -> str:
     """
-    Extracts a contiguous word-bounded substring window (~900 chars, ~220 tokens) of `full_evidence`
-    centered around the best matching region for `claim_text`.
+    Extracts a contiguous word-bounded substring window (strictly `<= max_chars`, default 900 chars)
+    of `full_evidence` centered around the best matching region for `claim_text`.
     Prevents 512-token Cross-Encoder NLI models from truncating away matching sentences AND guarantees
     clean word boundaries so downstream verbatim `citation_audit` checks never reject mid-word slices.
     """
+    limit = max(1, int(max_chars))
     text = str(full_evidence or "")
-    if len(text) <= max_chars:
+    if len(text) <= limit:
         return text
     claim = str(claim_text or "").strip()
+
+    def _finalize(raw_slice: str) -> str:
+        # Hard invariant enforced right at `_extract_focused_evidence_window` exit
+        return raw_slice[:limit] if len(raw_slice) > limit else raw_slice
+
     if not claim:
-        return _snap_slice_to_word_boundaries(text, 0, max_chars)
+        return _finalize(_snap_slice_to_word_boundaries(text, 0, limit, max_chars=limit))
 
     # 1. Exact or prefix substring match (case-insensitive)
     lower_text = text.lower()
     norm_lower_text = normalize_pdf_symbol_font_text(text).lower()
     lower_claim = claim.lower()
     pos = lower_text.find(lower_claim)
+    matched_len = len(lower_claim) if pos >= 0 else 0
     if pos < 0 and len(lower_claim) >= 30:
         pos = lower_text.find(lower_claim[:40])
+        matched_len = 40 if pos >= 0 else 0
     if pos < 0:
         # Score sliding windows prioritizing exact numeric tokens (+6.0) and salient entities (+4.0)
         # over generic prose words (+1.0), so pages containing both a table (with abbreviated headers
@@ -2712,13 +2796,13 @@ def _extract_focused_evidence_window(claim_text: str, full_evidence: str, max_ch
             ]
             best_pos = 0
             best_score = -1.0
-            step = max(80, max_chars // 6)
-            starts = list(range(0, max(1, len(text) - max_chars + 1), step))
-            tail_start = max(0, len(text) - max_chars)
+            step = max(80, limit // 6)
+            starts = list(range(0, max(1, len(text) - limit + 1), step))
+            tail_start = max(0, len(text) - limit)
             if not starts or starts[-1] != tail_start:
                 starts.append(tail_start)
             for start in starts:
-                window = norm_lower_text[start:start + max_chars] if len(norm_lower_text) == len(lower_text) else normalize_pdf_symbol_font_text(text[start:start + max_chars]).lower()
+                window = norm_lower_text[start:start + limit] if len(norm_lower_text) == len(lower_text) else normalize_pdf_symbol_font_text(text[start:start + limit]).lower()
                 score = 0.0
                 for npat in num_pats:
                     if npat.search(window):
@@ -2733,15 +2817,26 @@ def _extract_focused_evidence_window(claim_text: str, full_evidence: str, max_ch
                     best_score = score
                     best_pos = start
             if best_score > 0:
-                return _snap_slice_to_word_boundaries(text, best_pos, best_pos + max_chars)
-        return _snap_slice_to_word_boundaries(text, 0, max_chars)
+                return _finalize(
+                    _snap_slice_to_word_boundaries(text, best_pos, best_pos + limit, max_chars=limit)
+                )
+        return _finalize(_snap_slice_to_word_boundaries(text, 0, limit, max_chars=limit))
 
-    match_len = min(len(lower_claim), max_chars)
-    pad = max(0, (max_chars - match_len) // 2)
+    match_len = min(matched_len or len(lower_claim), limit)
+    pad = max(0, (limit - match_len) // 2)
     start = max(0, pos - pad)
-    end = min(len(text), start + max_chars)
-    start = max(0, end - max_chars)
-    return _snap_slice_to_word_boundaries(text, start, end)
+    end = min(len(text), start + limit)
+    start = max(0, end - limit)
+    return _finalize(
+        _snap_slice_to_word_boundaries(
+            text,
+            start,
+            end,
+            max_chars=limit,
+            anchor_start=pos,
+            anchor_end=min(len(text), pos + match_len),
+        )
+    )
 
 
 _SENTENCE_SPAN_SPLIT_RE = re.compile(
