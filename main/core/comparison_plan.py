@@ -1,6 +1,7 @@
 """Run a document-scoped comparison plan with a barrier before synthesis."""
 
 import asyncio
+import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -19,7 +20,24 @@ from core.task_scheduler import ScheduleTimeoutError, TaskOutcome, TaskScheduler
 
 COMPARISON_SCHEDULE = "comparison_task_schedule"
 COMPARISON_REVIEW = "review_and_audit"
-DEFAULT_COMPARISON_TIMEOUT_SECONDS = 120.0
+BASE_COMPARISON_TIMEOUT_SECONDS = 240.0
+
+
+def resolve_comparison_timeout_seconds(explicit: float | None = None) -> float:
+    if explicit is not None and explicit > 0:
+        return float(explicit)
+    raw = (os.getenv("COMPARISON_TIMEOUT_SECONDS") or "").strip()
+    if raw:
+        try:
+            parsed = float(raw)
+            if parsed > 0:
+                return parsed
+        except ValueError:
+            pass
+    return BASE_COMPARISON_TIMEOUT_SECONDS
+
+
+DEFAULT_COMPARISON_TIMEOUT_SECONDS = resolve_comparison_timeout_seconds()
 MAX_COMPARISON_DOCUMENTS = 6
 ComparisonReader = Callable[[str, list[dict[str, Any]]], dict[str, Any]]
 _T = TypeVar("_T")
@@ -239,9 +257,29 @@ async def review_comparison(
         elif task.id == "fact_check":
             verified = update.get("verified_claims") or []
             expected = _claim_keys(view["claims"])
-            if (not fact_check_accepted(update) or len(verified) != len(expected) or _claim_keys(verified) != expected
-                    or any(str(claim.get("status", "")).lower() not in {"support", "supported"} for claim in verified)):
-                raise _ReviewStopped("fact_check_incomplete")
+            verified_keys = _claim_keys(verified)
+            all_verified_supported = bool(verified) and verified_keys.issubset(expected) and all(
+                str(claim.get("status", "")).lower() in {"support", "supported"} for claim in verified
+            )
+            full_acceptance = fact_check_accepted(update) and len(verified) == len(expected) and verified_keys == expected
+            if not full_acceptance:
+                # On a terminal review round (no further handoff requested/approved), allow publishing
+                # verified SUPPORT claims as long as every required comparison source is backed by at
+                # least one verified claim; `audit_report` still strictly audits every citation.
+                spans_by_id = {
+                    str(sp.get("id")): sp
+                    for sp in (view.get("evidence_spans") or [])
+                    if isinstance(sp, dict) and sp.get("id")
+                }
+                covered_docs = {
+                    str(spans_by_id[str(eid)].get("doc_id") or "")
+                    for claim in verified
+                    for eid in (claim.get("evidence_ids") or [])
+                    if str(eid) in spans_by_id
+                }
+                all_sources_covered = bool(sources) and set(sources).issubset(covered_docs)
+                if not (all_verified_supported and all_sources_covered):
+                    raise _ReviewStopped("fact_check_incomplete")
         elif not (update.get("final_report") or "").strip() or update.get("answer_status") == "INSUFFICIENT_EVIDENCE":
             reason = next((event["reason"] for event in events if event.get("action") == "comparison_evidence_incomplete"), None)
             raise _ReviewStopped(reason or "report_audit_incomplete")

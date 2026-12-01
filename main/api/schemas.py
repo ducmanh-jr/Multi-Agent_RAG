@@ -6,7 +6,7 @@ from typing import Optional
 
 from pydantic import BaseModel, Field
 
-from core.comparison_plan import DEFAULT_COMPARISON_TIMEOUT_SECONDS
+from core.comparison_plan import resolve_comparison_timeout_seconds
 
 
 class CreateRunRequest(BaseModel):
@@ -17,7 +17,7 @@ class CreateRunRequest(BaseModel):
     auto_scout: bool = False
     parallel_retrieval: bool = False
     comparison_plan: bool = False
-    comparison_timeout_seconds: float = Field(default=DEFAULT_COMPARISON_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
+    comparison_timeout_seconds: float = Field(default_factory=resolve_comparison_timeout_seconds, gt=0, allow_inf_nan=False)
     token_budget: int | None = Field(default=None, gt=0, strict=True)
     profile: Optional[str] = "balanced"
     model: Optional[str] = None
@@ -42,7 +42,7 @@ class DirectResearchRequest(BaseModel):
     auto_scout: bool = True
     parallel_retrieval: bool = False
     comparison_plan: bool = False
-    comparison_timeout_seconds: float = Field(default=DEFAULT_COMPARISON_TIMEOUT_SECONDS, gt=0, allow_inf_nan=False)
+    comparison_timeout_seconds: float = Field(default_factory=resolve_comparison_timeout_seconds, gt=0, allow_inf_nan=False)
     token_budget: int | None = Field(default=None, gt=0, strict=True)
     session_id: str | None = None
     answer_language: Optional[str] = None

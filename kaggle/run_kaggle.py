@@ -797,40 +797,54 @@ def run():
 
         url_re = _re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com")
         last_err = ""
+        cf_log_path = "/tmp/cloudflared_http2.log"
         for attempt in range(1, 4):
+            log_file = open(cf_log_path, "w+", encoding="utf-8", errors="replace")
             proc = subprocess.Popen(
                 [cf_bin, "tunnel", "--url", "http://127.0.0.1:8000", "--protocol", "http2", "--no-autoupdate"],
-                stdout=subprocess.PIPE,
+                stdout=log_file,
                 stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
             )
             deadline = time.time() + 30.0
             found = ""
             while time.time() < deadline:
                 if proc.poll() is not None:
                     break
-                line = proc.stdout.readline() if proc.stdout else ""
-                if not line:
-                    time.sleep(0.2)
-                    continue
-                m_url = url_re.search(line)
+                log_file.flush()
+                try:
+                    with open(cf_log_path, "r", encoding="utf-8", errors="replace") as rf:
+                        content = rf.read()
+                except OSError:
+                    content = ""
+                m_url = url_re.search(content)
                 if m_url:
                     found = m_url.group(0).rstrip("/")
                     break
-                last_err = line.strip()
+                if content.strip():
+                    last_err = content.strip().splitlines()[-1]
+                time.sleep(0.4)
             if found:
                 tunnel_url = found
                 tunnel_proc = proc
-                print(f"    ✔ Đã mở Cloudflare Tunnel qua HTTP/2 (lần thử {attempt}/3)!")
+                print(f"    ✔ Đã mở Cloudflare Tunnel qua HTTP/2 (lần thử {attempt}/3): {tunnel_url}", flush=True)
                 break
             try:
                 proc.terminate()
             except Exception:
                 pass
+            try:
+                log_file.close()
+            except Exception:
+                pass
             time.sleep(2.0)
         if not tunnel_url:
             raise RuntimeError(f"Cloudflared HTTP/2 fallback failed after 3 attempts (last: {last_err})")
+
+    try:
+        with open("/tmp/kaggle_tunnel_url.txt", "w", encoding="utf-8") as uf:
+            uf.write(tunnel_url + "\n")
+    except OSError:
+        pass
 
     active_git_sha = (os.environ.get("ACTIVE_GIT_COMMIT_SHA") or os.environ.get("GIT_COMMIT_SHA") or "unpinned").strip()
     reg_result = register_tunnel_with_backend(
@@ -866,7 +880,8 @@ def run():
     print(f"  4. Profile đang chạy: {worker_profile} ({worker_profile_raw}) | Git SHA: {active_git_sha}")
     print(f"  5. Quyền Admin (/api/admin/*) dùng SUPERVISOR_ADMIN_TOKEN tách biệt hoàn toàn.")
     print("─" * 78)
-    print("🟢 Máy chủ đang giữ kết nối... Vui lòng để ô code này tiếp tục chạy.\n")
+    print("🟢 Máy chủ đang giữ kết nối... Vui lòng để ô code này tiếp tục chạy.\n", flush=True)
+    sys.stdout.flush()
 
     try:
         server_process.wait()
