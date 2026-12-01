@@ -15,6 +15,7 @@ from agents.agent0_scout import node as scout_module
 from api import app as api_module, auth, research_runs as service_module
 from api.run_manifest import get_run_manifest
 from core import db, graph
+from core.comparison_plan import DEFAULT_COMPARISON_TIMEOUT_SECONDS
 from core.config import settings
 from core.state import SourceUnit, compute_context_hash
 from eval.run_benchmark import load_pilot
@@ -167,8 +168,8 @@ def test_cpu_min_answers_with_citations_from_both_pdfs(client, tmp_path, endpoin
     assert bool(comparison_schedules) is comparison_plan
     if comparison_plan:
         schedule, review = comparison_schedules
-        assert manifest["configuration"]["comparison_timeout_seconds"] == 120
-        assert 0 < schedule["remaining_seconds_at_start"] <= 120
+        assert manifest["configuration"]["comparison_timeout_seconds"] == DEFAULT_COMPARISON_TIMEOUT_SECONDS
+        assert 0 < schedule["remaining_seconds_at_start"] <= DEFAULT_COMPARISON_TIMEOUT_SECONDS
         assert schedule["required_sources"] == ["orchard-trial", "greenhouse-trial"]
         assert [task["status"] for task in schedule["tasks"]] == ["COMPLETED"] * 5
         assert {

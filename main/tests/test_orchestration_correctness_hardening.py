@@ -6018,6 +6018,511 @@ def test_wave12_vietnamese_prefix_verified_table_display_latex_and_preview(monke
     assert "99.99" not in audited_bad["final_report"]
 
 
+# ===================== 16. WAVE 13 HARDENING (LIVE MULTI-DOMAIN BUG FIXES & UI CONTRACT) =====================
+
+def test_wave13_adam_algorithm_leftarrow_widehat_display_math():
+    """
+    Verifies Wave 13 Fix 2: algorithm update equations using `\\leftarrow`, `\\widehat`, `\\cdot`,
+    `\\sqrt`, and `\\nabla` are automatically promoted to centered `$$...$$` display blocks without
+    swallowing trailing Vietnamese prose or colliding with earlier inline `$t$` math.
+    """
+    from agents.agent5_writer.components.report_builder import build_academic_report
+
+    spans = [
+        {
+            "id": "ev1",
+            "source_unit_id": "u1",
+            "doc_id": "adam_optimizer_2014",
+            "page_no": 2,
+            "quote": (
+                "m_t \\leftarrow \\beta_1 \\cdot m_{t-1} + (1 - \\beta_1) \\cdot g_t; "
+                "\\widehat{m}_t \\leftarrow m_t / (1 - \\beta_1^t); "
+                "\\theta_t \\leftarrow \\theta_{t-1} - \\alpha \\cdot \\widehat{m}_t / (\\sqrt{\\widehat{v}_t} + \\epsilon)"
+            ),
+        }
+    ]
+    claims = [
+        {
+            "id": "c1",
+            "text": "Tại bước $t$, cập nhật ước lượng mô-men bậc nhất: m_t \\leftarrow \\beta_1 \\cdot m_{t-1} + (1 - \\beta_1) \\cdot g_t.",
+            "status": "SUPPORT",
+            "evidence_ids": ["ev1"],
+        },
+        {
+            "id": "c2",
+            "text": "Hiệu chỉnh độ lệch bậc nhất: \\widehat{m}_t \\leftarrow m_t / (1 - \\beta_1^t) để loại bỏ sai lệch khởi tạo.",
+            "status": "SUPPORT",
+            "evidence_ids": ["ev1"],
+        },
+        {
+            "id": "c3",
+            "text": "Cập nhật tham số: $\\theta_t \\leftarrow \\theta_{t-1} - \\alpha \\cdot \\widehat{m}_t / (\\sqrt{\\widehat{v}_t} + \\epsilon)$.",
+            "status": "SUPPORT",
+            "evidence_ids": ["ev1"],
+        },
+    ]
+    report, _ = build_academic_report(
+        query="Các bước cập nhật của thuật toán Adam là gì?",
+        answer="",
+        verified_claims=claims,
+        rejected_claims=[],
+        retrieved_docs=spans,
+        evidence_spans=spans,
+        answer_language="vi",
+    )
+    body = report.split("<!-- DUAL_REPORT_SPLIT -->")[0]
+    assert "$$\nm_t \\leftarrow \\beta_1 \\cdot m_{t-1} + (1 - \\beta_1) \\cdot g_t\n$$" in body
+    assert "$$\n\\widehat{m}_t \\leftarrow m_t / (1 - \\beta_1^t)\n$$" in body
+    assert "để loại bỏ sai lệch khởi tạo" in body
+    # Vietnamese prose MUST remain outside the `$$...$$` math block!
+    assert "$$\n\\widehat{m}_t \\leftarrow m_t / (1 - \\beta_1^t) để" not in body
+    assert "$$\n\\theta_t \\leftarrow \\theta_{t-1} - \\alpha \\cdot \\widehat{m}_t / (\\sqrt{\\widehat{v}_t} + \\epsilon)\n$$" in body
+
+
+def test_wave13_summarizer_preserves_vision_equation_latex_blocks(monkeypatch):
+    """
+    Verifies Wave 13 Fix 3: when the user asks for mathematical formulas and grounded `equation`
+    units containing `$$...$$` exist, `GeminiSummarizerAgent` deterministically preserves the exact
+    verbatim `$$...$$` formulas inside `claims` and `answer` even if the LLM wrote prose only.
+    """
+    import json
+    import utils.llm_client as llm_module
+    from modes.gemini.summarizer import GeminiSummarizerAgent
+
+    grpo_eq = "$$A_i = \\frac{r_i - \\text{mean}(\\{r_1, r_2, \\dots, r_G\\})}{\\text{std}(\\{r_1, r_2, \\dots, r_G\\})}$$"
+    source_units = [
+        {
+            "id": "eq_grpo_3",
+            "doc_id": "deepseek_r1_2025",
+            "page_no": 3,
+            "unit_type": "equation",
+            "text": f"Advantage computation (3): {grpo_eq}",
+        }
+    ]
+    prose_only_json = json.dumps(
+        {
+            "answer_status": "ANSWERED",
+            "answer": "Giá trị lợi thế A_i được tính bằng cách lấy phần thưởng trừ đi trung bình rồi chia cho độ lệch chuẩn của nhóm.",
+            "claims": [
+                {
+                    "text": "Giá trị lợi thế A_i được tính bằng cách lấy phần thưởng trừ đi trung bình rồi chia cho độ lệch chuẩn của nhóm.",
+                    "unit_id": "eq_grpo_3",
+                }
+            ],
+            "evidence_spans": [
+                {
+                    "quote": f"Advantage computation (3): {grpo_eq}",
+                    "unit_id": "eq_grpo_3",
+                }
+            ],
+            "is_supported": True,
+            "critic_action": "approve",
+            "missing_key_points": [],
+            "unsupported_claims": [],
+        },
+        ensure_ascii=False,
+    )
+    monkeypatch.setattr(llm_module.llm_client, "call_gemini_cached", lambda **kw: prose_only_json)
+
+    out = GeminiSummarizerAgent().run(
+        {
+            "query": "Công thức tính lợi thế trong hàm mục tiêu GRPO của DeepSeek-R1 được định nghĩa như thế nào?",
+            "answer_language": "vi",
+            "source_units": source_units,
+        }
+    )
+    assert out["answer_status"] == "ANSWERED"
+    assert len(out["claims"]) == 1
+    assert grpo_eq in out["claims"][0]["text"]
+    assert grpo_eq in out["answer"]
+    assert any(grpo_eq in sp["quote"] for sp in out["evidence_spans"])
+
+
+def test_wave13_two_row_table_header_and_vertical_rowspan_biobert_table8():
+    """
+    Verifies Wave 13 Fix 4: two-row column sub-headers (`| Datasets | Metrics | SOTA | (Wiki + Books) | ... |`),
+    `Col_N` colspan group propagation (`BioBERT v1.0`), and vertical row-span continuation rows
+    (`BioASQ 4b` -> `|  | L | ... |`, `|  | M | ... |`) verify valid claims while catching row/col swaps.
+    """
+    from core.verifier import (
+        check_entity_value_binding,
+        check_table_cell_binding,
+        deterministic_verify_claims,
+    )
+
+    biobert_t8 = (
+        "| Table 8. Biomedical question answering test results | Col_2 | Col_3 | BERT | BioBERT v1.0 | Col_6 | Col_7 | BioBERT v1.1 |\n"
+        "| --- | --- | --- | --- | --- | --- | --- | --- |\n"
+        "| Datasets | Metrics | SOTA | (Wiki þ Books) | (þ PubMed) | (þ PMC) | (þ PubMed þ PMC) | (þ PubMed) |\n"
+        "| BioASQ 4b | S | 20.01 | 27.33 | 25.47 | 26.09 | 28.57 | 27.95 |\n"
+        "|  | L | 28.81 | 44.72 | 44.72 | 42.24 | 47.82 | 44.10 |\n"
+        "|  | M | 23.52 | 33.77 | 33.28 | 32.42 | 35.17 | 34.72 |\n"
+        "| BioASQ 5b | S | 41.33 | 39.33 | 41.33 | 42.00 | 44.00 | 46.00 |\n"
+        "|  | L | 56.67 | 52.67 | 55.33 | 54.67 | 56.67 | 60.00 |\n"
+        "|  | M | 47.24 | 44.27 | 46.73 | 46.93 | 49.38 | 51.64 |"
+    )
+    unit = {"id": "biobert_p6_t8", "text": biobert_t8}
+    valid_claims = [
+        {
+            "claim_text": "Trên BioASQ 4b, BERT (Wiki + Books) đạt S=27.33, L=44.72, M=33.77 và BioBERT v1.0 (+ PubMed + PMC) đạt S=28.57, L=47.82, M=35.17.",
+            "evidence_ids": ["biobert_p6_t8"],
+        },
+        {
+            "claim_text": "Trên BioASQ 5b, BioBERT v1.1 (+ PubMed) đạt S=46.00, L=60.00 và M=51.64.",
+            "evidence_ids": ["biobert_p6_t8"],
+        },
+    ]
+    verified, rejected, _ = deterministic_verify_claims(valid_claims, [unit])
+    assert len(verified) == 2 and len(rejected) == 0
+
+    # Cross-column swap (`BERT (Wiki + Books)` claiming `BioBERT v1.0`'s 28.57) MUST still be rejected!
+    ok_col_swap, reason_col = check_table_cell_binding(
+        "BioASQ 4b đạt S=28.57 với BERT (Wiki + Books).", [unit]
+    )
+    assert ok_col_swap is False and "table_cell_mismatch" in reason_col
+
+    # Cross-row swap (`BioASQ 4b` claiming `BioASQ 5b`'s 46.00) MUST still be rejected!
+    ok_row_swap, reason_row = check_table_cell_binding(
+        "BioASQ 4b đạt S=46.00 với BERT (Wiki + Books).", [unit]
+    )
+    assert ok_row_swap is False and "table_cell_mismatch" in reason_row
+
+    # Qualitative digit-free table row MUST NOT be swallowed as a sub-header
+    qual_tbl = (
+        "| Method | Strategy | Backbone |\n"
+        "| --- | --- | --- |\n"
+        "| LoRA | Low-Rank | Frozen |\n"
+        "| GRPO | RL | Policy |"
+    )
+    assert check_entity_value_binding("LoRA uses Low-Rank adaptation.", qual_tbl)[0] is True
+
+
+def test_wave13_english_vietnamese_calendar_month_audit_and_verifier():
+    """
+    Verifies Wave 13 Fix 5: English Gregorian month names in source quotes (`September 14, 2015`)
+    match Vietnamese numeric month translations (`ngày 14 tháng 9 năm 2015`) in both `citation_audit`
+    and `verifier`, while modal verb `may` outside date context NEVER introduces `5`.
+    """
+    from core.citation_audit import _numeric_literals
+    from core.verifier import check_numerical_and_date_consistency
+
+    src_ligo = "On September 14, 2015 at 09:50:45 UTC, the LIGO Hanford, WA, and Livingston, LA, observatories detected GW150914."
+    clm_ligo = "Sự kiện sóng hấp dẫn GW150914 được phát hiện vào ngày 14 tháng 9 năm 2015 lúc 09:50:45 UTC bởi hai đài quan sát LIGO."
+    missing_audit = _numeric_literals(clm_ligo, for_source=False) - _numeric_literals(src_ligo, for_source=True)
+    assert missing_audit == set()
+
+    num_ok, date_ok, missing_v = check_numerical_and_date_consistency(clm_ligo, src_ligo)
+    assert num_ok is True and date_ok is True and missing_v == []
+
+    # Date without '09' in timestamp still verifies month 9 cleanly
+    src_no_09 = "The experiment completed on September 14, 2015 at 14:30 UTC."
+    clm_no_09 = "Thí nghiệm hoàn tất vào ngày 14 tháng 9 năm 2015 lúc 14:30 UTC."
+    assert (_numeric_literals(clm_no_09, for_source=False) - _numeric_literals(src_no_09, for_source=True)) == set()
+    assert check_numerical_and_date_consistency(clm_no_09, src_no_09)[0] is True
+
+    # Modal verb "may" MUST NOT fabricate numeric token "5"
+    src_modal = "This architecture may improve throughput significantly."
+    assert "5" not in _numeric_literals(src_modal, for_source=True)
+    assert check_numerical_and_date_consistency("The model achieved 5x speedup.", src_modal)[0] is False
+
+    # Date-anchored "May 2020" DOES allow month 5
+    src_may_date = "Published in May 2020 with 12 layers."
+    assert "5" in _numeric_literals(src_may_date, for_source=True)
+
+
+def test_wave13_wide_two_panel_figure_merges_horizontal_sibling_without_prose_bridge(tmp_path):
+    """
+    Verifies Wave 13 Fix 6: two horizontally adjacent graphic panels under a left-aligned caption
+    merge into ONE full-width figure crop, while a multi-line body-text column between two panels
+    blocks merging across columns.
+    """
+    import fitz
+    from core.pdf_figures import _page_figures
+
+    # Case A: Two side-by-side panels (12pt horizontal gap) with left-aligned caption
+    pdf_a = tmp_path / "two_panel.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.draw_rect(fitz.Rect(70, 560, 275, 700), color=(0, 0, 1), width=1.5)
+    page.draw_rect(fitz.Rect(288, 560, 535, 700), color=(0, 0.5, 0), width=1.5)
+    page.insert_text((65, 718), "Fig. 1. Overview of pre-training and fine-tuning", fontsize=9)
+    doc.save(pdf_a)
+    doc.close()
+
+    with fitz.open(pdf_a) as d_read:
+        figs_a = _page_figures(d_read[0])
+    fig1 = [f for f in figs_a if f["label"] == "Fig. 1"]
+    assert len(fig1) == 1
+    assert fig1[0]["bbox"][0] <= 75 and fig1[0]["bbox"][2] >= 530
+
+    # Case B: Multi-line prose column strictly between left panel and right panel -> MUST NOT merge across prose
+    pdf_b = tmp_path / "prose_separated.pdf"
+    doc_b = fitz.open()
+    page_b = doc_b.new_page(width=612, height=792)
+    page_b.draw_rect(fitz.Rect(60, 400, 220, 540), color=(0, 0, 1), width=1.5)
+    page_b.insert_textbox(
+        fitz.Rect(225, 400, 265, 540),
+        "Long explanatory body text separating two distinct columns of content across the page layout.",
+        fontsize=7,
+    )
+    page_b.draw_rect(fitz.Rect(270, 400, 430, 540), color=(0, 0.5, 0), width=1.5)
+    page_b.insert_text((60, 558), "Fig. 1. Left column only", fontsize=9)
+    doc_b.save(pdf_b)
+    doc_b.close()
+
+    with fitz.open(pdf_b) as d_read_b:
+        figs_b = _page_figures(d_read_b[0])
+    fig1_b = [f for f in figs_b if f["label"] == "Fig. 1"]
+    assert len(fig1_b) == 1
+    assert fig1_b[0]["bbox"][2] < 260
+
+
+def test_wave13_gap_analyzer_resolves_claim_pages_and_single_doc_matrix_title():
+    """
+    Verifies Wave 13 Fix 7: single-document audit matrices resolve each claim's exact page from
+    `evidence_ids`/`unit_ids` across all claims (never falling back to `(Văn bản gốc)` when
+    6 claims share 1–2 spans on Page 7), and `.pdf` suffix normalization prevents single-paper
+    reports from displaying `Cross-Paper Benchmark Matrix`.
+    """
+    from agents.agent5_writer.components.gap_analyzer import build_cross_paper_matrix
+    from agents.agent5_writer.components.report_builder import build_academic_report
+
+    spans = [
+        {"id": "ev1", "source_unit_id": "u_p7", "doc_id": "finrl_2020", "page_no": 7, "quote": "Table 2 shows results."},
+    ]
+    claims = [
+        {"id": f"c{i}", "text": f"Luận điểm kiểm định số {i} trên Table 2.", "status": "SUPPORT", "evidence_ids": ["ev1"]}
+        for i in range(1, 7)
+    ]
+    matrix = build_cross_paper_matrix("So sánh Table 2", spans, claims)
+    assert "Văn bản gốc" not in matrix
+    assert matrix.count("(Trang 7)") == 6
+
+    report, _ = build_academic_report(
+        query="Tóm tắt kết quả LIGO?",
+        answer="",
+        verified_claims=[claims[0]],
+        rejected_claims=[],
+        retrieved_docs=[
+            {"doc_id": "ligo_2016", "title": "ligo_2016.pdf", "page_no": 1, "text": "SNR is 24."},
+            {"doc_id": "ligo_2016", "title": "ligo_2016", "page_no": 2, "text": "Detected on Sept 14."},
+        ],
+        evidence_spans=spans,
+        answer_language="vi",
+    )
+    assert "Cross-Paper Benchmark Matrix" not in report
+    assert "Ma trận Luận điểm Cốt lõi & Đối soát Bằng chứng" in report
+
+
+def test_wave13_comparison_timeout_default_240_and_kaggle_flush(monkeypatch):
+    """
+    Verifies Wave 13 Fix 1 & Fix 8: comparison timeout defaults to 240s, respects
+    `COMPARISON_TIMEOUT_SECONDS` env var and explicit overrides, and `kaggle/run_kaggle.py`
+    flushes stdout immediately after printing the tunnel URL banner.
+    """
+    from core.comparison_plan import BASE_COMPARISON_TIMEOUT_SECONDS, resolve_comparison_timeout_seconds
+
+    monkeypatch.delenv("COMPARISON_TIMEOUT_SECONDS", raising=False)
+    assert BASE_COMPARISON_TIMEOUT_SECONDS == 240.0
+    assert resolve_comparison_timeout_seconds() == 240.0
+    assert resolve_comparison_timeout_seconds(0.25) == 0.25
+
+    monkeypatch.setenv("COMPARISON_TIMEOUT_SECONDS", "360")
+    assert resolve_comparison_timeout_seconds() == 360.0
+
+    kaggle_runner = (REPO_ROOT / "kaggle" / "run_kaggle.py").read_text(encoding="utf-8")
+    assert "flush=True" in kaggle_runner and "sys.stdout.flush()" in kaggle_runner
+
+
+def test_wave13_web_demo2_output_ui_and_markdown_contract():
+    """
+    Verifies Wave 13 UI overhaul guards in `main/web_demo2/assets/js/app.js` and `style.css`:
+      - Destructive mid-line `- ` regex is removed (no broken `(1 - \\beta_1)` or `[SUPPORT - KHỚP 100%]`).
+      - `<!-- DUAL_REPORT_SPLIT -->` is stripped and `Nội dung Trả lời & Luận điểm Đã Xác minh` is parsed cleanly.
+      - Reading mode hides `#antigravity-bg` confetti behind active answers and Sidecar renders KaTeX.
+    """
+    app_js = (REPO_ROOT / "main" / "web_demo2" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+    style_css = (REPO_ROOT / "main" / "web_demo2" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert "([a-z0-9à-ỹ\\.\\)\\]])[ \\t]+([-\\*•]\\s+)" not in app_js
+    assert "Nội\\s*dung\\s*Trả\\s*lời" in app_js
+    assert "renderSidecarQuoteHtml" in app_js
+    assert "syncSidecarHeaderFromEvidence" in app_js
+    assert "setChatReadingMode" in app_js
+    assert '<hr class="chat-hr">' in app_js
+    assert "body.reading-mode #antigravity-bg" in style_css
+    assert ".chat-status-callout" in style_css
+    assert ".status-pill-ok" in style_css
+
+
+def test_wave13_algorithm1_query_trigger_greek_subscript_and_partial_comparison_publish():
+    """
+    Verifies three live-discovered Wave 13 precision fixes:
+      1. `is_math_equation_query` triggers Vision equation extraction for `Algorithm 1` / `các bước cập nhật`.
+      2. `citation_audit._numeric_literals(..., for_source=True)` maps PDF-flattened Greek subscripts
+         (`β1` -> `_1`, `β2` -> `_2`) without breaking `x^2` vs `x_2` strictness.
+      3. `review_comparison` publishes verified SUPPORT claims when every required source is backed
+         by at least one verified claim on a terminal round, instead of discarding all verified claims
+         when 1 nuance claim is rejected; still fails if any required source has 0 verified claims.
+    """
+    import asyncio
+    from core.citation_audit import _numeric_literals
+    from core.comparison_plan import review_comparison
+    from core.figure_qa import is_math_equation_query
+
+    assert is_math_equation_query("Hãy trình bày đầy đủ các bước cập nhật trong Algorithm 1 của thuật toán Adam.") is True
+    assert is_math_equation_query("What are the update rules in Algorithm 2?") is True
+
+    src_greek = "Require: β1, β2 ∈ [0, 1): Exponential decay rates; θ0: Initial parameter vector."
+    clm_greek = "Các hệ số suy giảm $\\beta_1, \\beta_2 \\in [0, 1)$ và tham số khởi tạo $\\theta_0$."
+    assert (_numeric_literals(clm_greek, for_source=False) - _numeric_literals(src_greek, for_source=True)) == set()
+    # Strictness preserved: explicit `x^2` in source MUST NOT satisfy `x_2` in claim
+    assert "_2" in (_numeric_literals("x_2 = 4", for_source=False) - _numeric_literals("x^2 = 4", for_source=True))
+
+    base_state = {
+        "query": "So sánh Doc A và Doc B",
+        "retry_count": 1,
+        "reasoning_trace": [],
+    }
+    spans_both = [
+        {"id": "ev_a", "source_unit_id": "u_a", "doc_id": "doc_a", "page_no": 1, "quote": "Doc A uses GRPO."},
+        {"id": "ev_b", "source_unit_id": "u_b", "doc_id": "doc_b", "page_no": 2, "quote": "Doc B uses LoRA."},
+    ]
+    draft_claims = [
+        {"id": "c1", "text": "Doc A uses GRPO.", "evidence_ids": ["ev_a"]},
+        {"id": "c2", "text": "Doc B uses LoRA.", "evidence_ids": ["ev_b"]},
+        {"id": "c3", "text": "Extra nuance claim.", "evidence_ids": ["ev_a"]},
+    ]
+
+    def run_spec_both(role: str, view: dict):
+        if role == "summarizer":
+            return {
+                "answer": "Doc A uses GRPO and Doc B uses LoRA.",
+                "claims": draft_claims,
+                "evidence_spans": spans_both,
+                "critic_action": "approve",
+                "answer_status": "ANSWERED",
+            }
+        # 2/3 claims verified covering BOTH doc_a and doc_b, 1 rejected
+        return {
+            "fact_check_label": "not_enough_info",
+            "verified_claims": [
+                {**draft_claims[0], "status": "SUPPORT"},
+                {**draft_claims[1], "status": "SUPPORT"},
+            ],
+            "rejected_claims": [{**draft_claims[2], "status": "NOT_ENOUGH_INFO"}],
+        }
+
+    out_ok = asyncio.run(
+        review_comparison(
+            base_state,
+            ["doc_a", "doc_b"],
+            run_spec_both,
+            lambda st: {"final_report": "Verified comparison of Doc A and Doc B.", "answer_status": "ANSWERED"},
+        )
+    )
+    assert out_ok.get("answer_status") == "ANSWERED"
+    assert "Verified comparison" in out_ok.get("final_report", "")
+
+    # If ONLY doc_a is covered by verified claims (doc_b missing), MUST still refuse!
+    def run_spec_one_missing(role: str, view: dict):
+        if role == "summarizer":
+            return {
+                "answer": "Doc A uses GRPO.",
+                "claims": draft_claims,
+                "evidence_spans": spans_both,
+                "critic_action": "approve",
+                "answer_status": "ANSWERED",
+            }
+        return {
+            "fact_check_label": "not_enough_info",
+            "verified_claims": [{**draft_claims[0], "status": "SUPPORT"}],
+            "rejected_claims": [{**draft_claims[1], "status": "NOT_ENOUGH_INFO"}],
+        }
+
+    out_refused = asyncio.run(
+        review_comparison(
+            base_state,
+            ["doc_a", "doc_b"],
+            run_spec_one_missing,
+            lambda st: {"final_report": "Should not publish.", "answer_status": "ANSWERED"},
+        )
+    )
+    assert out_refused.get("answer_status") == "INSUFFICIENT_EVIDENCE"
+
+
+def test_wave14_sidecar_doc_resolution_figure_bbox_hydration_and_ui_resizer_contract(tmp_path):
+    """
+    Verifies Wave 14 UX upgrades:
+      1. `format_run_evidence` resolves unreferenced sibling pages of the same paper to its exact
+         catalog `document_id` (eliminating dead clicks in Sidecar "Trích Dẫn Đối Soát").
+      2. `pin_answer_figures` and `answer_figures` preserve & hydrate `bbox` + `pdfjs_region`
+         so extracted figures draw a framed bounding box on the original PDF page.
+      3. `web_demo2` exposes draggable pane resizers, yellow highlight layer, and figure framing UI.
+    """
+    import fitz
+    from api.citations import format_run_evidence
+    from api.figures import answer_figures, pin_answer_figures
+    from core.pdf_figures import extract_pdf_figures
+
+    # 1. Sibling page of same paper resolves to catalog `doc_aec70f01` even when only page 3 is cited
+    spans = [
+        {"id": "ev_p3", "doc_id": "deepseek_r1_2025", "page_no": 3, "quote": "GRPO objective function (1)."},
+        {"id": "ev_p4", "doc_id": "deepseek_r1_2025", "page_no": 4, "quote": "Pass@1 and Cons@16 are described in Supplementary D.1."},
+    ]
+    refs = [{"ref_id": 1, "document_id": "doc_aec70f01", "page": 3, "evidence_id": "ev_p3"}]
+    formatted = format_run_evidence(spans, refs)
+    assert formatted[0]["document_id"] == "doc_aec70f01"
+    assert formatted[1]["document_id"] == "doc_aec70f01"
+
+    # 2. `pin_answer_figures` & `answer_figures` expose exact bbox + normalized pdfjs_region
+    pdf_path = tmp_path / "fig_bbox_demo.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=612, height=792)
+    page.draw_rect(fitz.Rect(80, 300, 520, 480), color=(0, 0.3, 0.8), width=2.0)
+    page.insert_text((80, 500), "Fig. 1. Full architecture diagram", fontsize=10)
+    doc.save(pdf_path)
+    doc.close()
+
+    extracted = extract_pdf_figures(pdf_path)
+    fig1 = [f for f in extracted if f["label"] == "Fig. 1"][0]
+    trace = [
+        {
+            "action": "answer_figures",
+            "figures": [
+                {
+                    "figure_id": fig1["figure_id"],
+                    "source_path": str(pdf_path),
+                    "page_no": 1,
+                    "label": fig1["label"],
+                    "caption": fig1["caption"],
+                    "bbox": fig1["bbox"],
+                }
+            ],
+        }
+    ]
+    pin_answer_figures(trace, [{"id": "doc_fig1", "name": "fig_bbox_demo.pdf", "path": str(pdf_path)}], [str(pdf_path)])
+    out_figs = answer_figures(trace)
+    assert len(out_figs) == 1
+    assert len(out_figs[0]["bbox"]) == 4
+    assert out_figs[0]["pdfjs_region"]["normalized_bbox"][2] > 0.8
+
+    # 3. Frontend HTML/CSS/JS contracts for draggable resizers, yellow highlight, and figure bounding frame
+    index_html = (REPO_ROOT / "main" / "web_demo2" / "index.html").read_text(encoding="utf-8")
+    style_css = (REPO_ROOT / "main" / "web_demo2" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web_demo2" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="sidebarResizer"' in index_html and 'id="sidecarResizer"' in index_html
+    assert 'id="pdfHighlightLayer"' in index_html
+    assert ".pane-resizer" in style_css and ".pdf-figure-frame" in style_css
+    assert "rgba(253, 224, 71" in style_css
+    assert "initPaneResizers" in app_js and "applyYellowHighlightOnTextLayer" in app_js
+    assert "renderPdfRegionOverlays" in app_js and "pdf-figure-frame-badge" in app_js
+
+
+
+
+
 
 
 
