@@ -412,6 +412,8 @@ def run():
 
     print("    ⚙️  Đang khởi động Master Gateway trên cổng 8000...")
     supervisor_log = open(os.path.join(repo_dir, "kaggle", "supervisor.log"), "w", encoding="utf-8", errors="ignore")
+    gateway_env = dict(os.environ)
+    gateway_env["PYTHONUNBUFFERED"] = "1"
     server_process = subprocess.Popen([
         sys.executable, "-m", "uvicorn",
         "kaggle_supervisor_gateway:app",
@@ -419,7 +421,7 @@ def run():
         "--port", "8000",
         "--app-dir", os.path.join(repo_dir, "kaggle"),
         "--no-access-log",
-    ], stdout=supervisor_log, stderr=subprocess.STDOUT)
+    ], stdout=supervisor_log, stderr=subprocess.STDOUT, env=gateway_env)
 
     # Register signal handlers for clean interrupt
     def sig_handler(sig, frame):
@@ -434,8 +436,12 @@ def run():
     # Animated progress bar waiting for worker warmup (Wait until Worker A finishes loading weights)
     total_seconds = int(os.environ.get("RUNNER_STARTUP_TIMEOUT", "600"))
     is_ready = False
+    fail_reason = ""
     with tqdm(total=total_seconds, desc="    ⏳ Nạp mô hình vào 2 GPU", unit="s") as pbar:
         for s in range(total_seconds):
+            if server_process.poll() is not None:
+                fail_reason = f"Supervisor Gateway thoát sớm (exit code={server_process.returncode})."
+                break
             time.sleep(1)
             pbar.update(1)
             try:
@@ -449,13 +455,18 @@ def run():
                         is_ready = True
                         pbar.update(total_seconds - s - 1)
                         break
+                    if trans_st == "failed" or runtime_st == "error":
+                        fail_reason = payload.get("transition_message") or payload.get("last_error") or "Worker startup failed"
+                        break
             except Exception:
                 pass
 
     if not is_ready:
-        print(f"\n    ❌ LỖI NGHIÊM TRỌNG: Hết thời gian chờ ({total_seconds}s) nhưng GPU Worker chưa đạt trạng thái sẵn sàng (ready)!")
-        for log_name in ["supervisor.log", "worker_finetune.log"]:
-            lf_path = os.path.join(repo_dir, "kaggle", log_name)
+        print(f"\n    ❌ LỖI NGHIÊM TRỌNG: {fail_reason or f'Hết thời gian chờ ({total_seconds}s) nhưng GPU Worker chưa đạt trạng thái sẵn sàng (ready)!'}")
+        kaggle_dir = os.path.join(repo_dir, "kaggle")
+        log_files = sorted(f for f in os.listdir(kaggle_dir) if f.endswith(".log")) if os.path.isdir(kaggle_dir) else []
+        for log_name in (log_files or ["supervisor.log", "worker_finetune.log"]):
+            lf_path = os.path.join(kaggle_dir, log_name)
             if os.path.exists(lf_path):
                 print(f"\n    ⚠️ Nhật ký {log_name} (các dòng hoạt động gần nhất):")
                 with open(lf_path, "r", encoding="utf-8", errors="ignore") as lf:
@@ -501,7 +512,11 @@ def run():
     # 5. Open Cloudflare Tunnel (with retry + direct cloudflared CLI fallback)
     # -------------------------------------------------------------------------
     print("\n🌐 Đang mở đường hầm bảo mật Cloudflare Tunnel...")
-    tunnel_url, _tunnel_proc = _open_cloudflare_tunnel(port=8000, max_attempts=3)
+    try:
+        tunnel_url, _tunnel_proc = _open_cloudflare_tunnel(port=8000, max_attempts=3)
+    except Exception:
+        cleanup_cluster(server_process, repo_dir)
+        raise
 
     # -------------------------------------------------------------------------
     # 6. Beautiful Link Output Banner
