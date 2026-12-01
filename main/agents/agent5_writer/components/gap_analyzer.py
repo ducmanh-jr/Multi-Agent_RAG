@@ -79,17 +79,59 @@ def build_cross_paper_matrix(
     doc_title = list(doc_map.keys())[0] if doc_map else "Tài liệu nghiên cứu"
     rows = []
 
+    docs_by_id: dict[str, dict[str, Any]] = {}
+    docs_by_unit: dict[str, dict[str, Any]] = {}
+    for d in docs:
+        if d.get("id"):
+            docs_by_id[str(d["id"])] = d
+        u_ref = d.get("source_unit_id") or d.get("unit_id")
+        if u_ref:
+            docs_by_unit[str(u_ref)] = d
+    unique_doc_pages = sorted(
+        {int(d["page_no"]) for d in docs if isinstance(d.get("page_no"), int) and d["page_no"] >= 1}
+    )
+
     if verified_claims:
-        for i, vc in enumerate(verified_claims[:5], 1):
+        for i, vc in enumerate(verified_claims[:12], 1):
             claim_text = (vc.get("claim") or vc.get("text") or "").strip()
             claim_text = re.sub(r'\s+', ' ', claim_text).replace('|', '-').strip()
             if len(claim_text) > 85:
                 claim_text = claim_text[:82] + "..."
 
-            p_no = vc.get("page_no")
-            if not p_no and i - 1 < len(docs):
-                p_no = docs[i - 1].get("page_no")
-            p_str = f"Trang {p_no}" if p_no else "Văn bản gốc"
+            matched_pages: list[int] = []
+            direct_p = vc.get("page_no")
+            if isinstance(direct_p, int) and direct_p >= 1:
+                matched_pages.append(direct_p)
+            if not matched_pages:
+                for eid in (vc.get("evidence_ids") or []):
+                    sp = docs_by_id.get(str(eid))
+                    if sp and isinstance(sp.get("page_no"), int) and sp["page_no"] >= 1:
+                        if sp["page_no"] not in matched_pages:
+                            matched_pages.append(sp["page_no"])
+            if not matched_pages:
+                u_refs = list(vc.get("unit_ids") or [])
+                for single_u in (vc.get("unit_id"), vc.get("source_unit_id")):
+                    if single_u:
+                        u_refs.append(single_u)
+                for uid in u_refs:
+                    sp = docs_by_unit.get(str(uid))
+                    if sp and isinstance(sp.get("page_no"), int) and sp["page_no"] >= 1:
+                        if sp["page_no"] not in matched_pages:
+                            matched_pages.append(sp["page_no"])
+            if not matched_pages:
+                if len(unique_doc_pages) == 1:
+                    matched_pages.append(unique_doc_pages[0])
+                elif i - 1 < len(docs) and isinstance(docs[i - 1].get("page_no"), int) and docs[i - 1]["page_no"] >= 1:
+                    matched_pages.append(docs[i - 1]["page_no"])
+                elif unique_doc_pages:
+                    matched_pages.append(unique_doc_pages[0])
+
+            if len(matched_pages) == 1:
+                p_str = f"Trang {matched_pages[0]}"
+            elif matched_pages:
+                p_str = "Trang " + ", ".join(str(p) for p in sorted(matched_pages))
+            else:
+                p_str = "Văn bản gốc"
 
             status_val = vc.get("status") or "SUPPORT"
             status_tag = "`[SUPPORT - KHỚP 100%]`" if status_val in ["SUPPORT", "VERIFIED"] else f"`[{status_val}]`"

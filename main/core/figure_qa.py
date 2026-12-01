@@ -827,14 +827,19 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
         figures = [f for f in figures if _illustrates_answer(f, spans, terms)]
     if not figures:
         return result
-    attachments = [{key: f[key] for key in ("figure_id", "source_path", "page_no", "caption", "label")} for f in figures]
+    attachments = [
+        {key: f[key] for key in ("figure_id", "source_path", "page_no", "caption", "label", "bbox", "caption_bbox") if key in f}
+        for f in figures
+    ]
     return {**result, "reasoning_trace": [*(result.get("reasoning_trace") or []),
                                           {"node": "writer_node", "action": "answer_figures", "figures": attachments}]}
 
 
 _MATH_EQUATION_QUERY_RE = re.compile(
-    r"(?:\b(?:equation|equations|eq\.?|formula|formulas|latex|loss\s+function|objective\s+function|mathematical\s+expression)\b|"
-    r"công\s+thức|phương\s+trình|biểu\s+thức|hàm\s+mất\s+mát|p\s*\(\s*y\s*\|\s*x\s*\))",
+    r"(?:\b(?:equation|equations|eq\.?|formula|formulas|latex|loss\s+function|objective\s+function|"
+    r"mathematical\s+expression|algorithm\s*[A-Z]?\d+|pseudocode|update\s+rules?)\b|"
+    r"công\s+thức|phương\s+trình|biểu\s+thức|hàm\s+mất\s+mát|hàm\s+mục\s+tiêu|"
+    r"thuật\s+toán\s*[A-Z]?\d+|quy\s+tắc\s+cập\s+nhật|các\s+bước\s+cập\s+nhật|mã\s+giả|p\s*\(\s*y\s*\|\s*x\s*\))",
     re.IGNORECASE,
 )
 

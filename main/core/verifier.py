@@ -501,6 +501,55 @@ def _is_verbatim_contained_in_evidence(claim_text: str, evidence_text: str) -> b
     return False
 
 
+def _is_table_subheader_row(
+    header0_cols: list[str],
+    sub_cols: list[str],
+    next_cols: list[str] | None,
+) -> bool:
+    """
+    Identifies a second-tier column sub-header row immediately after `| --- |` in Markdown tables
+    (e.g., `| Datasets | Metrics | SOTA | (Wiki + Books) | (+ PubMed) |` or `|  | EN-DE | EN-FR |`),
+    while leaving digit-free qualitative data rows intact.
+    """
+    if len(sub_cols) < 2:
+        return False
+    non_empty = [c for c in sub_cols if c]
+    if not non_empty or any(re.search(r"\d", c) for c in non_empty):
+        return False
+    if not sub_cols[0]:
+        return True
+    if len(non_empty) >= 2 and next_cols is not None:
+        has_next_digit = any(re.search(r"\d", c) for c in next_cols)
+        has_placeholder_hdr = any(
+            (not h) or bool(re.match(r"^Col_\d+$", h, re.IGNORECASE))
+            for h in header0_cols
+        )
+        has_paren_sub = any(c.startswith("(") and c.endswith(")") for c in non_empty)
+        if has_next_digit or has_placeholder_hdr or has_paren_sub:
+            return True
+    return False
+
+
+def _propagate_table_colspan_headers(raw_headers: list[str]) -> list[str]:
+    """
+    Propagates parent model/group column headers across PyMuPDF `Col_N` colspan placeholders
+    (e.g., `| BioBERT v1.0 | Col_6 | Col_7 |` -> `BioBERT v1.0` for all three spanned columns)
+    while ignoring leading `Table N...` caption cells.
+    """
+    headers = list(raw_headers)
+    last_group_hdr = ""
+    for ci, h in enumerate(headers):
+        h_clean = (h or "").strip()
+        is_placeholder = (not h_clean) or bool(re.match(r"^Col_\d+$", h_clean, re.IGNORECASE))
+        is_caption_cell = bool(re.match(r"^(?:Table|Tab\.|Bảng)\s*[A-Z]?\d*", h_clean, re.IGNORECASE))
+        if is_placeholder:
+            if ci >= 1 and last_group_hdr:
+                headers[ci] = last_group_hdr
+        elif not is_caption_cell:
+            last_group_hdr = h_clean
+    return headers
+
+
 def check_table_cell_binding(
     claim_text: str,
     units: list[dict[str, Any]],
@@ -573,7 +622,36 @@ def check_table_cell_binding(
         txt = str(u.get("text") or u.get("content") or "")
         pipe_lines = [ln.strip() for ln in txt.splitlines() if ln.strip().startswith("|") and ln.strip().endswith("|")]
         if len(pipe_lines) >= 3:
-            headers = [c.strip() for c in pipe_lines[0].strip("|").split("|")]
+            raw_headers = [c.strip() for c in pipe_lines[0].strip("|").split("|")]
+            headers = _propagate_table_colspan_headers(raw_headers)
+            data_start = 2 if re.match(r"^[\s|:\-]+$", pipe_lines[1]) else 1
+            while data_start < len(pipe_lines):
+                if re.match(r"^[\s|:\-]+$", pipe_lines[data_start]):
+                    data_start += 1
+                    continue
+                sub_cols = [c.strip() for c in pipe_lines[data_start].strip("|").split("|")]
+                next_cols = (
+                    [c.strip() for c in pipe_lines[data_start + 1].strip("|").split("|")]
+                    if data_start + 1 < len(pipe_lines)
+                    else None
+                )
+                if _is_table_subheader_row(raw_headers, sub_cols, next_cols):
+                    for ci in range(min(len(headers), len(sub_cols))):
+                        sub_c = sub_cols[ci]
+                        if not sub_c:
+                            continue
+                        cur_h = headers[ci]
+                        if (
+                            not cur_h
+                            or re.match(r"^Col_\d+$", cur_h, re.IGNORECASE)
+                            or re.match(r"^(?:Table|Tab\.|Bảng)\s*[A-Z]?\d*", cur_h, re.IGNORECASE)
+                        ):
+                            headers[ci] = sub_c
+                        elif sub_c.lower() not in cur_h.lower():
+                            headers[ci] = f"{cur_h} {sub_c}".strip()
+                    data_start += 1
+                    continue
+                break
             col_units = [_extract_header_unit(h) for h in headers]
             has_group_col = bool(
                 len(headers) >= 3
@@ -581,7 +659,8 @@ def check_table_cell_binding(
                 and any(k in headers[1].lower() for k in ("model", "method", "system", "profile", "task", "name", "dataset"))
             )
             active_section = ""
-            for r_ln in pipe_lines[2:]:
+            last_row_label = ""
+            for r_ln in pipe_lines[data_start:]:
                 if re.match(r"^[\s|:\-]+$", r_ln):
                     continue
                 cols = [c.strip() for c in r_ln.strip("|").split("|")]
@@ -589,19 +668,33 @@ def check_table_cell_binding(
                     if cols[0] and all(not c for c in cols[1:]):
                         # Section divider row (e.g. `| Unconditional |  |  |  |`): scope subsequent rows, never emit empty cells
                         active_section = cols[0]
+                        last_row_label = ""
                         continue
                     if has_group_col and len(cols) >= 3:
                         row_hdr = cols[1] or cols[0]
+                        if row_hdr:
+                            last_row_label = row_hdr
                         val_start = 2
                     elif not cols[0] and len(cols) >= 3 and not re.match(r"^[\d.,/\-\s%]+$", cols[1]):
                         # Skip multi-row column sub-headers (e.g. `|  | EN-DE EN-FR | EN-DE EN-FR |`) with zero digits
                         if not any(re.search(r"\d", c) for c in cols[1:]):
                             continue
-                        row_hdr = cols[1]
+                        row_hdr = f"{last_row_label} {cols[1]}".strip() if last_row_label else cols[1]
                         val_start = 2
                     else:
-                        row_hdr = cols[0]
-                        val_start = 1
+                        if cols[0]:
+                            last_row_label = cols[0]
+                        if (
+                            len(cols) >= 3
+                            and cols[1]
+                            and not re.search(r"\d", cols[1])
+                            and any(re.search(r"\d", c) for c in cols[2:])
+                        ):
+                            row_hdr = f"{cols[0] or last_row_label} {cols[1]}".strip()
+                            val_start = 2
+                        else:
+                            row_hdr = cols[0] or last_row_label
+                            val_start = 1
                     scoped_row_hdr = f"{row_hdr} ({active_section})".strip() if active_section else row_hdr
                     for ci in range(val_start, min(len(cols), len(headers))):
                         cells.append({
@@ -777,21 +870,28 @@ def _split_evidence_segments(evidence_text: str) -> list[tuple[str, bool, str]]:
                 i += 1
             _flush_prose()
             if len(block) >= 3 and re.match(r"^[\s|:\-]+$", block[1]):
+                header0_cols = [c.strip() for c in block[0].strip("|").split("|")]
                 header_line = f"{table_caption_scope} {block[0]}".strip() if table_caption_scope else block[0]
                 data_start = 2
-                # Merge multi-row column sub-headers (e.g. `|  | EN-DE EN-FR | EN-DE EN-FR |`) into header_line
+                # Merge multi-row column sub-headers (e.g. `|  | EN-DE EN-FR |` or `| Datasets | Metrics | SOTA | (Wiki + Books) |`) into header_line
                 while data_start < len(block):
                     sub_row = block[data_start]
                     if re.match(r"^[\s|:\-]+$", sub_row):
                         data_start += 1
                         continue
                     sub_cols = [c.strip() for c in sub_row.strip("|").split("|")]
-                    if len(sub_cols) >= 2 and not sub_cols[0] and not any(re.search(r"\d", c) for c in sub_cols[1:]):
+                    next_cols = (
+                        [c.strip() for c in block[data_start + 1].strip("|").split("|")]
+                        if data_start + 1 < len(block)
+                        else None
+                    )
+                    if _is_table_subheader_row(header0_cols, sub_cols, next_cols):
                         header_line = f"{header_line} {sub_row}"
                         data_start += 1
                         continue
                     break
                 current_header = header_line
+                last_row_label = ""
                 for row in block[data_start:]:
                     if re.match(r"^[\s|:\-]+$", row):
                         continue
@@ -799,20 +899,56 @@ def _split_evidence_segments(evidence_text: str) -> list[tuple[str, bool, str]]:
                     if len(row_cols) >= 2 and row_cols[0] and all(not c for c in row_cols[1:]):
                         # Section sub-header divider row inside a pipe table (e.g. `| Unconditional |  |  |  |`)
                         current_header = f"{header_line} {row_cols[0]}".strip()
+                        last_row_label = ""
                         continue
-                    segments.append((row, True, current_header))
+                    if len(row_cols) >= 2 and row_cols[0]:
+                        last_row_label = row_cols[0]
+                        emitted_row = row
+                    elif len(row_cols) >= 2 and not row_cols[0] and last_row_label and any(re.search(r"\d", c) for c in row_cols[1:]):
+                        # Inherit parent grouped row label for vertical row-span continuation rows (e.g., `BioASQ 4b` -> `|  | L | 28.81 | ... |`)
+                        emitted_row = f"| {last_row_label} | " + " | ".join(row_cols[1:]) + " |"
+                    else:
+                        emitted_row = row
+                    segments.append((emitted_row, True, current_header))
             elif len(block) >= 2:
                 # Headerless separator-free Markdown tables (common in PDF extraction): row 0 is header
+                header0_cols = [c.strip() for c in block[0].strip("|").split("|")]
                 header_line = f"{table_caption_scope} {block[0]}".strip() if table_caption_scope else block[0]
+                data_start = 1
+                while data_start < len(block):
+                    sub_row = block[data_start]
+                    if re.match(r"^[\s|:\-]+$", sub_row):
+                        data_start += 1
+                        continue
+                    sub_cols = [c.strip() for c in sub_row.strip("|").split("|")]
+                    next_cols = (
+                        [c.strip() for c in block[data_start + 1].strip("|").split("|")]
+                        if data_start + 1 < len(block)
+                        else None
+                    )
+                    if _is_table_subheader_row(header0_cols, sub_cols, next_cols):
+                        header_line = f"{header_line} {sub_row}"
+                        data_start += 1
+                        continue
+                    break
                 current_header = header_line
-                for row in block[1:]:
+                last_row_label = ""
+                for row in block[data_start:]:
                     if re.match(r"^[\s|:\-]+$", row):
                         continue
                     row_cols = [c.strip() for c in row.strip("|").split("|")]
                     if len(row_cols) >= 2 and row_cols[0] and all(not c for c in row_cols[1:]):
                         current_header = f"{header_line} {row_cols[0]}".strip()
+                        last_row_label = ""
                         continue
-                    segments.append((row, True, current_header))
+                    if len(row_cols) >= 2 and row_cols[0]:
+                        last_row_label = row_cols[0]
+                        emitted_row = row
+                    elif len(row_cols) >= 2 and not row_cols[0] and last_row_label and any(re.search(r"\d", c) for c in row_cols[1:]):
+                        emitted_row = f"| {last_row_label} | " + " | ".join(row_cols[1:]) + " |"
+                    else:
+                        emitted_row = row
+                    segments.append((emitted_row, True, current_header))
             else:
                 for row in block:
                     if not re.match(r"^[\s|:\-]+$", row):
@@ -1302,8 +1438,48 @@ _PDF_FLATTENED_SCI_RE = re.compile(
 )
 
 
+_UNAMBIGUOUS_MONTH_MAP = {
+    "january": "1",
+    "february": "2",
+    "april": "4",
+    "june": "6",
+    "july": "7",
+    "august": "8",
+    "september": "9",
+    "october": "10",
+    "november": "11",
+    "december": "12",
+}
+_DATE_CONTEXT_MONTH_MAP = {
+    **_UNAMBIGUOUS_MONTH_MAP,
+    "jan": "1",
+    "feb": "2",
+    "mar": "3",
+    "march": "3",
+    "apr": "4",
+    "may": "5",
+    "jun": "6",
+    "jul": "7",
+    "aug": "8",
+    "sep": "9",
+    "sept": "9",
+    "oct": "10",
+    "nov": "11",
+    "dec": "12",
+}
+_UNAMBIGUOUS_MONTH_RE = re.compile(
+    r"\b(" + "|".join(_UNAMBIGUOUS_MONTH_MAP.keys()) + r")\b",
+    re.IGNORECASE,
+)
+_DATE_CONTEXT_MONTH_RE = re.compile(
+    r"(?:\b(" + "|".join(_DATE_CONTEXT_MONTH_MAP.keys()) + r")\.?\s+(?:\d{1,2}(?:st|nd|rd|th)?|(?:19|20)\d{2})\b"
+    r"|\b\d{1,2}(?:st|nd|rd|th)?\s+(" + "|".join(_DATE_CONTEXT_MONTH_MAP.keys()) + r")\.?\b)",
+    re.IGNORECASE,
+)
+
+
 def _extract_context_matches(full_context_text: str) -> list[tuple[str, str, int]]:
-    """Extracts all (normalized_number, canonical_unit, char_index) occurrences in context, including table column-header units and PDF-flattened scientific notation."""
+    """Extracts all (normalized_number, canonical_unit, char_index) occurrences in context, including table column-header units, PDF-flattened scientific notation, and Gregorian calendar month names."""
     ctx = _expand_unicode_math_digits(full_context_text or "")
     out: list[tuple[str, str, int]] = []
     for m in _UNIT_PATTERN.finditer(ctx):
@@ -1325,6 +1501,19 @@ def _extract_context_matches(full_context_text: str) -> list[tuple[str, str, int
         digit = _WORD_TO_DIGIT_MAP.get(wm.group(1).lower())
         if digit:
             out.append((digit, "", wm.start()))
+    for mm in _UNAMBIGUOUS_MONTH_RE.finditer(ctx):
+        m_num = _UNAMBIGUOUS_MONTH_MAP.get(mm.group(1).lower())
+        if m_num:
+            out.append((m_num, "", mm.start()))
+            if len(m_num) == 1:
+                out.append((m_num.zfill(2), "", mm.start()))
+    for dm in _DATE_CONTEXT_MONTH_RE.finditer(ctx):
+        m_tok = (dm.group(1) or dm.group(2) or "").lower()
+        m_num = _DATE_CONTEXT_MONTH_MAP.get(m_tok)
+        if m_num:
+            out.append((m_num, "", dm.start()))
+            if len(m_num) == 1:
+                out.append((m_num.zfill(2), "", dm.start()))
     return out
 
 
