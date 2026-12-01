@@ -12,6 +12,10 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from agents.agent3_summarizer.components.critic import (
+    build_verification_failed_state,
+    evaluate_critic_contract,
+)
 from agents.agent3_summarizer.components.generator import (
     generate_summary_and_claims,
     pack_context_with_coverage,
