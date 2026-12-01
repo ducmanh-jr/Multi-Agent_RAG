@@ -338,6 +338,17 @@ document.addEventListener("DOMContentLoaded", () => {
           menu.classList.add("open");
           btn.classList.add("open");
           if (row) row.classList.add("menu-open");
+          // Flip menu upward if near bottom of chatHistoryList so it never clips
+          if (chatHistoryList) {
+            menu.style.top = "calc(100% + 4px)";
+            menu.style.bottom = "auto";
+            const rect = menu.getBoundingClientRect();
+            const listRect = chatHistoryList.getBoundingClientRect();
+            if (rect.bottom > listRect.bottom + 8 && rect.top - rect.height > listRect.top) {
+              menu.style.top = "auto";
+              menu.style.bottom = "calc(100% + 4px)";
+            }
+          }
         }
       });
     });
@@ -3781,9 +3792,13 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function initPaneResizers() {
     const rootStyle = document.documentElement.style;
+    const MIN_SIDEBAR_W = 228;
     const savedSidebarW = parseInt(localStorage.getItem("researchdesk_sidebar_w") || "", 10);
-    if (Number.isFinite(savedSidebarW) && savedSidebarW >= 190 && savedSidebarW <= 440) {
+    if (Number.isFinite(savedSidebarW) && savedSidebarW >= MIN_SIDEBAR_W && savedSidebarW <= 440) {
       rootStyle.setProperty("--sidebar-w", `${savedSidebarW}px`);
+    } else if (Number.isFinite(savedSidebarW) && savedSidebarW < MIN_SIDEBAR_W) {
+      rootStyle.setProperty("--sidebar-w", `${MIN_SIDEBAR_W}px`);
+      localStorage.setItem("researchdesk_sidebar_w", String(MIN_SIDEBAR_W));
     }
     const savedSidecarW = parseInt(localStorage.getItem("researchdesk_sidecar_w") || "", 10);
     if (Number.isFinite(savedSidecarW) && savedSidecarW >= 300 && savedSidecarW <= Math.floor(window.innerWidth * 0.72)) {
@@ -3824,8 +3839,8 @@ document.addEventListener("DOMContentLoaded", () => {
           if (side === "left") {
             const sidecarOpen = sidecar && !sidecar.classList.contains("collapsed");
             const sidecarW = sidecarOpen ? sidecar.getBoundingClientRect().width : 0;
-            const maxLeft = Math.max(190, Math.min(440, vw - sidecarW - minCenter));
-            const nextW = Math.round(Math.min(maxLeft, Math.max(190, ev.clientX)));
+            const maxLeft = Math.max(MIN_SIDEBAR_W, Math.min(440, vw - sidecarW - minCenter));
+            const nextW = Math.round(Math.min(maxLeft, Math.max(MIN_SIDEBAR_W, ev.clientX)));
             rootStyle.setProperty("--sidebar-w", `${nextW}px`);
           } else {
             const sidebarOpen = sidebar && !sidebar.classList.contains("collapsed");
