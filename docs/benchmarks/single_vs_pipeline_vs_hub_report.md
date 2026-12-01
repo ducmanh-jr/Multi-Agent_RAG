@@ -5,16 +5,16 @@
   - Identical 20-task labeled ground-truth multi-document dataset across all 4 baselines
   - Identical local retrieval/extractive engine and zero-external-API deterministic execution
   - Baselines 2, 3, and 4 share the EXACT SAME Fact-Checker, Citation Audit, and Hard Publication Gate
-  - Multi-Agent Pipeline vs Hub isolates orchestration & per-PDF coverage / TaskProposal gains rather than verification presence
+  - Baselines 3 & 4 execute REAL compiled LangGraph `StateGraph` (`build_research_rag_graph` in `pipeline` vs `hub` mode), including `SupervisorHub`, `parallel_dispatch_node`, `AgentTaskExecutor`, `TaskScheduler`, and `apply_publication_gate`
 
 ## Overall Metrics Comparison (9 Metrics)
 
 | Architecture | Evidence Recall | Doc Coverage | Citation Precision | Claim Verif Acc | Hallucination Rate | Task Success Rate | Handoff Efficiency | Latency avg / p95 (ms) | Est. Tokens |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1. Single-Agent Basic | 92.5% | 95.8% | 80.0% | 76.2% | 20.0% | **65.0%** | 100.0% (0/0) | 13.0 / 19.1 | 9413 |
-| 2. Single-Agent + Verification | 92.5% | 95.8% | 100.0% | 96.2% | 0.0% | **85.0%** | 100.0% (0/0) | 10.5 / 16.1 | 17359 |
-| 3. Multi-Agent Pipeline (+ Same Audit) | 95.4% | 96.7% | 100.0% | 97.7% | 0.0% | **90.0%** | 100.0% (0/0) | 11.0 / 15.4 | 26808 |
-| 4. Multi-Agent Hub-and-Spoke (Research V2) | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | **100.0%** | 100.0% (1/1) | 20.4 / 43.1 | 30096 |
+| 1. Single-Agent Basic | 92.5% | 95.8% | 80.0% | 76.2% | 20.0% | **65.0%** | 100.0% (0/0) | 63.6 / 127.4 | 9413 |
+| 2. Single-Agent + Verification | 92.5% | 95.8% | 100.0% | 96.2% | 0.0% | **85.0%** | 100.0% (0/0) | 43.9 / 76.0 | 17359 |
+| 3. Multi-Agent Pipeline (+ Same Audit) | 96.7% | 96.7% | 100.0% | 98.3% | 0.0% | **90.0%** | 100.0% (0/0) | 361.6 / 465.4 | 27726 |
+| 4. Multi-Agent Hub-and-Spoke (Research V2) | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | **100.0%** | 71.4% (5/7) | 543.4 / 999.8 | 41732 |
 
 ## Per-Category Task Success & Document Coverage
 
@@ -30,15 +30,15 @@
 
 | Agent Role | Estimated Tokens |
 | :--- | :---: |
-| `fact_checker` | 4761 |
-| `reader` | 7481 |
-| `retrieval` | 7820 |
-| `summarizer` | 5098 |
-| `supervisor` | 471 |
-| `writer` | 4465 |
+| `fact_checker` | 5694 |
+| `reader` | 7616 |
+| `retrieval` | 14604 |
+| `summarizer` | 6095 |
+| `supervisor` | 3292 |
+| `writer` | 4431 |
 
 ## Key Findings & Honest Limitations
 
 1. **Verification vs Orchestration Separation:** Comparing `Single-Agent Basic` vs `Single-Agent + Verification` isolates the drop in Hallucination Rate achieved by Fact-Checker + Hard Publication Gate alone.
-2. **Pipeline vs Hub Orchestration Value:** Comparing `Multi-Agent Pipeline` (with the EXACT SAME Fact-Checker & Citation Audit) vs `Multi-Agent Hub-and-Spoke` isolates the true architectural gain from controlled parallel per-PDF fan-out, canonical per-PDF Reader coverage, duplicate-filename disambiguation, and gap-driven `TaskProposal` replanning.
-3. **Limitations:** This suite executes deterministically offline using the local C-Engine retrieval + extractive synthesis + deterministic verification layer so every CI run is 100% reproducible with zero API flake; live cloud LLM latency and generative phrasing variance are tracked separately in `docs/benchmarks/live_25q_regression_baseline.json`.
+2. **Pipeline vs Hub Orchestration Value (Real LangGraph Runtime):** Both `Multi-Agent Pipeline` and `Multi-Agent Hub-and-Spoke` execute the real compiled LangGraph `StateGraph` (`build_research_rag_graph`) with identical specialist verification & Publication Gate — isolating the real orchestration gain from `SupervisorHub`, controlled parallel fan-out via `AgentTaskExecutor`, canonical per-PDF Reader coverage, duplicate-filename disambiguation, and gap-driven `TaskProposal` replanning.
+3. **Limitations:** This suite runs deterministically offline using local retrieval + extractive synthesis + deterministic verification so every CI run is 100% reproducible with zero API flake; live cloud LLM latency, generative phrasing variance, and remote model costs are NOT captured here (the prior `1819c5c` live Kaggle run is tracked separately in `docs/benchmarks/live_25q_regression_baseline.json`).

@@ -12,7 +12,7 @@
     "Identical 20-task labeled ground-truth multi-document dataset across all 4 baselines",
     "Identical local retrieval/extractive engine and zero-external-API deterministic execution",
     "Baselines 2, 3, and 4 share the EXACT SAME Fact-Checker, Citation Audit, and Hard Publication Gate",
-    "Multi-Agent Pipeline vs Hub isolates orchestration & per-PDF coverage / TaskProposal gains rather than verification presence"
+    "Baselines 3 & 4 execute REAL compiled LangGraph `StateGraph` (`build_research_rag_graph` in `pipeline` vs `hub` mode), including `SupervisorHub`, `parallel_dispatch_node`, `AgentTaskExecutor`, `TaskScheduler`, and `apply_publication_gate`"
   ],
   "summary": {
     "single_agent_basic": {
@@ -26,8 +26,8 @@
       "handoffs_total": 0,
       "handoffs_productive": 0,
       "handoff_efficiency": 1.0,
-      "latency_avg_ms": 12.97,
-      "latency_p95_ms": 19.08,
+      "latency_avg_ms": 63.56,
+      "latency_p95_ms": 127.38,
       "total_tokens_est": 9413,
       "tokens_by_agent_est": {
         "single_agent": 9413
@@ -44,8 +44,8 @@
       "handoffs_total": 0,
       "handoffs_productive": 0,
       "handoff_efficiency": 1.0,
-      "latency_avg_ms": 10.5,
-      "latency_p95_ms": 16.05,
+      "latency_avg_ms": 43.92,
+      "latency_p95_ms": 76.0,
       "total_tokens_est": 17359,
       "tokens_by_agent_est": {
         "single_agent": 9413,
@@ -54,21 +54,21 @@
     },
     "multi_agent_pipeline": {
       "task_count": 20,
-      "evidence_recall": 0.9542,
+      "evidence_recall": 0.9667,
       "document_coverage": 0.9667,
       "citation_precision": 1.0,
-      "claim_verification_accuracy": 0.9771,
+      "claim_verification_accuracy": 0.9833,
       "hallucination_rate": 0.0,
       "task_success_rate": 0.9,
       "handoffs_total": 0,
       "handoffs_productive": 0,
       "handoff_efficiency": 1.0,
-      "latency_avg_ms": 10.98,
-      "latency_p95_ms": 15.36,
-      "total_tokens_est": 26808,
+      "latency_avg_ms": 361.57,
+      "latency_p95_ms": 465.37,
+      "total_tokens_est": 27726,
       "tokens_by_agent_est": {
-        "retrieval": 6451,
-        "reader": 6010,
+        "retrieval": 6910,
+        "reader": 6469,
         "summarizer": 5105,
         "fact_checker": 4771,
         "writer": 4471
@@ -82,19 +82,19 @@
       "claim_verification_accuracy": 1.0,
       "hallucination_rate": 0.0,
       "task_success_rate": 1.0,
-      "handoffs_total": 1,
-      "handoffs_productive": 1,
-      "handoff_efficiency": 1.0,
-      "latency_avg_ms": 20.38,
-      "latency_p95_ms": 43.12,
-      "total_tokens_est": 30096,
+      "handoffs_total": 7,
+      "handoffs_productive": 5,
+      "handoff_efficiency": 0.7143,
+      "latency_avg_ms": 543.37,
+      "latency_p95_ms": 999.8,
+      "total_tokens_est": 41732,
       "tokens_by_agent_est": {
-        "supervisor": 471,
-        "retrieval": 7820,
-        "reader": 7481,
-        "summarizer": 5098,
-        "fact_checker": 4761,
-        "writer": 4465
+        "retrieval": 14604,
+        "reader": 7616,
+        "summarizer": 6095,
+        "fact_checker": 5694,
+        "writer": 4431,
+        "supervisor": 3292
       }
     }
   },
@@ -111,8 +111,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 12.8,
-        "latency_p95_ms": 20.57,
+        "latency_avg_ms": 54.42,
+        "latency_p95_ms": 82.92,
         "total_tokens_est": 1850,
         "tokens_by_agent_est": {
           "single_agent": 1850
@@ -129,8 +129,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 5.79,
-        "latency_p95_ms": 6.9,
+        "latency_avg_ms": 22.55,
+        "latency_p95_ms": 25.59,
         "total_tokens_est": 3535,
         "tokens_by_agent_est": {
           "single_agent": 1850,
@@ -148,8 +148,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 7.06,
-        "latency_p95_ms": 7.93,
+        "latency_avg_ms": 737.68,
+        "latency_p95_ms": 2327.08,
         "total_tokens_est": 4438,
         "tokens_by_agent_est": {
           "retrieval": 980,
@@ -170,16 +170,16 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 6.83,
-        "latency_p95_ms": 7.99,
-        "total_tokens_est": 4515,
+        "latency_avg_ms": 390.07,
+        "latency_p95_ms": 657.43,
+        "total_tokens_est": 4977,
         "tokens_by_agent_est": {
-          "supervisor": 77,
           "retrieval": 980,
           "reader": 903,
           "summarizer": 870,
           "fact_checker": 815,
-          "writer": 870
+          "writer": 870,
+          "supervisor": 539
         }
       }
     },
@@ -195,8 +195,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 16.0,
-        "latency_p95_ms": 19.08,
+        "latency_avg_ms": 96.37,
+        "latency_p95_ms": 181.41,
         "total_tokens_est": 3279,
         "tokens_by_agent_est": {
           "single_agent": 3279
@@ -213,8 +213,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 13.73,
-        "latency_p95_ms": 16.73,
+        "latency_avg_ms": 51.04,
+        "latency_p95_ms": 61.13,
         "total_tokens_est": 6355,
         "tokens_by_agent_est": {
           "single_agent": 3279,
@@ -223,21 +223,21 @@
       },
       "multi_agent_pipeline": {
         "task_count": 6,
-        "evidence_recall": 0.9305,
+        "evidence_recall": 0.9722,
         "document_coverage": 0.9722,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.9653,
+        "claim_verification_accuracy": 0.9861,
         "hallucination_rate": 0.0,
         "task_success_rate": 0.8333,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 14.13,
-        "latency_p95_ms": 16.99,
-        "total_tokens_est": 10598,
+        "latency_avg_ms": 331.22,
+        "latency_p95_ms": 465.37,
+        "total_tokens_est": 11356,
         "tokens_by_agent_est": {
-          "retrieval": 2605,
-          "reader": 2462,
+          "retrieval": 2984,
+          "reader": 2841,
           "summarizer": 1885,
           "fact_checker": 1761,
           "writer": 1885
@@ -252,18 +252,18 @@
         "hallucination_rate": 0.0,
         "task_success_rate": 1.0,
         "handoffs_total": 1,
-        "handoffs_productive": 1,
-        "handoff_efficiency": 1.0,
-        "latency_avg_ms": 36.58,
-        "latency_p95_ms": 69.97,
-        "total_tokens_est": 13228,
+        "handoffs_productive": 0,
+        "handoff_efficiency": 0.0,
+        "latency_avg_ms": 858.38,
+        "latency_p95_ms": 1904.93,
+        "total_tokens_est": 19123,
         "tokens_by_agent_est": {
-          "supervisor": 173,
-          "retrieval": 3855,
-          "reader": 3792,
-          "summarizer": 1844,
-          "fact_checker": 1719,
-          "writer": 1845
+          "retrieval": 9292,
+          "reader": 3510,
+          "summarizer": 1801,
+          "fact_checker": 1678,
+          "writer": 1801,
+          "supervisor": 1041
         }
       }
     },
@@ -279,8 +279,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 11.75,
-        "latency_p95_ms": 14.32,
+        "latency_avg_ms": 62.54,
+        "latency_p95_ms": 122.47,
         "total_tokens_est": 2106,
         "tokens_by_agent_est": {
           "single_agent": 2106
@@ -297,8 +297,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 11.5,
-        "latency_p95_ms": 12.36,
+        "latency_avg_ms": 64.23,
+        "latency_p95_ms": 78.51,
         "total_tokens_est": 4012,
         "tokens_by_agent_est": {
           "single_agent": 2106,
@@ -316,12 +316,12 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 12.12,
-        "latency_p95_ms": 13.46,
-        "total_tokens_est": 6588,
+        "latency_avg_ms": 169.22,
+        "latency_p95_ms": 235.62,
+        "total_tokens_est": 6748,
         "tokens_by_agent_est": {
-          "retrieval": 1489,
-          "reader": 1399,
+          "retrieval": 1569,
+          "reader": 1479,
           "summarizer": 1261,
           "fact_checker": 1178,
           "writer": 1261
@@ -335,19 +335,19 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success_rate": 1.0,
-        "handoffs_total": 0,
+        "handoffs_total": 1,
         "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_avg_ms": 22.16,
-        "latency_p95_ms": 26.75,
-        "total_tokens_est": 6941,
+        "handoff_efficiency": 0.0,
+        "latency_avg_ms": 545.94,
+        "latency_p95_ms": 855.46,
+        "total_tokens_est": 9173,
         "tokens_by_agent_est": {
-          "supervisor": 90,
-          "retrieval": 1607,
-          "reader": 1517,
-          "summarizer": 1270,
-          "fact_checker": 1187,
-          "writer": 1270
+          "retrieval": 2811,
+          "reader": 1934,
+          "summarizer": 1279,
+          "fact_checker": 1197,
+          "writer": 1280,
+          "supervisor": 672
         }
       }
     },
@@ -363,8 +363,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 8.25,
-        "latency_p95_ms": 10.04,
+        "latency_avg_ms": 28.76,
+        "latency_p95_ms": 37.95,
         "total_tokens_est": 1633,
         "tokens_by_agent_est": {
           "single_agent": 1633
@@ -381,8 +381,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 8.23,
-        "latency_p95_ms": 9.97,
+        "latency_avg_ms": 29.92,
+        "latency_p95_ms": 32.95,
         "total_tokens_est": 2418,
         "tokens_by_agent_est": {
           "single_agent": 1633,
@@ -400,8 +400,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 8.61,
-        "latency_p95_ms": 10.86,
+        "latency_avg_ms": 270.96,
+        "latency_p95_ms": 339.42,
         "total_tokens_est": 3233,
         "tokens_by_agent_est": {
           "retrieval": 898,
@@ -419,19 +419,19 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success_rate": 1.0,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
+        "handoffs_total": 5,
+        "handoffs_productive": 5,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 7.81,
-        "latency_p95_ms": 9.9,
-        "total_tokens_est": 3316,
+        "latency_avg_ms": 242.0,
+        "latency_p95_ms": 285.8,
+        "total_tokens_est": 5932,
         "tokens_by_agent_est": {
-          "supervisor": 83,
           "retrieval": 898,
           "reader": 815,
-          "summarizer": 735,
-          "fact_checker": 685,
-          "writer": 100
+          "summarizer": 1766,
+          "fact_checker": 1649,
+          "writer": 100,
+          "supervisor": 704
         }
       }
     },
@@ -447,8 +447,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 16.08,
-        "latency_p95_ms": 17.32,
+        "latency_avg_ms": 55.08,
+        "latency_p95_ms": 56.57,
         "total_tokens_est": 545,
         "tokens_by_agent_est": {
           "single_agent": 545
@@ -465,8 +465,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 12.78,
-        "latency_p95_ms": 16.05,
+        "latency_avg_ms": 52.7,
+        "latency_p95_ms": 74.9,
         "total_tokens_est": 1039,
         "tokens_by_agent_est": {
           "single_agent": 545,
@@ -484,8 +484,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 11.81,
-        "latency_p95_ms": 15.36,
+        "latency_avg_ms": 266.3,
+        "latency_p95_ms": 366.82,
         "total_tokens_est": 1951,
         "tokens_by_agent_est": {
           "retrieval": 479,
@@ -506,16 +506,16 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 20.52,
-        "latency_p95_ms": 27.51,
-        "total_tokens_est": 2096,
+        "latency_avg_ms": 502.54,
+        "latency_p95_ms": 581.44,
+        "total_tokens_est": 2527,
         "tokens_by_agent_est": {
-          "supervisor": 48,
-          "retrieval": 480,
+          "retrieval": 623,
           "reader": 454,
           "summarizer": 379,
           "fact_checker": 355,
-          "writer": 380
+          "writer": 380,
+          "supervisor": 336
         }
       }
     }
@@ -536,7 +536,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 20.57,
+        "latency_ms": 82.92,
         "agent_tokens": {
           "single_agent": 613
         }
@@ -555,7 +555,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 8.19,
+        "latency_ms": 44.77,
         "agent_tokens": {
           "single_agent": 616
         }
@@ -574,7 +574,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 10.41,
+        "latency_ms": 49.14,
         "agent_tokens": {
           "single_agent": 376
         }
@@ -593,7 +593,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.05,
+        "latency_ms": 40.86,
         "agent_tokens": {
           "single_agent": 245
         }
@@ -612,7 +612,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 18.29,
+        "latency_ms": 85.49,
         "agent_tokens": {
           "single_agent": 581
         }
@@ -631,7 +631,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 19.08,
+        "latency_ms": 74.84,
         "agent_tokens": {
           "single_agent": 491
         }
@@ -650,7 +650,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 14.88,
+        "latency_ms": 61.07,
         "agent_tokens": {
           "single_agent": 527
         }
@@ -669,7 +669,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.13,
+        "latency_ms": 48.01,
         "agent_tokens": {
           "single_agent": 614
         }
@@ -688,7 +688,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 13.34,
+        "latency_ms": 181.41,
         "agent_tokens": {
           "single_agent": 700
         }
@@ -707,7 +707,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.27,
+        "latency_ms": 127.38,
         "agent_tokens": {
           "single_agent": 366
         }
@@ -726,7 +726,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 14.32,
+        "latency_ms": 122.47,
         "agent_tokens": {
           "single_agent": 616
         }
@@ -745,7 +745,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.5,
+        "latency_ms": 46.87,
         "agent_tokens": {
           "single_agent": 522
         }
@@ -764,7 +764,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 11.5,
+        "latency_ms": 46.1,
         "agent_tokens": {
           "single_agent": 394
         }
@@ -783,7 +783,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 8.69,
+        "latency_ms": 34.71,
         "agent_tokens": {
           "single_agent": 574
         }
@@ -802,7 +802,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 9.73,
+        "latency_ms": 34.31,
         "agent_tokens": {
           "single_agent": 615
         }
@@ -821,7 +821,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.15,
+        "latency_ms": 20.62,
         "agent_tokens": {
           "single_agent": 381
         }
@@ -840,7 +840,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 6.08,
+        "latency_ms": 22.17,
         "agent_tokens": {
           "single_agent": 245
         }
@@ -859,7 +859,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 10.04,
+        "latency_ms": 37.95,
         "agent_tokens": {
           "single_agent": 392
         }
@@ -878,7 +878,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 14.84,
+        "latency_ms": 56.57,
         "agent_tokens": {
           "single_agent": 72
         }
@@ -897,7 +897,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 17.32,
+        "latency_ms": 53.58,
         "agent_tokens": {
           "single_agent": 473
         }
@@ -918,7 +918,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 6.6,
+        "latency_ms": 22.38,
         "agent_tokens": {
           "single_agent": 613,
           "fact_checker": 575
@@ -938,7 +938,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 6.9,
+        "latency_ms": 25.59,
         "agent_tokens": {
           "single_agent": 616,
           "fact_checker": 575
@@ -958,7 +958,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 5.31,
+        "latency_ms": 19.29,
         "agent_tokens": {
           "single_agent": 376,
           "fact_checker": 311
@@ -978,7 +978,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 4.37,
+        "latency_ms": 22.93,
         "agent_tokens": {
           "single_agent": 245,
           "fact_checker": 224
@@ -998,7 +998,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.94,
+        "latency_ms": 49.38,
         "agent_tokens": {
           "single_agent": 581,
           "fact_checker": 553
@@ -1018,7 +1018,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 13.33,
+        "latency_ms": 46.95,
         "agent_tokens": {
           "single_agent": 491,
           "fact_checker": 468
@@ -1038,7 +1038,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.03,
+        "latency_ms": 41.51,
         "agent_tokens": {
           "single_agent": 527,
           "fact_checker": 507
@@ -1058,7 +1058,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 13.63,
+        "latency_ms": 48.97,
         "agent_tokens": {
           "single_agent": 614,
           "fact_checker": 584
@@ -1078,7 +1078,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 13.7,
+        "latency_ms": 61.13,
         "agent_tokens": {
           "single_agent": 700,
           "fact_checker": 648
@@ -1098,7 +1098,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 16.73,
+        "latency_ms": 58.31,
         "agent_tokens": {
           "single_agent": 366,
           "fact_checker": 316
@@ -1118,7 +1118,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.15,
+        "latency_ms": 78.51,
         "agent_tokens": {
           "single_agent": 616,
           "fact_checker": 575
@@ -1138,7 +1138,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 11.68,
+        "latency_ms": 72.76,
         "agent_tokens": {
           "single_agent": 522,
           "fact_checker": 499
@@ -1158,7 +1158,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.36,
+        "latency_ms": 76.0,
         "agent_tokens": {
           "single_agent": 394,
           "fact_checker": 310
@@ -1178,7 +1178,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 9.82,
+        "latency_ms": 29.65,
         "agent_tokens": {
           "single_agent": 574,
           "fact_checker": 522
@@ -1198,7 +1198,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 9.97,
+        "latency_ms": 32.95,
         "agent_tokens": {
           "single_agent": 615,
           "fact_checker": 304
@@ -1218,7 +1218,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.4,
+        "latency_ms": 31.71,
         "agent_tokens": {
           "single_agent": 381,
           "fact_checker": 174
@@ -1238,7 +1238,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 6.12,
+        "latency_ms": 23.89,
         "agent_tokens": {
           "single_agent": 245,
           "fact_checker": 133
@@ -1258,7 +1258,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 9.42,
+        "latency_ms": 31.13,
         "agent_tokens": {
           "single_agent": 392,
           "fact_checker": 174
@@ -1278,7 +1278,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 9.51,
+        "latency_ms": 30.5,
         "agent_tokens": {
           "single_agent": 72,
           "fact_checker": 46
@@ -1298,7 +1298,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 16.05,
+        "latency_ms": 74.9,
         "agent_tokens": {
           "single_agent": 473,
           "fact_checker": 448
@@ -1320,14 +1320,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.93,
+        "latency_ms": 2327.08,
         "agent_tokens": {
           "retrieval": 317,
           "reader": 299,
           "summarizer": 296,
           "fact_checker": 279,
           "writer": 296
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T02",
@@ -1343,14 +1344,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.73,
+        "latency_ms": 265.91,
         "agent_tokens": {
           "retrieval": 320,
           "reader": 299,
           "summarizer": 296,
           "fact_checker": 279,
           "writer": 296
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T03",
@@ -1366,14 +1368,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.39,
+        "latency_ms": 143.15,
         "agent_tokens": {
           "retrieval": 214,
           "reader": 195,
           "summarizer": 162,
           "fact_checker": 149,
           "writer": 162
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T04",
@@ -1389,14 +1392,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 5.2,
+        "latency_ms": 214.59,
         "agent_tokens": {
           "retrieval": 129,
           "reader": 110,
           "summarizer": 116,
           "fact_checker": 108,
           "writer": 116
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T05",
@@ -1412,14 +1416,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 16.99,
+        "latency_ms": 465.37,
         "agent_tokens": {
-          "retrieval": 484,
-          "reader": 460,
+          "retrieval": 524,
+          "reader": 500,
           "summarizer": 287,
           "fact_checker": 266,
           "writer": 287
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T06",
@@ -1435,14 +1440,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 14.24,
+        "latency_ms": 297.3,
         "agent_tokens": {
-          "retrieval": 414,
-          "reader": 394,
+          "retrieval": 509,
+          "reader": 489,
           "summarizer": 303,
           "fact_checker": 283,
           "writer": 303
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T07",
@@ -1458,37 +1464,39 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 9.99,
+        "latency_ms": 384.77,
         "agent_tokens": {
           "retrieval": 351,
           "reader": 335,
           "summarizer": 264,
           "fact_checker": 243,
           "writer": 264
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T08",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
-        "evidence_recall": 0.75,
+        "evidence_recall": 1.0,
         "answer_fact_recall": 0.5,
         "document_coverage": 1.0,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.875,
+        "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 14.07,
+        "latency_ms": 313.34,
         "agent_tokens": {
-          "retrieval": 487,
-          "reader": 460,
+          "retrieval": 557,
+          "reader": 530,
           "summarizer": 373,
           "fact_checker": 353,
           "writer": 373
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T09",
@@ -1504,14 +1512,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 14.83,
+        "latency_ms": 257.09,
         "agent_tokens": {
-          "retrieval": 515,
-          "reader": 485,
+          "retrieval": 610,
+          "reader": 580,
           "summarizer": 335,
           "fact_checker": 313,
           "writer": 335
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T10",
@@ -1527,14 +1536,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 14.69,
+        "latency_ms": 269.46,
         "agent_tokens": {
-          "retrieval": 354,
-          "reader": 328,
+          "retrieval": 433,
+          "reader": 407,
           "summarizer": 323,
           "fact_checker": 303,
           "writer": 323
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T11",
@@ -1550,14 +1560,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 13.46,
+        "latency_ms": 229.93,
         "agent_tokens": {
           "retrieval": 472,
           "reader": 451,
           "summarizer": 409,
           "fact_checker": 388,
           "writer": 409
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T12",
@@ -1573,14 +1584,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.61,
+        "latency_ms": 98.1,
         "agent_tokens": {
-          "retrieval": 358,
-          "reader": 337,
+          "retrieval": 438,
+          "reader": 417,
           "summarizer": 333,
           "fact_checker": 312,
           "writer": 333
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T13",
@@ -1596,14 +1608,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.28,
+        "latency_ms": 113.24,
         "agent_tokens": {
           "retrieval": 314,
           "reader": 292,
           "summarizer": 247,
           "fact_checker": 228,
           "writer": 247
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T14",
@@ -1619,14 +1632,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 10.13,
+        "latency_ms": 235.62,
         "agent_tokens": {
           "retrieval": 345,
           "reader": 319,
           "summarizer": 272,
           "fact_checker": 250,
           "writer": 272
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T15",
@@ -1642,14 +1656,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 10.86,
+        "latency_ms": 208.4,
         "agent_tokens": {
           "retrieval": 319,
           "reader": 299,
           "summarizer": 296,
           "fact_checker": 279,
           "writer": 25
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T16",
@@ -1665,14 +1680,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.86,
+        "latency_ms": 252.09,
         "agent_tokens": {
           "retrieval": 219,
           "reader": 195,
           "summarizer": 162,
           "fact_checker": 149,
           "writer": 25
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T17",
@@ -1688,14 +1704,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 5.93,
+        "latency_ms": 339.42,
         "agent_tokens": {
           "retrieval": 129,
           "reader": 110,
           "summarizer": 116,
           "fact_checker": 108,
           "writer": 25
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T18",
@@ -1711,14 +1728,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 9.79,
+        "latency_ms": 283.92,
         "agent_tokens": {
           "retrieval": 231,
           "reader": 211,
           "summarizer": 161,
           "fact_checker": 149,
           "writer": 25
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T19",
@@ -1734,14 +1752,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 8.27,
+        "latency_ms": 165.77,
         "agent_tokens": {
           "retrieval": 48,
           "reader": 22,
           "summarizer": 24,
           "fact_checker": 22,
           "writer": 24
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T20",
@@ -1757,14 +1776,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.36,
+        "latency_ms": 366.82,
         "agent_tokens": {
           "retrieval": 431,
           "reader": 409,
           "summarizer": 330,
           "fact_checker": 310,
           "writer": 331
-        }
+        },
+        "runtime_engine": "langgraph_pipeline"
       }
     ],
     "multi_agent_hub": [
@@ -1782,15 +1802,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.56,
+        "latency_ms": 657.43,
         "agent_tokens": {
-          "supervisor": 18,
           "retrieval": 317,
           "reader": 299,
           "summarizer": 296,
           "fact_checker": 279,
-          "writer": 296
-        }
+          "writer": 296,
+          "supervisor": 126
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 0,
+        "committed_task_count": 4
       },
       {
         "task_id": "T02",
@@ -1806,15 +1829,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.99,
+        "latency_ms": 323.45,
         "agent_tokens": {
-          "supervisor": 21,
           "retrieval": 320,
           "reader": 299,
           "summarizer": 296,
           "fact_checker": 279,
-          "writer": 296
-        }
+          "writer": 296,
+          "supervisor": 147
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 0,
+        "committed_task_count": 4
       },
       {
         "task_id": "T03",
@@ -1830,15 +1856,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 6.0,
+        "latency_ms": 375.48,
         "agent_tokens": {
-          "supervisor": 19,
           "retrieval": 214,
           "reader": 195,
           "summarizer": 162,
           "fact_checker": 149,
-          "writer": 162
-        }
+          "writer": 162,
+          "supervisor": 133
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 0,
+        "committed_task_count": 4
       },
       {
         "task_id": "T04",
@@ -1854,15 +1883,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 5.75,
+        "latency_ms": 203.91,
         "agent_tokens": {
-          "supervisor": 19,
           "retrieval": 129,
           "reader": 110,
           "summarizer": 116,
           "fact_checker": 108,
-          "writer": 116
-        }
+          "writer": 116,
+          "supervisor": 133
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 0,
+        "committed_task_count": 4
       },
       {
         "task_id": "T05",
@@ -1878,39 +1910,45 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 31.41,
+        "latency_ms": 594.6,
         "agent_tokens": {
-          "supervisor": 24,
-          "retrieval": 762,
-          "reader": 738,
-          "summarizer": 327,
-          "fact_checker": 305,
-          "writer": 327
-        }
+          "retrieval": 1733,
+          "reader": 500,
+          "summarizer": 287,
+          "fact_checker": 266,
+          "writer": 287,
+          "supervisor": 168
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 1,
+        "committed_task_count": 6
       },
       {
         "task_id": "T06",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
         "evidence_recall": 1.0,
-        "answer_fact_recall": 1.0,
+        "answer_fact_recall": 0.6667,
         "document_coverage": 1.0,
         "citation_precision": 1.0,
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
-        "handoffs_total": 0,
+        "handoffs_total": 1,
         "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 27.89,
+        "handoff_efficiency": 0.0,
+        "latency_ms": 1904.93,
         "agent_tokens": {
-          "supervisor": 20,
-          "retrieval": 553,
-          "reader": 533,
-          "summarizer": 324,
-          "fact_checker": 303,
-          "writer": 324
-        }
+          "retrieval": 2658,
+          "reader": 978,
+          "summarizer": 332,
+          "fact_checker": 312,
+          "writer": 332,
+          "supervisor": 180
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 2,
+        "committed_task_count": 9
       },
       {
         "task_id": "T07",
@@ -1926,15 +1964,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 18.52,
+        "latency_ms": 619.72,
         "agent_tokens": {
-          "supervisor": 16,
-          "retrieval": 351,
+          "retrieval": 1066,
           "reader": 335,
           "summarizer": 264,
           "fact_checker": 243,
-          "writer": 264
-        }
+          "writer": 264,
+          "supervisor": 112
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 1,
+        "committed_task_count": 6
       },
       {
         "task_id": "T08",
@@ -1950,15 +1991,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 43.12,
+        "latency_ms": 449.14,
         "agent_tokens": {
-          "supervisor": 27,
-          "retrieval": 781,
-          "reader": 754,
-          "summarizer": 373,
-          "fact_checker": 353,
-          "writer": 373
-        }
+          "retrieval": 972,
+          "reader": 518,
+          "summarizer": 325,
+          "fact_checker": 305,
+          "writer": 325,
+          "supervisor": 189
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 1,
+        "committed_task_count": 7
       },
       {
         "task_id": "T09",
@@ -1971,18 +2015,21 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
-        "handoffs_total": 1,
-        "handoffs_productive": 1,
+        "handoffs_total": 0,
+        "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 69.97,
+        "latency_ms": 999.8,
         "agent_tokens": {
-          "supervisor": 60,
-          "retrieval": 817,
-          "reader": 867,
+          "retrieval": 1319,
+          "reader": 772,
           "summarizer": 270,
           "fact_checker": 249,
-          "writer": 270
-        }
+          "writer": 270,
+          "supervisor": 210
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 1,
+        "committed_task_count": 9
       },
       {
         "task_id": "T10",
@@ -1998,15 +2045,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 28.54,
+        "latency_ms": 582.09,
         "agent_tokens": {
-          "supervisor": 26,
-          "retrieval": 591,
-          "reader": 565,
-          "summarizer": 286,
-          "fact_checker": 266,
-          "writer": 287
-        }
+          "retrieval": 1544,
+          "reader": 407,
+          "summarizer": 323,
+          "fact_checker": 303,
+          "writer": 323,
+          "supervisor": 182
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 1,
+        "committed_task_count": 6
       },
       {
         "task_id": "T11",
@@ -2022,15 +2072,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 24.15,
+        "latency_ms": 451.12,
         "agent_tokens": {
-          "supervisor": 21,
-          "retrieval": 472,
+          "retrieval": 493,
           "reader": 451,
           "summarizer": 418,
           "fact_checker": 397,
-          "writer": 418
-        }
+          "writer": 418,
+          "supervisor": 147
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 1,
+        "committed_task_count": 5
       },
       {
         "task_id": "T12",
@@ -2043,18 +2096,21 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
-        "handoffs_total": 0,
+        "handoffs_total": 1,
         "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 26.75,
+        "handoff_efficiency": 0.0,
+        "latency_ms": 664.67,
         "agent_tokens": {
-          "supervisor": 21,
-          "retrieval": 476,
-          "reader": 455,
-          "summarizer": 333,
-          "fact_checker": 312,
-          "writer": 333
-        }
+          "retrieval": 1001,
+          "reader": 872,
+          "summarizer": 342,
+          "fact_checker": 321,
+          "writer": 342,
+          "supervisor": 189
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 2,
+        "committed_task_count": 8
       },
       {
         "task_id": "T13",
@@ -2070,15 +2126,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 19.93,
+        "latency_ms": 855.46,
         "agent_tokens": {
-          "supervisor": 22,
-          "retrieval": 314,
+          "retrieval": 946,
           "reader": 292,
           "summarizer": 247,
           "fact_checker": 228,
-          "writer": 247
-        }
+          "writer": 247,
+          "supervisor": 154
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 1,
+        "committed_task_count": 6
       },
       {
         "task_id": "T14",
@@ -2094,15 +2153,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 17.82,
+        "latency_ms": 212.5,
         "agent_tokens": {
-          "supervisor": 26,
-          "retrieval": 345,
+          "retrieval": 371,
           "reader": 319,
           "summarizer": 272,
-          "fact_checker": 250,
-          "writer": 272
-        }
+          "fact_checker": 251,
+          "writer": 273,
+          "supervisor": 182
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 1,
+        "committed_task_count": 5
       },
       {
         "task_id": "T15",
@@ -2115,18 +2177,21 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
+        "handoffs_total": 2,
+        "handoffs_productive": 2,
         "handoff_efficiency": 1.0,
-        "latency_ms": 9.9,
+        "latency_ms": 210.15,
         "agent_tokens": {
-          "supervisor": 20,
           "retrieval": 319,
           "reader": 299,
-          "summarizer": 296,
-          "fact_checker": 279,
-          "writer": 25
-        }
+          "summarizer": 888,
+          "fact_checker": 837,
+          "writer": 25,
+          "supervisor": 200
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 0,
+        "committed_task_count": 8
       },
       {
         "task_id": "T16",
@@ -2139,18 +2204,21 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
+        "handoffs_total": 1,
+        "handoffs_productive": 1,
         "handoff_efficiency": 1.0,
-        "latency_ms": 6.95,
+        "latency_ms": 190.78,
         "agent_tokens": {
-          "supervisor": 24,
           "retrieval": 219,
           "reader": 195,
-          "summarizer": 162,
-          "fact_checker": 149,
-          "writer": 25
-        }
+          "summarizer": 324,
+          "fact_checker": 298,
+          "writer": 25,
+          "supervisor": 192
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 0,
+        "committed_task_count": 6
       },
       {
         "task_id": "T17",
@@ -2163,18 +2231,21 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
+        "handoffs_total": 1,
+        "handoffs_productive": 1,
         "handoff_efficiency": 1.0,
-        "latency_ms": 5.18,
+        "latency_ms": 285.8,
         "agent_tokens": {
-          "supervisor": 19,
           "retrieval": 129,
           "reader": 110,
-          "summarizer": 116,
-          "fact_checker": 108,
-          "writer": 25
-        }
+          "summarizer": 232,
+          "fact_checker": 216,
+          "writer": 25,
+          "supervisor": 152
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 0,
+        "committed_task_count": 6
       },
       {
         "task_id": "T18",
@@ -2187,18 +2258,21 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
+        "handoffs_total": 1,
+        "handoffs_productive": 1,
         "handoff_efficiency": 1.0,
-        "latency_ms": 9.22,
+        "latency_ms": 281.26,
         "agent_tokens": {
-          "supervisor": 20,
           "retrieval": 231,
           "reader": 211,
-          "summarizer": 161,
-          "fact_checker": 149,
-          "writer": 25
-        }
+          "summarizer": 322,
+          "fact_checker": 298,
+          "writer": 25,
+          "supervisor": 160
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 0,
+        "committed_task_count": 6
       },
       {
         "task_id": "T19",
@@ -2214,15 +2288,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 13.52,
+        "latency_ms": 581.44,
         "agent_tokens": {
-          "supervisor": 26,
-          "retrieval": 49,
+          "retrieval": 148,
           "reader": 45,
           "summarizer": 49,
           "fact_checker": 45,
-          "writer": 49
-        }
+          "writer": 49,
+          "supervisor": 182
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 1,
+        "committed_task_count": 6
       },
       {
         "task_id": "T20",
@@ -2238,15 +2315,18 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 27.51,
+        "latency_ms": 423.64,
         "agent_tokens": {
-          "supervisor": 22,
-          "retrieval": 431,
+          "retrieval": 475,
           "reader": 409,
           "summarizer": 330,
           "fact_checker": 310,
-          "writer": 331
-        }
+          "writer": 331,
+          "supervisor": 154
+        },
+        "runtime_engine": "langgraph_hub",
+        "agent_task_executor_batches": 1,
+        "committed_task_count": 6
       }
     ]
   }

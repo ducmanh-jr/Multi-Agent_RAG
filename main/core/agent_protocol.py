@@ -685,7 +685,7 @@ class ProposedSubTask:
         if self.deadline_seconds is not None and self.deadline_seconds > 0:
             base_now = time.time() if now_epoch is None else float(now_epoch)
             deadline_at = round(base_now + float(self.deadline_seconds), 3)
-        focus_items = [x for x in (self.target_query, self.objective) if x]
+        focus_items = [self.target_query] if self.target_query else []
         all_deps = tuple(dict.fromkeys([*self.depends_on_success, *self.depends_on_terminal]))
         return AgentTask(
             task_id=self.subtask_id,
