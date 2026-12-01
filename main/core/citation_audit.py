@@ -97,13 +97,53 @@ _PDF_SCI_SOURCE_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Standard Gregorian calendar month names (universal date notation for EN<->VI translation, e.g. "September 14" <-> "14 tháng 9")
+_UNAMBIGUOUS_MONTH_TO_NUM = {
+    "january": "1",
+    "february": "2",
+    "april": "4",
+    "june": "6",
+    "july": "7",
+    "august": "8",
+    "september": "9",
+    "october": "10",
+    "november": "11",
+    "december": "12",
+}
+_DATE_CONTEXT_MONTH_TO_NUM = {
+    **_UNAMBIGUOUS_MONTH_TO_NUM,
+    "jan": "1",
+    "feb": "2",
+    "mar": "3",
+    "march": "3",
+    "apr": "4",
+    "may": "5",
+    "jun": "6",
+    "jul": "7",
+    "aug": "8",
+    "sep": "9",
+    "sept": "9",
+    "oct": "10",
+    "nov": "11",
+    "dec": "12",
+}
+_UNAMBIGUOUS_MONTH_RE = re.compile(
+    r"\b(" + "|".join(_UNAMBIGUOUS_MONTH_TO_NUM.keys()) + r")\b",
+    re.IGNORECASE,
+)
+_DATE_CONTEXT_MONTH_RE = re.compile(
+    r"(?:\b(" + "|".join(_DATE_CONTEXT_MONTH_TO_NUM.keys()) + r")\.?\s+(?:\d{1,2}(?:st|nd|rd|th)?|(?:19|20)\d{2})\b"
+    r"|\b\d{1,2}(?:st|nd|rd|th)?\s+(" + "|".join(_DATE_CONTEXT_MONTH_TO_NUM.keys()) + r")\.?\b)",
+    re.IGNORECASE,
+)
+
 
 def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
     """
     Extracts numeric literals, dates, percentages, and explicit superscript (`^2`) vs subscript (`_2`)
     numeric indices so `x_2 = 4` is never accepted against `x^2 = 4`, while `x²` matches `x^2`.
-    When `for_source=True`, also recognizes PDF-flattened scientific notation (`2.3 · 1019` -> `2.3`, `10`, `^19`)
-    and benchmark-attached years (`newstest2014` -> `2014`).
+    When `for_source=True`, also recognizes PDF-flattened scientific notation (`2.3 · 1019` -> `2.3`, `10`, `^19`),
+    benchmark-attached years (`newstest2014` -> `2014`), and Gregorian calendar month names (`September 14` -> `9`, `09`).
     """
     cleaned = _LOCATOR.sub(" ", _strip_inline_math_dollars(text or ""))
     cleaned = expand_unicode_scripts_preserving_role(cleaned)
@@ -131,6 +171,23 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
         # `S&P500` <-> `S&P-500`, `ResNet50` <-> `ResNet-50`, `ChestX-ray14` <-> `ChestX-ray 14`).
         for att in re.findall(r"(?<=[A-Za-z])(\d{1,4})(?!\d)", cleaned):
             plain_tokens.add(att)
+        # Recognize PDF-flattened Greek math subscripts (`β1` -> `_1`, `β2` -> `_2`, `θ0` -> `_0`)
+        # strictly after explicit `^`/`_` scripts are removed so `x^2` never matches `x_2`.
+        for g_sub in re.findall(r"(?<=[Α-Ωα-ω])(\d)(?!\d)", without_scripts):
+            plain_tokens.add(g_sub)
+            script_tokens.add(f"_{g_sub}")
+        # Recognize standard Gregorian calendar month names so translated dates ("September 14, 2015" <-> "ngày 14 tháng 9 năm 2015") verify cleanly.
+        for mm in _UNAMBIGUOUS_MONTH_RE.finditer(cleaned):
+            m_num = _UNAMBIGUOUS_MONTH_TO_NUM.get(mm.group(1).lower())
+            if m_num:
+                plain_tokens.add(m_num)
+                plain_tokens.add(m_num.zfill(2))
+        for dm in _DATE_CONTEXT_MONTH_RE.finditer(cleaned):
+            m_tok = (dm.group(1) or dm.group(2) or "").lower()
+            m_num = _DATE_CONTEXT_MONTH_TO_NUM.get(m_tok)
+            if m_num:
+                plain_tokens.add(m_num)
+                plain_tokens.add(m_num.zfill(2))
     return plain_tokens | script_tokens
 
 

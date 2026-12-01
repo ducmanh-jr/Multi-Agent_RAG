@@ -402,16 +402,21 @@ def build_academic_report(
     # Format display math blocks `$$...$$` cleanly on their own lines for KaTeX aesthetics,
     # promote bare LaTeX equations without slicing inside `\command{...}`, and wrap bare inline LaTeX symbols.
     _DISPLAY_LATEX_CMD_RE = re.compile(
-        r"\\(?:frac|dfrac|tfrac|sqrt|sum|prod|left|right|text|mathcal|mathbf|boldsymbol|mathbb|tilde|hat|bar|partial|nabla|begin)\b"
+        r"\\(?:frac|dfrac|tfrac|sqrt|sum|prod|left|right|text|mathcal|mathbf|boldsymbol|mathbb|"
+        r"tilde|hat|widehat|widetilde|bar|overline|partial|nabla|begin|leftarrow|gets|rightarrow|mapsto|cdot)\b"
     )
     _INLINE_LATEX_CMD_RE = re.compile(
         r"\\(?:alpha|beta|gamma|delta|epsilon|varepsilon|theta|vartheta|lambda|mu|nu|xi|pi|rho|sigma|Sigma|tau|phi|varphi|psi|omega|Omega|Delta|Gamma|Lambda|Phi|Psi|Theta|"
-        r"mathcal|mathbf|boldsymbol|mathbb|tilde|hat|bar|partial|nabla|approx|propto|sim|le|ge|leq|geq|neq|times|cdot|infty)\b"
+        r"mathcal|mathbf|boldsymbol|mathbb|tilde|hat|widehat|widetilde|bar|overline|partial|nabla|sqrt|"
+        r"leftarrow|gets|rightarrow|to|mapsto|approx|propto|sim|le|ge|leq|geq|neq|times|cdot|infty)\b"
     )
-    _BARE_LATEX_TYPO_RE = re.compile(r"(?<!\\)\b(mathbf|boldsymbol|mathcal|mathbb|mathrm|text|tilde|hat|bar)\s*\{")
+    _BARE_LATEX_TYPO_RE = re.compile(
+        r"(?<!\\)\b(mathbf|boldsymbol|mathcal|mathbb|mathrm|text|tilde|hat|widehat|widetilde|bar|overline)\s*\{"
+    )
     _GREEK_SUB_TYPO_RE = re.compile(
         r"([_^])\s*(alpha|beta|gamma|delta|epsilon|theta|lambda|mu|sigma|tau|phi|psi|omega)\b"
     )
+    _VI_NON_ASCII_RE = re.compile(r"[àáảãạăắằẳẵặâấầẩẫậđèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵ]", re.IGNORECASE)
 
     def _braces_balanced(s: str) -> bool:
         depth = 0
@@ -429,32 +434,78 @@ def build_academic_report(
         fixed = _GREEK_SUB_TYPO_RE.sub(r"\1\\\2", fixed)
         return fixed
 
+    _MATH_RELATION_RE = re.compile(
+        r"(?::=|\\leftarrow|\\gets|\\rightarrow|\\mapsto|\\approx|\\propto|\\sim|(?<![<>!=])=(?!=))"
+    )
+
     def _find_bare_equation_span(ln: str) -> tuple[int, int] | None:
         """
         Finds the start and end offsets of a bare LaTeX display equation containing a relation
-        (`=`, `:=`, `\\approx`, `\\propto`, `\\sim`) without EVER slicing inside a `\\command{...}` token.
+        (`=`, `:=`, `\\leftarrow`, `\\gets`, `\\rightarrow`, `\\mapsto`, `\\approx`, `\\propto`, `\\sim`)
+        without slicing inside a `\\command{...}` token or overlapping existing `$...$` spans.
         """
-        # Locate the first display-worthy math relation operator
-        rel_matches = list(re.finditer(r"(?::=|\\approx|\\propto|\\sim|(?<![<>!=])=(?!=))", ln))
+        existing_math_spans = [
+            (m.start(), m.end()) for m in re.finditer(r"(?<!\\)\$[^$\n]+?(?<!\\)\$", ln)
+        ]
+
+        def _inside_existing_math(pos: int) -> bool:
+            return any(s <= pos < e for s, e in existing_math_spans)
+
+        # Locate the first display-worthy math relation operator outside existing `$...$` spans
+        rel_matches = list(_MATH_RELATION_RE.finditer(ln))
         if not rel_matches:
             return None
         for rel_m in rel_matches:
             rel_pos = rel_m.start()
-            # Determine equation end: stop before trailing citation `[1]` or end-of-sentence period/line
+            if _inside_existing_math(rel_pos):
+                continue
+            # Scan forward in `tail` respecting `{...}` brace depth so we stop cleanly before
+            # trailing citations `[1]`, sentence periods, `$` delimiters, or Vietnamese prose outside `{...}`.
             tail = ln[rel_m.end():]
-            m_end = re.search(r"(?=\s*\[\d+\]|\.\s*\[\d+\]|\.\s+[A-ZÀ-Ỹ]|\.$|$)", tail)
-            eq_end = rel_m.end() + (m_end.start() if m_end else len(tail))
+            brace_d_fwd = 0
+            tail_end = len(tail)
+            idx_f = 0
+            while idx_f < len(tail):
+                ch_f = tail[idx_f]
+                if ch_f == "{":
+                    brace_d_fwd += 1
+                    idx_f += 1
+                    continue
+                if ch_f == "}":
+                    if brace_d_fwd > 0:
+                        brace_d_fwd -= 1
+                    idx_f += 1
+                    continue
+                if brace_d_fwd == 0:
+                    if ch_f == "$":
+                        tail_end = idx_f
+                        break
+                    if re.match(r"\s*\[\d+\]", tail[idx_f:]):
+                        tail_end = idx_f
+                        break
+                    if re.match(r"\.\s*(?:\[\d+\]|[A-ZÀ-Ỹ]|$)", tail[idx_f:]):
+                        tail_end = idx_f
+                        break
+                    m_vi = re.match(r"\s+([A-Za-zÀ-Ỹà-ỹ]+)", tail[idx_f:])
+                    if m_vi and _VI_NON_ASCII_RE.search(m_vi.group(1)):
+                        tail_end = idx_f
+                        break
+                idx_f += 1
+            eq_end = rel_m.end() + tail_end
             # Scan backwards from rel_pos over valid math LHS tokens (balanced (), {}, [], \cmds, identifiers)
-            # stopping cleanly at prose separators (`:`, non-ASCII Vietnamese prose words, or long English words)
+            # stopping cleanly at prose separators (`:`, `$`, non-ASCII Vietnamese prose words, or long English words)
             lhs_region = ln[:rel_pos]
-            # Prefer starting right after the last `:` if everything after `:` looks like math
             eq_start = rel_pos
             i = rel_pos - 1
             paren_d = 0
             brace_d = 0
             brack_d = 0
             while i >= 0:
+                if _inside_existing_math(i):
+                    break
                 ch = lhs_region[i]
+                if ch == "$":
+                    break
                 if ch == ")":
                     paren_d += 1
                     eq_start = i
@@ -500,19 +551,24 @@ def build_academic_report(
                     j = i
                     while j >= 0 and lhs_region[j] in " \t":
                         j -= 1
-                    if j < 0:
+                    if j < 0 or _inside_existing_math(j):
                         break
                     prev_ch = lhs_region[j]
                     if prev_ch in "})]^_+-*/|":
                         eq_start = j
                         i = j
                         continue
-                    # Check if the token ending at j is a LaTeX command (starts with `\`) or single math symbol
+                    # Check if the token ending at j is a LaTeX command, subscripted/superscripted symbol (`m_t`, `g_t^2`), or short math symbol
                     k = j
-                    while k >= 0 and (lhs_region[k].isalnum() or lhs_region[k] in "_\\"):
+                    while k >= 0 and (lhs_region[k].isalnum() or lhs_region[k] in "_^\\"):
                         k -= 1
                     tok = lhs_region[k + 1 : j + 1]
-                    if tok.startswith("\\") or (len(tok) <= 2 and tok.isascii() and tok.lower() not in {"is", "of", "in", "to", "at", "by", "as", "la", "va", "co"}):
+                    if (
+                        tok.startswith("\\")
+                        or ("_" in tok and tok.isascii())
+                        or ("^" in tok and tok.isascii())
+                        or (len(tok) <= 2 and tok.isascii() and tok.lower() not in {"is", "of", "in", "to", "at", "by", "as", "la", "va", "co"})
+                    ):
                         eq_start = k + 1
                         i = k
                         continue
@@ -524,11 +580,11 @@ def build_academic_report(
                 if ch.isascii() and ch.isalnum():
                     # Consume the whole word/command ending at i so we NEVER cut mid-token or mid-\command
                     k = i
-                    while k >= 0 and (lhs_region[k].isalnum() or lhs_region[k] in "_\\"):
+                    while k >= 0 and (lhs_region[k].isalnum() or lhs_region[k] in "_^\\"):
                         k -= 1
                     tok = lhs_region[k + 1 : i + 1]
                     # Check if this token is prose (non-ASCII / multi-letter plain word not starting with `\`)
-                    if tok.startswith("\\") or "_" in tok or len(tok) <= 2 or (i + 1 < len(lhs_region) and lhs_region[i + 1] in "({_^"):
+                    if tok.startswith("\\") or "_" in tok or "^" in tok or len(tok) <= 2 or (i + 1 < len(lhs_region) and lhs_region[i + 1] in "({_^"):
                         eq_start = k + 1
                         i = k
                         continue
@@ -536,7 +592,13 @@ def build_academic_report(
                 break
 
             cand = ln[eq_start:eq_end].strip().rstrip(".")
-            if cand and _DISPLAY_LATEX_CMD_RE.search(cand) and _braces_balanced(cand):
+            if (
+                cand
+                and "$" not in cand
+                and _DISPLAY_LATEX_CMD_RE.search(cand)
+                and _braces_balanced(cand)
+                and not any(not (eq_end <= s or eq_start >= e) for s, e in existing_math_spans)
+            ):
                 return eq_start, eq_end
         return None
 
@@ -554,11 +616,11 @@ def build_academic_report(
         out_seg = _fix_minor_latex_typos(segment)
         # 1. Bare inline LaTeX assignment, e.g. `\alpha_N = 0.076` or `\tilde{\beta}_t = 0.02`
         out_seg = re.sub(
-            r"(?<!\$)(\\(?:[a-zA-Z]+)(?:\{[^{}]+\})*(?:[_^](?:\{[^{}]+\}|\\[a-zA-Z]+|[A-Za-z0-9]+))*\s*(?:=|\\approx|\\sim|\\propto)\s*[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?!\$)",
+            r"(?<!\$)(\\(?:[a-zA-Z]+)(?:\{[^{}]+\})*(?:[_^](?:\{[^{}]+\}|\\[a-zA-Z]+|[A-Za-z0-9]+))*\s*(?:=|:=|\\leftarrow|\\gets|\\rightarrow|\\mapsto|\\approx|\\sim|\\propto)\s*[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?!\$)",
             r"$\1$",
             out_seg,
         )
-        # 2. Bare inline LaTeX commands/symbols with optional subscripts/superscripts/args, e.g. `\epsilon_\theta`, `\epsilon`, `\alpha_N`
+        # 2. Bare inline LaTeX commands/symbols with optional subscripts/superscripts/args, e.g. `\epsilon_\theta`, `\widehat{m}_t`, `\alpha_N`
         parts_math = re.split(r"(\$[^$\n]+\$)", out_seg)
         rebuilt: list[str] = []
         for pm in parts_math:
@@ -567,7 +629,7 @@ def build_academic_report(
             else:
                 pm_w = re.sub(
                     r"(\\(?:alpha|beta|gamma|delta|epsilon|varepsilon|theta|vartheta|lambda|mu|nu|xi|pi|rho|sigma|Sigma|tau|phi|varphi|psi|omega|Omega|Delta|Gamma|Lambda|Phi|Psi|Theta|"
-                    r"tilde|hat|bar|mathbf|boldsymbol|mathcal|mathbb)(?:\{[^{}]+\})*(?:[_^](?:\{[^{}]+\}|\\[a-zA-Z]+|[A-Za-z0-9]+))*)",
+                    r"tilde|hat|widehat|widetilde|bar|overline|mathbf|boldsymbol|mathcal|mathbb|sqrt|nabla|partial|leftarrow|gets|rightarrow|mapsto|cdot|times)(?:\{[^{}]+\})*(?:[_^](?:\{[^{}]+\}|\\[a-zA-Z]+|[A-Za-z0-9]+))*)",
                     r"$\1$",
                     pm,
                 )
@@ -575,9 +637,8 @@ def build_academic_report(
         return "".join(rebuilt)
 
     _LARGE_INLINE_PROMOTE_CMD_RE = re.compile(
-        r"\\(?:begin\{|frac|dfrac|sum|prod|int|mathbb\{E\}|mathcal\{N\}|left\s*[\[\(\{])"
+        r"\\(?:begin\{|frac|dfrac|sum|prod|int|sqrt|leftarrow|gets|widehat|widetilde|nabla|mathbb\{E\}|mathcal\{N\}|left\s*[\[\(\{])"
     )
-    _MATH_RELATION_RE = re.compile(r"(?::=|\\approx|\\propto|\\sim|(?<![<>!=])=(?!=))")
 
     def _promote_large_inline_math(ln: str) -> str:
         """
@@ -662,14 +723,22 @@ def build_academic_report(
                 new_lines.append(ln)
                 continue
             ln_fixed = _fix_minor_latex_typos(ln) if ("\\" in ln or _BARE_LATEX_TYPO_RE.search(ln)) else ln
-            if "$" not in ln_fixed and _DISPLAY_LATEX_CMD_RE.search(ln_fixed):
+            if _DISPLAY_LATEX_CMD_RE.search(ln_fixed):
                 span = _find_bare_equation_span(ln_fixed)
                 if span is not None:
                     eq_start, eq_end = span
                     eq_s = ln_fixed[eq_start:eq_end].strip().rstrip(".")
                     prefix = _wrap_inline_latex_prose(ln_fixed[:eq_start].rstrip())
                     suffix = ln_fixed[eq_end:].lstrip()
-                    if suffix.startswith("."):
+                    m_only_cite = re.match(r"^\.?\s*((?:\[\d+\]\s*)+)\.?$", suffix)
+                    if m_only_cite:
+                        cite_str = m_only_cite.group(1).strip()
+                        if prefix:
+                            prefix = f"{prefix} {cite_str}"
+                            suffix = ""
+                        else:
+                            suffix = cite_str
+                    elif suffix.startswith("."):
                         suffix = suffix[1:].lstrip()
                     suffix = _wrap_inline_latex_prose(suffix)
                     new_lines.append(f"{prefix}\n\n$$\n{eq_s}\n$$\n\n{suffix}".strip())
@@ -713,7 +782,12 @@ def build_academic_report(
 
     # 3.2 Cross-Paper Benchmark Matrix & Genuine Research Gap Radar Synthesis
     unique_doc_titles = {
-        re.sub(r"^(?:gemini|doc)_[a-f0-9]+_", "", str(d.get("title") or d.get("name") or d.get("doc_id") or "")).strip().lower()
+        re.sub(
+            r"\.(?:pdf|md|txt)$",
+            "",
+            re.sub(r"^(?:gemini|doc)_[a-f0-9]+_", "", str(d.get("title") or d.get("name") or d.get("doc_id") or "")),
+            flags=re.IGNORECASE,
+        ).strip().lower()
         for d in (retrieved_docs or [])
         if str(d.get("title") or d.get("name") or d.get("doc_id") or "").strip()
     }
