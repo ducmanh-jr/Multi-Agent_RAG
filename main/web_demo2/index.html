@@ -10,7 +10,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
   <link rel="stylesheet" href="assets/vendor/pdf_viewer.min.css">
-  <link rel="stylesheet" href="assets/css/style.css?v=20261110_fix3">
+  <link rel="stylesheet" href="assets/css/style.css?v=20261201_wave14">
 </head>
 <body>
   <!-- Antigravity Interactive Background Canvas -->
@@ -146,6 +146,9 @@
         </div>
       </div>
     </aside>
+
+    <!-- Draggable Left Pane Resizer -->
+    <div class="pane-resizer" id="sidebarResizer" role="separator" aria-orientation="vertical" aria-label="Chỉnh độ rộng thanh bên trái" title="Kéo để chỉnh độ rộng thanh trái (nhấp đúp để đặt lại)"></div>
 
     <!-- 2. CENTER CANVAS -->
     <main class="chat-canvas" id="mainCanvas">
@@ -464,6 +467,9 @@
 
     </main>
 
+    <!-- Draggable Right Sidecar Resizer -->
+    <div class="pane-resizer hidden-resizer" id="sidecarResizer" role="separator" aria-orientation="vertical" aria-label="Chỉnh độ rộng khung tài liệu phải" title="Kéo để chỉnh độ rộng khung tài liệu phải (nhấp đúp để đặt lại)"></div>
+
     <!-- 4. RIGHT SIDECAR: EVIDENCE LEDGER & PDF VIEWER -->
     <aside class="sidecar-panel collapsed" id="sidecar">
       <div class="sidecar-header">
@@ -522,6 +528,7 @@
         <div id="pdfjsContainer" style="display: none;">
           <div id="pdfPageWrapper">
             <canvas id="pdfCanvas"></canvas>
+            <div id="pdfHighlightLayer" class="pdf-highlight-layer"></div>
             <div id="pdfTextLayer" class="textLayer"></div>
           </div>
         </div>
@@ -573,6 +580,6 @@
   <script src="assets/js/antigravity-bg.js?v=20261107_v1"></script>
   <script src="assets/vendor/pdf.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-  <script src="assets/js/app.js?v=20261110_fix3"></script>
+  <script src="assets/js/app.js?v=20261201_wave14"></script></script>
 </body>
 </html>
