@@ -6520,6 +6520,309 @@ def test_wave14_sidecar_doc_resolution_figure_bbox_hydration_and_ui_resizer_cont
     assert "renderPdfRegionOverlays" in app_js and "pdf-figure-frame-badge" in app_js
 
 
+def test_wave15_ui_ux_p0_p1_p2_overhaul_and_formatting_polish():
+    """
+    Verifies Wave 15 full UI/UX overhaul (P0 + P1 + P2):
+      - P0: PDF.js default viewer in viewDocumentInSidecar, wired like/dislike/reload/copy without
+        duplicate IDs, hoisted checkOllamaStatus, activeScopeBar pills, KaTeX CSS in PDF export.
+      - P1: Responsive popover positioning + 3x2 grid, academic welcome prompts, top clearance + Fit Width,
+        Thinking trace grouping/duration/scroll cap, fixed UTF-8 slash command badges with `/` prefix.
+      - P2: Clean post-display-math punctuation (no orphan `, trong đó`), PDF `þ` -> `+` caption cleanup,
+        multi-doc Sidecar title, hover-only sidebar actions, date-grouped history, toast notifications.
+    """
+    from agents.agent5_writer.components.report_builder import build_academic_report
+    from core.pdf_figures import _clean_pdf_caption_text
+
+    # 1. Backend math tail cleanup & PDF symbol caption normalization
+    assert _clean_pdf_caption_text("Fig. 1. Overview of BioBERT (þ PubMed þ PMC) pre-training.") == (
+        "Fig. 1. Overview of BioBERT (+ PubMed + PMC) pre-training."
+    )
+    report_md, _ = build_academic_report(
+        query="Công thức GRPO là gì?",
+        verified_claims=[
+            {
+                "claim": (
+                    "Hàm mục tiêu GRPO là "
+                    "$J_{GRPO}(\\theta) = \\frac{1}{G}\\sum_{i=1}^{G} \\min\\left(r_i A_i, \\text{clip}(r_i, 1-\\epsilon, 1+\\epsilon) A_i\\right)$, "
+                    "trong đó $A_i$ là lợi thế chuẩn hóa."
+                ),
+                "evidence_ids": ["ev1"],
+            }
+        ],
+        rejected_claims=[],
+        retrieved_docs=[{"doc_id": "deepseek_r1_2025", "title": "deepseek_r1_2025.pdf"}],
+        evidence_spans=[
+            {
+                "id": "ev1",
+                "doc_id": "deepseek_r1_2025",
+                "page_no": 3,
+                "quote": "GRPO objective function (1).",
+            }
+        ],
+    )
+    assert "\n\n, trong đó" not in report_md
+    assert "Trong đó $A_i$" in report_md
+
+    # 2. Frontend P0/P1/P2 contracts in index.html, style.css, app.js
+    index_html = (REPO_ROOT / "main" / "web_demo2" / "index.html").read_text(encoding="utf-8")
+    style_css = (REPO_ROOT / "main" / "web_demo2" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web_demo2" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+
+    # P0 checks
+    assert 'id="activeScopeBar"' in index_html
+    assert 'id="toastContainer"' in index_html
+    assert "</script></script>" not in index_html
+    assert 'id="likeBtn"' not in app_js and 'id="exportPdfBtn"' not in app_js
+    assert 'data-action="like"' in app_js and 'data-action="reload"' in app_js
+    assert "katex.min.css" in app_js
+    assert app_js.index("async function checkOllamaStatus()") < app_js.index("async function loadSystemConfig()")
+
+    # P1 checks
+    assert "Báo Thủ đô" not in index_html and "Bảo tàng Dân tộc học" not in index_html
+    assert "Cloudflare / Ngrok" in index_html
+    assert 'id="pdfFitWidthBtn"' in index_html
+    assert "grid-template-columns: repeat(3, 1fr);" in style_css
+    assert "max-height: 260px;" in style_css
+    assert "positionAgentMatrixPopover" in app_js
+    assert "computePdfFitWidthScale" in app_js
+    assert "computeRunDurationSeconds" in app_js
+    assert "isLowLevelTelemetryTrace" in app_js
+    assert 'case "Phân tích":' in app_js and 'Ph\\xc3\\xa2n' not in app_js
+
+    # P2 checks
+    assert "classifySessionDateGroup" in app_js
+    assert "normalizeFigureCaptionText" in app_js
+    assert "showToast" in app_js
+    assert "window.alert(" not in app_js
+    assert ".history-date-group-label" in style_css
+    assert ".toast-container" in style_css
+
+
+def test_wave16_generalized_stress_remediation_guards(monkeypatch, tmp_path):
+    """
+    Wave 16 TDD (generalized across unseen synthetic scientific domains):
+      - Bug #1: `$42$` inline math != `42 usd`; `K^2 M^{-1}` != `2 m`; `12.5M`/`175B` scale suffixes;
+                plain-text & two-row Markdown tables with `Acc. (%)` + slash tuples `61.2/34.5/51.8`.
+      - Bug #2: Vietnamese `"bằng không"` != negation; adjacent-sentence bilingual negation;
+                contrastive false-premise refutations & scope-absence claims (while rejecting deceptive flips).
+      - Bug #3: 3-PDF `review_comparison` proceeds when all 3 sources have valid spans even if critic
+                flags `request_more_context`; `incomplete_comparison(..., doc_count=3)` adapts wording.
+      - Bug #4: APS/Oxford Symbol-font mojibake (`þ`->`+`, `¼`->`=`), asymmetric error bars, space-grouped
+                thousands (`150 000`), and numeric-priority sibling span binding in `bind_summary_claims`.
+      - Bug #5 & #8: Low-confidence BGE `CONTRADICT (p<0.65)` escalates to Qwen3; remote NLI LRU cache hits.
+      - Bug #6: Blank-label figures, `INSUFFICIENT_EVIDENCE`, Table/Theorem queries, and distant appendix
+                figures are not auto-attached; Theorem/IO-complexity triggers Vision equation reading.
+      - Bug #7: Chained `Table 2 và 3` + formal `Theorem 2.` Round-0 anchor retrieval; benchmark-swap guard.
+      - Bug #9: Markdown table pipe escaping (`|Θ|` -> `\\|Θ\\|`) and canonical `doc_id` without `.pdf`.
+    """
+    import asyncio
+    from types import SimpleNamespace
+
+    from agents.agent1_retrieval.tools.semantic_pipeline import (
+        find_referenced_table_chunks,
+        find_referenced_theorem_chunks,
+    )
+    from agents.agent3_summarizer.components.generator import bind_summary_claims
+    from agents.agent5_writer.components.gap_analyzer import build_cross_paper_matrix
+    from core.citation_audit import _numeric_literals
+    from core.claim_semantics import (
+        check_sentence_entailment_guards,
+        has_clause_negation,
+        normalize_pdf_symbol_font_text,
+    )
+    from core.comparison_plan import incomplete_comparison, review_comparison
+    from core.figure_qa import attach_answer_figures, is_math_equation_query
+    from core.verifier import (
+        _CROSS_LINGUAL_MATH_NLI_SYSTEM,
+        check_entity_value_binding,
+        check_numerical_and_date_consistency,
+        clear_specialist_nli_cache,
+        extract_numbers_with_units,
+        specialist_nli,
+    )
+    import core.verifier as verifier_mod
+
+    # --- Bug #1: Numeric / Unit / LaTeX / Table (%) ---
+    assert [(n, u) for n, u, _ in extract_numbers_with_units("Tỷ lệ tín hiệu đạt $42$.")] == [("42", "")]
+    assert check_numerical_and_date_consistency("Tỷ lệ tín hiệu đạt $42$.", "signal ratio of 42")[0]
+    assert not any(u == "m" for _, u, _ in extract_numbers_with_units("Chi phí là $\\Theta(K^2 p^2 M^{-1})$."))
+    assert check_numerical_and_date_consistency(
+        "Chi phí bộ nhớ là $\\Theta(K^2 p^2 M^{-1})$.",
+        "Memory complexity is Θ(K^2 p^2 M^-1) accesses.",
+    )[0]
+
+    synth_tbl = (
+        "Model&Method # Trainable TaskA TaskB TaskC Parameters Acc. (%) Acc. (%) R1/R2/RL "
+        "BaseNet (FT) 175,255.8M 81.2 88.4 60.1/31.2/49.5 "
+        "AdapNet (LoRA) 12.5M 84.3 92.1 61.2/34.5/51.8"
+    )
+    claim_tbl = "AdapNet (LoRA) dùng 12.5M tham số đạt 84.3% trên TaskA, 92.1% trên TaskB và 61.2, 34.5, 51.8 trên TaskC."
+    assert check_numerical_and_date_consistency(claim_tbl, synth_tbl)[0]
+    assert check_numerical_and_date_consistency("BaseNet (FT) có 175,255.8M tham số.", synth_tbl)[0]
+    assert not check_numerical_and_date_consistency("AdapNet (LoRA) dùng 12.5B tham số.", synth_tbl)[0]
+    assert not (_numeric_literals(claim_tbl) - _numeric_literals(synth_tbl, for_source=True))
+    # Anti-hallucination invariants MUST remain strict
+    assert not check_numerical_and_date_consistency("Mô hình đạt 84.3%.", "The model scored 84.3 points.")[0]
+    assert not check_numerical_and_date_consistency("Khoảng cách 5 m.", "Distance is 5 km.")[0]
+    assert _numeric_literals("y_2 = 9") - _numeric_literals("y^2 = 9", for_source=True) == {"_2"}
+
+    # --- Bug #2: Polarity, Zero-Sum, Adjacent Negation & Contrastive Refutation ---
+    assert not has_clause_negation("Trò chơi tổng bằng không có tổng lợi ích bằng không và sai số tiến về không.")
+    assert check_sentence_entailment_guards(
+        "Trong trò chơi tổng bằng không, tổng phần thưởng bằng không.",
+        "In a zero-sum game, the agents' rewards sum to zero.",
+    )[0]
+    src_adj = (
+        "We propose AudioTransfer, which improves pretrained audio denoisers using a speech model. "
+        "It generalizes to unseen domains without requiring paired studio audio."
+    )
+    assert check_sentence_entailment_guards(
+        "AudioTransfer cải thiện bộ lọc âm thanh bằng mô hình giọng nói mà không cần dữ liệu âm thanh ghép cặp.",
+        src_adj,
+    )[0]
+    src_cnn = "SegNet uses an encoder-decoder convolutional design. On CellTest it attains an IOU of 0.812."
+    assert check_sentence_entailment_guards("SegNet đạt IOU 0.812 trên CellTest, không phải 99.1%.", src_cnn)[0]
+    assert check_numerical_and_date_consistency("SegNet đạt IOU 0.812 trên CellTest, không phải 99.1%.", src_cnn)[0]
+    assert check_sentence_entailment_guards("SegNet dùng kiến trúc tích chập, không sử dụng Transformer Attention.", src_cnn)[0]
+    # Deceptive refutations / real contradictions MUST still fail
+    assert not check_sentence_entailment_guards("SegNet đạt 95.0%, không phải 0.812.", src_cnn)[0]
+    assert not check_numerical_and_date_consistency("SegNet đạt 95.0%, không phải 0.812.", src_cnn)[0]
+    assert not check_sentence_entailment_guards("The catalyst is not active.", "The catalyst is active. The catalyst did not corrode.")[0]
+    assert "absent from the evidence" in _CROSS_LINGUAL_MATH_NLI_SYSTEM
+
+    # --- Bug #3: 3-Way Comparison Orchestration ---
+    three_sources = ["doc_alpha", "doc_beta", "doc_gamma"]
+    three_spans = [
+        {"id": "ev_1", "source_unit_id": "u1", "doc_id": "doc_alpha", "page_no": 1, "quote": "Alpha cuts VRAM by 40%."},
+        {"id": "ev_2", "source_unit_id": "u2", "doc_id": "doc_beta", "page_no": 2, "quote": "Beta uses rank-8 adapters."},
+        {"id": "ev_3", "source_unit_id": "u3", "doc_id": "doc_gamma", "page_no": 3, "quote": "Gamma trains via pure RL."},
+    ]
+    three_claims = [
+        {"id": "c1", "text": "Alpha cuts VRAM by 40%.", "evidence_ids": ["ev_1"]},
+        {"id": "c2", "text": "Beta uses rank-8 adapters.", "evidence_ids": ["ev_2"]},
+        {"id": "c3", "text": "Gamma trains via pure RL.", "evidence_ids": ["ev_3"]},
+    ]
+    stages_seen: list[str] = []
+
+    def _run_3doc_specialist(role: str, view: dict) -> dict:
+        stages_seen.append(role)
+        if role == "summarizer":
+            return {
+                "answer": "Alpha, Beta, and Gamma each optimize different stages.",
+                "answer_status": "ANSWERED",
+                "critic_action": "request_more_context",
+                "claims": three_claims,
+                "evidence_spans": three_spans,
+            }
+        return {
+            "fact_check_label": "support",
+            "verified_claims": [{**c, "claim_id": c["id"], "status": "SUPPORT"} for c in three_claims],
+            "rejected_claims": [],
+        }
+
+    res_3doc = asyncio.run(
+        review_comparison(
+            {"query": "Compare Alpha, Beta, Gamma"},
+            three_sources,
+            _run_3doc_specialist,
+            lambda view: {"final_report": "Verified 3-doc comparison report.", "answer_status": "ANSWERED"},
+        )
+    )
+    assert stages_seen == ["summarizer", "fact_checker"]
+    assert res_3doc.get("answer_status") == "ANSWERED"
+    assert "tất cả 3 tài liệu đã chọn" in incomplete_comparison("synthesis_incomplete", doc_count=3)["answer"]
+
+    # --- Bug #4: Symbol-Font Mojibake + Space Thousands + Sibling Span Binding ---
+    raw_astro = "Masses are 48þ6\n−5M⊙ and 31þ3\n−4M⊙ at z ¼ 0.14þ0.02\n−0.03 with FAR < 1 per 150 000 yr."
+    assert "+" in normalize_pdf_symbol_font_text(raw_astro) and "=" in normalize_pdf_symbol_font_text(raw_astro)
+    astro_claim = "Khối lượng là $48^{+6}_{-5} M_\\odot$ và $31^{+3}_{-4} M_\\odot$, $z = 0.14^{+0.02}_{-0.03}$, tần suất dưới 1 trên 150,000 năm."
+    assert check_numerical_and_date_consistency(astro_claim, raw_astro)[0]
+    assert not (_numeric_literals(astro_claim) - _numeric_literals(raw_astro, for_source=True))
+    bound = bind_summary_claims(
+        [{"text": "Khối lượng chính là $48^{+6}_{-5}$ và $31^{+3}_{-4}$.", "unit_id": "u_abs"}],
+        [
+            {"id": "ev_snr", "source_unit_id": "u_abs", "quote": "The detector observed an SNR of 24 with low false alarm rate."},
+            {"id": "ev_mass", "source_unit_id": "u_abs", "quote": raw_astro},
+        ],
+    )
+    assert bound and "ev_mass" in bound[0]["evidence_ids"] and "ev_snr" not in bound[0]["evidence_ids"]
+
+    # --- Bug #5 & #8: Low-Conf BGE CONTRADICT Escalation + Remote NLI Cache ---
+    clear_specialist_nli_cache()
+    qwen_calls: list[list[str]] = []
+
+    def _fake_qwen_nli(cands, client):
+        qwen_calls.append([c["claim_id"] for c in cands])
+        return {c["claim_id"]: {"status": "SUPPORT", "rationale": "Qwen3 verified"} for c in cands}
+
+    monkeypatch.setattr(verifier_mod, "_batch_qwen_cross_lingual_nli", _fake_qwen_nli)
+    worker_hits = {"n": 0}
+
+    class _FakeRemoteClient:
+        settings = SimpleNamespace(REMOTE_INFERENCE_URL="https://demo-worker.trycloudflare.com", REMOTE_TIMEOUT_SECONDS=30.0)
+
+        def call_kaggle_specialist(self, *, endpoint, payload, **kw):
+            worker_hits["n"] += 1
+            return {"evaluations": [{"claim": payload["claims"][0], "verdict": "CONTRADICT", "confidence": 0.38, "reason": "BGE NLI Head: CONTRADICT"}]}
+
+    fake_client = _FakeRemoteClient()
+    nli_pair = [{"claim_id": "c_tbl", "claim": "Model-X achieved 84.3 on TaskA.", "evidence": "| Model | TaskA |\n| --- | --- |\n| Model-X | 84.3 |"}]
+    r1 = specialist_nli(nli_pair, fake_client, finetuned=True)
+    r2 = specialist_nli(nli_pair, fake_client, finetuned=True)
+    assert r1[0]["status"] == "SUPPORT" and r2[0]["status"] == "SUPPORT"
+    assert qwen_calls == [["c_tbl"]]
+    assert worker_hits["n"] == 1  # Second identical call served from LRU cache!
+    clear_specialist_nli_cache()
+
+    # --- Bug #6: Figure Auto-Attachment Precision & Theorem Vision Trigger ---
+    assert is_math_equation_query("Giải thích Định lý 2 về độ phức tạp IO của thuật toán.")
+    fig_state_base = {
+        "query": "So sánh kết quả trên Table 2 của bài báo.",
+        "answer_status": "ANSWERED",
+        "evidence_spans": [{"doc_id": "paper_x", "page_no": 5, "quote": "Table 2 reports accuracy on benchmark."}],
+        "document_schema": {
+            "figure_evidence": {
+                "explicit": False,
+                "status": "matched",
+                "figures": [
+                    {"figure_id": "f1", "doc_id": "paper_x", "page_no": 5, "label": "", "caption": "", "embedded_text": "", "unique_title": True, "source_path": "p.pdf", "bbox": [0, 0, 10, 10]},
+                    {"figure_id": "f2", "doc_id": "paper_x", "page_no": 25, "label": "Figure 9", "caption": "Figure 9: Accuracy on benchmark.", "embedded_text": "", "unique_title": True, "source_path": "p.pdf", "bbox": [0, 0, 10, 10]},
+                ],
+            }
+        },
+    }
+    assert attach_answer_figures(fig_state_base, {}) == {}
+    insuff_state = {**fig_state_base, "query": "What is the benchmark accuracy?", "answer_status": "INSUFFICIENT_EVIDENCE"}
+    assert attach_answer_figures(insuff_state, {}) == {}
+
+    # --- Bug #7: Chained Table & Formal Theorem Round-0 Anchors + Benchmark Swap Guard ---
+    pool = [
+        {"id": "p21", "page_no": 21, "unit_type": "text", "text": "We analyze the backward pass, similar to the forward pass (Theorem 2)."},
+        {"id": "p6", "page_no": 6, "unit_type": "text", "text": "Theorem 2. Let N be sequence length. The IO complexity is Θ(N^2 d^2 M^-1)."},
+        {"id": "t2", "page_no": 5, "unit_type": "table", "text": "Table 2: Results on AlphaBench.\n| Model | Score |\n| --- | --- |\n| M1 | 71.5 |"},
+        {"id": "t3", "page_no": 6, "unit_type": "table", "text": "Table 3: Results on BetaBench.\n| Model | Score |\n| --- | --- |\n| M1 | 80.2 |"},
+    ]
+    thm_hits = find_referenced_theorem_chunks(pool, ["Định lý 2 (Theorem 2) phát biểu độ phức tạp IO như thế nào?"])
+    assert thm_hits and thm_hits[0]["id"] == "p6"
+    tbl_hits = find_referenced_table_chunks(pool, ["Trích xuất số liệu từ Table 2 và 3."])
+    assert {h["id"] for h in tbl_hits[:2]} == {"t2", "t3"}
+    swap_ok, swap_missing = check_entity_value_binding(
+        "Trên tập AlphaBench, Model-14B đạt điểm 71.5.",
+        "Table 9. Quantitative evaluation on BetaBench.\n| Method | Score |\n| --- | --- |\n| Model-14B | 71.5 |",
+    )
+    assert not swap_ok and "AlphaBench" in swap_missing
+
+    # --- Bug #9: Markdown Pipe Escaping ---
+    md_tbl = build_cross_paper_matrix(
+        "Số tham số |Θ|?",
+        [{"id": "u1", "doc_id": "paper_x", "page_no": 3, "text": "Complexity |Θ| = 1."}],
+        [{"claim": "Số tham số |Θ| giảm đáng kể.", "doc_id": "paper_x", "page_no": 3}],
+    )
+    assert r"\|Θ\|" in md_tbl and "-Θ-" not in md_tbl
+
+
+
+
 
 
 
