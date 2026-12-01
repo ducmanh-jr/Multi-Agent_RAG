@@ -410,6 +410,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const runs = data.runs || [];
 
       if (welcomeHero) welcomeHero.style.display = "none";
+      setChatReadingMode(true);
       messageFeed.innerHTML = "";
 
       if (runs.length === 0) {
@@ -483,6 +484,12 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function setChatReadingMode(active) {
+    document.body.classList.toggle("reading-mode", Boolean(active));
+    const mainCanvas = document.getElementById("mainCanvas");
+    if (mainCanvas) mainCanvas.classList.toggle("reading-mode", Boolean(active));
+  }
+
   function resetToWelcomeScreen() {
     clearActivePolling();
     clearActiveTimer();
@@ -491,6 +498,7 @@ document.addEventListener("DOMContentLoaded", () => {
       messageFeed.appendChild(welcomeHero);
       welcomeHero.style.display = "flex";
     }
+    setChatReadingMode(false);
     state.activeRunId = null;
     state.activeSessionId = null;
     state.selectedDocId = null;
@@ -627,7 +635,7 @@ document.addEventListener("DOMContentLoaded", () => {
             <div class="more-dots-menu doc-dots-menu">
               <button class="more-dots-menu-item doc-view-action" data-id="${doc.id}" title="Mở hiển thị tài liệu này">
                 <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8z"></path>
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
                   <circle cx="12" cy="12" r="3"></circle>
                 </svg>
                 <span>Xem tài liệu</span>
@@ -1009,6 +1017,7 @@ document.addEventListener("DOMContentLoaded", () => {
     setButtonState("running");
 
     if (welcomeHero) welcomeHero.style.display = "none";
+    setChatReadingMode(true);
     const userMsgCard = appendUserMessage(text);
 
     // KIỂM TRA KẾT NỐI MÔ HÌNH: Nếu người dùng chọn mô hình chưa kết nối (VD: Kaggle FN / Kaggle Max chưa kết nối)
@@ -1628,6 +1637,17 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // ==================== 6. RENDER FINAL ANSWER ====================
+  function buildFigureBoxPayload(ref) {
+    if (!ref || typeof ref !== "object") return null;
+    if (!ref.bbox && !ref.pdfjs_region) return null;
+    return {
+      bbox: Array.isArray(ref.bbox) ? ref.bbox : null,
+      pdfjs_region: ref.pdfjs_region && typeof ref.pdfjs_region === "object" ? ref.pdfjs_region : null,
+      label: ref.label || "Hình trích xuất",
+      figure_id: ref.figure_id || "",
+    };
+  }
+
   function appendAnswerFigures(container, figures) {
     if (!container || !Array.isArray(figures)) return;
     for (const ref of figures) {
@@ -1637,11 +1657,25 @@ document.addEventListener("DOMContentLoaded", () => {
           || !Number.isSafeInteger(ref.page) || ref.page < 1) continue;
       const base = "/api/documents/" + encodeURIComponent(ref.document_id);
       const src = base + "/figures/" + encodeURIComponent(ref.figure_id);
+      const figureBox = buildFigureBoxPayload(ref);
+      const openFramedFigure = (ev) => {
+        if (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        jumpToPdfPage(ref.page, ref.document_id, ref.caption || ref.label || "", {
+          exactDocument: false,
+          figureBox,
+        });
+      };
+
       const figure = document.createElement("figure");
       figure.className = "answer-figure";
       const img = document.createElement("img");
       img.alt = ref.caption || ref.label || "Hình trích từ tài liệu";
+      img.title = "Nhấn để mở trang PDF gốc và đóng khung vùng ảnh này";
       img.loading = "lazy";
+      img.addEventListener("click", openFramedFigure);
       img.addEventListener("error", () => {
         img.hidden = true;
         const message = document.createElement("span");
@@ -1652,13 +1686,28 @@ document.addEventListener("DOMContentLoaded", () => {
 
       const caption = document.createElement("figcaption");
       const title = ref.caption || ref.label;
-      if (title) caption.append(document.createTextNode(title + " "));
-      const pageLink = document.createElement("a");
-      pageLink.href = base + "/file#page=" + ref.page;
-      pageLink.target = "_blank";
-      pageLink.rel = "noopener noreferrer";
-      pageLink.textContent = (ref.document_name || "PDF") + " · Trang " + ref.page;
-      caption.append(pageLink);
+      if (title) {
+        const titleSpan = document.createElement("span");
+        titleSpan.textContent = title;
+        caption.append(titleSpan);
+      }
+      const locateLink = document.createElement("a");
+      locateLink.href = base + "/file#page=" + ref.page;
+      locateLink.className = "figure-locate-link";
+      locateLink.title = "Nhấn để mở trang PDF gốc với khung viền nổi bật quanh ảnh";
+      locateLink.textContent = "Đóng khung trên PDF · " + (ref.document_name || "PDF") + " (Trang " + ref.page + ")";
+      locateLink.addEventListener("click", openFramedFigure);
+      caption.append(locateLink);
+
+      const extLink = document.createElement("a");
+      extLink.href = base + "/file#page=" + ref.page;
+      extLink.target = "_blank";
+      extLink.rel = "noopener noreferrer";
+      extLink.className = "figure-ext-link";
+      extLink.title = "Mở file PDF trong tab mới";
+      extLink.textContent = "↗";
+      caption.append(extLink);
+
       figure.append(img, caption);
       container.append(figure);
     }
@@ -1670,8 +1719,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!container) return;
     const rawEvidence = data?.result?.evidence ?? data?.evidence ?? data?.evidence_spans;
     const evidence = Array.isArray(rawEvidence) ? rawEvidence : [];
-    const citations = readCitationReferences(data, evidence);
-    const figures = data?.result?.figures ?? data?.figures;
+    const figures = data?.result?.figures ?? data?.figures ?? [];
+    const citations = readCitationReferences(data, evidence, figures);
 
     try {
       const acc = messageCard.querySelector(".thinking-accordion");
@@ -1698,7 +1747,7 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
-      try { updateSidecarEvidence(evidence); } catch (e) { console.warn("updateSidecarEvidence:", e); }
+      try { updateSidecarEvidence(evidence, figures); } catch (e) { console.warn("updateSidecarEvidence:", e); }
 
       const report = (data && (data.report || data.final_report || (data.result && data.result.report))) || "";
       if (report) {
@@ -1720,43 +1769,91 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
-      // 1. Extract the direct conversational AI answer
-      let mainAnswer = "";
-      
-      const execMatch = report.match(/## 1\.\s*(?:Tóm\s*tắt\s*Tổng\s*quan|Executive\s*Summary)[\s\S]*?\n([\s\S]*?)(?=\n## [2-9]|\n# [A-ZÀ-Ỹ0-9]|\n<!--|$)/i);
-      const directAnsMatch = report.match(/(?:> \*\*Câu trả lời Trực tiếp:\*\*|### Câu trả lời Trực tiếp)[\s\*]*([\s\S]*?)(?=\n---|## 1|$)/i);
+      // 1. Extract the clean conversational AI answer (never dump raw dual-report chrome, repeated titles, or audit ledger)
+      const rawReportClean = (report || "").replace(/<!--\s*DUAL_REPORT_SPLIT\s*-->[\s\S]*$/i, "").trim();
 
-      if (execMatch && execMatch[1].trim() && !execMatch[1].includes("Thông tin nghiên cứu học thuật xác thực liên quan đến: tóm tắt.")) {
-        mainAnswer = execMatch[1].trim();
+      // Detect leading low-confidence notice & verification status for a sleek top callout banner
+      let confidenceNotice = "";
+      let reportWithoutNotice = rawReportClean;
+      const confMatch = reportWithoutNotice.match(
+        /^(?:>\s*)?(?:\*\*)?(?:Độ\s+tin\s+cậy\s+thấp|Low\s+confidence)\.?(?:\*\*)?[^\n]*\s*\n+/i
+      );
+      if (confMatch) {
+        confidenceNotice = confMatch[0].replace(/^>\s*/, "").replace(/\*\*/g, "").trim();
+        reportWithoutNotice = reportWithoutNotice.slice(confMatch[0].length).trim();
+      }
+      const statusMatch = reportWithoutNotice.match(
+        />\s*\*\*(?:Trạng thái Thẩm định|Verification Status):\*\*\s*\[`?([A-Z_]+)`?\]/i
+      );
+      const reportStatusCode = (statusMatch ? statusMatch[1] : ((data && data.answer_status) || "")).toUpperCase();
+
+      let mainAnswer = "";
+      const sec1Match = reportWithoutNotice.match(
+        /##\s*1\.\s*(?:Nội\s*dung\s*Trả\s*lời(?:\s*&\s*Luận\s*điểm\s*Đã\s*Xác\s*minh)?|Verified\s*Answer(?:\s*&\s*Key\s*Findings)?|Tóm\s*tắt\s*Tổng\s*quan|Executive\s*Summary)[^\n]*\n([\s\S]*?)(?=\n##\s*[2-9]\.|\n#\s+[A-ZÀ-ỸĐ0-9]|\n<!--|$)/i
+      );
+      const directAnsMatch = reportWithoutNotice.match(
+        /(?:>\s*\*\*Câu trả lời Trực tiếp:\*\*|###\s*Câu trả lời Trực tiếp)[\s\*]*([\s\S]*?)(?=\n---|##\s*1|$)/i
+      );
+
+      if (sec1Match && sec1Match[1].trim() && !sec1Match[1].includes("Thông tin nghiên cứu học thuật xác thực liên quan đến: tóm tắt.")) {
+        mainAnswer = sec1Match[1].trim();
       } else if (directAnsMatch && directAnsMatch[1].trim()) {
         mainAnswer = directAnsMatch[1].trim();
-      } else if (data && data.answer && data.answer.trim()) {
+      } else if (reportWithoutNotice) {
+        // Figure reports or custom single-section answers: strip repeated report title, raw status line, and trailing reference bibliography
+        const stripped = reportWithoutNotice
+          .replace(/^#\s+(?:Báo cáo Nghiên cứu|Research Report|Thông báo Hệ thống|System Notice)[^\n]*\n+/i, "")
+          .replace(/^>\s*\*\*(?:Trạng thái Thẩm định|Verification Status|Trạng thái|Status):\*\*[^\n]*\n+/im, "")
+          .replace(/^-{3,}\s*\n+/m, "")
+          .replace(/\n+(?:###?\s*(?:Nguồn trích dẫn PDF|PDF Evidence References|2\.\s*Danh mục Tài liệu Trích dẫn|2\.\s*Evidence References)[\s\S]*)$/i, "")
+          .trim();
+        mainAnswer = stripped || ((data && data.answer && data.answer.trim()) ? data.answer.trim() : "");
+      }
+
+      if (!mainAnswer && data && data.answer && data.answer.trim()) {
         mainAnswer = data.answer.trim();
-      } else {
-        const findingsMatch = report.match(/## 2\.\s*(?:Kết quả Nghiên cứu|Các Luận Điểm)[\s\S]*?\n([\s\S]*?)(?=\n## [3-9]|\n# [A-ZÀ-Ỹ0-9]|\n<!--|$)/i);
-        if (findingsMatch && findingsMatch[1].trim()) {
-          mainAnswer = findingsMatch[1].trim();
-        } else if (report && report.trim()) {
-          mainAnswer = report.trim();
+      }
+      if (!mainAnswer) {
+        const claims = (data && data.verified_claims) || [];
+        if (claims.length > 0) {
+          mainAnswer = claims.map((c, i) => `${i + 1}. ${c.claim || c.text || c.evidence}`).join("\n\n");
         } else {
-          const claims = (data && data.verified_claims) || [];
-          if (claims.length > 0) {
-            mainAnswer = claims.map((c, i) => `${i + 1}. ${c.claim || c.text || c.evidence}`).join("\n\n");
-          } else {
-            mainAnswer = "Đã thẩm định và hoàn tất quy trình nghiên cứu.";
-          }
+          mainAnswer = "Đã thẩm định và hoàn tất quy trình nghiên cứu.";
         }
       }
 
-      // Format multi-claim flat walls of text into a crisp lead paragraph + clean bullet list
-      if (mainAnswer && !/^(?:\s*[-\*•]|\s*\d+\.\s|\s*#|\s*>|\s*```|\s*\|)/m.test(mainAnswer)) {
+      // Format multi-claim flat walls of plain prose into a crisp lead paragraph + clean bullet list
+      // (NEVER bulletize when lists, headings, blockquotes, code blocks, tables, or `$$` display equations exist)
+      if (mainAnswer && !/^(?:\s*[-\*•]|\s*\d+\.\s|\s*#|\s*>|\s*```|\s*\||\s*\$\$)/m.test(mainAnswer) && !mainAnswer.includes("$$")) {
         const blocks = mainAnswer.split(/\n{2,}/).map(b => b.trim()).filter(Boolean);
         if (blocks.length >= 3) {
           mainAnswer = blocks[0] + "\n\n" + blocks.slice(1).map(b => `- ${b}`).join("\n");
         }
       }
 
-      const citationBadgesHtml = Array.from(citations.values()).filter(Boolean).slice(0, 4)
+      let statusCalloutHtml = "";
+      if (confidenceNotice || reportStatusCode === "INSUFFICIENT_EVIDENCE" || reportStatusCode === "NOT_FOUND_IN_DOCUMENT") {
+        const calloutText = confidenceNotice || "Bằng chứng trong tài liệu hiện tại chưa đủ để xác nhận toàn bộ câu trả lời.";
+        statusCalloutHtml = `
+          <div class="chat-status-callout callout-warn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0; margin-top:1px;">
+              <circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line>
+            </svg>
+            <span>${escapeHtml(calloutText)}</span>
+          </div>
+        `;
+      } else if (reportStatusCode === "CLARIFICATION_NEEDED") {
+        statusCalloutHtml = `
+          <div class="chat-status-callout callout-info">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0; margin-top:1px;">
+              <circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line>
+            </svg>
+            <span>Cần làm rõ thêm phạm vi câu hỏi hoặc tài liệu mục tiêu.</span>
+          </div>
+        `;
+      }
+
+      const citationBadgesHtml = Array.from(citations.values()).filter(Boolean).slice(0, 6)
         .map(citation => renderCitationButton(citation)).join(" ");
 
       // Split dual reports (Academic Report & Audit Ledger)
@@ -1781,14 +1878,15 @@ document.addEventListener("DOMContentLoaded", () => {
       card.className = "agent-output-block";
       card.innerHTML = `
         <!-- Chatbot AI Primary Answer -->
-        <div class="chatbot-answer-container" style="display:flex; flex-direction:column; width:100%;">
-          <div class="chatbot-answer-body" style="font-size:14.5px; line-height:1.7; color:#18181b;">
+        <div class="chatbot-answer-container">
+          ${statusCalloutHtml}
+          <div class="chatbot-answer-body">
             ${renderMarkdown(mainAnswer, citations)}
           </div>
 
           ${citationBadgesHtml ? `
-          <div class="chatbot-sources-row" style="margin-top:10px;">
-            <span class="sources-label" style="font-size:12px; font-weight:600; color:#71717a; margin-right:8px;">Nguồn trích dẫn:</span>
+          <div class="chatbot-sources-row">
+            <span class="sources-label">Nguồn trích dẫn:</span>
             ${citationBadgesHtml}
           </div>` : ''}
 
@@ -2013,9 +2111,121 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // ==================== 7. UPDATE SIDECAR EVIDENCE ====================
-  function updateSidecarEvidence(evidence) {
-    evidenceCountBadge.textContent = `${evidence.length} trích dẫn`;
-    if (!evidence.length) {
+  function renderSidecarQuoteHtml(rawQuote) {
+    const quoteStr = String(rawQuote || "").trim();
+    if (!quoteStr) return "";
+    const hasMath = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|(?<!\\)\$[^$\n]+?\$|\\\([\s\S]+?\\\)/.test(quoteStr);
+    if (!hasMath) {
+      return `“${escapeHtml(quoteStr)}”`;
+    }
+    const mathTokens = [];
+    const renderPiece = (expr, displayMode) => {
+      const idx = mathTokens.length;
+      const cleaned = normalizeUnicodeMathForKatex((expr || "").trim());
+      let html = "";
+      if (typeof window !== "undefined" && window.katex && typeof window.katex.renderToString === "function") {
+        try {
+          html = window.katex.renderToString(cleaned, { displayMode, throwOnError: false });
+          html = displayMode
+            ? `<div class="ev-math-block">${html}</div>`
+            : `<span class="ev-math-inline">${html}</span>`;
+        } catch (_err) {
+          html = "";
+        }
+      }
+      if (!html) {
+        html = displayMode
+          ? `<div class="ev-math-block">${escapeHtml(cleaned)}</div>`
+          : `<code class="mono-code">${escapeHtml(cleaned)}</code>`;
+      }
+      const tok = `@@EVMATH${idx}@@`;
+      mathTokens.push({ tok, html });
+      return tok;
+    };
+    let staged = quoteStr.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (_m, d1, d2) => renderPiece(d1 || d2, true));
+    staged = staged.replace(/(?<!\\)\$([^\$\n]+?)\$|\\\(([\s\S]+?)\\\)/g, (_m, i1, i2) => renderPiece(i1 || i2, false));
+    // Also render bare LaTeX symbols in Vision equation legends (e.g. `\widehat{m}_t`, `\beta_1`, `\theta_t`, `\epsilon`)
+    staged = staged.replace(
+      /\\(?:widehat|widetilde|hat|tilde|bar|mathbf|mathcal|mathbb|sqrt|alpha|beta|gamma|delta|epsilon|varepsilon|theta|lambda|mu|sigma|tau|phi|psi|omega|nabla|partial)(?:\{[^{}]+\})*(?:[_^](?:\{[^{}]+\}|\\[a-zA-Z]+|[A-Za-z0-9]+))*/g,
+      (bareSym) => renderPiece(bareSym, false)
+    );
+    let safe = escapeHtml(staged);
+    mathTokens.forEach(({ tok, html }) => {
+      safe = safe.replace(tok, () => html);
+    });
+    return safe;
+  }
+
+  function syncSidecarHeaderFromEvidence(evidence) {
+    const sidecarDocTitle = document.getElementById("sidecarDocTitle");
+    if (!sidecarDocTitle) return;
+    if (evidence && evidence.length > 0) {
+      const ev0 = evidence[0];
+      const docId = ev0.document_id || ev0.doc_id || "";
+      const docObj = docId ? resolveTargetDocument(docId) : null;
+      const rawTitle = (docObj && (docObj.title || docObj.name)) || ev0.doc_title || ev0.title || docId || "";
+      if (rawTitle) {
+        const cleanTitle = String(rawTitle)
+          .replace(/^(?:gemini|doc)_[a-f0-9]+_/i, "")
+          .replace(/\.(?:pdf|md|txt)$/i, "")
+          .replace(/_/g, " ")
+          .trim();
+        const rawPage = Number(ev0.page ?? ev0.page_no);
+        const pageSuffix = Number.isSafeInteger(rawPage) && rawPage > 0 ? ` • Trang ${rawPage}` : "";
+        sidecarDocTitle.textContent = `${cleanTitle}${pageSuffix}`;
+        sidecarDocTitle.title = `${cleanTitle}${pageSuffix}`;
+        return;
+      }
+    }
+    const selectedIds = Array.isArray(state.selectedDocIds) ? state.selectedDocIds : [];
+    if (selectedIds.length === 1) {
+      const docObj = resolveTargetDocument(selectedIds[0]);
+      if (docObj) {
+        const displayTitle = docObj.title || docObj.name || "Tài liệu học thuật";
+        sidecarDocTitle.textContent = displayTitle;
+        sidecarDocTitle.title = displayTitle;
+        return;
+      }
+    } else if (selectedIds.length > 1) {
+      sidecarDocTitle.textContent = `So sánh ${selectedIds.length} tài liệu`;
+      sidecarDocTitle.title = `Đang đối soát ${selectedIds.length} tài liệu`;
+    }
+  }
+
+  function matchFigureForEvidence(ev, figuresList) {
+    const figs = Array.isArray(figuresList) ? figuresList : [];
+    if (!figs.length || !ev) return null;
+    const chunkId = String(ev.chunk_id || ev.source_unit_id || ev.unit_id || "");
+    if (chunkId.startsWith("fig-")) {
+      const figId = chunkId.split(":")[0];
+      const exact = figs.find(f => f && f.figure_id === figId);
+      if (exact) return buildFigureBoxPayload(exact);
+    }
+    const rawPage = Number(ev.page ?? ev.page_no);
+    const quoteStr = String(ev.quote || ev.text || "").trim();
+    const isFigQuote = /^(?:fig(?:ure)?\.?|hình(?:\s+vẽ)?|biểu\s+đồ|sơ\s+đồ)\s*[A-Z]?\d+/i.test(quoteStr)
+      || /\b(?:illustrated\s+in|shown\s+in)\s+fig(?:ure)?\.?\s*[A-Z]?\d+/i.test(quoteStr);
+    if (isFigQuote && Number.isSafeInteger(rawPage) && rawPage > 0) {
+      const evDocKey = normalizeDocLookupKey(ev.document_id || ev.doc_id || ev.filename || "");
+      const pageMatch = figs.find(f => {
+        if (!f || Number(f.page) !== rawPage) return false;
+        if (!evDocKey) return true;
+        const fDocKey = normalizeDocLookupKey(f.document_id || f.document_name || "");
+        return f.document_id === ev.document_id || !fDocKey || fDocKey === evDocKey || fDocKey.includes(evDocKey) || evDocKey.includes(fDocKey);
+      });
+      if (pageMatch) return buildFigureBoxPayload(pageMatch);
+    }
+    return null;
+  }
+
+  function updateSidecarEvidence(evidence, figures = []) {
+    const safeEvidence = Array.isArray(evidence) ? evidence : [];
+    const safeFigures = Array.isArray(figures) ? figures : [];
+    state.activeFigures = safeFigures;
+    evidenceCountBadge.textContent = `${safeEvidence.length} trích dẫn`;
+    syncSidecarHeaderFromEvidence(safeEvidence);
+
+    if (!safeEvidence.length) {
       sidecarEvidenceList.innerHTML = `
         <div class="empty-sidecar">
           <p>Không có trích dẫn trực tiếp nào cho câu hỏi này.</p>
@@ -2024,36 +2234,60 @@ document.addEventListener("DOMContentLoaded", () => {
       return;
     }
 
-    sidecarEvidenceList.innerHTML = evidence.map((ev, idx) => {
-      const rawPage = Number(ev.page ?? ev.page_no);
+    const uniqueDocs = new Set(safeEvidence.map(ev => ev.document_id || ev.doc_id || ev.filename || "").filter(Boolean));
+    const showDocLabel = uniqueDocs.size > 1;
+
+    sidecarEvidenceList.innerHTML = safeEvidence.map((ev, idx) => {
+      const rawPage = parseInt(ev.page ?? ev.page_no, 10);
       const pageNum = Number.isSafeInteger(rawPage) && rawPage > 0 ? rawPage : null;
       const quoteStr = ev.quote || ev.text || '';
+      const docId = ev.document_id || ev.doc_id || ev.filename || "";
+      const docObj = docId ? resolveTargetDocument(docId) : null;
+      const shortDocName = ((docObj && (docObj.title || docObj.name)) || docId || "")
+        .replace(/^(?:gemini|doc)_[a-f0-9]+_/i, "")
+        .replace(/\.(?:pdf|md|txt)$/i, "")
+        .replace(/_/g, " ")
+        .trim();
       let matchScore = 100;
       if (typeof ev.score === 'number' && !isNaN(ev.score)) {
         matchScore = Math.max(10, Math.min(100, Math.round(ev.score > 1 ? ev.score : ev.score * 100)));
       } else if (typeof ev.confidence_score === 'number' && !isNaN(ev.confidence_score)) {
         matchScore = Math.max(10, Math.min(100, Math.round(ev.confidence_score > 1 ? ev.confidence_score : ev.confidence_score * 100)));
       }
+      const hasDisplayMath = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]/.test(quoteStr);
+      const matchedFig = matchFigureForEvidence(ev, safeFigures);
       return `
-        <div class="evidence-card-mono" data-idx="${idx}">
+        <div class="evidence-card-mono" data-idx="${idx}" title="Nhấn để mở trang PDF gốc và đánh dấu vị trí trích dẫn">
           <div class="ev-header">
-            <span class="ev-badge-mono">${matchScore}% Khớp</span>
+            <div class="ev-header-left">
+              <span class="ev-badge-mono">${matchScore}% Khớp</span>
+              ${matchedFig ? `<span class="ev-doc-chip" style="background:#fffbeb;border-color:#fde68a;color:#b45309;">Khung ${escapeHtml(matchedFig.label || "Hình")}</span>` : ""}
+              ${showDocLabel && shortDocName ? `<span class="ev-doc-chip" title="${escapeHtml(shortDocName)}">${escapeHtml(shortDocName.slice(0, 26))}</span>` : ""}
+            </div>
             <span class="ev-page">${pageNum ? `Trang ${pageNum}` : "Chưa xác định trang"}</span>
           </div>
-          <div class="ev-quote">“${escapeHtml(quoteStr)}”</div>
+          <div class="ev-quote${hasDisplayMath ? " ev-quote-math" : ""}">${renderSidecarQuoteHtml(quoteStr)}</div>
         </div>
       `;
     }).join("");
 
     sidecarEvidenceList.querySelectorAll(".evidence-card-mono").forEach(card => {
       card.addEventListener("click", () => {
-        const idx = card.dataset.idx;
-        const ev = evidence[idx];
-        const pageNum = Number(ev?.page ?? ev?.page_no);
-        const docId = ev?.document_id || ev?.doc_id;
-        if (docId && Number.isSafeInteger(pageNum) && pageNum > 0) {
-          jumpToPdfPage(pageNum, docId, ev.quote || ev.text || "", { exactDocument: true });
-        }
+        const idx = Number(card.dataset.idx);
+        const ev = safeEvidence[idx];
+        if (!ev) return;
+        const parsedPage = parseInt(ev.page ?? ev.page_no, 10);
+        const pageNum = Number.isSafeInteger(parsedPage) && parsedPage > 0 ? parsedPage : 1;
+        const docId = ev.document_id || ev.doc_id || ev.filename || state.selectedDocId || null;
+        const regions = Array.isArray(ev.regions) && ev.regions.length
+          ? ev.regions
+          : (Array.isArray(ev.bbox) && ev.bbox.length >= 4 ? [{ page: pageNum, bbox: ev.bbox }] : []);
+        const figureBox = matchFigureForEvidence(ev, safeFigures);
+        jumpToPdfPage(pageNum, docId, ev.quote || ev.text || "", {
+          exactDocument: false,
+          regions,
+          figureBox,
+        });
       });
     });
   }
@@ -2078,6 +2312,8 @@ document.addEventListener("DOMContentLoaded", () => {
   let currentPdfPage = 1;
   let currentPdfScale = 1.25;
   let currentHighlightPhrase = null;
+  let currentHighlightRegions = [];
+  let currentFigureBox = null;
   let isPdfjsRendering = false;
   let pdfRenderJobCounter = 0;
   let activePdfCanvasTask = null;
@@ -2121,13 +2357,96 @@ document.addEventListener("DOMContentLoaded", () => {
     return docs[0] || null;
   }
 
-  async function renderPdfWithHighlight(docFileUrl, pageNo, highlightText = null) {
+  function computeOverlayRectFromDescriptor(desc, viewport, scale) {
+    if (!desc || !viewport) return null;
+    const regionObj = desc.pdfjs_region && typeof desc.pdfjs_region === "object" ? desc.pdfjs_region : desc;
+    const normBox = Array.isArray(regionObj.normalized_bbox) && regionObj.normalized_bbox.length >= 4
+      ? regionObj.normalized_bbox
+      : null;
+    if (normBox) {
+      const [nx0, ny0, nx1, ny1] = normBox.map(Number);
+      if ([nx0, ny0, nx1, ny1].every(Number.isFinite) && nx1 > nx0 && ny1 > ny0) {
+        return {
+          left: nx0 * viewport.width,
+          top: ny0 * viewport.height,
+          width: (nx1 - nx0) * viewport.width,
+          height: (ny1 - ny0) * viewport.height,
+        };
+      }
+    }
+    const rawBox = (Array.isArray(regionObj.visual_bbox) && regionObj.visual_bbox.length >= 4)
+      ? regionObj.visual_bbox
+      : ((Array.isArray(regionObj.bbox) && regionObj.bbox.length >= 4) ? regionObj.bbox : null);
+    if (rawBox) {
+      const [x0, y0, x1, y1] = rawBox.map(Number);
+      if ([x0, y0, x1, y1].every(Number.isFinite) && x1 > x0 && y1 > y0) {
+        const effScale = Number.isFinite(scale) && scale > 0 ? scale : 1.0;
+        return {
+          left: x0 * effScale,
+          top: y0 * effScale,
+          width: (x1 - x0) * effScale,
+          height: (y1 - y0) * effScale,
+        };
+      }
+    }
+    return null;
+  }
+
+  function renderPdfRegionOverlays(highlightLayer, viewport, scale, regions = [], figureBox = null, textMatchedCount = 0) {
+    if (!highlightLayer) return null;
+    highlightLayer.innerHTML = "";
+    let primaryOverlayEl = null;
+
+    // 1. Prominent framed bounding box for extracted Figures
+    if (figureBox) {
+      const rect = computeOverlayRectFromDescriptor(figureBox, viewport, scale);
+      if (rect) {
+        const pad = 4;
+        const frame = document.createElement("div");
+        frame.className = "pdf-figure-frame";
+        frame.style.left = `${Math.max(0, rect.left - pad)}px`;
+        frame.style.top = `${Math.max(0, rect.top - pad)}px`;
+        frame.style.width = `${Math.min(viewport.width, rect.width + pad * 2)}px`;
+        frame.style.height = `${Math.min(viewport.height, rect.height + pad * 2)}px`;
+
+        const badge = document.createElement("span");
+        badge.className = "pdf-figure-frame-badge";
+        badge.textContent = `Khung ảnh trích xuất · ${figureBox.label || "Figure"}`;
+        frame.appendChild(badge);
+
+        highlightLayer.appendChild(frame);
+        primaryOverlayEl = frame;
+      }
+    }
+
+    // 2. Coordinate-backed yellow highlight boxes when text-layer match is absent (e.g., equations/tables with bbox)
+    if (Array.isArray(regions) && regions.length > 0 && textMatchedCount === 0) {
+      for (const reg of regions) {
+        if (!reg || (reg.page && Number(reg.page) !== currentPdfPage)) continue;
+        const rect = computeOverlayRectFromDescriptor(reg, viewport, scale);
+        if (!rect) continue;
+        const box = document.createElement("div");
+        box.className = "pdf-region-yellow-box";
+        box.style.left = `${Math.max(0, rect.left - 2)}px`;
+        box.style.top = `${Math.max(0, rect.top - 2)}px`;
+        box.style.width = `${Math.min(viewport.width, rect.width + 4)}px`;
+        box.style.height = `${Math.min(viewport.height, rect.height + 4)}px`;
+        highlightLayer.appendChild(box);
+        if (!primaryOverlayEl) primaryOverlayEl = box;
+      }
+    }
+
+    return primaryOverlayEl;
+  }
+
+  async function renderPdfWithHighlight(docFileUrl, pageNo, highlightText = null, { regions = [], figureBox = null } = {}) {
     const pdfjsContainer = document.getElementById("pdfjsContainer");
     const pdfjsToolbar = document.getElementById("pdfjsToolbar");
     const pdfWrapper = document.getElementById("pdfFrameWrapper");
     const mdViewer = document.getElementById("docMdViewer");
     const canvas = document.getElementById("pdfCanvas");
     const pageWrapper = document.getElementById("pdfPageWrapper");
+    const highlightLayer = document.getElementById("pdfHighlightLayer");
     const textLayerDiv = document.getElementById("pdfTextLayer");
 
     if (typeof window.pdfjsLib === "undefined" || !canvas || !textLayerDiv) {
@@ -2159,10 +2478,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
       let pdfDocToUse = currentPdfDoc;
       if (currentPdfUrl !== docFileUrl || !pdfDocToUse) {
-        // Clear canvas context immediately when document changes so old page is cleared
         const initCtx = canvas.getContext("2d");
         if (initCtx) initCtx.clearRect(0, 0, canvas.width, canvas.height);
         textLayerDiv.innerHTML = "";
+        if (highlightLayer) highlightLayer.innerHTML = "";
         currentPdfDoc = null;
 
         const loadedDoc = await window.pdfjsLib.getDocument(docFileUrl).promise;
@@ -2178,6 +2497,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
       currentPdfPage = targetPage;
       currentHighlightPhrase = highlightText;
+      currentHighlightRegions = Array.isArray(regions) ? regions : [];
+      currentFigureBox = figureBox || null;
       const viewport = page.getViewport({ scale: currentPdfScale });
 
       const ctx = canvas.getContext("2d");
@@ -2186,11 +2507,18 @@ document.addEventListener("DOMContentLoaded", () => {
       if (pageWrapper) {
         pageWrapper.style.width = `${viewport.width}px`;
         pageWrapper.style.height = `${viewport.height}px`;
+        pageWrapper.style.setProperty("--scale-factor", String(currentPdfScale));
+      }
+      if (highlightLayer) {
+        highlightLayer.innerHTML = "";
+        highlightLayer.style.width = `${viewport.width}px`;
+        highlightLayer.style.height = `${viewport.height}px`;
       }
 
       textLayerDiv.innerHTML = "";
       textLayerDiv.style.width = `${viewport.width}px`;
       textLayerDiv.style.height = `${viewport.height}px`;
+      textLayerDiv.style.setProperty("--scale-factor", String(currentPdfScale));
 
       // 1. Render canvas with cancellation guard
       activePdfCanvasTask = page.render({ canvasContext: ctx, viewport });
@@ -2213,8 +2541,18 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       if (myJobId !== pdfRenderJobCounter) return true;
 
-      // 3. Apply soft transparent blue highlight overlay on matching spans
-      applyBlueHighlightOnTextLayer(textLayerDiv, highlightText);
+      // 3. Apply precision warm yellow highlight on matching text/table/equation spans
+      const { matchedCount, firstMatchedSpan } = applyYellowHighlightOnTextLayer(textLayerDiv, highlightText);
+
+      // 4. Render coordinate overlays (framed box for Figures + fallback yellow region boxes)
+      const primaryOverlayEl = renderPdfRegionOverlays(
+        highlightLayer,
+        viewport,
+        currentPdfScale,
+        currentHighlightRegions,
+        currentFigureBox,
+        matchedCount
+      );
 
       // Show PDF.js view and ensure native iframe stays hidden
       if (pdfWrapper) pdfWrapper.style.display = "none";
@@ -2226,6 +2564,16 @@ document.addEventListener("DOMContentLoaded", () => {
       if (pageInd) pageInd.textContent = `Trang ${currentPdfPage} / ${pdfDocToUse.numPages}`;
       const zoomInd = document.getElementById("pdfZoomIndicator");
       if (zoomInd) zoomInd.textContent = `${Math.round(currentPdfScale * 100)}%`;
+
+      // Smoothly scroll to the framed figure (priority) or highlighted yellow text span
+      const scrollTarget = primaryOverlayEl || firstMatchedSpan;
+      if (scrollTarget) {
+        setTimeout(() => {
+          try {
+            scrollTarget.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+          } catch (_) {}
+        }, 80);
+      }
 
       isPdfjsRendering = false;
       return true;
@@ -2245,66 +2593,285 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  function applyBlueHighlightOnTextLayer(textLayerDiv, highlightText) {
-    if (!highlightText || !textLayerDiv) return;
+  function normPdfHighlightString(input) {
+    let s = String(input || "")
+      .replace(/ﬁ/g, "fi")
+      .replace(/ﬂ/g, "fl")
+      .replace(/ﬀ/g, "ff")
+      .replace(/ﬃ/g, "ffi")
+      .replace(/ﬄ/g, "ffl")
+      .replace(/þ/g, "+")
+      .replace(/[−–—]/g, "-")
+      .replace(/[“”«»]/g, '"')
+      .replace(/[‘’]/g, "'");
+    if (typeof removeDiacritics === "function") {
+      s = removeDiacritics(s);
+    }
+    return s
+      .toLowerCase()
+      .replace(/([a-z0-9])-\s+([a-z])/g, "$1$2")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
 
-    let cleanTarget = highlightText.replace(/[\r\n\t]+/g, " ").trim();
-    const sentences = cleanTarget.split(/(?<=[.!?])\s+/);
-    if (sentences.length > 1 && cleanTarget.length > 160) {
-      cleanTarget = sentences.slice(0, 2).join(" ");
+  function applyYellowHighlightOnTextLayer(textLayerDiv, highlightText) {
+    if (!highlightText || !textLayerDiv) return { matchedCount: 0, firstMatchedSpan: null };
+    const spans = Array.from(textLayerDiv.querySelectorAll("span"));
+    if (!spans.length) return { matchedCount: 0, firstMatchedSpan: null };
+
+    const rawQuote = String(highlightText).trim().replace(/^[“"']+|[”"']+$/g, "").trim();
+    if (!rawQuote) return { matchedCount: 0, firstMatchedSpan: null };
+
+    const highlighted = new Set();
+    let firstMatchedSpan = null;
+    const markSpan = (sp) => {
+      if (!sp) return;
+      sp.classList.add("pdf-highlight-match");
+      highlighted.add(sp);
+      if (!firstMatchedSpan) firstMatchedSpan = sp;
+    };
+
+    // Helper: group textLayer spans into visual horizontal lines (for table rows & equations)
+    const buildVisualLines = () => {
+      const items = spans
+        .map(sp => {
+          const t = (sp.textContent || "").trim();
+          const topVal = parseFloat(sp.style.top || "0") || sp.offsetTop || 0;
+          const leftVal = parseFloat(sp.style.left || "0") || sp.offsetLeft || 0;
+          return { span: sp, text: t, norm: normPdfHighlightString(t), top: topVal, left: leftVal };
+        })
+        .filter(it => it.norm.length > 0);
+      items.sort((a, b) => (Math.abs(a.top - b.top) <= 6 ? a.left - b.left : a.top - b.top));
+      const lines = [];
+      for (const it of items) {
+        const last = lines[lines.length - 1];
+        if (last && Math.abs(last.top - it.top) <= 7) {
+          last.items.push(it);
+        } else {
+          lines.push({ top: it.top, items: [it] });
+        }
+      }
+      lines.forEach(ln => {
+        ln.items.sort((a, b) => a.left - b.left);
+        ln.text = ln.items.map(x => x.norm).join(" ");
+      });
+      return lines;
+    };
+
+    // MODE B: Markdown pipe-table row matching (e.g. `| BioASQ 4b | S | 20.01 | 27.33 | ... |`)
+    if (/^\s*\|.+\|\s*$/m.test(rawQuote) || (rawQuote.includes("|") && rawQuote.split("|").length >= 4)) {
+      const cells = rawQuote
+        .split("|")
+        .map(c => normPdfHighlightString(c))
+        .filter(c => c && !/^[:\-\s]+$/.test(c));
+      const numericCells = [];
+      const textCells = [];
+      for (const c of cells) {
+        const nums = c.match(/\d+(?:\.\d+)?%?/g) || [];
+        nums.forEach(n => { if (n.length >= 2) numericCells.push(n); });
+        if (!nums.length && c.length >= 2 && !/^(col_\d+|datasets?|metrics?)$/.test(c)) {
+          textCells.push(c);
+        }
+      }
+      const uniqueNums = Array.from(new Set(numericCells));
+      const uniqueTexts = Array.from(new Set(textCells));
+      if (uniqueNums.length >= 2 || (uniqueNums.length >= 1 && uniqueTexts.length >= 1)) {
+        const lines = buildVisualLines();
+        let bestLine = null;
+        let bestScore = 0;
+        for (const ln of lines) {
+          let score = 0;
+          let hits = 0;
+          for (const n of uniqueNums) {
+            if (ln.text.includes(n)) { score += 2.5; hits += 1; }
+          }
+          for (const t of uniqueTexts) {
+            if (ln.text.includes(t)) { score += 1.5; hits += 1; }
+          }
+          if (hits >= 2 && score > bestScore) {
+            bestScore = score;
+            bestLine = ln;
+          }
+        }
+        if (bestLine && bestScore >= 3.5) {
+          bestLine.items.forEach(it => markSpan(it.span));
+          return { matchedCount: highlighted.size, firstMatchedSpan };
+        }
+      }
     }
 
-    const normFn = typeof removeDiacritics === "function"
-      ? (s) => removeDiacritics(s).toLowerCase()
-      : (s) => s.toLowerCase();
+    // MODE A: Contiguous exact / multi-anchor prose passage match on normalized page text
+    let fullNorm = "";
+    const spanRanges = [];
+    for (const sp of spans) {
+      const rawTxt = sp.textContent || "";
+      if (!rawTxt.trim()) continue;
+      let piece = normPdfHighlightString(rawTxt);
+      if (!piece) continue;
+      // Join hyphenated line-ends across consecutive spans (`pre-` + `trained` -> `pretrained`)
+      if (fullNorm.endsWith("-") && /^[a-z]/.test(piece)) {
+        fullNorm = fullNorm.slice(0, -1);
+      } else if (fullNorm.length > 0) {
+        fullNorm += " ";
+      }
+      const start = fullNorm.length;
+      fullNorm += piece;
+      spanRanges.push({ span: sp, start, end: fullNorm.length, norm: piece });
+    }
 
-    const normTarget = normFn(cleanTarget).replace(/\s+/g, " ").trim();
+    const highlightRange = (startIdx, endIdx) => {
+      for (const r of spanRanges) {
+        if (r.end > startIdx && r.start < endIdx) {
+          markSpan(r.span);
+        }
+      }
+    };
+
+    const normQuoteFull = normPdfHighlightString(rawQuote.replace(/\$\$[\s\S]*?\$\$/g, " ").replace(/\|/g, " "));
+    if (normQuoteFull.length >= 12) {
+      // A1: Try exact match of the full quote or its individual sentences
+      const candidatePhrases = [normQuoteFull];
+      const sentSplit = normQuoteFull.split(/(?<=[.!?])\s+/).filter(s => s.length >= 14);
+      if (sentSplit.length > 1) candidatePhrases.push(...sentSplit);
+
+      let exactHit = false;
+      for (const phrase of candidatePhrases) {
+        const idx = fullNorm.indexOf(phrase);
+        if (idx !== -1) {
+          highlightRange(idx, idx + phrase.length);
+          exactHit = true;
+          if (phrase === normQuoteFull) break;
+        }
+      }
+      if (exactHit && highlighted.size > 0) {
+        return { matchedCount: highlighted.size, firstMatchedSpan };
+      }
+
+      // A2: Sliding 4-word shingle anchor clustering (handles minor OCR/ligature/linebreak drift)
+      const qWords = normQuoteFull.split(/\s+/).filter(Boolean);
+      if (qWords.length >= 4) {
+        const hitPositions = [];
+        const step = qWords.length > 18 ? 2 : 1;
+        for (let i = 0; i <= qWords.length - 4; i += step) {
+          const shingle = qWords.slice(i, i + 4).join(" ");
+          if (shingle.length < 14) continue;
+          const pos = fullNorm.indexOf(shingle);
+          if (pos !== -1) {
+            hitPositions.push({ start: pos, end: pos + shingle.length });
+          }
+        }
+        if (hitPositions.length >= 1) {
+          hitPositions.sort((a, b) => a.start - b.start);
+          const maxSpanLen = Math.max(normQuoteFull.length * 1.5, 260);
+          let bestCluster = [hitPositions[0]];
+          for (let i = 0; i < hitPositions.length; i++) {
+            const cluster = [hitPositions[i]];
+            for (let j = i + 1; j < hitPositions.length; j++) {
+              if (hitPositions[j].end - hitPositions[i].start <= maxSpanLen) {
+                cluster.push(hitPositions[j]);
+              } else {
+                break;
+              }
+            }
+            if (cluster.length > bestCluster.length) {
+              bestCluster = cluster;
+            }
+          }
+          const cStart = bestCluster[0].start;
+          const cEnd = bestCluster[bestCluster.length - 1].end;
+          highlightRange(cStart, cEnd);
+          if (highlighted.size > 0) {
+            return { matchedCount: highlighted.size, firstMatchedSpan };
+          }
+        }
+      }
+    }
+
+    // MODE C: Vision LaTeX equation / algorithm anchor matching (e.g. `GRPO objective function (1): $$...$$`)
+    if (rawQuote.includes("$$") || /\\[a-z]+/i.test(rawQuote)) {
+      const eqNumMatch = rawQuote.match(/\(\s*(\d{1,2})\s*\)/);
+      const eqNumTok = eqNumMatch ? `(${eqNumMatch[1]})` : null;
+      const eqKeywords = Array.from(new Set(
+        (rawQuote.match(/[A-Za-z]{3,}/g) || [])
+          .map(w => w.toLowerCase())
+          .filter(w => !new Set(["text", "frac", "left", "right", "mathcal", "mathbb", "mathbf", "widehat", "widetilde", "leftarrow", "rightarrow", "cdot", "sqrt", "sum", "prod", "begin", "end", "aligned", "function", "term", "computation", "update", "steps", "the", "and", "for", "with"]).has(w))
+      ));
+      const lines = buildVisualLines();
+      let bestBand = null;
+      let bestBandScore = 0;
+      for (let i = 0; i < lines.length; i++) {
+        const bandLines = lines.slice(i, Math.min(lines.length, i + 4));
+        if (bandLines[bandLines.length - 1].top - bandLines[0].top > 75) continue;
+        const bandText = bandLines.map(l => l.text).join(" ");
+        let score = 0;
+        if (eqNumTok && bandText.includes(eqNumTok)) score += 4.0;
+        if (/[=←∇√∑∏]/.test(bandLines.map(l => l.items.map(x => x.text).join(" ")).join(" "))) score += 1.5;
+        for (const kw of eqKeywords) {
+          if (bandText.includes(kw)) score += 1.5;
+        }
+        if (score > bestBandScore) {
+          bestBandScore = score;
+          bestBand = bandLines;
+        }
+      }
+      if (bestBand && bestBandScore >= 4.0) {
+        bestBand.forEach(ln => ln.items.forEach(it => markSpan(it.span)));
+        return { matchedCount: highlighted.size, firstMatchedSpan };
+      }
+    }
+
+    // MODE D: Contiguous high-overlap token cluster fallback (keeps numbers & acronyms, never scatters highlights)
     const stopWords = new Set([
       "cua", "cho", "cac", "khi", "voi", "mot", "nhu", "nay", "nhung", "trong", "duoc",
-      "theo", "tren", "duoi", "hoac", "nhieu", "hon", "cung", "can", "the", "and", "for", "with", "that", "this", "from"
+      "theo", "tren", "duoi", "hoac", "nhieu", "hon", "cung", "can", "the", "and", "for",
+      "with", "that", "this", "from", "are", "was", "were", "have", "has", "had"
     ]);
-    const targetTokens = normTarget
-      .split(/[^a-z0-9_$-]+/)
-      .filter(w => w.length >= 4 && !stopWords.has(w));
-    if (!targetTokens.length) return;
-    const targetTokenSet = new Set(targetTokens);
+    const targetTokens = new Set(
+      normQuoteFull
+        .split(/[^a-z0-9.%_-]+/)
+        .filter(w => (w.length >= 3 || /^\d+(?:\.\d+)?%?$/.test(w)) && !stopWords.has(w))
+    );
+    if (!targetTokens.size) return { matchedCount: 0, firstMatchedSpan: null };
 
-    const spans = Array.from(textLayerDiv.querySelectorAll("span"));
-    if (!spans.length) return;
-
-    let firstMatchedSpan = null;
-
-    spans.forEach(span => {
-      const spanTxt = (span.textContent || "").trim();
-      if (!spanTxt || spanTxt.length < 4) return;
-      const spanNorm = normFn(spanTxt).replace(/\s+/g, " ").trim();
-      if (!spanNorm) return;
-
-      // Exact phrase containment for longer spans
-      if (spanNorm.length >= 14 && normTarget.includes(spanNorm)) {
-        span.classList.add("pdf-highlight-match");
-        if (!firstMatchedSpan) firstMatchedSpan = span;
-        return;
-      }
-
-      const spanTokens = spanNorm
-        .split(/[^a-z0-9_$-]+/)
-        .filter(w => w.length >= 4 && !stopWords.has(w));
-      if (!spanTokens.length) return;
-
-      const matchedTokens = spanTokens.filter(st => targetTokenSet.has(st));
-      const overlapRatio = matchedTokens.length / spanTokens.length;
-      if ((matchedTokens.length >= 2 && overlapRatio >= 0.6) || (spanTokens.length === 1 && matchedTokens.length === 1 && spanTokens[0].length >= 6)) {
-        span.classList.add("pdf-highlight-match");
-        if (!firstMatchedSpan) firstMatchedSpan = span;
-      }
+    const spanTokenSets = spanRanges.map(r => {
+      const toks = r.norm
+        .split(/[^a-z0-9.%_-]+/)
+        .filter(w => (w.length >= 3 || /^\d+(?:\.\d+)?%?$/.test(w)) && !stopWords.has(w));
+      const matched = toks.filter(t => targetTokens.has(t));
+      return { span: r.span, matched, total: toks.length };
     });
 
-    if (firstMatchedSpan) {
-      setTimeout(() => {
-        firstMatchedSpan.scrollIntoView({ behavior: "smooth", block: "center" });
-      }, 90);
+    let bestWin = null;
+    let bestWinScore = 0;
+    const winLimit = Math.min(10, spanTokenSets.length);
+    for (let i = 0; i < spanTokenSets.length; i++) {
+      if (!spanTokenSets[i].matched.length) continue;
+      const seen = new Set();
+      let lastHit = i;
+      for (let j = i; j < Math.min(spanTokenSets.length, i + winLimit); j++) {
+        if (spanTokenSets[j].matched.length) {
+          spanTokenSets[j].matched.forEach(t => seen.add(t));
+          lastHit = j;
+        }
+        const spanLen = lastHit - i + 1;
+        const density = seen.size / Math.max(1, spanLen * 0.6);
+        const score = seen.size * 2 + density;
+        if (seen.size >= 2 && score > bestWinScore) {
+          bestWinScore = score;
+          bestWin = [i, lastHit];
+        }
+      }
     }
+    if (bestWin) {
+      for (let k = bestWin[0]; k <= bestWin[1]; k++) {
+        if (spanTokenSets[k].matched.length || (k > bestWin[0] && k < bestWin[1])) {
+          markSpan(spanTokenSets[k].span);
+        }
+      }
+    }
+
+    return { matchedCount: highlighted.size, firstMatchedSpan };
   }
 
   // Bind PDF.js Toolbar Controls
@@ -2312,7 +2879,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (prevBtn) {
     prevBtn.addEventListener("click", () => {
       if (currentPdfDoc && currentPdfPage > 1) {
-        renderPdfWithHighlight(currentPdfUrl, currentPdfPage - 1, currentHighlightPhrase);
+        renderPdfWithHighlight(currentPdfUrl, currentPdfPage - 1, null, { regions: [], figureBox: null });
       }
     });
   }
@@ -2320,7 +2887,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (nextBtn) {
     nextBtn.addEventListener("click", () => {
       if (currentPdfDoc && currentPdfPage < currentPdfDoc.numPages) {
-        renderPdfWithHighlight(currentPdfUrl, currentPdfPage + 1, currentHighlightPhrase);
+        renderPdfWithHighlight(currentPdfUrl, currentPdfPage + 1, null, { regions: [], figureBox: null });
       }
     });
   }
@@ -2329,7 +2896,10 @@ document.addEventListener("DOMContentLoaded", () => {
     zoomInBtn.addEventListener("click", () => {
       if (currentPdfDoc && currentPdfScale < 2.5) {
         currentPdfScale = Math.min(2.5, currentPdfScale + 0.2);
-        renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase);
+        renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+          regions: currentHighlightRegions,
+          figureBox: currentFigureBox,
+        });
       }
     });
   }
@@ -2338,17 +2908,24 @@ document.addEventListener("DOMContentLoaded", () => {
     zoomOutBtn.addEventListener("click", () => {
       if (currentPdfDoc && currentPdfScale > 0.75) {
         currentPdfScale = Math.max(0.75, currentPdfScale - 0.2);
-        renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase);
+        renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+          regions: currentHighlightRegions,
+          figureBox: currentFigureBox,
+        });
       }
     });
   }
 
   // ==================== JUMP TO EXACT PDF PAGE ====================
-  async function jumpToPdfPage(pageNo = 1, docId = null, highlightText = null, { exactDocument = false } = {}) {
-    let targetDoc = exactDocument ? state.documents.find(doc => doc.id === docId) : resolveTargetDocument(docId);
-    if (exactDocument && !targetDoc) {
+  async function jumpToPdfPage(pageNo = 1, docId = null, highlightText = null, { exactDocument = false, regions = [], figureBox = null } = {}) {
+    let targetDoc = docId
+      ? (state.documents.find(doc => doc.id === docId) || resolveTargetDocument(docId))
+      : resolveTargetDocument(null);
+    if (!targetDoc) {
       await loadDocuments();
-      targetDoc = state.documents.find(doc => doc.id === docId);
+      targetDoc = docId
+        ? (state.documents.find(doc => doc.id === docId) || resolveTargetDocument(docId))
+        : resolveTargetDocument(null);
     }
     if (!targetDoc) return;
 
@@ -2385,8 +2962,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const mdViewer = document.getElementById("docMdViewer");
     if (mdViewer) mdViewer.style.display = "none";
 
-    // Attempt interactive PDF.js rendering with Blue Highlight
-    const renderedPdfjs = await renderPdfWithHighlight(docFileUrl, p, highlightText);
+    // Attempt interactive PDF.js rendering with Warm Yellow Highlight & Figure Bounding Frame
+    const renderedPdfjs = await renderPdfWithHighlight(docFileUrl, p, highlightText, { regions, figureBox });
     if (renderedPdfjs) {
       const pdfWrapper = document.getElementById("pdfFrameWrapper");
       if (pdfWrapper) pdfWrapper.style.display = "none";
@@ -2558,10 +3135,93 @@ document.addEventListener("DOMContentLoaded", () => {
     switchSidecarTab("pdfViewerTab");
   }
 
+  const sidebarResizer = document.getElementById("sidebarResizer");
+  const sidecarResizer = document.getElementById("sidecarResizer");
+
+  function syncSidecarResizerVisibility() {
+    if (sidecarResizer && sidecar) {
+      sidecarResizer.classList.toggle("hidden-resizer", sidecar.classList.contains("collapsed"));
+    }
+  }
+
+  function initPaneResizers() {
+    const rootStyle = document.documentElement.style;
+    const savedSidebarW = parseInt(localStorage.getItem("researchdesk_sidebar_w") || "", 10);
+    if (Number.isFinite(savedSidebarW) && savedSidebarW >= 190 && savedSidebarW <= 440) {
+      rootStyle.setProperty("--sidebar-w", `${savedSidebarW}px`);
+    }
+    const savedSidecarW = parseInt(localStorage.getItem("researchdesk_sidecar_w") || "", 10);
+    if (Number.isFinite(savedSidecarW) && savedSidecarW >= 300 && savedSidecarW <= Math.floor(window.innerWidth * 0.72)) {
+      rootStyle.setProperty("--sidecar-w", `${savedSidecarW}px`);
+    }
+    syncSidecarResizerVisibility();
+
+    const attachDrag = (handleEl, side) => {
+      if (!handleEl) return;
+      handleEl.addEventListener("dblclick", () => {
+        if (side === "left") {
+          localStorage.removeItem("researchdesk_sidebar_w");
+          rootStyle.removeProperty("--sidebar-w");
+        } else {
+          localStorage.removeItem("researchdesk_sidecar_w");
+          rootStyle.removeProperty("--sidecar-w");
+        }
+      });
+
+      handleEl.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        handleEl.classList.add("dragging");
+        document.body.classList.add("is-resizing");
+        try { handleEl.setPointerCapture(e.pointerId); } catch (_) {}
+
+        const onMove = (ev) => {
+          const vw = window.innerWidth;
+          const minCenter = 320;
+          if (side === "left") {
+            const sidecarOpen = sidecar && !sidecar.classList.contains("collapsed");
+            const sidecarW = sidecarOpen ? sidecar.getBoundingClientRect().width : 0;
+            const maxLeft = Math.max(190, Math.min(440, vw - sidecarW - minCenter));
+            const nextW = Math.round(Math.min(maxLeft, Math.max(190, ev.clientX)));
+            rootStyle.setProperty("--sidebar-w", `${nextW}px`);
+          } else {
+            const sidebarOpen = sidebar && !sidebar.classList.contains("collapsed");
+            const sidebarW = sidebarOpen ? sidebar.getBoundingClientRect().width : 0;
+            const maxRight = Math.max(300, Math.min(Math.floor(vw * 0.72), vw - sidebarW - minCenter));
+            const nextW = Math.round(Math.min(maxRight, Math.max(300, vw - ev.clientX)));
+            rootStyle.setProperty("--sidecar-w", `${nextW}px`);
+          }
+        };
+
+        const onUp = (ev) => {
+          handleEl.classList.remove("dragging");
+          document.body.classList.remove("is-resizing");
+          try { handleEl.releasePointerCapture(ev.pointerId); } catch (_) {}
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          if (side === "left" && sidebar) {
+            localStorage.setItem("researchdesk_sidebar_w", String(Math.round(sidebar.getBoundingClientRect().width)));
+          } else if (side === "right" && sidecar) {
+            localStorage.setItem("researchdesk_sidecar_w", String(Math.round(sidecar.getBoundingClientRect().width)));
+          }
+        };
+
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      });
+    };
+
+    attachDrag(sidebarResizer, "left");
+    attachDrag(sidecarResizer, "right");
+  }
+
   function openSidecar() {
     if (sidecar) {
       sidecar.classList.remove("collapsed");
       if (toggleSidecarBtn) toggleSidecarBtn.classList.add("active");
+      syncSidecarResizerVisibility();
     }
   }
 
@@ -2571,6 +3231,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (toggleSidecarBtn) {
       toggleSidecarBtn.classList.toggle("active", !isNowCollapsed);
     }
+    syncSidecarResizerVisibility();
     if (!isNowCollapsed) {
       if (state.selectedDocId) {
         viewDocumentInSidecar(state.selectedDocId);
@@ -2589,13 +3250,14 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Initial sync for panel buttons
+  // Initial sync for panel buttons & pane resizers
   if (sidebar && toggleSidebarBtn) {
     toggleSidebarBtn.classList.toggle("active", !sidebar.classList.contains("collapsed"));
   }
   if (sidecar && toggleSidecarBtn) {
     toggleSidecarBtn.classList.toggle("active", !sidecar.classList.contains("collapsed"));
   }
+  initPaneResizers();
 
   if (toggleSidebarBtn) toggleSidebarBtn.addEventListener("click", toggleSidebar);
   if (toggleSidecarBtn) toggleSidecarBtn.addEventListener("click", toggleSidecar);
@@ -2603,6 +3265,7 @@ document.addEventListener("DOMContentLoaded", () => {
     closeSidecarBtn.addEventListener("click", () => {
       if (sidecar) sidecar.classList.add("collapsed");
       if (toggleSidecarBtn) toggleSidecarBtn.classList.remove("active");
+      syncSidecarResizerVisibility();
     });
   }
 
@@ -2949,15 +3612,15 @@ document.addEventListener("DOMContentLoaded", () => {
         checkKaggleStatus();
         checkOllamaStatus();
       });
+      // Ollama CPU Status Check & 1-Click Power Button
+      const ollamaToggleBtn = document.getElementById("ollamaToggleBtn");
+
       // Heartbeat kiểm tra định kỳ mỗi 15 giây
       setInterval(() => {
         checkKaggleStatus();
         checkOllamaStatus();
       }, 15000);
       checkOllamaStatus();
-
-  // Ollama CPU Status Check & 1-Click Power Button
-  const ollamaToggleBtn = document.getElementById("ollamaToggleBtn");
 
   async function checkOllamaStatus() {
     if (!ollamaToggleBtn) return false;
@@ -3574,7 +4237,7 @@ document.addEventListener("DOMContentLoaded", () => {
       .replace(/'/g, "&#039;");
   }
 
-  function readCitationReferences(data, evidence) {
+  function readCitationReferences(data, evidence, figures = []) {
     const source = data?.result?.citation_references ?? data?.citation_references;
     const citations = new Map();
     if (!source || typeof source !== "object") return citations;
@@ -3598,24 +4261,69 @@ document.addEventListener("DOMContentLoaded", () => {
         Number(span.page ?? span.page_no) === page;
       const doc = documentsById.get(documentId);
       const name = doc?.name || doc?.title || ref.filename || documentId;
-      citations.set(refId, { documentId, page, name, quote: match ? (span.quote || span.text || "") : "" });
+      const regions = [];
+      if (ref.pdfjs_region && typeof ref.pdfjs_region === "object") {
+        regions.push({ page, ...ref.pdfjs_region });
+      } else if (Array.isArray(ref.bbox) && ref.bbox.length >= 4) {
+        regions.push({ page, bbox: ref.bbox });
+      } else if (match && Array.isArray(span?.regions) && span.regions.length) {
+        regions.push(...span.regions);
+      }
+      const figureBox = match ? matchFigureForEvidence(span, figures) : null;
+      citations.set(refId, {
+        documentId,
+        page,
+        name,
+        quote: match ? (span.quote || span.text || "") : "",
+        regions,
+        figureBox,
+      });
     }
     return citations;
   }
 
-  function renderCitationButton({ documentId, page, name, quote }, marker = "") {
+  function renderCitationButton({ documentId, page, name, quote, regions, figureBox }, marker = "") {
     const shortName = name.length > 20 ? name.slice(0, 18) + "..." : name;
-    return `<button type="button" class="inline-citation-badge" data-doc="${escapeHtml(documentId)}" data-page="${page}" data-quote="${escapeHtml(quote)}" title="Mở ${escapeHtml(name)} tại trang ${page}">${marker}${escapeHtml(shortName)} • Trang ${page}</button>`;
+    const regionsAttr = Array.isArray(regions) && regions.length
+      ? ` data-regions="${escapeHtml(JSON.stringify(regions))}"`
+      : "";
+    const figAttr = figureBox
+      ? ` data-figure-box="${escapeHtml(JSON.stringify(figureBox))}"`
+      : "";
+    return `<button type="button" class="inline-citation-badge" data-doc="${escapeHtml(documentId)}" data-page="${page}" data-quote="${escapeHtml(quote)}"${regionsAttr}${figAttr} title="Mở ${escapeHtml(name)} tại trang ${page}">${marker}${escapeHtml(shortName)} • Trang ${page}</button>`;
   }
 
   function renderUnverifiedCitation(marker) {
     return `<span title="Trích dẫn chưa xác minh">${marker}</span>`;
   }
 
-  // Enhanced Markdown Renderer with Code Blocks, Lists & Blockquotes
+  // Shared Unicode-to-LaTeX math normalizer for KaTeX (chat + sidecar)
+  function normalizeUnicodeMathForKatex(input) {
+    return (input || "")
+      .replace(/−/g, "-")
+      .replace(/×/g, " \\times ")
+      .replace(/⋅/g, " \\cdot ")
+      .replace(/≤/g, " \\le ")
+      .replace(/≥/g, " \\ge ")
+      .replace(/≠/g, " \\ne ")
+      .replace(/≈/g, " \\approx ")
+      .replace(/∈/g, " \\in ")
+      .replace(/∑/g, " \\sum ")
+      .replace(/∏/g, " \\prod ")
+      .replace(/∫/g, " \\int ")
+      .replace(/√\s*\(([^)]+)\)/g, "\\sqrt{$1}")
+      .replace(/√\s*([A-Za-z0-9_]+)/g, "\\sqrt{$1}")
+      .replace(/²/g, "^{2}")
+      .replace(/³/g, "^{3}")
+      .replace(/₁/g, "_{1}")
+      .replace(/₂/g, "_{2}");
+  }
+
+  // Enhanced Markdown Renderer with Code Blocks, Lists, Tables, Semantic Badges & KaTeX
   function renderMarkdown(md, citations) {
     if (!md) return "";
-    let text = md.trim();
+    // Strip internal HTML splitter comments so they NEVER leak into visible UI
+    let text = String(md).replace(/<!--[\s\S]*?-->/g, "").trim();
 
     // 1. Pre-process code blocks and mathematical formula blocks ($$...$$, \[...\], $...$, \(...\))
     const codeBlocks = [];
@@ -3626,26 +4334,6 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     const mathBlocks = [];
-    const normalizeUnicodeMathForKatex = (input) => {
-      return (input || "")
-        .replace(/−/g, "-")
-        .replace(/×/g, " \\times ")
-        .replace(/⋅/g, " \\cdot ")
-        .replace(/≤/g, " \\le ")
-        .replace(/≥/g, " \\ge ")
-        .replace(/≠/g, " \\ne ")
-        .replace(/≈/g, " \\approx ")
-        .replace(/∈/g, " \\in ")
-        .replace(/∑/g, " \\sum ")
-        .replace(/∏/g, " \\prod ")
-        .replace(/∫/g, " \\int ")
-        .replace(/√\s*\(([^)]+)\)/g, "\\sqrt{$1}")
-        .replace(/√\s*([A-Za-z0-9_]+)/g, "\\sqrt{$1}")
-        .replace(/²/g, "^{2}")
-        .replace(/³/g, "^{3}")
-        .replace(/₁/g, "_{1}")
-        .replace(/₂/g, "_{2}");
-    };
     const stashMath = (rawExpr, displayMode) => {
       const idx = mathBlocks.length;
       const expr = (rawExpr || "").trim();
@@ -3694,19 +4382,27 @@ document.addEventListener("DOMContentLoaded", () => {
       html = html.replace(`@@CODEBLOCK${idx}@@`, () => cb);
     });
 
-    // 3. Inline code
+    // 3. Inline code & Semantic Status Pills
     html = html.replace(/`([^`]+)`/gim, '<code class="mono-code">$1</code>');
+    html = html
+      .replace(/(?:<code class="mono-code">)?\[SUPPORT\s*-\s*KHỚP\s*100%\](?:<\/code>)?/gi, '<span class="status-pill status-pill-ok">✓ Khớp 100%</span>')
+      .replace(/(?:<code class="mono-code">)?\[SUPPORT\s*-\s*XÁC\s*MINH\](?:<\/code>)?/gi, '<span class="status-pill status-pill-ok">✓ Đã xác minh</span>')
+      .replace(/(?:<code class="mono-code">)?\[PASS\s*-\s*VERIFIED\](?:<\/code>)?/gi, '<span class="status-pill status-pill-ok">✓ Pass</span>')
+      .replace(/(?:<code class="mono-code">)?\[TRÍCH\s*DẪN\s*NGUYÊN\s*VĂN\](?:<\/code>)?/gi, '<span class="status-pill status-pill-info">Trích dẫn gốc</span>')
+      .replace(/\[<code class="mono-code">(?:ANSWERED_DIRECT_QUOTE|ANSWERED)<\/code>\]/gi, '<span class="status-pill status-pill-ok">✓ Đã xác minh</span>')
+      .replace(/\[<code class="mono-code">(?:INSUFFICIENT_EVIDENCE|NOT_FOUND_IN_DOCUMENT)<\/code>\]/gi, '<span class="status-pill status-pill-warn">Chưa đủ bằng chứng</span>')
+      .replace(/\[<code class="mono-code">CLARIFICATION_NEEDED<\/code>\]/gi, '<span class="status-pill status-pill-info">Cần làm rõ</span>');
 
     // 4. Headers (ensure newline separation even if glued to previous sentence)
     html = html.replace(/([^\n])\s*(#{1,4}\s+[^\n]+)/g, '$1\n\n$2\n');
-    html = html.replace(/^#### (.*$)/gim, '<h4 class="chat-h4" style="margin-top:16px; margin-bottom:8px; font-weight:600; color:#1e293b;">$1</h4>');
+    html = html.replace(/^#### (.*$)/gim, '<h4 class="chat-h4">$1</h4>');
     html = html.replace(/^### (.*$)/gim, '<h3 class="chat-h3">$1</h3>');
     html = html.replace(/^## (.*$)/gim, '<h2 class="chat-h2">$1</h2>');
     html = html.replace(/^# (.*$)/gim, '<h1 class="chat-h1">$1</h1>');
 
-    // 5. Bold & Italic
-    html = html.replace(/\*\*(.*?)\*\*/gim, '<strong>$1</strong>');
-    html = html.replace(/\*(.*?)\*/gim, '<em>$1</em>');
+    // 5. Bold & Italic (line-scoped so asterisks in formulas or across lines never corrupt paragraphs)
+    html = html.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
+    html = html.replace(/(?<!\*)\*([^*\n]+?)\*(?!\*)/g, '<em>$1</em>');
 
     // 5.5 Markdown Tables (with GFM column alignment & escaped-pipe tolerance)
     html = html.replace(/(?:^|\n)((?:\|[^\r\n]+\|\r?\n?)+)/g, (match, tableBlock) => {
@@ -3738,8 +4434,9 @@ document.addEventListener("DOMContentLoaded", () => {
     });
 
     // 5.6 Ensure inline numbered items glued after ':' or ';' start on fresh lines without breaking 'Figure 3.' or 'Table 2.'
+    // (NOTE: Do NOT split mid-line `- ` or `* ` — that destroys hyphenated prose, math `(1 - \beta_1)`, and status badges!)
     html = html.replace(/([:\;])[ \t]+([0-9]+\.\s+(?:\*\*|<strong>|[A-ZÀ-ỸĐ]))/gi, '$1\n\n$2');
-    html = html.replace(/([a-z0-9à-ỹ\.\)\]])[ \t]+([-\*•]\s+)/gi, '$1\n$2');
+    html = html.replace(/([\.\!\?])[ \t]+(•\s+)/g, '$1\n$2');
 
     // 6. Clean up extra whitespace before punctuation without destroying newlines
     html = html.replace(/[ \t]+([,\.])/g, '$1');
@@ -3785,6 +4482,12 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
+      if (/^[-*_]{3,}$/.test(trimmed)) {
+        closeCurrentList();
+        processedLines.push('<hr class="chat-hr">');
+        continue;
+      }
+
       const ulMatch = line.match(/^(\s*)[-\*•]\s+(.*)$/);
       const olMatch = line.match(/^(\s*)(\d+)\.\s+(.*)$/);
 
@@ -3810,7 +4513,7 @@ document.addEventListener("DOMContentLoaded", () => {
         closeCurrentList();
         if (line.startsWith('&gt; ')) {
           processedLines.push(`<blockquote class="chat-blockquote">${line.slice(5)}</blockquote>`);
-        } else if (!line.startsWith('<h1') && !line.startsWith('<h2') && !line.startsWith('<h3') && !line.startsWith('<h4') && !line.startsWith('<pre') && !line.startsWith('<div') && !/^@@MATHBLOCKD\d+@@$/.test(line.trim())) {
+        } else if (!line.startsWith('<h1') && !line.startsWith('<h2') && !line.startsWith('<h3') && !line.startsWith('<h4') && !line.startsWith('<hr') && !line.startsWith('<pre') && !line.startsWith('<div') && !/^@@MATHBLOCKD\d+@@$/.test(line.trim())) {
           processedLines.push(`<p class="chat-paragraph">${line}</p>`);
         } else {
           processedLines.push(line);
@@ -3853,6 +4556,8 @@ document.addEventListener("DOMContentLoaded", () => {
   document.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
       if (sidecar) sidecar.classList.add("collapsed");
+      if (toggleSidecarBtn) toggleSidecarBtn.classList.remove("active");
+      syncSidecarResizerVisibility();
       if (agentMatrixPopover) agentMatrixPopover.classList.remove("open");
     }
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
@@ -3872,7 +4577,19 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!button) return false;
     event.preventDefault();
     event.stopPropagation();
-    jumpToPdfPage(button.dataset.page, button.dataset.doc, button.dataset.quote, { exactDocument: true });
+    let regions = [];
+    let figureBox = null;
+    try {
+      if (button.dataset.regions) regions = JSON.parse(button.dataset.regions);
+    } catch (_) {}
+    try {
+      if (button.dataset.figureBox) figureBox = JSON.parse(button.dataset.figureBox);
+    } catch (_) {}
+    jumpToPdfPage(button.dataset.page, button.dataset.doc, button.dataset.quote, {
+      exactDocument: false,
+      regions,
+      figureBox,
+    });
     return true;
   }
 
