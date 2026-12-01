@@ -174,6 +174,17 @@ def format_run_evidence(spans: list[Any], references: list[dict[str, Any]]) -> l
         for ref in references
         if ref.get("evidence_id") in spans_by_id
     }
+    # Also map by source `doc_id` stem across pages so unreferenced sibling pages of the same
+    # paper still resolve to their exact catalog `document_id` (preventing dead clicks in Sidecar).
+    canonical_by_doc: dict[str, set[str]] = defaultdict(set)
+    for loc_key, cat_id in canonical_docs.items():
+        if loc_key and loc_key[0] and cat_id:
+            canonical_by_doc[loc_key[0]].add(cat_id)
+    unique_doc_catalog = {
+        stem: next(iter(cat_ids))
+        for stem, cat_ids in canonical_by_doc.items()
+        if len(cat_ids) == 1
+    }
     evidence = []
     for i, raw in enumerate(spans, start=1):
         span = raw if isinstance(raw, dict) else {"quote": str(raw)}
@@ -181,7 +192,12 @@ def format_run_evidence(spans: list[Any], references: list[dict[str, Any]]) -> l
         doc_id, page = location or ("", None)
         ev_id = span.get("id") or f"legacy_ev_{i}"
         matched_ref = refs_by_ev_id.get(ev_id) or {}
-        resolved_doc_id = matched_ref.get("document_id") or canonical_docs.get(location, doc_id)
+        resolved_doc_id = (
+            matched_ref.get("document_id")
+            or canonical_docs.get(location)
+            or unique_doc_catalog.get(doc_id)
+            or doc_id
+        )
         regions = list(span.get("regions") or [])
         if not regions:
             if isinstance(matched_ref.get("pdfjs_region"), dict):

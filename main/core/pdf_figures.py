@@ -129,6 +129,56 @@ def _page_figures(page):
                 groups[key][1] = kind
         else:
             groups[key] = [box, kind]
+
+    # Merge ungrouped horizontal sibling panels (e.g., wide two-column multi-panel figures whose
+    # caption is aligned under only one half) into their caption group, while refusing to bridge
+    # across a multi-line body-text column between the two regions.
+    if captions and groups:
+        prose_blocks = [
+            rect for rect, txt in blocks
+            if not _CAPTION.match(txt) and len(txt) >= 120 and rect.height >= 24
+        ]
+        changed = True
+        while changed:
+            changed = False
+            caption_keys = [k for k in list(groups.keys()) if k[0] == "caption"]
+            region_keys = [k for k in list(groups.keys()) if k[0] == "region"]
+            for rkey in region_keys:
+                if rkey not in groups:
+                    continue
+                rbox, rkind = groups[rkey]
+                best_ckey = None
+                best_gap = None
+                for ckey in caption_keys:
+                    cbox = groups[ckey][0]
+                    if rbox.intersects(cbox):
+                        best_ckey = ckey
+                        best_gap = 0.0
+                        break
+                    v_overlap = max(0.0, min(cbox.y1, rbox.y1) - max(cbox.y0, rbox.y0))
+                    min_h = max(1.0, min(cbox.height, rbox.height))
+                    if v_overlap < 0.45 * min_h:
+                        continue
+                    h_gap = max(0.0, max(cbox.x0 - rbox.x1, rbox.x0 - cbox.x1))
+                    if h_gap > 48.0:
+                        continue
+                    gap_x0 = min(cbox.x1, rbox.x1)
+                    gap_x1 = max(cbox.x0, rbox.x0)
+                    band_y0 = max(cbox.y0, rbox.y0)
+                    band_y1 = min(cbox.y1, rbox.y1)
+                    gap_rect = fitz.Rect(gap_x0, band_y0, gap_x1, band_y1)
+                    if any(pb.intersects(gap_rect) for pb in prose_blocks):
+                        continue
+                    if best_gap is None or h_gap < best_gap:
+                        best_gap = h_gap
+                        best_ckey = ckey
+                if best_ckey is not None:
+                    groups[best_ckey][0] |= rbox
+                    if rkind == "image":
+                        groups[best_ckey][1] = "image"
+                    del groups[rkey]
+                    changed = True
+
     if not groups and full_images:
         # A full-page scan has no reliable intra-page figure boundary.
         groups[("scan", 0)] = [max(full_images, key=lambda box: box.get_area()), "scan"]
