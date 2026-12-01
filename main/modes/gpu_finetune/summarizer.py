@@ -440,14 +440,23 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
             if is_math_q:
                 format_rules.append("- Viết đầy đủ công thức toán học bằng LaTeX chuẩn (`$$...$$` cho công thức khối, `$...$` cho ký hiệu) và giải thích rõ ý nghĩa từng thành phần.")
 
+            is_broad_q = any(
+                k in clean_q.lower()
+                for k in ("tóm tắt", "tổng quan", "so sánh", "kết luận", "đóng góp", "nội dung chính")
+            )
+            gen_max_tokens = 420 if (is_broad_q or is_config_q or is_math_q) else 280
+            if not is_broad_q and not is_config_q:
+                format_rules.append("- Trả lời trực diện, súc tích đúng trọng tâm câu hỏi (không lan man).")
+
             gen_system = (
                 "Bạn là Trợ lý AI Nghiên cứu Khoa học Cấp cao. "
-                "Hãy tổng hợp câu trả lời chi tiết, chính xác, trình bày đẹp như một chuyên gia dựa hoàn toàn trên Tài liệu nguồn."
+                "Hãy tổng hợp câu trả lời chính xác, trình bày đẹp như một chuyên gia dựa hoàn toàn trên Tài liệu nguồn."
             )
             gen_prompt = (
                 f"Tài liệu nguồn:\n{context_str}\n\n"
                 f"Câu hỏi: {clean_q}\n\n"
                 "Yêu cầu trình bày:\n" + "\n".join(format_rules)
+                + "\n\nBắt đầu câu trả lời bằng tiếng Việt ngay dưới đây (không lặp lại đề bài):"
             )
             if last_critic_feedback:
                 gen_prompt += f"\n\nGóp ý cần sửa: {last_critic_feedback}"
@@ -461,7 +470,7 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                         "system_instruction": gen_system,
                         "temperature": 0.2,
                         "repetition_penalty": 1.15,
-                        "max_tokens": 650,
+                        "max_tokens": gen_max_tokens,
                         "json_mode": False,
                         "adapter": "generator",
                     },
