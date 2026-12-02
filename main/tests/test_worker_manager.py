@@ -803,11 +803,14 @@ def test_finetune_server_health_requires_mandatory_models_and_adapters():
     """
     Verify healthcheck() reports ready=False if ANY mandatory adapter or model is missing.
     """
+    from contextlib import nullcontext
     from kaggle import kaggle_finetune_server as srv
+
+    cuda_patch = (lambda: patch("torch.cuda.is_available", return_value=False)) if srv.torch is not None else nullcontext
 
     with patch.object(srv, "_loaded_adapters", ["router", "critic", "writer"]), \
          patch.object(srv, "_models", {"qwen_cluster": MagicMock(), "factcheck": MagicMock()}), \
-         patch("torch.cuda.is_available", return_value=False):
+         cuda_patch():
 
         # Missing 'generator'
         h = srv.healthcheck()
@@ -818,7 +821,7 @@ def test_finetune_server_health_requires_mandatory_models_and_adapters():
 
     with patch.object(srv, "_loaded_adapters", ["router", "generator", "critic", "writer"]), \
          patch.object(srv, "_models", {"qwen_cluster": MagicMock()}), \
-         patch("torch.cuda.is_available", return_value=False):
+         cuda_patch():
 
         # Missing 'factcheck'
         h = srv.healthcheck()
@@ -829,7 +832,7 @@ def test_finetune_server_health_requires_mandatory_models_and_adapters():
 
     with patch.object(srv, "_loaded_adapters", ["router", "generator", "critic", "writer"]), \
          patch.object(srv, "_models", {"qwen_cluster": MagicMock(), "factcheck": MagicMock()}), \
-         patch("torch.cuda.is_available", return_value=False):
+         cuda_patch():
 
         # All present
         h = srv.healthcheck()

@@ -1274,6 +1274,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
         updateThinkingTraces(messageCard, data, startTime);
 
+        if (data.status === "processing" && data.partial_answer) {
+          updateStreamingPreview(messageCard, data.partial_answer);
+        }
+
         if (data.status === "completed") {
           isStopped = true;
           if (timerInterval) clearInterval(timerInterval);
@@ -1912,11 +1916,51 @@ document.addEventListener("DOMContentLoaded", () => {
     await submitQuery(`Phân tích chuyên sâu và thẩm định học thuật bài báo: ${paperTitle}`);
   }
 
+  // ==================== 5B. STREAMING PREVIEW ====================
+  function updateStreamingPreview(messageCard, rawText) {
+    if (!messageCard || !rawText) return;
+    const container = messageCard.querySelector(".agent-response-container");
+    if (!container) return;
+
+    let preview = container.querySelector(".streaming-answer-preview");
+    if (!preview) {
+      preview = document.createElement("div");
+      preview.className = "streaming-answer-preview";
+      preview.style.cssText =
+        "margin-top: 12px; padding: 12px 14px; border-radius: 10px; " +
+        "border: 1px dashed rgba(99, 102, 241, 0.35); background: rgba(99, 102, 241, 0.04); " +
+        "font-size: 0.94rem; line-height: 1.6;";
+      container.appendChild(preview);
+    }
+
+    const text = String(rawText);
+    if (preview.dataset.lastLen === String(text.length) && preview.dataset.lastHead === text.slice(0, 64)) {
+      return;
+    }
+    preview.dataset.lastLen = String(text.length);
+    preview.dataset.lastHead = text.slice(0, 64);
+
+    if (typeof marked !== "undefined" && typeof marked.parse === "function") {
+      let html = marked.parse(text, { gfm: true, breaks: true });
+      if (typeof DOMPurify !== "undefined" && typeof DOMPurify.sanitize === "function") {
+        html = DOMPurify.sanitize(html, { FORBID_TAGS: ["script", "iframe", "object", "embed"] });
+      }
+      preview.innerHTML =
+        `<div style="font-size:0.78rem;color:#6366f1;font-weight:600;margin-bottom:6px;">Đang tổng hợp câu trả lời...</div>` +
+        `<div class="markdown-body">${html}</div>`;
+    } else {
+      preview.textContent = text;
+    }
+  }
+
   // ==================== 6. RENDER FINAL ANSWER ====================
   function renderFinalAnswer(messageCard, data, query, finalElapsed = null) {
     if (!messageCard) return;
     const container = messageCard.querySelector(".agent-response-container");
     if (!container) return;
+
+    const existingPreview = container.querySelector(".streaming-answer-preview");
+    if (existingPreview) existingPreview.remove();
 
     try {
       const acc = messageCard.querySelector(".thinking-accordion");

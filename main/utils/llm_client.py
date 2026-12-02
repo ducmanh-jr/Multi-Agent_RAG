@@ -552,12 +552,20 @@ class UnifiedLLMClient:
 
         # 1. Try /generate (primary endpoint in kaggle_worker.ipynb)
         headers = self._get_remote_headers()
+
+        def _post_with_transient_retry(target_url: str, body: dict[str, Any]) -> httpx.Response:
+            resp = self.http_client.post(target_url, json=body, headers=headers, timeout=timeout)
+            if resp.status_code in (502, 503, 504):
+                time.sleep(1.2)
+                resp = self.http_client.post(target_url, json=body, headers=headers, timeout=timeout)
+            return resp
+
         if task == "generate":
             sys_inst = payload.get("system_instruction")
             if sys_inst and "prompt" in payload and str(sys_inst).strip() not in str(payload["prompt"]):
                 payload["prompt"] = f"{str(sys_inst).strip()}\n\n{str(payload['prompt']).strip()}"
             try:
-                resp = self.http_client.post(f"{base_url}/generate", json=payload, headers=headers, timeout=timeout)
+                resp = _post_with_transient_retry(f"{base_url}/generate", payload)
                 if resp.status_code == 200:
                     self._circuit_breaker_until = 0.0  # Reset breaker on success
                     result = resp.json()
@@ -577,7 +585,7 @@ class UnifiedLLMClient:
         else:
             try:
                 url = f"{base_url}/api/{task}"
-                resp = self.http_client.post(url, json=payload, headers=headers, timeout=timeout)
+                resp = _post_with_transient_retry(url, payload)
                 if resp.status_code == 200:
                     self._circuit_breaker_until = 0.0  # Reset breaker on success
                     result = resp.json()

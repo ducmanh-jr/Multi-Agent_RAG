@@ -74,7 +74,6 @@ app = FastAPI(
     description="Evidence-First Scientific Literature Research System with 5 Specialized Agents",
 
     version="1.0.0",
-
 )
 
 
@@ -106,13 +105,18 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-@app.on_event("startup")
-def _sync_existing_uploads_on_startup():
+from contextlib import asynccontextmanager as _asynccontextmanager
+
+@_asynccontextmanager
+async def _app_lifespan(_app: FastAPI):
     attach_log_capture(["uvicorn.error"])
     try:
         db.sync_uploads_to_db(settings.UPLOAD_DIR)
     except Exception as exc:
         logger.warning(f"[Startup Sync] Failed to sync uploads: {exc}")
+    yield
+
+app.router.lifespan_context = _app_lifespan
 
 
 @app.get('/health')
@@ -1622,43 +1626,9 @@ def get_upload_status(upload_id: str):
 
 
 # ==================== CHAT SESSIONS (ĐOẠN CHAT) ====================
+from api.routes_sessions import router as sessions_router  # noqa: E402
 
-@app.get("/api/sessions")
-def list_chat_sessions():
-    return {"sessions": db.list_sessions()}
-
-
-@app.get("/api/sessions/{session_id}")
-def get_chat_session(session_id: str):
-    sess = db.get_session(session_id)
-    if not sess:
-        raise HTTPException(status_code=404, detail="Session not found.")
-    runs = db.get_session_runs(session_id)
-    return {"session": sess, "runs": runs}
-
-
-@app.post("/api/sessions/{session_id}/rename")
-@app.patch("/api/sessions/{session_id}")
-def rename_chat_session(session_id: str, req: RenameSessionRequest):
-    new_title = req.title.strip()
-    if not new_title:
-        raise HTTPException(status_code=400, detail="Title cannot be empty.")
-    ok = db.rename_session(session_id, new_title)
-    if not ok:
-        raise HTTPException(status_code=404, detail="Session not found.")
-    return {"status": "success", "session_id": session_id, "title": new_title}
-
-
-@app.delete("/api/sessions/{session_id}")
-def delete_chat_session(session_id: str):
-    ok = db.delete_session(session_id)
-    return {"status": "success", "deleted": ok}
-
-
-@app.delete("/api/sessions")
-def clear_all_chat_sessions():
-    deleted = db.clear_all_sessions()
-    return {"status": "success", "deleted_count": deleted}
+app.include_router(sessions_router)
 
 
 # ==================== RUNS & ORCHESTRATION ====================
@@ -1910,6 +1880,8 @@ def get_run_status(run_id: str):
         **run_record,
 
         "report": run_record.get("final_report"),
+
+        "partial_answer": run_record.get("final_report") if run_record.get("status") == "processing" else None,
 
         "evidence": (result or {}).get("evidence", []),
 
@@ -2249,10 +2221,12 @@ async def create_run(req: CreateRunRequest):
                                         tr["duration_sec"] = step_duration
                                         tr["timestamp"] = now
                                 accumulated_traces.extend(new_traces)
-                                # Persist each agent step immediately into SQLite!
+                                # Persist each agent step (and any intermediate answer) immediately into SQLite!
+                                partial_ans = node_output.get("final_report") or node_output.get("answer")
                                 db.update_run_result(
                                     run_id=run_id,
                                     status="processing",
+                                    final_report=str(partial_ans) if partial_ans else None,
                                     reasoning_trace=accumulated_traces,
                                 )
 
