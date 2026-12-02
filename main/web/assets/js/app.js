@@ -2043,6 +2043,13 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
+      // Strip trailing citation/bibliography blocks from mainAnswer so the chat bubble stays clean like ChatGPT
+      mainAnswer = (mainAnswer || "")
+        .replace(/\n---\s*\n\*\*Nguồn trích dẫn:\*\*[\s\S]*$/i, "")
+        .replace(/\n##\s*4\.\s*Danh mục Tài liệu Trích dẫn[\s\S]*$/i, "")
+        .replace(/\nTrích dẫn:\s*(?:\[\d+\][\s,]*)+$/i, "")
+        .trim();
+
       // Helper to sanitize document names
       function cleanTitle(str) {
         if (!str) return "Tài liệu";
@@ -2108,15 +2115,9 @@ document.addEventListener("DOMContentLoaded", () => {
             ${renderMarkdown(mainAnswer, evidence)}
           </div>
 
-          ${citationBadgesHtml ? `
-          <div class="chatbot-sources-row" style="margin-top:10px;">
-            <span class="sources-label" style="font-size:12px; font-weight:600; color:#71717a; margin-right:8px;">Nguồn trích dẫn:</span>
-            ${citationBadgesHtml}
-          </div>` : ''}
-
           <!-- Chatbot Action Toolbar -->
           <div class="chat-action-bar" style="display:flex; justify-content:space-between; align-items:center; margin-top:12px; padding-top:8px; border-top:1px solid #f4f4f5;">
-            <div class="chat-action-left" style="display:flex; gap:6px;">
+            <div class="chat-action-left" style="display:flex; gap:6px; align-items:center; position:relative;">
               <button class="chat-act-btn" id="likeBtn" title="Hữu ích">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"></path></svg>
               </button>
@@ -2129,14 +2130,29 @@ document.addEventListener("DOMContentLoaded", () => {
               <button class="chat-act-btn" id="copyBtn" title="Sao chép câu trả lời">
                 <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
               </button>
+              <button class="chat-act-btn chat-more-btn" id="moreMenuBtn" title="Thêm tùy chọn (Nguồn trích dẫn, Báo cáo...)">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><circle cx="5" cy="12" r="2"/><circle cx="12" cy="12" r="2"/><circle cx="19" cy="12" r="2"/></svg>
+              </button>
+              <div class="chat-more-dropdown" id="moreMenuDropdown" style="display:none;">
+                ${citationBadgesHtml ? `<button class="chat-more-item" data-action="toggle-sources">Nguồn trích dẫn (${evidence ? evidence.length : 0})</button>` : ""}
+                <button class="chat-more-item" data-action="toggle-report">Báo cáo Học thuật &amp; Sổ cái</button>
+                <button class="chat-more-item" data-action="export-md">Xuất file Markdown (.md)</button>
+                <button class="chat-more-item" data-action="export-pdf">Xuất file PDF (.pdf)</button>
+              </div>
             </div>
             <div class="chat-action-right">
               <span class="model-footprint-badge" style="font-size:11px; color:#a1a1aa; background:#f4f4f5; padding:3px 8px; border-radius:12px;">5 Agents Verified</span>
             </div>
           </div>
 
-          <!-- Collapsible Dual Academic Report & Audit Ledger -->
-          <div class="academic-report-collapsible">
+          ${citationBadgesHtml ? `
+          <div class="chatbot-sources-row" id="sourcesRowSection" style="display:none; margin-top:10px;">
+            <span class="sources-label" style="font-size:12px; font-weight:600; color:#71717a; margin-right:8px;">Nguồn trích dẫn:</span>
+            ${citationBadgesHtml}
+          </div>` : ''}
+
+          <!-- Collapsible Dual Academic Report & Audit Ledger (Hidden until clicked from 3-dots menu) -->
+          <div class="academic-report-collapsible" id="academicReportSection" style="display:none;">
             <div class="academic-collapse-header">
               <button class="academic-collapse-toggle" id="academicToggleBtn" title="Bấm để mở hoặc đóng báo cáo">
                 <svg class="toggle-arrow" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="9 18 15 12 9 6"></polyline></svg>
@@ -2202,10 +2218,52 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
-      // Collapsible toggle handler
+      // Collapsible toggle handler & 3-dots menu handler
       const toggleBtn = card.querySelector("#academicToggleBtn");
       const contentDiv = card.querySelector("#academicContent");
       const arrowSvg = card.querySelector(".toggle-arrow");
+      const reportSection = card.querySelector("#academicReportSection");
+      const sourcesSection = card.querySelector("#sourcesRowSection");
+      const moreBtn = card.querySelector("#moreMenuBtn");
+      const moreDropdown = card.querySelector("#moreMenuDropdown");
+
+      if (moreBtn && moreDropdown) {
+        moreBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const isOpen = moreDropdown.style.display !== "none";
+          moreDropdown.style.display = isOpen ? "none" : "flex";
+        });
+        document.addEventListener("click", () => {
+          moreDropdown.style.display = "none";
+        });
+        moreDropdown.querySelectorAll(".chat-more-item").forEach(item => {
+          item.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const act = item.dataset.action;
+            moreDropdown.style.display = "none";
+            if (act === "toggle-sources" && sourcesSection) {
+              const show = sourcesSection.style.display === "none";
+              sourcesSection.style.display = show ? "block" : "none";
+            } else if (act === "toggle-report" && reportSection) {
+              const show = reportSection.style.display === "none";
+              reportSection.style.display = show ? "block" : "none";
+              if (contentDiv) {
+                contentDiv.style.display = show ? "block" : "none";
+              }
+              if (arrowSvg) {
+                arrowSvg.style.transform = show ? "rotate(90deg)" : "rotate(0deg)";
+              }
+            } else if (act === "export-md") {
+              const btn = card.querySelector("#exportMdBtn");
+              if (btn) btn.click();
+            } else if (act === "export-pdf") {
+              const btn = card.querySelector("#exportPdfBtn");
+              if (btn) btn.click();
+            }
+          });
+        });
+      }
+
       if (toggleBtn && contentDiv) {
         toggleBtn.addEventListener("click", () => {
           const isOpen = contentDiv.style.display !== "none";
