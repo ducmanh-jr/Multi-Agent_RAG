@@ -48,6 +48,15 @@ class Settings:
     LOCAL_CPU_MODEL: str = field(
         default_factory=lambda: os.getenv("LOCAL_CPU_MODEL", "qwen2.5:1.5b")
     )
+    FIGURE_OCR_LANGUAGE: str = field(
+        default_factory=lambda: os.getenv("FIGURE_OCR_LANGUAGE", "eng+vie")
+    )
+    FIGURE_VISION_PROVIDER: str = field(
+        default_factory=lambda: os.getenv("FIGURE_VISION_PROVIDER", "").strip().lower()
+    )
+    FIGURE_VISION_MODEL: str = field(
+        default_factory=lambda: os.getenv("FIGURE_VISION_MODEL", "").strip()
+    )
 
     # Granular Per-Agent Execution Modes: "api" | "model" | "cpu"
     AGENT_ROUTER_MODE: str = field(

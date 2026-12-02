@@ -318,15 +318,36 @@ def extract_table_or_equations_tool(pdf_path: Optional[str], page_number: int = 
                 return f"Số trang {page_number} nằm ngoài phạm vi tài liệu (1..{len(doc)})."
             page = doc[page_number - 1]
             markdown_tables: list[str] = []
+            seen_sigs: set[str] = set()
             if hasattr(page, "find_tables"):
                 tabs = page.find_tables()
                 for idx, tab in enumerate(tabs.tables):
                     try:
                         md = tab.to_markdown()
                         if md and md.strip():
-                            markdown_tables.append(f"### Bảng {idx + 1} (Trang {page_number})\n{md.strip()}")
+                            sig = re.sub(r"\s+", "", md)[:120]
+                            seen_sigs.add(sig)
+                            markdown_tables.append(f"### Bảng {len(markdown_tables) + 1} (Trang {page_number})\n{md.strip()}")
                     except Exception:
                         pass
+            # Also extract LaTeX booktabs tables (zero vertical grid lines, common in arXiv/NeurIPS/ICML)
+            try:
+                from core.pdf_booktabs import extract_booktabs_tables_from_page
+
+                bt_tables = extract_booktabs_tables_from_page(page, fitz.Matrix(1, 1))
+                for _bbox, rows in bt_tables:
+                    if not rows or len(rows) < 2:
+                        continue
+                    header = " | ".join(str(c or "").strip() for c in rows[0])
+                    sep = " | ".join("---" for _ in rows[0])
+                    body = "\n".join("| " + " | ".join(str(c or "").strip() for c in r) + " |" for r in rows[1:])
+                    md_bt = f"| {header} |\n| {sep} |\n{body}"
+                    sig = re.sub(r"\s+", "", md_bt)[:120]
+                    if sig not in seen_sigs:
+                        seen_sigs.add(sig)
+                        markdown_tables.append(f"### Bảng {len(markdown_tables) + 1} (Trang {page_number})\n{md_bt}")
+            except Exception:
+                pass
             if not markdown_tables:
                 return f"Không phát hiện bảng biểu trên trang {page_number}."
             return "\n\n".join(markdown_tables)

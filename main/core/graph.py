@@ -699,6 +699,7 @@ def build_research_rag_graph(
             settings.set_agent_mode(a, norm_mode)
         local_agents.update(get_mode_agents(norm_mode))
     else:
+        norm_mode = normalize_mode(settings.EXECUTION_MODE)
         local_agents.update(get_active_agents())
 
     if agent_overrides:
@@ -738,16 +739,64 @@ def build_research_rag_graph(
         return local_agents["retrieval"].run(state)
 
     def _reader_node(state: AgentState) -> dict[str, Any]:
-        return local_agents["reader"].run(state)
+        res = local_agents["reader"].run(state)
+        if not (agent_overrides and "reader" in agent_overrides):
+            try:
+                from core.figure_qa import add_figure_evidence, add_vision_equation_evidence
+
+                res = add_figure_evidence(state, res, norm_mode)
+                res = add_vision_equation_evidence(state, res, norm_mode)
+            except Exception as fig_exc:
+                logger.warning(f"[FigureQA] Reader figure/equation enrichment skipped: {fig_exc}")
+        return res
 
     def _summarizer_node(state: AgentState) -> dict[str, Any]:
+        if not (agent_overrides and "summarizer" in agent_overrides):
+            try:
+                from core.figure_qa import draft_visual_answer, figure_context
+
+                if figure_context(state).get("explicit"):
+                    return draft_visual_answer(state, mode=norm_mode)
+            except Exception as fig_exc:
+                logger.warning(f"[FigureQA] Visual summarizer skipped: {fig_exc}")
         return local_agents["summarizer"].run(state)
 
     def _fact_checker_node(state: AgentState) -> dict[str, Any]:
+        if not (agent_overrides and "fact_checker" in agent_overrides):
+            try:
+                from core.figure_qa import check_visual_answer, figure_context
+
+                if figure_context(state).get("explicit"):
+                    return check_visual_answer(state)
+            except Exception as fig_exc:
+                logger.warning(f"[FigureQA] Visual fact-checker skipped: {fig_exc}")
         return local_agents["fact_checker"].run(state)
 
     def _writer_node(state: AgentState) -> dict[str, Any]:
-        res = local_agents["writer"].run(state)
+        writer_fn = local_agents["writer"].run
+        if not (agent_overrides and "writer" in agent_overrides):
+            try:
+                from core.figure_qa import figure_context, write_visual_answer
+
+                if figure_context(state).get("explicit"):
+                    writer_fn = write_visual_answer
+            except Exception as fig_exc:
+                logger.warning(f"[FigureQA] Visual writer selection skipped: {fig_exc}")
+
+        try:
+            from core.citation_audit import write_with_citation_audit
+
+            res = write_with_citation_audit(state, writer_fn)
+        except Exception as audit_exc:
+            logger.warning(f"[CitationAudit] Fallback to direct writer ({audit_exc})")
+            res = writer_fn(state)
+
+        try:
+            from core.figure_qa import attach_answer_figures
+
+            res = attach_answer_figures(state, res)
+        except Exception as fig_exc:
+            logger.debug(f"[FigureQA] attach_answer_figures skipped: {fig_exc}")
         if "confidence" not in res:
             res["confidence"] = "high" if state.get("verified_claims") else "low"
         return res
