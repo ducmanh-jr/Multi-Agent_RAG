@@ -145,6 +145,9 @@ def _filter_kwargs(cls: Any, kwargs: Dict[str, Any]) -> Dict[str, Any]:
 
 def run_gpu_training(plan: Dict[str, Any]) -> None:
     """Execute SFT + optional RPO/DPO on Kaggle T4x2 using 4-bit NF4 + PEFT + TRL."""
+    import os
+
+    os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
     import torch
     from datasets import load_dataset
     from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
@@ -173,7 +176,7 @@ def run_gpu_training(plan: Dict[str, Any]) -> None:
         base_model = AutoModelForCausalLM.from_pretrained(
             BASE_MODEL_ID,
             quantization_config=bnb_config,
-            device_map="auto",
+            device_map={"": 0},
             torch_dtype=torch.float16,
             attn_implementation="sdpa",
         )
