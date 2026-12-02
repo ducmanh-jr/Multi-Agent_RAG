@@ -1271,7 +1271,13 @@ def get_document_file(doc_id: str):
     else:
         media_type = "text/plain; charset=utf-8"
 
-    return FileResponse(file_path, filename=name or "document", media_type=media_type, content_disposition_type="inline")
+    return FileResponse(
+        file_path,
+        filename=name or "document",
+        media_type=media_type,
+        content_disposition_type="inline",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @app.get("/api/documents/{doc_id}/figures/{figure_id}")

@@ -10,7 +10,7 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=STIX+Two+Text:ital,wght@0,400..700;1,400..700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
   <link rel="stylesheet" href="assets/vendor/pdf_viewer.min.css">
-  <link rel="stylesheet" href="assets/css/style.css?v=20261202_wave22b">
+  <link rel="stylesheet" href="assets/css/style.css?v=20261202_wave24">
 </head>
 <body>
   <!-- Antigravity Interactive Background Canvas -->
@@ -528,12 +528,14 @@
           </div>
         </div>
 
-        <!-- PDF.js Canvas & Interactive TextLayer Container -->
+        <!-- PDF.js Continuous Multi-Page Canvas & Interactive TextLayer Container -->
         <div id="pdfjsContainer" style="display: none;">
-          <div id="pdfPageWrapper">
-            <canvas id="pdfCanvas"></canvas>
-            <div id="pdfHighlightLayer" class="pdf-highlight-layer"></div>
-            <div id="pdfTextLayer" class="textLayer"></div>
+          <div id="pdfPagesStack" class="pdf-pages-stack">
+            <div id="pdfPageWrapper" class="pdf-page-wrapper" data-page="1">
+              <canvas id="pdfCanvas" class="pdf-page-canvas"></canvas>
+              <div id="pdfHighlightLayer" class="pdf-highlight-layer"></div>
+              <div id="pdfTextLayer" class="textLayer pdf-text-layer"></div>
+            </div>
           </div>
         </div>
 
@@ -586,6 +588,6 @@
   <script src="assets/js/antigravity-bg.js?v=20261202_wave21"></script>
   <script src="assets/vendor/pdf.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-  <script src="assets/js/app.js?v=20261202_wave22b"></script>
+  <script src="assets/js/app.js?v=20261202_wave24"></script>
 </body>
 </html>

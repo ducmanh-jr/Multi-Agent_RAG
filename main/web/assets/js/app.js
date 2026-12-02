@@ -455,6 +455,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (res.ok) {
         const sess = state.sessions.find(s => s.id === sessionId);
         if (sess) sess.title = newTitle;
+        invalidateSessionCache(sessionId);
         renderChatHistory();
       }
     } catch (err) {
@@ -464,6 +465,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   async function deleteSession(sessionId) {
     clearActivePolling();
+    invalidateSessionCache(sessionId);
     try {
       await fetch(`/api/sessions/${sessionId}`, { method: "DELETE" });
       const wasActive = state.activeSessionId === sessionId;
@@ -488,6 +490,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!state.sessions.length) return;
     if (!confirm(`Bạn có chắc chắn muốn xóa toàn bộ ${state.sessions.length} đoạn chat lịch sử nghiên cứu?`)) return;
     clearActivePolling();
+    invalidateSessionCache();
     try {
       await fetch("/api/sessions", { method: "DELETE" });
       state.sessions = [];
@@ -550,7 +553,148 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // Client-side LRU cache for completed sessions + cancellation tokens for instant, race-free session switching
+  const sessionDetailCache = new Map();
+  const SESSION_CACHE_MAX = 30;
+  let activeSessionSwitchToken = 0;
+  let activeSessionAbortController = null;
+
+  function setCachedSessionDetail(sessionId, payload) {
+    if (!sessionId || !payload || !Array.isArray(payload.runs)) return;
+    const hasInFlightRun = payload.runs.some(r => r && (r.status === "processing" || r.status === "running"));
+    if (hasInFlightRun) {
+      sessionDetailCache.delete(sessionId);
+      return;
+    }
+    if (sessionDetailCache.has(sessionId)) sessionDetailCache.delete(sessionId);
+    sessionDetailCache.set(sessionId, payload);
+    if (sessionDetailCache.size > SESSION_CACHE_MAX) {
+      const oldestKey = sessionDetailCache.keys().next().value;
+      if (oldestKey) sessionDetailCache.delete(oldestKey);
+    }
+  }
+
+  function invalidateSessionCache(sessionId = null) {
+    if (sessionId) {
+      sessionDetailCache.delete(sessionId);
+    } else {
+      sessionDetailCache.clear();
+    }
+  }
+
+  function applyDocumentSelectionState(docIds, { scrollSidebar = false } = {}) {
+    const cleanIds = Array.from(new Set((docIds || []).filter(Boolean)));
+    if (cleanIds.length > 0 && state.autoScout) {
+      state.autoScout = false;
+      if (autoScoutToggleBtn) autoScoutToggleBtn.classList.remove("active");
+    }
+    state.checkedDocIds.clear();
+    cleanIds.forEach(id => state.checkedDocIds.add(id));
+    state.selectedDocId = cleanIds.length > 0 ? cleanIds[0] : null;
+
+    let firstSelectedEl = null;
+    if (docList) {
+      docList.querySelectorAll(".doc-item").forEach(d => {
+        const id = d.dataset.id;
+        const isChecked = state.checkedDocIds.has(id);
+        d.classList.toggle("selected", isChecked || state.selectedDocId === id);
+        const chk = d.querySelector("input[type='checkbox']");
+        if (chk) chk.checked = isChecked;
+        if (isChecked && !firstSelectedEl) firstSelectedEl = d;
+      });
+      if (scrollSidebar && firstSelectedEl && typeof firstSelectedEl.scrollIntoView === "function") {
+        try {
+          firstSelectedEl.scrollIntoView({ block: "nearest", behavior: "auto" });
+        } catch (_) {}
+      }
+    }
+
+    if (activeDocName) {
+      if (state.selectedDocId) {
+        const primaryDoc = state.documents.find(d => d.id === state.selectedDocId);
+        if (primaryDoc) {
+          activeDocName.textContent = state.checkedDocIds.size > 1
+            ? `${primaryDoc.name} (+${state.checkedDocIds.size - 1})`
+            : primaryDoc.name;
+        }
+      } else if (!state.autoScout) {
+        activeDocName.textContent = "Chưa chọn tài liệu";
+      }
+    }
+    updateDocDeleteUI();
+  }
+
+  function resolveSessionDocumentsAndPage(sessionObj, lastRun) {
+    const rawCandidates = [];
+    if (lastRun) {
+      if (Array.isArray(lastRun.document_ids)) rawCandidates.push(...lastRun.document_ids);
+      if (lastRun.document_id) rawCandidates.push(lastRun.document_id);
+      if (Array.isArray(lastRun.evidence)) {
+        for (const ev of lastRun.evidence) {
+          if (ev && (ev.document_id || ev.doc_id)) rawCandidates.push(ev.document_id || ev.doc_id);
+        }
+      }
+      if (Array.isArray(lastRun.citation_references)) {
+        for (const ref of lastRun.citation_references) {
+          if (ref && (ref.document_id || ref.doc_id)) rawCandidates.push(ref.document_id || ref.doc_id);
+        }
+      }
+    }
+    if (sessionObj && sessionObj.document_id) {
+      rawCandidates.push(sessionObj.document_id);
+    }
+
+    const resolvedIds = [];
+    const seen = new Set();
+    for (const cand of rawCandidates) {
+      const resolved = resolveTargetDocument(cand);
+      if (resolved && resolved.id && !seen.has(resolved.id)) {
+        seen.add(resolved.id);
+        resolvedIds.push(resolved.id);
+      }
+    }
+
+    let initialPage = 1;
+    const primaryId = resolvedIds[0] || null;
+    if (primaryId && lastRun && Array.isArray(lastRun.evidence)) {
+      for (const ev of lastRun.evidence) {
+        if (!ev) continue;
+        const evDoc = resolveTargetDocument(ev.document_id || ev.doc_id || "");
+        const p = parseInt(ev.page ?? ev.page_no, 10);
+        if (Number.isSafeInteger(p) && p > 0 && (!evDoc || evDoc.id === primaryId)) {
+          initialPage = p;
+          break;
+        }
+      }
+    }
+    return { resolvedIds, primaryDocId: primaryId, initialPage };
+  }
+
+  function syncSessionDocumentsAndPdf(sessionObj, lastRun) {
+    const { resolvedIds, primaryDocId } = resolveSessionDocumentsAndPage(sessionObj, lastRun);
+    applyDocumentSelectionState(resolvedIds, { scrollSidebar: true });
+
+    if (primaryDocId) {
+      // Automatically load the full original document from Page 1 in the right-hand Sidecar PDF viewer;
+      // jumping to a specific cited page only happens when the user clicks a citation in chat or Evidence tab.
+      viewDocumentInSidecar(primaryDocId, {
+        preserveTab: true,
+        openIfCollapsed: false,
+        pageNo: 1,
+      });
+      if (resolvedIds.length >= 2 && lastRun && Array.isArray(lastRun.evidence) && lastRun.evidence.length > 0) {
+        syncSidecarHeaderFromEvidence(lastRun.evidence);
+      }
+    }
+  }
+
   async function selectSession(sessionId) {
+    const mySwitchToken = ++activeSessionSwitchToken;
+    if (activeSessionAbortController) {
+      try { activeSessionAbortController.abort(); } catch (_) {}
+      activeSessionAbortController = null;
+    }
+
     clearActivePolling();
     clearActiveTimer();
     state.activeSessionId = sessionId;
@@ -562,84 +706,124 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     }
 
+    // Optimistic 0ms feedback: immediately cancel stale PDF loads from the previous chat and align sidebar doc
+    const sessionHint = state.sessions.find(s => s.id === sessionId) || null;
+    if (sessionHint && sessionHint.document_id) {
+      const hintDoc = resolveTargetDocument(sessionHint.document_id);
+      if (hintDoc) {
+        const hintUrl = `/api/documents/${encodeURIComponent(hintDoc.id)}/file`;
+        applyDocumentSelectionState([hintDoc.id], { scrollSidebar: true });
+        if (currentPdfUrl && currentPdfUrl !== hintUrl) {
+          clearStalePdfCanvas(hintDoc.title || hintDoc.name || "Đang tải tài liệu...");
+        }
+        preloadPdfDocument(hintUrl);
+      }
+    }
+
     try {
-      const res = await fetch(`/api/sessions/${sessionId}`);
-      if (!res.ok) throw new Error("Session not found");
-      const data = await res.json();
+      let data = sessionDetailCache.get(sessionId) || null;
+      if (!data) {
+        const controller = new AbortController();
+        activeSessionAbortController = controller;
+        const res = await fetch(`/api/sessions/${sessionId}`, { signal: controller.signal });
+        if (mySwitchToken !== activeSessionSwitchToken) return;
+        if (!res.ok) throw new Error("Session not found");
+        data = await res.json();
+        if (mySwitchToken !== activeSessionSwitchToken) return;
+        setCachedSessionDetail(sessionId, data);
+      } else {
+        // Touch LRU entry so frequently visited sessions stay hot
+        sessionDetailCache.delete(sessionId);
+        sessionDetailCache.set(sessionId, data);
+      }
+
       const runs = data.runs || [];
+      const sessionMeta = data.session || sessionHint;
 
       if (welcomeHero) welcomeHero.style.display = "none";
       setChatReadingMode(true);
-      messageFeed.innerHTML = "";
 
       if (runs.length === 0) {
+        messageFeed.innerHTML = "";
         resetToWelcomeScreen();
         return;
       }
 
-      // Render TOÀN BỘ CÁC CÂU HỎI VÀ TRẢ LỜI CỦA ĐOẠN CHAT NÀY THEO THỨ TỰ
+      // Render entire conversation into an off-DOM fragment in one paint (skipping redundant sidecar & smooth-scroll thrashing)
+      const frag = document.createDocumentFragment();
+      let activePollingSpec = null;
+
       for (let i = 0; i < runs.length; i++) {
         const run = runs[i];
-        appendUserMessage(run.question || "Nội dung câu hỏi");
+        const userDiv = document.createElement("div");
+        userDiv.className = "message-card user-message-card";
+        userDiv.innerHTML = `
+          <div class="user-query-row">
+            <div class="user-query-bubble">${escapeHtml(run.question || "Nội dung câu hỏi")}</div>
+          </div>
+        `;
+        frag.appendChild(userDiv);
 
         const messageCard = createAgentSkeleton();
-        messageFeed.appendChild(messageCard);
+        frag.appendChild(messageCard);
 
         const isLast = (i === runs.length - 1);
         if (isLast && (run.status === "processing" || run.status === "running")) {
-          state.activeRunId = run.id;
-          activeMessageCard = messageCard;
-          setButtonState("running");
-          const startTime = performance.now();
-          messageCard._startTime = startTime;
-          messageCard._currentStepStartTime = startTime;
-          messageCard._activeStepIdx = 0;
-          messageCard._stepDurations = {};
-          updateThinkingTraces(messageCard, run, startTime);
-          clearActiveTimer();
-          activeTimerInterval = setInterval(() => {
-            const now = performance.now();
-            const elapsed = ((now - startTime) / 1000).toFixed(1);
-            const timerEls = messageCard.querySelectorAll(".live-timer, .live-body-timer");
-            timerEls.forEach(el => {
-              el.textContent = `${elapsed}s`;
-            });
-
-            // Live update for the currently active step in timeline
-            const activeStepTimeEl = messageCard.querySelector(".thinking-node.active .node-time");
-            if (activeStepTimeEl) {
-              const stepStart = messageCard._currentStepStartTime || startTime;
-              const stepElapsed = Math.max(0.1, (now - stepStart) / 1000).toFixed(1);
-              activeStepTimeEl.textContent = `${stepElapsed}s`;
-            }
-          }, 100);
-          pollRunStatus(run.id, messageCard, run.question, startTime, activeTimerInterval);
+          activePollingSpec = { run, messageCard };
         } else {
-          renderFinalAnswer(messageCard, run, run.question);
+          renderFinalAnswer(messageCard, run, run.question, null, {
+            syncSidecar: isLast,
+            autoScroll: false,
+          });
         }
+      }
+
+      if (mySwitchToken !== activeSessionSwitchToken) return;
+      messageFeed.innerHTML = "";
+      messageFeed.appendChild(frag);
+
+      if (activePollingSpec) {
+        const { run, messageCard } = activePollingSpec;
+        state.activeRunId = run.id;
+        activeMessageCard = messageCard;
+        setButtonState("running");
+        const startTime = performance.now();
+        messageCard._startTime = startTime;
+        messageCard._currentStepStartTime = startTime;
+        messageCard._activeStepIdx = 0;
+        messageCard._stepDurations = {};
+        updateThinkingTraces(messageCard, run, startTime);
+        clearActiveTimer();
+        activeTimerInterval = setInterval(() => {
+          const now = performance.now();
+          const elapsed = ((now - startTime) / 1000).toFixed(1);
+          const timerEls = messageCard.querySelectorAll(".live-timer, .live-body-timer");
+          timerEls.forEach(el => {
+            el.textContent = `${elapsed}s`;
+          });
+          const activeStepTimeEl = messageCard.querySelector(".thinking-node.active .node-time");
+          if (activeStepTimeEl) {
+            const stepStart = messageCard._currentStepStartTime || startTime;
+            const stepElapsed = Math.max(0.1, (now - stepStart) / 1000).toFixed(1);
+            activeStepTimeEl.textContent = `${stepElapsed}s`;
+          }
+        }, 100);
+        pollRunStatus(run.id, messageCard, run.question, startTime, activeTimerInterval);
+      } else {
+        setButtonState(promptInput && promptInput.value.trim().length > 0 ? "ready" : "idle");
       }
 
       const lastRun = runs[runs.length - 1];
       if (lastRun) {
         state.activeRunId = lastRun.id;
-        const multiIds = Array.from(new Set([
-          ...(Array.isArray(lastRun.document_ids) ? lastRun.document_ids : []),
-          ...((Array.isArray(lastRun.evidence) ? lastRun.evidence : []).map(e => e && (e.document_id || e.doc_id)).filter(Boolean)),
-        ])).filter(id => state.documents.some(d => d.id === id));
-        if (multiIds.length >= 2) {
-          state.checkedDocIds.clear();
-          multiIds.forEach(id => state.checkedDocIds.add(id));
-          state.selectedDocId = multiIds[0];
-          renderDocuments();
-          syncSidecarHeaderFromEvidence(lastRun.evidence || []);
-        } else if (lastRun.document_id) {
-          selectDocument(lastRun.document_id, false);
-        }
+        syncSessionDocumentsAndPdf(sessionMeta, lastRun);
       }
 
-      setButtonState(promptInput && promptInput.value.trim().length > 0 ? "ready" : "idle");
-      messageFeed.scrollTo({ top: messageFeed.scrollHeight, behavior: "smooth" });
+      // Snap immediately to the latest message without sluggish 500ms smooth-scroll delay
+      messageFeed.scrollTop = messageFeed.scrollHeight;
     } catch (err) {
+      if (err && err.name === "AbortError") return;
+      if (mySwitchToken !== activeSessionSwitchToken) return;
       console.error("Failed to restore session details:", err);
       resetToWelcomeScreen();
     }
@@ -659,6 +843,12 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function resetToWelcomeScreen() {
+    activeSessionSwitchToken++;
+    if (activeSessionAbortController) {
+      try { activeSessionAbortController.abort(); } catch (_) {}
+      activeSessionAbortController = null;
+    }
+    pendingSidecarPdfTarget = null;
     clearActivePolling();
     clearActiveTimer();
     messageFeed.innerHTML = "";
@@ -998,10 +1188,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
     if (state.selectedDocId) {
       const doc = state.documents.find(d => d.id === state.selectedDocId);
-      if (doc && activeDocName) {
-        activeDocName.textContent = state.checkedDocIds.size > 1
-          ? `${doc.name} (+${state.checkedDocIds.size - 1})`
-          : doc.name;
+      if (doc) {
+        if (activeDocName) {
+          activeDocName.textContent = state.checkedDocIds.size > 1
+            ? `${doc.name} (+${state.checkedDocIds.size - 1})`
+            : doc.name;
+        }
         if (updatePdf) {
           viewDocumentInSidecar(doc.id);
         }
@@ -1034,8 +1226,8 @@ document.addEventListener("DOMContentLoaded", () => {
       });
     }
     const doc = state.documents.find(d => d.id === docId);
-    if (doc && activeDocName) {
-      activeDocName.textContent = doc.name;
+    if (doc) {
+      if (activeDocName) activeDocName.textContent = doc.name;
       if (updatePdf) {
         viewDocumentInSidecar(doc.id);
       }
@@ -1060,6 +1252,8 @@ document.addEventListener("DOMContentLoaded", () => {
         });
       }
       state.checkedDocIds.delete(docId);
+      invalidatePdfCacheForDoc(docId);
+      invalidateSessionCache();
       if (state.selectedDocId === docId) {
         state.selectedDocId = null;
         if (activeDocName && !state.autoScout) {
@@ -1113,6 +1307,8 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
       state.checkedDocIds.clear();
+      idsToDelete.forEach(id => invalidatePdfCacheForDoc(id));
+      invalidateSessionCache();
       if (idsToDelete.includes(state.selectedDocId)) {
         state.selectedDocId = null;
       }
@@ -1258,6 +1454,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!text) return;
 
     clearActivePolling();
+    if (state.activeSessionId) invalidateSessionCache(state.activeSessionId);
     promptInput.value = "";
     promptInput.style.height = "48px";
     setButtonState("running");
@@ -1459,6 +1656,7 @@ document.addEventListener("DOMContentLoaded", () => {
           if ((data.document_ids || []).some(id => !state.documents.some(doc => doc.id === id))) {
             await loadDocuments();
           }
+          if (state.activeSessionId) invalidateSessionCache(state.activeSessionId);
           renderFinalAnswer(messageCard, data, query, finalElapsed);
           await loadChatHistory();
           updateGeminiUsageBadge();
@@ -2047,8 +2245,10 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  function renderFinalAnswer(messageCard, data, query, finalElapsed = null) {
+  function renderFinalAnswer(messageCard, data, query, finalElapsed = null, options = {}) {
     if (!messageCard) return;
+    const syncSidecar = options?.syncSidecar !== false;
+    const autoScroll = options?.autoScroll !== false;
     const container = messageCard.querySelector(".agent-response-container");
     if (!container) return;
     const rawEvidence = data?.result?.evidence ?? data?.evidence ?? data?.evidence_spans;
@@ -2085,26 +2285,27 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
-      try { updateSidecarEvidence(evidence, figures); } catch (e) { console.warn("updateSidecarEvidence:", e); }
-
       const report = (data && (data.report || data.final_report || (data.result && data.result.report))) || "";
-      if (report) {
-        const reportPane = document.getElementById("sidecarReportPane");
-        if (reportPane) {
-          try {
-            const rawSidecar = report
-              .split("<!-- DUAL_REPORT_SPLIT -->")[0]
-              .replace(/^###\s*Câu trả lời Trực tiếp\s*$/gim, "")
-              .replace(/^>\s*\*\*Câu trả lời (?:trực tiếp|Trực tiếp):\*\*\s*/gim, "")
-              .trim();
-            const cleanReportForSidecar = singleDoc ? stripSingleDocFilenameCitations(rawSidecar) : rawSidecar;
-            reportPane.innerHTML = `
-              <div class="sidecar-report-content report-markdown-view">
-                ${renderMarkdown(cleanReportForSidecar, citations, { singleDoc })}
-              </div>
-            `;
-            appendAnswerFigures(reportPane.firstElementChild, figures, { singleDoc });
-          } catch (e) { console.warn("sidecarReportPane render:", e); }
+      if (syncSidecar) {
+        try { updateSidecarEvidence(evidence, figures); } catch (e) { console.warn("updateSidecarEvidence:", e); }
+        if (report) {
+          const reportPane = document.getElementById("sidecarReportPane");
+          if (reportPane) {
+            try {
+              const rawSidecar = report
+                .split("<!-- DUAL_REPORT_SPLIT -->")[0]
+                .replace(/^###\s*Câu trả lời Trực tiếp\s*$/gim, "")
+                .replace(/^>\s*\*\*Câu trả lời (?:trực tiếp|Trực tiếp):\*\*\s*/gim, "")
+                .trim();
+              const cleanReportForSidecar = singleDoc ? stripSingleDocFilenameCitations(rawSidecar) : rawSidecar;
+              reportPane.innerHTML = `
+                <div class="sidecar-report-content report-markdown-view">
+                  ${renderMarkdown(cleanReportForSidecar, citations, { singleDoc })}
+                </div>
+              `;
+              appendAnswerFigures(reportPane.firstElementChild, figures, { singleDoc });
+            } catch (e) { console.warn("sidecarReportPane render:", e); }
+          }
         }
       }
 
@@ -2429,7 +2630,9 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       container.appendChild(card);
-      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      if (autoScroll) {
+        card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
     } catch (err) {
       console.error("[ResearchDesk] Critical error in renderFinalAnswer:", err);
       const fallbackCard = document.createElement("div");
@@ -2445,7 +2648,9 @@ document.addEventListener("DOMContentLoaded", () => {
       `;
       container.appendChild(fallbackCard);
       appendAnswerFigures(fallbackCard.querySelector(".chatbot-answer-body"), figures, { singleDoc });
-      fallbackCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      if (autoScroll) {
+        fallbackCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+      }
     }
   }
 
@@ -2536,10 +2741,8 @@ document.addEventListener("DOMContentLoaded", () => {
         return;
       }
       if (seenLabels.length === 1) {
-        const rawPage = Number(evidence[0].page ?? evidence[0].page_no);
-        const pageSuffix = Number.isSafeInteger(rawPage) && rawPage > 0 ? ` • Trang ${rawPage}` : "";
-        sidecarDocTitle.textContent = `${seenLabels[0]}${pageSuffix}`;
-        sidecarDocTitle.title = `${seenLabels[0]}${pageSuffix}`;
+        sidecarDocTitle.textContent = seenLabels[0];
+        sidecarDocTitle.title = seenLabels[0];
         return;
       }
     }
@@ -2683,12 +2886,27 @@ document.addEventListener("DOMContentLoaded", () => {
     if ((targetTab === "reportViewTab" || targetTab === "evidenceTab") && Array.isArray(state.activeEvidence) && state.activeEvidence.length > 0) {
       syncSidecarHeaderFromEvidence(state.activeEvidence);
     }
+    if (targetTab === "pdfViewerTab") {
+      if (pendingSidecarPdfTarget && pendingSidecarPdfTarget.docId) {
+        const { docId, pageNo } = pendingSidecarPdfTarget;
+        pendingSidecarPdfTarget = null;
+        viewDocumentInSidecar(docId, { preserveTab: true, openIfCollapsed: false, pageNo });
+      } else if (state.selectedDocId) {
+        const expectedUrl = `/api/documents/${encodeURIComponent(state.selectedDocId)}/file`;
+        if (currentPdfUrl !== expectedUrl) {
+          viewDocumentInSidecar(state.selectedDocId, { preserveTab: true, openIfCollapsed: false, pageNo: 1 });
+        }
+      }
+    }
   }
 
-  // ==================== PDF.JS TEXT LAYER & EXACT CITATION HIGHLIGHT OVERLAY ====================
+  // ==================== PDF.JS CONTINUOUS MULTI-PAGE VIEWER & EXACT CITATION HIGHLIGHT OVERLAY ====================
   let currentPdfDoc = null;
   let currentPdfUrl = null;
+  let renderedPdfUrl = null;
+  let renderedPdfScale = null;
   let currentPdfPage = 1;
+  let highlightedPdfPage = null;
   let currentPdfScale = 1.0;
   let pdfAutoFitMode = true;
   let currentHighlightPhrase = null;
@@ -2697,6 +2915,502 @@ document.addEventListener("DOMContentLoaded", () => {
   let isPdfjsRendering = false;
   let pdfRenderJobCounter = 0;
   let activePdfCanvasTask = null;
+  let activePdfLoadingTask = null;
+  let activePdfLoadingUrl = null;
+  let pendingSidecarPdfTarget = null;
+  const pdfPageSlots = new Map();
+  const activePageRenderTasks = new Map();
+  let pdfPageObserver = null;
+  let pdfScrollListenerBound = false;
+  let pdfScrollRafId = null;
+
+  // Client-side LRU cache of parsed PDFDocumentProxy instances so switching back to any recent chat's PDF is ~20ms
+  const pdfDocCache = new Map();
+  const pdfPreloadTasks = new Map();
+  const PDF_DOC_CACHE_MAX = 8;
+
+  function cancelAllPdfPageRenders() {
+    if (pdfPageObserver) {
+      try { pdfPageObserver.disconnect(); } catch (_) {}
+      pdfPageObserver = null;
+    }
+    if (activePdfCanvasTask && typeof activePdfCanvasTask.cancel === "function") {
+      try { activePdfCanvasTask.cancel(); } catch (_) {}
+      activePdfCanvasTask = null;
+    }
+    for (const task of activePageRenderTasks.values()) {
+      if (task && typeof task.cancel === "function") {
+        try { task.cancel(); } catch (_) {}
+      }
+    }
+    activePageRenderTasks.clear();
+  }
+
+  function cachePdfDocument(docFileUrl, pdfDoc) {
+    if (!docFileUrl || !pdfDoc) return;
+    if (pdfDocCache.has(docFileUrl)) pdfDocCache.delete(docFileUrl);
+    pdfDocCache.set(docFileUrl, pdfDoc);
+    while (pdfDocCache.size > PDF_DOC_CACHE_MAX) {
+      let evicted = false;
+      for (const [key, docObj] of pdfDocCache.entries()) {
+        if (key !== currentPdfUrl && key !== docFileUrl) {
+          pdfDocCache.delete(key);
+          try { if (docObj && typeof docObj.destroy === "function") docObj.destroy(); } catch (_) {}
+          evicted = true;
+          break;
+        }
+      }
+      if (!evicted) break;
+    }
+  }
+
+  function invalidatePdfCacheForDoc(docId) {
+    if (!docId) return;
+    const url = `/api/documents/${encodeURIComponent(docId)}/file`;
+    const cached = pdfDocCache.get(url);
+    if (cached) {
+      pdfDocCache.delete(url);
+      try { if (typeof cached.destroy === "function") cached.destroy(); } catch (_) {}
+    }
+    const preloadTask = pdfPreloadTasks.get(url);
+    if (preloadTask) {
+      pdfPreloadTasks.delete(url);
+      try { if (typeof preloadTask.destroy === "function") preloadTask.destroy(); } catch (_) {}
+    }
+    if (pendingSidecarPdfTarget && pendingSidecarPdfTarget.docId === docId) {
+      pendingSidecarPdfTarget = null;
+    }
+    if (currentPdfUrl === url || renderedPdfUrl === url) {
+      clearStalePdfCanvas();
+    }
+  }
+
+  function clearStalePdfCanvas(loadingLabel = "") {
+    pdfRenderJobCounter++;
+    cancelAllPdfPageRenders();
+    if (activePdfLoadingTask && typeof activePdfLoadingTask.destroy === "function") {
+      try { activePdfLoadingTask.destroy(); } catch (_) {}
+      activePdfLoadingTask = null;
+      activePdfLoadingUrl = null;
+    }
+    const pagesStack = document.getElementById("pdfPagesStack");
+    const page1Wrapper = document.getElementById("pdfPageWrapper");
+    if (pagesStack && page1Wrapper) {
+      Array.from(pagesStack.children).forEach(child => {
+        if (child !== page1Wrapper) child.remove();
+      });
+    }
+    const canvas = document.getElementById("pdfCanvas");
+    const textLayerDiv = document.getElementById("pdfTextLayer");
+    const highlightLayer = document.getElementById("pdfHighlightLayer");
+    const indicator = document.getElementById("pdfPageIndicator");
+    if (canvas) {
+      const ctx = canvas.getContext("2d");
+      if (ctx) ctx.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    if (textLayerDiv) textLayerDiv.innerHTML = "";
+    if (highlightLayer) highlightLayer.innerHTML = "";
+    if (indicator && loadingLabel) {
+      indicator.textContent = "Đang tải...";
+    }
+    pdfPageSlots.clear();
+    currentPdfUrl = null;
+    currentPdfDoc = null;
+    renderedPdfUrl = null;
+    renderedPdfScale = null;
+    highlightedPdfPage = null;
+  }
+
+  function updateVisiblePdfPageIndicator() {
+    if (!currentPdfDoc || pdfPageSlots.size === 0) return;
+    const pdfjsContainer = document.getElementById("pdfjsContainer");
+    if (!pdfjsContainer || pdfjsContainer.style.display === "none") return;
+    const viewMid = pdfjsContainer.scrollTop + pdfjsContainer.clientHeight * 0.35;
+    let bestPage = currentPdfPage || 1;
+    let bestDist = Infinity;
+    for (const [pNo, slot] of pdfPageSlots.entries()) {
+      const top = slot.wrapper.offsetTop;
+      const bottom = top + slot.wrapper.offsetHeight;
+      if (viewMid >= top && viewMid <= bottom) {
+        bestPage = pNo;
+        break;
+      }
+      const dist = Math.min(Math.abs(viewMid - top), Math.abs(viewMid - bottom));
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestPage = pNo;
+      }
+    }
+    if (bestPage !== currentPdfPage) {
+      currentPdfPage = bestPage;
+      const pageInd = document.getElementById("pdfPageIndicator");
+      if (pageInd) pageInd.textContent = `Trang ${currentPdfPage} / ${currentPdfDoc.numPages}`;
+    }
+  }
+
+  function bindPdfContainerScrollTracker() {
+    if (pdfScrollListenerBound) return;
+    const pdfjsContainer = document.getElementById("pdfjsContainer");
+    if (!pdfjsContainer) return;
+    pdfScrollListenerBound = true;
+    pdfjsContainer.addEventListener("scroll", () => {
+      if (pdfScrollRafId !== null) return;
+      pdfScrollRafId = requestAnimationFrame(() => {
+        pdfScrollRafId = null;
+        updateVisiblePdfPageIndicator();
+      });
+    }, { passive: true });
+  }
+
+  function clearActivePdfHighlights() {
+    if (highlightedPdfPage !== null && pdfPageSlots.has(highlightedPdfPage)) {
+      const prevSlot = pdfPageSlots.get(highlightedPdfPage);
+      if (prevSlot && prevSlot.highlightLayer) prevSlot.highlightLayer.innerHTML = "";
+      if (prevSlot && prevSlot.textLayer) {
+        prevSlot.textLayer.querySelectorAll(".pdf-highlight-match").forEach(el => el.classList.remove("pdf-highlight-match"));
+      }
+    }
+    highlightedPdfPage = null;
+  }
+
+  function applyCitationOverlayOnSlot(slot, pageNo, highlightText, regions, figureBox) {
+    if (!slot || !slot.highlightLayer || !slot.textLayer || !slot.viewport) {
+      return { matchedCount: 0, scrollTarget: null };
+    }
+    slot.highlightLayer.innerHTML = "";
+    slot.textLayer.querySelectorAll(".pdf-highlight-match").forEach(el => el.classList.remove("pdf-highlight-match"));
+
+    const savedPage = currentPdfPage;
+    currentPdfPage = pageNo;
+    let matchedCount = 0;
+    let firstMatchedSpan = null;
+    let firstHighlightEl = null;
+    if (highlightText) {
+      const res = applyYellowHighlightOnTextLayer(
+        slot.textLayer,
+        highlightText,
+        {
+          textContent: slot.textContent,
+          textDivs: slot.textDivs,
+          viewport: slot.viewport,
+          pageWrapper: slot.wrapper,
+          highlightLayer: slot.highlightLayer,
+          regions: Array.isArray(regions) ? regions : [],
+          scale: currentPdfScale,
+        }
+      );
+      matchedCount = res.matchedCount;
+      firstMatchedSpan = res.firstMatchedSpan;
+      firstHighlightEl = res.firstHighlightEl;
+    }
+
+    const primaryOverlayEl = renderPdfRegionOverlays(
+      slot.highlightLayer,
+      slot.viewport,
+      currentPdfScale,
+      Array.isArray(regions) ? regions : [],
+      figureBox || null,
+      matchedCount,
+      { clearLayer: false }
+    );
+    currentPdfPage = savedPage;
+    return {
+      matchedCount,
+      scrollTarget: primaryOverlayEl || firstHighlightEl || firstMatchedSpan || null,
+    };
+  }
+
+  async function ensurePdfPageRendered(pageNo, expectedJobId) {
+    const slot = pdfPageSlots.get(pageNo);
+    if (!slot || !currentPdfDoc) return null;
+    if (slot.rendered) return slot;
+    if (slot.renderPromise) return slot.renderPromise;
+
+    const runRender = async () => {
+      try {
+        const page = await currentPdfDoc.getPage(pageNo);
+        if (expectedJobId !== pdfRenderJobCounter || !pdfPageSlots.has(pageNo)) return null;
+
+        const viewport = page.getViewport({ scale: currentPdfScale });
+        const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+        const canvas = slot.canvas;
+        const ctx = canvas.getContext("2d");
+        canvas.width = Math.floor(viewport.width * dpr);
+        canvas.height = Math.floor(viewport.height * dpr);
+        canvas.style.width = `${viewport.width}px`;
+        canvas.style.height = `${viewport.height}px`;
+        if (ctx) {
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        }
+
+        slot.wrapper.style.width = `${viewport.width}px`;
+        slot.wrapper.style.height = `${viewport.height}px`;
+        slot.wrapper.style.setProperty("--scale-factor", String(currentPdfScale));
+        slot.highlightLayer.style.width = `${viewport.width}px`;
+        slot.highlightLayer.style.height = `${viewport.height}px`;
+        slot.textLayer.style.width = `${viewport.width}px`;
+        slot.textLayer.style.height = `${viewport.height}px`;
+        slot.textLayer.style.setProperty("--scale-factor", String(currentPdfScale));
+
+        const renderTask = page.render({ canvasContext: ctx, viewport });
+        activePageRenderTasks.set(pageNo, renderTask);
+        activePdfCanvasTask = renderTask;
+        await renderTask.promise;
+        activePageRenderTasks.delete(pageNo);
+        if (activePdfCanvasTask === renderTask) activePdfCanvasTask = null;
+        if (expectedJobId !== pdfRenderJobCounter) return null;
+
+        const textContent = await page.getTextContent();
+        if (expectedJobId !== pdfRenderJobCounter) return null;
+
+        const textDivs = [];
+        slot.textLayer.innerHTML = "";
+        if (window.pdfjsLib.renderTextLayer) {
+          await window.pdfjsLib.renderTextLayer({
+            textContentSource: textContent,
+            container: slot.textLayer,
+            viewport: viewport,
+            textDivs: textDivs,
+          }).promise;
+        }
+        if (expectedJobId !== pdfRenderJobCounter) return null;
+
+        if (slot.placeholderEl) {
+          slot.placeholderEl.style.display = "none";
+        }
+        slot.viewport = viewport;
+        slot.textContent = textContent;
+        slot.textDivs = textDivs;
+        slot.rendered = true;
+
+        // Re-apply active citation highlight automatically if this page is the highlighted target (e.g. after zoom)
+        if (highlightedPdfPage === pageNo && (currentHighlightPhrase || currentFigureBox || (currentHighlightRegions && currentHighlightRegions.length))) {
+          applyCitationOverlayOnSlot(slot, pageNo, currentHighlightPhrase, currentHighlightRegions, currentFigureBox);
+        }
+        return slot;
+      } catch (err) {
+        activePageRenderTasks.delete(pageNo);
+        if (err && err.name === "RenderingCancelledException") return null;
+        console.warn(`[PDF.js] Page ${pageNo} render warning:`, err);
+        return null;
+      } finally {
+        slot.renderPromise = null;
+      }
+    };
+
+    slot.renderPromise = runRender();
+    return slot.renderPromise;
+  }
+
+  function mountPdfPagesStack(pdfDoc, docFileUrl, baseViewport, scale, myJobId) {
+    const pdfjsContainer = document.getElementById("pdfjsContainer");
+    const pagesStack = document.getElementById("pdfPagesStack");
+    const page1Wrapper = document.getElementById("pdfPageWrapper");
+    const page1Canvas = document.getElementById("pdfCanvas");
+    const page1Highlight = document.getElementById("pdfHighlightLayer");
+    const page1Text = document.getElementById("pdfTextLayer");
+    if (!pdfjsContainer || !pagesStack || !page1Wrapper || !page1Canvas || !page1Highlight || !page1Text) return false;
+
+    cancelAllPdfPageRenders();
+    pdfPageSlots.clear();
+
+    // Remove previous pages 2..N while keeping Page 1's canonical DOM IDs intact
+    Array.from(pagesStack.children).forEach(child => {
+      if (child !== page1Wrapper) child.remove();
+    });
+
+    const initW = `${baseViewport.width}px`;
+    const initH = `${baseViewport.height}px`;
+    const scaleStr = String(scale);
+
+    // Reset Page 1 slot
+    page1Wrapper.className = "pdf-page-wrapper";
+    page1Wrapper.dataset.page = "1";
+    page1Wrapper.style.width = initW;
+    page1Wrapper.style.height = initH;
+    page1Wrapper.style.setProperty("--scale-factor", scaleStr);
+    const p1Ctx = page1Canvas.getContext("2d");
+    if (p1Ctx) p1Ctx.clearRect(0, 0, page1Canvas.width, page1Canvas.height);
+    page1Canvas.style.width = initW;
+    page1Canvas.style.height = initH;
+    page1Highlight.innerHTML = "";
+    page1Highlight.style.width = initW;
+    page1Highlight.style.height = initH;
+    page1Text.innerHTML = "";
+    page1Text.style.width = initW;
+    page1Text.style.height = initH;
+    page1Text.style.setProperty("--scale-factor", scaleStr);
+
+    let p1Placeholder = page1Wrapper.querySelector(".pdf-page-placeholder-label");
+    if (!p1Placeholder) {
+      p1Placeholder = document.createElement("div");
+      p1Placeholder.className = "pdf-page-placeholder-label";
+      page1Wrapper.appendChild(p1Placeholder);
+    }
+    p1Placeholder.textContent = "Trang 1";
+    p1Placeholder.style.display = "flex";
+
+    pdfPageSlots.set(1, {
+      pageNo: 1,
+      wrapper: page1Wrapper,
+      canvas: page1Canvas,
+      highlightLayer: page1Highlight,
+      textLayer: page1Text,
+      placeholderEl: p1Placeholder,
+      rendered: false,
+      renderPromise: null,
+      viewport: null,
+      textContent: null,
+      textDivs: null,
+    });
+
+    // Mount lightweight placeholders for Pages 2..numPages in one off-DOM fragment
+    const frag = document.createDocumentFragment();
+    for (let p = 2; p <= pdfDoc.numPages; p++) {
+      const wrapper = document.createElement("div");
+      wrapper.className = "pdf-page-wrapper";
+      wrapper.dataset.page = String(p);
+      wrapper.style.width = initW;
+      wrapper.style.height = initH;
+      wrapper.style.setProperty("--scale-factor", scaleStr);
+
+      const canvas = document.createElement("canvas");
+      canvas.className = "pdf-page-canvas";
+      canvas.style.width = initW;
+      canvas.style.height = initH;
+
+      const highlightLayer = document.createElement("div");
+      highlightLayer.className = "pdf-highlight-layer";
+      highlightLayer.style.width = initW;
+      highlightLayer.style.height = initH;
+
+      const textLayer = document.createElement("div");
+      textLayer.className = "textLayer pdf-text-layer";
+      textLayer.style.width = initW;
+      textLayer.style.height = initH;
+      textLayer.style.setProperty("--scale-factor", scaleStr);
+
+      const placeholderEl = document.createElement("div");
+      placeholderEl.className = "pdf-page-placeholder-label";
+      placeholderEl.textContent = `Trang ${p}`;
+
+      wrapper.append(canvas, highlightLayer, textLayer, placeholderEl);
+      frag.appendChild(wrapper);
+
+      pdfPageSlots.set(p, {
+        pageNo: p,
+        wrapper,
+        canvas,
+        highlightLayer,
+        textLayer,
+        placeholderEl,
+        rendered: false,
+        renderPromise: null,
+        viewport: null,
+        textContent: null,
+        textDivs: null,
+      });
+    }
+    pagesStack.appendChild(frag);
+
+    renderedPdfUrl = docFileUrl;
+    renderedPdfScale = scale;
+    bindPdfContainerScrollTracker();
+
+    // Lazy-render pages smoothly as user scrolls through the entire PDF document
+    if (typeof IntersectionObserver !== "undefined") {
+      pdfPageObserver = new IntersectionObserver(
+        (entries) => {
+          if (myJobId !== pdfRenderJobCounter) return;
+          for (const entry of entries) {
+            if (!entry.isIntersecting) continue;
+            const pNo = parseInt(entry.target.dataset.page || "", 10);
+            if (Number.isSafeInteger(pNo) && pNo >= 1) {
+              ensurePdfPageRendered(pNo, myJobId);
+            }
+          }
+        },
+        { root: pdfjsContainer, rootMargin: "650px 0px", threshold: 0.01 }
+      );
+      for (const slot of pdfPageSlots.values()) {
+        pdfPageObserver.observe(slot.wrapper);
+      }
+    }
+    return true;
+  }
+
+  function scrollToPdfPage(pageNo, { smooth = true } = {}) {
+    if (!currentPdfDoc) return;
+    const targetPage = Math.min(Math.max(1, parseInt(pageNo, 10) || 1), currentPdfDoc.numPages);
+    const pdfjsContainer = document.getElementById("pdfjsContainer");
+    const slot = pdfPageSlots.get(targetPage);
+    if (!pdfjsContainer || !slot) return;
+
+    currentPdfPage = targetPage;
+    const pageInd = document.getElementById("pdfPageIndicator");
+    if (pageInd) pageInd.textContent = `Trang ${currentPdfPage} / ${currentPdfDoc.numPages}`;
+
+    const targetTop = Math.max(0, slot.wrapper.offsetTop - 12);
+    if (smooth && typeof pdfjsContainer.scrollTo === "function") {
+      pdfjsContainer.scrollTo({ top: targetTop, behavior: "smooth" });
+    } else {
+      pdfjsContainer.scrollTop = targetTop;
+    }
+    ensurePdfPageRendered(targetPage, pdfRenderJobCounter);
+    if (targetPage + 1 <= currentPdfDoc.numPages) {
+      ensurePdfPageRendered(targetPage + 1, pdfRenderJobCounter);
+    }
+  }
+
+  function preloadPdfDocument(docFileUrl) {
+    if (!docFileUrl || typeof window.pdfjsLib === "undefined") return;
+    if (pdfDocCache.has(docFileUrl) || pdfPreloadTasks.has(docFileUrl) || activePdfLoadingUrl === docFileUrl) return;
+    try {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = "assets/vendor/pdf.worker.min.js";
+      const task = window.pdfjsLib.getDocument(docFileUrl);
+      pdfPreloadTasks.set(docFileUrl, task);
+      task.promise.then((doc) => {
+        pdfPreloadTasks.delete(docFileUrl);
+        cachePdfDocument(docFileUrl, doc);
+      }).catch(() => {
+        pdfPreloadTasks.delete(docFileUrl);
+      });
+    } catch (_) {}
+  }
+
+  async function getOrLoadPdfDocument(docFileUrl) {
+    if (pdfDocCache.has(docFileUrl)) {
+      const cached = pdfDocCache.get(docFileUrl);
+      pdfDocCache.delete(docFileUrl);
+      pdfDocCache.set(docFileUrl, cached);
+      return cached;
+    }
+    if (pdfPreloadTasks.has(docFileUrl)) {
+      const existingPreload = pdfPreloadTasks.get(docFileUrl);
+      const loadedDoc = await existingPreload.promise;
+      pdfPreloadTasks.delete(docFileUrl);
+      cachePdfDocument(docFileUrl, loadedDoc);
+      return loadedDoc;
+    }
+    if (activePdfLoadingTask && activePdfLoadingUrl !== docFileUrl) {
+      try { if (typeof activePdfLoadingTask.destroy === "function") activePdfLoadingTask.destroy(); } catch (_) {}
+      activePdfLoadingTask = null;
+      activePdfLoadingUrl = null;
+    }
+    const loadingTask = window.pdfjsLib.getDocument(docFileUrl);
+    activePdfLoadingTask = loadingTask;
+    activePdfLoadingUrl = docFileUrl;
+    try {
+      const loadedDoc = await loadingTask.promise;
+      cachePdfDocument(docFileUrl, loadedDoc);
+      return loadedDoc;
+    } finally {
+      if (activePdfLoadingTask === loadingTask) {
+        activePdfLoadingTask = null;
+        activePdfLoadingUrl = null;
+      }
+    }
+  }
 
   function computePdfFitWidthScale(page, containerEl) {
     const baseViewport = page.getViewport({ scale: 1.0 });
@@ -2834,14 +3548,12 @@ document.addEventListener("DOMContentLoaded", () => {
     return primaryOverlayEl;
   }
 
-  async function renderPdfWithHighlight(docFileUrl, pageNo, highlightText = null, { regions = [], figureBox = null } = {}) {
+  async function renderPdfWithHighlight(docFileUrl, pageNo, highlightText = null, { regions = [], figureBox = null, forceRebuild = false } = {}) {
     const pdfjsContainer = document.getElementById("pdfjsContainer");
     const pdfjsToolbar = document.getElementById("pdfjsToolbar");
     const pdfWrapper = document.getElementById("pdfFrameWrapper");
     const mdViewer = document.getElementById("docMdViewer");
     const canvas = document.getElementById("pdfCanvas");
-    const pageWrapper = document.getElementById("pdfPageWrapper");
-    const highlightLayer = document.getElementById("pdfHighlightLayer");
     const textLayerDiv = document.getElementById("pdfTextLayer");
 
     if (typeof window.pdfjsLib === "undefined" || !canvas || !textLayerDiv) {
@@ -2852,10 +3564,11 @@ document.addEventListener("DOMContentLoaded", () => {
       return false;
     }
 
-    const myJobId = ++pdfRenderJobCounter;
-    if (activePdfCanvasTask && typeof activePdfCanvasTask.cancel === "function") {
-      try { activePdfCanvasTask.cancel(); } catch (_) {}
-      activePdfCanvasTask = null;
+    const isDocChange = (currentPdfUrl !== docFileUrl || !currentPdfDoc);
+    let myJobId = pdfRenderJobCounter;
+    if (isDocChange || forceRebuild) {
+      myJobId = ++pdfRenderJobCounter;
+      cancelAllPdfPageRenders();
     }
 
     try {
@@ -2872,14 +3585,31 @@ document.addEventListener("DOMContentLoaded", () => {
       if (mdViewer) mdViewer.style.display = "none";
 
       let pdfDocToUse = currentPdfDoc;
-      if (currentPdfUrl !== docFileUrl || !pdfDocToUse) {
-        const initCtx = canvas.getContext("2d");
-        if (initCtx) initCtx.clearRect(0, 0, canvas.width, canvas.height);
-        textLayerDiv.innerHTML = "";
-        if (highlightLayer) highlightLayer.innerHTML = "";
+      if (isDocChange) {
+        const isCached = pdfDocCache.has(docFileUrl);
+        if (!isCached) {
+          const pagesStack = document.getElementById("pdfPagesStack");
+          const page1Wrapper = document.getElementById("pdfPageWrapper");
+          if (pagesStack && page1Wrapper) {
+            Array.from(pagesStack.children).forEach(child => {
+              if (child !== page1Wrapper) child.remove();
+            });
+          }
+          const initCtx = canvas.getContext("2d");
+          if (initCtx) initCtx.clearRect(0, 0, canvas.width, canvas.height);
+          textLayerDiv.innerHTML = "";
+          const highlightLayer = document.getElementById("pdfHighlightLayer");
+          if (highlightLayer) highlightLayer.innerHTML = "";
+          const indicator = document.getElementById("pdfPageIndicator");
+          if (indicator) indicator.textContent = "Đang tải...";
+        }
         currentPdfDoc = null;
+        pdfPageSlots.clear();
+        renderedPdfUrl = null;
+        renderedPdfScale = null;
+        highlightedPdfPage = null;
 
-        const loadedDoc = await window.pdfjsLib.getDocument(docFileUrl).promise;
+        const loadedDoc = await getOrLoadPdfDocument(docFileUrl);
         if (myJobId !== pdfRenderJobCounter) return true;
         currentPdfUrl = docFileUrl;
         currentPdfDoc = loadedDoc;
@@ -2887,112 +3617,91 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       const targetPage = Math.min(Math.max(1, parseInt(pageNo, 10) || 1), pdfDocToUse.numPages);
-      const page = await pdfDocToUse.getPage(targetPage);
-      if (myJobId !== pdfRenderJobCounter) return true;
+      const hasCitationOverlay = Boolean(highlightText || figureBox || (Array.isArray(regions) && regions.length > 0));
 
-      currentPdfPage = targetPage;
-      currentHighlightPhrase = highlightText;
-      currentHighlightRegions = Array.isArray(regions) ? regions : [];
-      currentFigureBox = figureBox || null;
-      if (pdfjsContainer) pdfjsContainer.style.display = "block";
-      if (pdfAutoFitMode) {
-        currentPdfScale = computePdfFitWidthScale(page, pdfjsContainer);
-      }
-      syncPdfFitWidthButton();
-      const viewport = page.getViewport({ scale: currentPdfScale });
-
-      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-      const ctx = canvas.getContext("2d");
-      canvas.width = Math.floor(viewport.width * dpr);
-      canvas.height = Math.floor(viewport.height * dpr);
-      canvas.style.width = `${viewport.width}px`;
-      canvas.style.height = `${viewport.height}px`;
-      if (ctx) {
-        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-      }
-      if (pageWrapper) {
-        pageWrapper.style.width = `${viewport.width}px`;
-        pageWrapper.style.height = `${viewport.height}px`;
-        pageWrapper.style.setProperty("--scale-factor", String(currentPdfScale));
-      }
-      if (highlightLayer) {
-        highlightLayer.innerHTML = "";
-        highlightLayer.style.width = `${viewport.width}px`;
-        highlightLayer.style.height = `${viewport.height}px`;
-      }
-
-      textLayerDiv.innerHTML = "";
-      textLayerDiv.style.width = `${viewport.width}px`;
-      textLayerDiv.style.height = `${viewport.height}px`;
-      textLayerDiv.style.setProperty("--scale-factor", String(currentPdfScale));
-
-      // 1. Render HiDPI canvas with cancellation guard
-      activePdfCanvasTask = page.render({ canvasContext: ctx, viewport });
-      await activePdfCanvasTask.promise;
-      activePdfCanvasTask = null;
-      if (myJobId !== pdfRenderJobCounter) return true;
-
-      // 2. Render text layer (retain textDivs 1-to-1 mapping for exact sub-word highlight projection)
-      const textContent = await page.getTextContent();
-      if (myJobId !== pdfRenderJobCounter) return true;
-
-      const textDivs = [];
-      if (window.pdfjsLib.renderTextLayer) {
-        textLayerDiv.innerHTML = "";
-        await window.pdfjsLib.renderTextLayer({
-          textContentSource: textContent,
-          container: textLayerDiv,
-          viewport: viewport,
-          textDivs: textDivs,
-        }).promise;
-      }
-      if (myJobId !== pdfRenderJobCounter) return true;
-
-      // 3. Apply pixel-accurate, line-merged warm yellow highlight ribbons from PDF-engine coordinates
-      const { matchedCount, firstMatchedSpan, firstHighlightEl } = applyYellowHighlightOnTextLayer(
-        textLayerDiv,
-        highlightText,
-        {
-          textContent,
-          textDivs,
-          viewport,
-          pageWrapper,
-          highlightLayer,
-          regions: currentHighlightRegions,
-          scale: currentPdfScale,
-        }
-      );
-
-      // 4. Render coordinate overlays (framed box for Figures + fallback yellow region boxes when no text match)
-      const primaryOverlayEl = renderPdfRegionOverlays(
-        highlightLayer,
-        viewport,
-        currentPdfScale,
-        currentHighlightRegions,
-        currentFigureBox,
-        matchedCount,
-        { clearLayer: false }
-      );
-
-      // Show PDF.js view and ensure native iframe stays hidden
-      if (pdfWrapper) pdfWrapper.style.display = "none";
+      // Make container visible before measuring fit-width scale
       if (pdfjsContainer) pdfjsContainer.style.display = "block";
       if (pdfjsToolbar) pdfjsToolbar.style.display = "flex";
 
-      // Update toolbar page indicator
+      const page1 = await pdfDocToUse.getPage(1);
+      if (myJobId !== pdfRenderJobCounter) return true;
+      if (pdfAutoFitMode) {
+        currentPdfScale = computePdfFitWidthScale(page1, pdfjsContainer);
+      }
+      syncPdfFitWidthButton();
+
+      const needMountStack =
+        forceRebuild ||
+        renderedPdfUrl !== docFileUrl ||
+        pdfPageSlots.size !== pdfDocToUse.numPages ||
+        Math.abs((renderedPdfScale || 0) - currentPdfScale) > 0.005;
+
+      if (needMountStack) {
+        if (!isDocChange && !forceRebuild) {
+          myJobId = ++pdfRenderJobCounter;
+        }
+        const baseViewport = page1.getViewport({ scale: currentPdfScale });
+        mountPdfPagesStack(pdfDocToUse, docFileUrl, baseViewport, currentPdfScale, myJobId);
+      }
+
+      // Clear any previous page's citation highlights cleanly before updating highlight state
+      clearActivePdfHighlights();
+      currentPdfPage = targetPage;
+      currentHighlightPhrase = hasCitationOverlay ? highlightText : null;
+      currentHighlightRegions = hasCitationOverlay && Array.isArray(regions) ? regions : [];
+      currentFigureBox = hasCitationOverlay ? (figureBox || null) : null;
+      highlightedPdfPage = hasCitationOverlay ? targetPage : null;
+
+      // Update toolbar indicators immediately
       const pageInd = document.getElementById("pdfPageIndicator");
       if (pageInd) pageInd.textContent = `Trang ${currentPdfPage} / ${pdfDocToUse.numPages}`;
       const zoomInd = document.getElementById("pdfZoomIndicator");
       if (zoomInd) zoomInd.textContent = `${Math.round(currentPdfScale * 100)}%`;
 
-      // Smoothly scroll to the framed figure (priority) or first highlighted yellow ribbon
-      const scrollTarget = primaryOverlayEl || firstHighlightEl || firstMatchedSpan;
+      // Scroll target page slot into view inside the full scrollable document
+      const targetSlot = pdfPageSlots.get(targetPage);
+      if (pdfjsContainer && targetSlot) {
+        const targetTop = targetPage === 1 && !hasCitationOverlay ? 0 : Math.max(0, targetSlot.wrapper.offsetTop - 12);
+        if (!needMountStack && hasCitationOverlay && typeof pdfjsContainer.scrollTo === "function") {
+          pdfjsContainer.scrollTo({ top: targetTop, behavior: "smooth" });
+        } else {
+          pdfjsContainer.scrollTop = targetTop;
+        }
+      }
+
+      // Ensure target page is rendered right away (instant 0ms if already rendered in stack!)
+      const renderedSlot = await ensurePdfPageRendered(targetPage, myJobId);
+      if (myJobId !== pdfRenderJobCounter) return true;
+
+      // Apply exact yellow citation highlight ribbons / figure frame if navigating to a citation
+      let scrollTarget = null;
+      if (hasCitationOverlay && renderedSlot) {
+        const overlayRes = applyCitationOverlayOnSlot(
+          renderedSlot,
+          targetPage,
+          currentHighlightPhrase,
+          currentHighlightRegions,
+          currentFigureBox
+        );
+        scrollTarget = overlayRes.scrollTarget;
+      }
+
+      // Warm adjacent page(s) smoothly in background so scrolling feels completely instantaneous
+      if (targetPage + 1 <= pdfDocToUse.numPages) {
+        ensurePdfPageRendered(targetPage + 1, myJobId);
+      }
+      if (targetPage > 1) {
+        ensurePdfPageRendered(targetPage - 1, myJobId);
+      }
+
+      // Smoothly center the framed figure (priority) or first highlighted yellow ribbon in the scroll viewport
       if (scrollTarget) {
         setTimeout(() => {
+          if (myJobId !== pdfRenderJobCounter) return;
           try {
             scrollTarget.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
           } catch (_) {}
-        }, 80);
+        }, 60);
       }
 
       isPdfjsRendering = false;
@@ -4573,7 +5282,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (prevBtn) {
     prevBtn.addEventListener("click", () => {
       if (currentPdfDoc && currentPdfPage > 1) {
-        renderPdfWithHighlight(currentPdfUrl, currentPdfPage - 1, null, { regions: [], figureBox: null });
+        scrollToPdfPage(currentPdfPage - 1, { smooth: true });
       }
     });
   }
@@ -4581,7 +5290,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (nextBtn) {
     nextBtn.addEventListener("click", () => {
       if (currentPdfDoc && currentPdfPage < currentPdfDoc.numPages) {
-        renderPdfWithHighlight(currentPdfUrl, currentPdfPage + 1, null, { regions: [], figureBox: null });
+        scrollToPdfPage(currentPdfPage + 1, { smooth: true });
       }
     });
   }
@@ -4591,9 +5300,11 @@ document.addEventListener("DOMContentLoaded", () => {
       pdfAutoFitMode = true;
       syncPdfFitWidthButton();
       if (currentPdfDoc && currentPdfUrl) {
-        renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+        const targetP = highlightedPdfPage || currentPdfPage;
+        renderPdfWithHighlight(currentPdfUrl, targetP, currentHighlightPhrase, {
           regions: currentHighlightRegions,
           figureBox: currentFigureBox,
+          forceRebuild: true,
         });
       }
     });
@@ -4605,9 +5316,11 @@ document.addEventListener("DOMContentLoaded", () => {
         pdfAutoFitMode = false;
         syncPdfFitWidthButton();
         currentPdfScale = Math.min(2.5, Math.round((currentPdfScale + 0.15) * 100) / 100);
-        renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+        const targetP = highlightedPdfPage || currentPdfPage;
+        renderPdfWithHighlight(currentPdfUrl, targetP, currentHighlightPhrase, {
           regions: currentHighlightRegions,
           figureBox: currentFigureBox,
+          forceRebuild: true,
         });
       }
     });
@@ -4619,9 +5332,11 @@ document.addEventListener("DOMContentLoaded", () => {
         pdfAutoFitMode = false;
         syncPdfFitWidthButton();
         currentPdfScale = Math.max(0.55, Math.round((currentPdfScale - 0.15) * 100) / 100);
-        renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+        const targetP = highlightedPdfPage || currentPdfPage;
+        renderPdfWithHighlight(currentPdfUrl, targetP, currentHighlightPhrase, {
           regions: currentHighlightRegions,
           figureBox: currentFigureBox,
+          forceRebuild: true,
         });
       }
     });
@@ -4640,10 +5355,11 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     if (!targetDoc) return;
 
+    pendingSidecarPdfTarget = null;
+    state.selectedDocId = targetDoc.id;
     openSidecar();
     switchSidecarTab("pdfViewerTab");
 
-    state.selectedDocId = targetDoc.id;
     const p = Math.max(1, parseInt(pageNo, 10) || 1);
 
     // Update sidecar title and pop-out URL
@@ -4707,7 +5423,11 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  async function viewDocumentInSidecar(docId) {
+  async function viewDocumentInSidecar(docId, options = {}) {
+    const preserveTab = Boolean(options && options.preserveTab);
+    const openIfCollapsed = options?.openIfCollapsed !== false;
+    const requestedPage = Math.max(1, parseInt(options?.pageNo, 10) || 1);
+
     let doc = resolveTargetDocument(docId);
     if (!doc) {
       doc = { id: docId, name: docId };
@@ -4717,8 +5437,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const sidecarDocTitle = document.getElementById("sidecarDocTitle");
     if (sidecarDocTitle) {
       const displayTitle = doc.title || doc.name || "Tài liệu học thuật";
-      sidecarDocTitle.textContent = displayTitle;
-      sidecarDocTitle.title = displayTitle;
+      const pageLabel = requestedPage > 1 ? ` • Trang ${requestedPage}` : "";
+      sidecarDocTitle.textContent = `${displayTitle}${pageLabel}`;
+      sidecarDocTitle.title = `${displayTitle}${pageLabel}`;
     }
 
     const docFileUrl = `/api/documents/${encodeURIComponent(doc.id)}/file`;
@@ -4741,7 +5462,7 @@ document.addEventListener("DOMContentLoaded", () => {
     // Open in new tab button
     const openExtBtn = document.getElementById("openExternalPdfBtn");
     if (openExtBtn) {
-      const extTarget = doc.source_url || docFileUrl;
+      const extTarget = doc.source_url || `${docFileUrl}#page=${requestedPage}`;
       openExtBtn.href = extTarget;
       openExtBtn.title = doc.source_url ? "Mở bài báo gốc tại trang xuất bản" : "Mở tệp trong tab mới";
       openExtBtn.style.display = "inline-flex";
@@ -4758,19 +5479,51 @@ document.addEventListener("DOMContentLoaded", () => {
     const pdfjsContainer = document.getElementById("pdfjsContainer");
     const pdfjsToolbar = document.getElementById("pdfjsToolbar");
 
-    // Increment render job counter to cancel any in-flight PDF.js highlight render
-    pdfRenderJobCounter++;
-    if (activePdfCanvasTask && typeof activePdfCanvasTask.cancel === "function") {
-      try { activePdfCanvasTask.cancel(); } catch (_) {}
-      activePdfCanvasTask = null;
+    const isSidecarCollapsed = Boolean(sidecar && sidecar.classList.contains("collapsed"));
+    if (openIfCollapsed) {
+      openSidecar();
+    }
+    if (!preserveTab) {
+      switchSidecarTab("pdfViewerTab");
     }
 
-    openSidecar();
-    switchSidecarTab("pdfViewerTab");
+    const pdfTabEl = document.getElementById("pdfViewerTab");
+    const isPdfTabVisible = (!isSidecarCollapsed || openIfCollapsed) && (!preserveTab || Boolean(pdfTabEl && pdfTabEl.classList.contains("active")));
+
+    // If PDF tab isn't currently visible (e.g., Sidecar collapsed or viewing Evidence tab during session switch),
+    // clear stale old-chat canvas, pre-warm PDF.js cache in background, and defer canvas draw until PDF tab opens.
+    if (hasPdf && !isPdfTabVisible) {
+      if (currentPdfUrl && currentPdfUrl !== docFileUrl) {
+        clearStalePdfCanvas();
+      }
+      pendingSidecarPdfTarget = { docId: doc.id, pageNo: requestedPage };
+      preloadPdfDocument(docFileUrl);
+      return;
+    }
+
+    pendingSidecarPdfTarget = null;
+
+    // Skip redundant rebuild if the exact same full multi-page PDF is already mounted with no active highlight
+    if (
+      hasPdf &&
+      renderedPdfUrl === docFileUrl &&
+      currentPdfDoc &&
+      pdfPageSlots.size === currentPdfDoc.numPages &&
+      currentPdfPage === requestedPage &&
+      !currentHighlightPhrase &&
+      !currentFigureBox &&
+      (!currentHighlightRegions || !currentHighlightRegions.length)
+    ) {
+      if (mdViewer) mdViewer.style.display = "none";
+      if (pdfWrapper) pdfWrapper.style.display = "none";
+      if (pdfjsContainer) pdfjsContainer.style.display = "block";
+      if (pdfjsToolbar) pdfjsToolbar.style.display = "flex";
+      return;
+    }
 
     if (hasPdf) {
       if (mdViewer) mdViewer.style.display = "none";
-      const renderedPdfjs = await renderPdfWithHighlight(docFileUrl, 1, null, { regions: [], figureBox: null });
+      const renderedPdfjs = await renderPdfWithHighlight(docFileUrl, requestedPage, null, { regions: [], figureBox: null });
       if (renderedPdfjs) {
         if (pdfWrapper) pdfWrapper.style.display = "none";
         if (pdfFrame && pdfFrame.src !== "about:blank") pdfFrame.src = "about:blank";
@@ -4782,7 +5535,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (pdfjsToolbar) pdfjsToolbar.style.display = "none";
       if (pdfWrapper) pdfWrapper.style.display = "block";
       if (pdfFrame) {
-        pdfFrame.src = `${docFileUrl}#page=1`;
+        pdfFrame.src = `${docFileUrl}#page=${requestedPage}`;
       }
     } else {
       if (pdfjsContainer) pdfjsContainer.style.display = "none";
@@ -4886,9 +5639,10 @@ document.addEventListener("DOMContentLoaded", () => {
           rootStyle.removeProperty("--sidecar-w");
           if (pdfAutoFitMode && currentPdfDoc && currentPdfUrl) {
             requestAnimationFrame(() => {
-              renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+              renderPdfWithHighlight(currentPdfUrl, highlightedPdfPage || currentPdfPage, currentHighlightPhrase, {
                 regions: currentHighlightRegions,
                 figureBox: currentFigureBox,
+                forceRebuild: true,
               });
             });
           }
@@ -4933,9 +5687,10 @@ document.addEventListener("DOMContentLoaded", () => {
             localStorage.setItem("researchdesk_sidecar_w", String(Math.round(sidecar.getBoundingClientRect().width)));
             if (pdfAutoFitMode && currentPdfDoc && currentPdfUrl) {
               requestAnimationFrame(() => {
-                renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+                renderPdfWithHighlight(currentPdfUrl, highlightedPdfPage || currentPdfPage, currentHighlightPhrase, {
                   regions: currentHighlightRegions,
                   figureBox: currentFigureBox,
+                  forceRebuild: true,
                 });
               });
             }
@@ -4968,7 +5723,11 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     syncSidecarResizerVisibility();
     if (!isNowCollapsed) {
-      if (state.selectedDocId) {
+      if (pendingSidecarPdfTarget && pendingSidecarPdfTarget.docId) {
+        const { docId, pageNo } = pendingSidecarPdfTarget;
+        pendingSidecarPdfTarget = null;
+        viewDocumentInSidecar(docId, { preserveTab: false, openIfCollapsed: true, pageNo });
+      } else if (state.selectedDocId) {
         viewDocumentInSidecar(state.selectedDocId);
       } else if (state.documents.length > 0) {
         viewDocumentInSidecar(state.documents[0].id);

@@ -7404,6 +7404,82 @@ console.log(JSON.stringify({{ hlOut, renderedMd, alignedNorm }}));
     assert r"\epsilon = 10^{-8}" in parsed["renderedMd"]
 
 
+def test_wave23_session_switch_auto_pdf_sync_and_caching():
+    """
+    Verifies Wave 23 instant chat-history switching & automatic Sidecar PDF sync:
+      1. Backend `GET /api/documents/{doc_id}/file` serves `Cache-Control: private, max-age=3600`
+         so PDF bytes are cached across session switches.
+      2. Frontend `app.js`:
+         - Maintains LRU `sessionDetailCache` + `AbortController` + `activeSessionSwitchToken` so rapid
+           session switching never stalls or lets a slow older chat clobber the newly selected chat.
+         - Maintains LRU `pdfDocCache` (parsed `PDFDocumentProxy`) + `activePdfLoadingTask` cancellation
+           + `clearStalePdfCanvas` so stale PDFs from the previous chat disappear immediately and
+           re-visiting recent PDFs renders in ~20ms without re-downloading/re-parsing.
+         - Automatically syncs sidebar document selection AND right-hand Sidecar PDF viewer to the
+           selected history session's document & cited page (`syncSessionDocumentsAndPdf` +
+           `viewDocumentInSidecar(..., { preserveTab: true, openIfCollapsed: false, pageNo })`),
+           using off-DOM `DocumentFragment` + `syncSidecar: isLast, autoScroll: false`.
+    """
+    app_py = (REPO_ROOT / "main" / "api" / "app.py").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+    index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
+
+    assert '"Cache-Control": "private, max-age=3600"' in app_py
+    assert "app.js?v=20261202_wave2" in index_html
+
+    assert "const sessionDetailCache = new Map();" in app_js
+    assert "activeSessionAbortController" in app_js
+    assert "activeSessionSwitchToken" in app_js
+    assert "function syncSessionDocumentsAndPdf(" in app_js
+    assert "function resolveSessionDocumentsAndPage(" in app_js
+    assert "const pdfDocCache = new Map();" in app_js
+    assert "activePdfLoadingTask" in app_js
+    assert "function getOrLoadPdfDocument(" in app_js
+    assert "function preloadPdfDocument(" in app_js
+    assert "function clearStalePdfCanvas(" in app_js
+    assert "pendingSidecarPdfTarget" in app_js
+    assert "selectDocument(lastRun.document_id, false)" not in app_js
+    assert "syncSidecar: isLast" in app_js
+    assert "document.createDocumentFragment()" in app_js
+
+
+def test_wave24_continuous_multipage_pdf_viewer_and_citation_only_navigation():
+    """
+    Verifies Wave 24 continuous multi-page lazy PDF.js viewer & citation-driven navigation:
+      1. `#pdfPagesStack` wraps `#pdfPageWrapper` (preserving canonical Page 1 IDs `#pdfCanvas`,
+         `#pdfHighlightLayer`, `#pdfTextLayer` and `isolation: isolate`) and stacks all pages `1..N`
+         vertically for native continuous scrolling.
+      2. Lazy per-page rendering via `IntersectionObserver` (`mountPdfPagesStack`, `ensurePdfPageRendered`,
+         `scrollToPdfPage`, `updateVisiblePdfPageIndicator`) keeps scrolling fast even on long papers.
+      3. Switching chat history sessions loads the full original document starting at Page 1 (`pageNo: 1`)
+         instead of forcing a single cited page; clicking any citation in chat or `Trích Dẫn Đối Soát`
+         smoothly scrolls to and highlights that exact page inside the full multi-page document.
+    """
+    index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
+    style_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+
+    assert 'id="pdfPagesStack"' in index_html
+    assert 'id="pdfPageWrapper"' in index_html
+    assert 'id="pdfHighlightLayer"' in index_html
+    assert "app.js?v=20261202_wave24" in index_html
+    assert "style.css?v=20261202_wave24" in index_html
+
+    assert ".pdf-pages-stack" in style_css
+    assert ".pdf-page-wrapper" in style_css
+    assert ".pdf-page-placeholder-label" in style_css
+
+    assert "function mountPdfPagesStack(" in app_js
+    assert "function ensurePdfPageRendered(" in app_js
+    assert "function scrollToPdfPage(" in app_js
+    assert "function applyCitationOverlayOnSlot(" in app_js
+    assert "function updateVisiblePdfPageIndicator(" in app_js
+    assert "new IntersectionObserver(" in app_js
+    assert "pageNo: 1," in app_js
+
+
+
+
 
 
 

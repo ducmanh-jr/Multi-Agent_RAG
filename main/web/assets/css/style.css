@@ -4494,20 +4494,47 @@ body.dark .slash-command-footer kbd {
   position: relative;
 }
 
-#pdfPageWrapper {
+.pdf-pages-stack {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  min-width: fit-content;
+  margin: 0 auto;
+}
+
+#pdfPageWrapper,
+.pdf-page-wrapper {
   position: relative;
   display: inline-block;
   background: #ffffff;
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
   margin: 0 auto;
   isolation: isolate;
+  flex-shrink: 0;
 }
 
-#pdfCanvas {
+.pdf-page-placeholder-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-family: var(--font-sans);
+  font-size: 12px;
+  font-weight: 500;
+  color: #9ca3af;
+  pointer-events: none;
+  user-select: none;
+}
+
+#pdfCanvas,
+.pdf-page-canvas {
   display: block;
 }
 
-#pdfTextLayer {
+#pdfTextLayer,
+.pdf-text-layer {
   position: absolute;
   left: 0;
   top: 0;
@@ -4519,7 +4546,8 @@ body.dark .slash-command-footer kbd {
   pointer-events: auto;
 }
 
-#pdfTextLayer span {
+#pdfTextLayer span,
+.pdf-text-layer span {
   color: transparent;
   position: absolute;
   white-space: pre;
