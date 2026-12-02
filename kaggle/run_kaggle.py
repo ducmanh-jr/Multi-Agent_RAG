@@ -876,7 +876,7 @@ def run():
         print(f"  2. Sao chép dòng: REMOTE_INFERENCE_TOKEN={inference_token} (chỉ dùng cho suy luận, tách riêng Admin token)")
     else:
         print("  2. Dùng đúng SUPERVISOR_API_TOKEN đã đặt trong Kaggle Secrets cho REMOTE_INFERENCE_TOKEN (không dùng Admin token).")
-    print(f"  3. Dán vào file .env trên máy của bạn (hoặc dán trực tiếp trên Web Demo2).")
+    print(f"  3. Dán vào file .env trên máy của bạn (hoặc dán trực tiếp trên Web Workspace).")
     print(f"  4. Profile đang chạy: {worker_profile} ({worker_profile_raw}) | Git SHA: {active_git_sha}")
     print(f"  5. Quyền Admin (/api/admin/*) dùng SUPERVISOR_ADMIN_TOKEN tách biệt hoàn toàn.")
     print("─" * 78)

@@ -1,0 +1,7182 @@
+/**
+ * ResearchDesk — Antigravity 2.0 Ultra-Minimalist Multi-Agent Client
+ * With Full Chat History Persistence & Session Restoring
+ */
+
+document.addEventListener("DOMContentLoaded", () => {
+  // Navigation & Sections
+  const chatHistoryList = document.getElementById("chatHistoryList");
+  const historyCountBadge = document.getElementById("historyCountBadge");
+  const docCountBadge = document.getElementById("docCountBadge");
+
+  // Document Vault Elements
+  const docList = document.getElementById("docList");
+  const docCount = document.getElementById("docCountBadge");
+  const docSearchInput = document.getElementById("docSearchInput");
+  const activeDocName = document.getElementById("activeDocName");
+  const activeScopeBar = document.getElementById("activeScopeBar");
+  const autoScoutToggleBtn = document.getElementById("autoScoutToggleBtn");
+
+  // Message Canvas Elements
+  const messageFeed = document.getElementById("messageFeed");
+  const welcomeHero = document.getElementById("welcomeHero");
+  const promptInput = document.getElementById("promptInput");
+  const sendBtn = document.getElementById("sendBtn");
+  const sidebar = document.getElementById("sidebar");
+  const sidecar = document.getElementById("sidecar");
+  const toggleSidebarBtn = document.getElementById("toggleSidebarBtn");
+  const toggleSidecarBtn = document.getElementById("toggleSidecarBtn");
+  const closeSidecarBtn = document.getElementById("closeSidecarBtn");
+  const sidecarEvidenceList = document.getElementById("sidecarEvidenceList");
+  const evidenceCountBadge = document.getElementById("evidenceCountBadge");
+  const pdfFrame = document.getElementById("pdfFrame");
+  const newChatBtn = document.getElementById("newChatBtn");
+  const suggestionCards = document.querySelectorAll(".suggestion-card");
+  const sidecarTabs = document.querySelectorAll(".tab-btn");
+
+  // Model & Kaggle Popover Controls
+  const modelDropdownBtn = document.getElementById("modelDropdownBtn");
+  const agentMatrixPopover = document.getElementById("agentMatrixPopover");
+  const closePopoverBtn = document.getElementById("closePopoverBtn");
+  const kaggleUrlInput = document.getElementById("kaggleUrlInput");
+  const saveKaggleBtn = document.getElementById("saveKaggleBtn");
+  const activeModelLabel = document.getElementById("activeModelLabel");
+  const kaggleStatusBadge = document.getElementById("kaggleStatusBadge");
+  const uploadPdfBtn = document.getElementById("uploadPdfBtn");
+  const pdfFileInput = document.getElementById("pdfFileInput");
+  const autoSelectBestBtn = document.getElementById("autoSelectBestBtn");
+  const quickSelectBtns = document.querySelectorAll(".quick-select-btn");
+  const quickActivePill = document.getElementById("quickActivePill");
+  const MODE_LABELS = {
+    gemini: "Gemini API",
+    cpu_min: "CPU Min",
+    cpu_max: "CPU Max",
+    gpu_finetune: "GPU Finetune",
+    gpu_ft: "GPU Finetune",
+    gpu_max: "GPU Max",
+    kaggle_fn: "GPU Finetune",
+    kaggle_max: "GPU Max",
+    hybrid: "Hybrid",
+    custom: "Tùy biến",
+  };
+
+  function normalizeClientMode(raw) {
+    if (typeof raw !== "string") return "";
+    const cleaned = raw.trim().toLowerCase();
+    if (!cleaned) return "";
+    if (cleaned === "gpu_ft" || cleaned === "kaggle_fn" || cleaned === "fn" || cleaned === "ft") return "gpu_finetune";
+    if (cleaned === "kaggle_max" || cleaned === "kaggle" || cleaned === "model") return "gpu_max";
+    if (cleaned === "api" || cleaned === "local_api") return "gemini";
+    if (cleaned === "auto" || cleaned === "optimal") return "hybrid";
+    return cleaned;
+  }
+
+  function resolveRunExecutionMode(data, messageCard = null) {
+    const direct = normalizeClientMode(
+      data?.execution_mode || data?.mode || data?.result?.execution_mode || data?.result?.mode
+    );
+    if (direct) return direct;
+
+    const cfg = data?.run_manifest?.configuration;
+    if (cfg && typeof cfg === "object") {
+      const override = normalizeClientMode(cfg.mode_override);
+      if (override) return override;
+      if (cfg.agent_modes && typeof cfg.agent_modes === "object") {
+        const vals = Object.values(cfg.agent_modes).map(normalizeClientMode).filter(Boolean);
+        if (vals.length > 0) {
+          const unique = new Set(vals);
+          return unique.size === 1 ? vals[0] : "custom";
+        }
+      }
+      const execMode = normalizeClientMode(cfg.execution_mode);
+      if (execMode) return execMode;
+    }
+
+    const traces = Array.isArray(data?.reasoning_trace)
+      ? data.reasoning_trace
+      : (Array.isArray(data?.events) ? data.events.map(e => e?.details).filter(Boolean) : []);
+    const tracePrefixes = [
+      ["hybrid_", "hybrid"],
+      ["gpu_finetune_", "gpu_finetune"],
+      ["gpu_ft_", "gpu_finetune"],
+      ["kaggle_fn_", "gpu_finetune"],
+      ["gpu_max_", "gpu_max"],
+      ["kaggle_max_", "gpu_max"],
+      ["gemini_", "gemini"],
+      ["cpu_max_", "cpu_max"],
+      ["cpu_min_", "cpu_min"],
+    ];
+    for (let i = traces.length - 1; i >= 0; i--) {
+      const t = traces[i];
+      if (!t || typeof t !== "object") continue;
+      const act = String(t.action || "").trim().toLowerCase();
+      const ag = String(t.agent || t.node || "").trim().toLowerCase();
+      for (const [prefix, modeName] of tracePrefixes) {
+        if (act.startsWith(prefix) || ag.startsWith(prefix)) {
+          return modeName;
+        }
+      }
+    }
+
+    if (messageCard && messageCard._submittedMode) {
+      return normalizeClientMode(messageCard._submittedMode);
+    }
+    return normalizeClientMode(getCurrentSelectedMode());
+  }
+  const agentModelSelects = document.querySelectorAll(".agent-model-select");
+
+  const clearAllHistoryBtn = document.getElementById("clearAllHistoryBtn");
+  const deleteDocsBtn = document.getElementById("deleteDocsBtn");
+  const delDocsCountBadge = document.getElementById("delDocsCountBadge");
+  const docBulkBar = document.getElementById("docBulkBar");
+  const selectAllDocsChk = document.getElementById("selectAllDocsChk");
+  const confirmBulkDelDocsBtn = document.getElementById("confirmBulkDelDocsBtn");
+  const cancelBulkDelDocsBtn = document.getElementById("cancelBulkDelDocsBtn");
+
+  const state = {
+    documents: [],
+    runs: [],
+    sessions: [],
+    activeSessionId: localStorage.getItem("researchdesk_active_session") || null,
+    selectedDocId: null,
+    checkedDocIds: new Set(),
+    docSelectMode: false,
+    activeRunId: null,
+    autoScout: false,
+    isKaggleOnline: false,
+    isGeminiOnline: true,
+    maxReflectionLoops: parseInt(localStorage.getItem("researchdesk_loops") || "2", 10),
+  };
+
+  // Non-blocking Toast Notification helper (replaces intrusive browser alert())
+  function showToast(message, type = "info", duration = 2800) {
+    const container = document.getElementById("toastContainer");
+    if (!container || !message) return;
+    const item = document.createElement("div");
+    item.className = `toast-item toast-${type}`;
+    const dot = document.createElement("span");
+    dot.className = "toast-dot";
+    const textSpan = document.createElement("span");
+    textSpan.textContent = String(message).replace(/\s*\n+\s*/g, " — ");
+    item.append(dot, textSpan);
+    container.appendChild(item);
+    requestAnimationFrame(() => item.classList.add("visible"));
+    const removeAfter = Math.max(1600, duration);
+    setTimeout(() => {
+      item.classList.remove("visible");
+      setTimeout(() => {
+        if (item.parentElement) item.parentElement.removeChild(item);
+      }, 220);
+    }, removeAfter);
+  }
+  window.showResearchDeskToast = showToast;
+
+  async function copyTextToClipboard(text) {
+    const val = String(text || "");
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        await navigator.clipboard.writeText(val);
+        return true;
+      }
+    } catch (_) {}
+    try {
+      const ta = document.createElement("textarea");
+      ta.value = val;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      const ok = document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function closeAllMoreDotsMenus() {
+    document.querySelectorAll(".more-dots-menu.open").forEach(m => m.classList.remove("open"));
+    document.querySelectorAll(".more-dots-btn.open").forEach(b => b.classList.remove("open"));
+    document.querySelectorAll(".history-item.menu-open, .doc-item.menu-open").forEach(el => el.classList.remove("menu-open"));
+  }
+
+  // Close any open 3-dots menu when clicking outside
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".more-dots-wrap")) {
+      closeAllMoreDotsMenus();
+    }
+  });
+
+  // Tracking Active Polling & Timer Intervals (prevents memory leak & overlapping poll cycles)
+  let activePollInterval = null;
+  let activePollTimeout = null;
+  let activeTimerInterval = null;
+  let activeMessageCard = null;
+  let pendingSubmission = null;
+
+  function clearActivePolling() {
+    if (activePollTimeout) {
+      clearTimeout(activePollTimeout);
+      activePollTimeout = null;
+    }
+    if (activePollInterval) {
+      clearInterval(activePollInterval);
+      activePollInterval = null;
+    }
+  }
+
+  function clearActiveTimer() {
+    if (activeTimerInterval) {
+      clearInterval(activeTimerInterval);
+      activeTimerInterval = null;
+    }
+  }
+
+  // ==================== 3-STATE SEND / STOP BUTTON ====================
+  // Trạng thái: "idle" (chưa có gì) | "ready" (bắt đầu thực thi) | "running" (đang chạy)
+  function setButtonState(btnState) {
+    if (!sendBtn) return;
+    const arrowIcon = sendBtn.querySelector(".btn-icon-arrow");
+    const stopIcon = sendBtn.querySelector(".btn-icon-stop");
+    sendBtn.classList.remove("ready", "active", "running");
+
+    if (btnState === "running") {
+      sendBtn.classList.add("running");
+      sendBtn.disabled = false;
+      sendBtn.title = "Dừng thực thi (Stop)";
+      if (arrowIcon) arrowIcon.style.display = "none";
+      if (stopIcon) stopIcon.style.display = "block";
+    } else if (btnState === "ready") {
+      sendBtn.classList.add("ready", "active");
+      sendBtn.disabled = false;
+      sendBtn.title = "Bắt đầu thực thi (Enter)";
+      if (arrowIcon) arrowIcon.style.display = "block";
+      if (stopIcon) stopIcon.style.display = "none";
+    } else {
+      // idle
+      sendBtn.disabled = true;
+      sendBtn.title = "Chưa có nội dung";
+      if (arrowIcon) arrowIcon.style.display = "block";
+      if (stopIcon) stopIcon.style.display = "none";
+    }
+  }
+
+  async function requestRunCancellation(runId) {
+    try {
+      const response = await fetch(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: "POST" });
+      if (!response.ok) throw new Error("HTTP " + response.status);
+    } catch (error) {
+      console.warn("Không gửi được yêu cầu dừng run:", error);
+    }
+  }
+
+  function handleSendBtnClick() {
+    if (sendBtn && sendBtn.classList.contains("running")) {
+      if (pendingSubmission) {
+        pendingSubmission.cancelRequested = true;
+      } else if (state.activeRunId) {
+        void requestRunCancellation(state.activeRunId);
+      }
+      return;
+    }
+    submitQuery();
+  }
+
+
+  // Vietnamese Diacritics Removal for Smart Accent-Insensitive Search
+  function removeDiacritics(str) {
+    return (str || "")
+      .normalize("NFD")
+      .replace(/[\u0300-\u036f]/g, "")
+      .toLowerCase()
+      .trim();
+  }
+
+  // ==================== 1. LOAD CHAT SESSIONS / ĐOẠN CHAT ====================
+  async function loadChatHistory() {
+    try {
+      const res = await fetch("/api/sessions");
+      const data = await res.json();
+      state.sessions = data.sessions || [];
+
+      if (historyCountBadge) historyCountBadge.textContent = state.sessions.length;
+      renderChatHistory();
+    } catch (err) {
+      console.error("Failed to load chat sessions:", err);
+      if (chatHistoryList) {
+        chatHistoryList.innerHTML = `<div class="doc-empty-state">Lỗi nạp lịch sử</div>`;
+      }
+    }
+  }
+
+  function classifySessionDateGroup(isoStr) {
+    if (!isoStr) return "Cũ hơn";
+    const parsed = new Date(isoStr);
+    if (Number.isNaN(parsed.getTime())) return "Cũ hơn";
+    const now = new Date();
+    const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    const startOfItem = new Date(parsed.getFullYear(), parsed.getMonth(), parsed.getDate());
+    const diffDays = Math.floor((startOfToday - startOfItem) / (1000 * 60 * 60 * 24));
+    if (diffDays <= 0) return "Hôm nay";
+    if (diffDays <= 7) return "7 ngày qua";
+    return "Cũ hơn";
+  }
+
+  function renderChatHistory() {
+    if (!chatHistoryList) return;
+    if (!state.sessions.length) {
+      chatHistoryList.innerHTML = `<div class="doc-empty-state">Chưa có lịch sử nghiên cứu</div>`;
+      return;
+    }
+
+    const groupOrder = ["Hôm nay", "7 ngày qua", "Cũ hơn"];
+    const grouped = new Map(groupOrder.map(label => [label, []]));
+    state.sessions.forEach(sess => {
+      const bucket = classifySessionDateGroup(sess.updated_at || sess.created_at);
+      grouped.get(bucket).push(sess);
+    });
+
+    const renderSessionRow = (sess) => {
+      const isSelected = state.activeSessionId === sess.id;
+      const title = sess.title || "Cuộc trò chuyện";
+      return `
+        <div class="history-item ${isSelected ? 'active' : ''}" data-id="${sess.id}" title="${escapeHtml(title)}">
+          <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" class="history-item-icon">
+            <path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"></path>
+          </svg>
+          <span class="history-title">${escapeHtml(title)}</span>
+          <div class="more-dots-wrap">
+            <button class="more-dots-btn history-more-btn" data-id="${sess.id}" title="Tùy chọn">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                <circle cx="12" cy="5" r="2.2"></circle>
+                <circle cx="12" cy="12" r="2.2"></circle>
+                <circle cx="12" cy="19" r="2.2"></circle>
+              </svg>
+            </button>
+            <div class="more-dots-menu">
+              <button class="more-dots-menu-item history-rename-action" data-rename="${sess.id}">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"></path>
+                  <path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"></path>
+                </svg>
+                <span>Đổi tên</span>
+              </button>
+              <button class="more-dots-menu-item history-del-action" data-del="${sess.id}">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="3 6 5 6 21 6"></polyline>
+                  <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                </svg>
+                <span>Xóa</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    };
+
+    const htmlParts = [];
+    for (const label of groupOrder) {
+      const items = grouped.get(label);
+      if (!items || !items.length) continue;
+      htmlParts.push(`<div class="history-date-group-label">${label}</div>`);
+      htmlParts.push(items.map(renderSessionRow).join(""));
+    }
+    chatHistoryList.innerHTML = htmlParts.join("");
+
+    // Click to select session
+    chatHistoryList.querySelectorAll(".history-item").forEach(item => {
+      item.addEventListener("click", (e) => {
+        if (e.target.closest(".more-dots-wrap")) return;
+        const id = item.dataset.id;
+        selectSession(id);
+      });
+    });
+
+    // Toggle 3-dots menu on history item
+    chatHistoryList.querySelectorAll(".history-more-btn").forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const menu = btn.parentElement.querySelector(".more-dots-menu");
+        const row = btn.closest(".history-item");
+        const isOpen = menu.classList.contains("open");
+        closeAllMoreDotsMenus();
+        if (!isOpen) {
+          menu.classList.add("open");
+          btn.classList.add("open");
+          if (row) row.classList.add("menu-open");
+          // Flip menu upward if near bottom of chatHistoryList so it never clips
+          if (chatHistoryList) {
+            menu.style.top = "calc(100% + 4px)";
+            menu.style.bottom = "auto";
+            const rect = menu.getBoundingClientRect();
+            const listRect = chatHistoryList.getBoundingClientRect();
+            if (rect.bottom > listRect.bottom + 8 && rect.top - rect.height > listRect.top) {
+              menu.style.top = "auto";
+              menu.style.bottom = "calc(100% + 4px)";
+            }
+          }
+        }
+      });
+    });
+
+    // Rename chat session action
+    chatHistoryList.querySelectorAll(".history-rename-action").forEach(btn => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        closeAllMoreDotsMenus();
+        const id = btn.dataset.rename;
+        const currentSess = state.sessions.find(s => s.id === id);
+        const oldTitle = currentSess ? currentSess.title : "";
+        const newTitle = prompt("Nhập tên mới cho đoạn chat:", oldTitle);
+        if (newTitle !== null && newTitle.trim() && newTitle.trim() !== oldTitle) {
+          await renameSession(id, newTitle.trim());
+        }
+      });
+    });
+
+    // Delete chat session action
+    chatHistoryList.querySelectorAll(".history-del-action").forEach(btn => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        closeAllMoreDotsMenus();
+        const id = btn.dataset.del;
+        await deleteSession(id);
+      });
+    });
+  }
+
+  async function renameSession(sessionId, newTitle) {
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}/rename`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ title: newTitle }),
+      });
+      if (res.ok) {
+        const sess = state.sessions.find(s => s.id === sessionId);
+        if (sess) sess.title = newTitle;
+        renderChatHistory();
+      }
+    } catch (err) {
+      console.error("Failed to rename session:", err);
+    }
+  }
+
+  async function deleteSession(sessionId) {
+    clearActivePolling();
+    try {
+      await fetch(`/api/sessions/${sessionId}`, { method: "DELETE" });
+      const wasActive = state.activeSessionId === sessionId;
+      state.sessions = state.sessions.filter(s => s.id !== sessionId);
+      if (historyCountBadge) historyCountBadge.textContent = state.sessions.length;
+
+      if (wasActive) {
+        if (state.sessions.length > 0) {
+          await selectSession(state.sessions[0].id);
+        } else {
+          localStorage.removeItem("researchdesk_active_session");
+          resetToWelcomeScreen();
+        }
+      }
+      renderChatHistory();
+    } catch (err) {
+      console.error("Failed to delete session:", err);
+    }
+  }
+
+  async function clearAllHistory() {
+    if (!state.sessions.length) return;
+    if (!confirm(`Bạn có chắc chắn muốn xóa toàn bộ ${state.sessions.length} đoạn chat lịch sử nghiên cứu?`)) return;
+    clearActivePolling();
+    try {
+      await fetch("/api/sessions", { method: "DELETE" });
+      state.sessions = [];
+      if (historyCountBadge) historyCountBadge.textContent = "0";
+      localStorage.removeItem("researchdesk_active_session");
+      resetToWelcomeScreen();
+      renderChatHistory();
+    } catch (err) {
+      console.error("Failed to clear all history:", err);
+    }
+  }
+
+  const historyMoreBtn = document.getElementById("historyMoreBtn");
+  const historyDropdownMenu = document.getElementById("historyDropdownMenu");
+  const docMoreBtn = document.getElementById("docMoreBtn");
+  const docDropdownMenu = document.getElementById("docDropdownMenu");
+
+  function closeAllSectionDropdowns() {
+    if (historyDropdownMenu) historyDropdownMenu.classList.remove("open");
+    if (docDropdownMenu) docDropdownMenu.classList.remove("open");
+    if (historyMoreBtn) historyMoreBtn.classList.remove("active");
+    if (docMoreBtn) docMoreBtn.classList.remove("active");
+  }
+
+  if (historyMoreBtn && historyDropdownMenu) {
+    historyMoreBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const isOpen = historyDropdownMenu.classList.contains("open");
+      closeAllSectionDropdowns();
+      if (!isOpen) {
+        historyDropdownMenu.classList.add("open");
+        historyMoreBtn.classList.add("active");
+      }
+    });
+  }
+
+  if (docMoreBtn && docDropdownMenu) {
+    docMoreBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const isOpen = docDropdownMenu.classList.contains("open");
+      closeAllSectionDropdowns();
+      if (!isOpen) {
+        docDropdownMenu.classList.add("open");
+        docMoreBtn.classList.add("active");
+      }
+    });
+  }
+
+  document.addEventListener("click", (e) => {
+    if (!e.target.closest(".dropdown-anchor")) {
+      closeAllSectionDropdowns();
+    }
+  });
+
+  if (clearAllHistoryBtn) {
+    clearAllHistoryBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeAllSectionDropdowns();
+      clearAllHistory();
+    });
+  }
+
+  async function selectSession(sessionId) {
+    clearActivePolling();
+    clearActiveTimer();
+    state.activeSessionId = sessionId;
+    localStorage.setItem("researchdesk_active_session", sessionId);
+
+    if (chatHistoryList) {
+      chatHistoryList.querySelectorAll(".history-item").forEach(el => {
+        el.classList.toggle("active", el.dataset.id === sessionId);
+      });
+    }
+
+    try {
+      const res = await fetch(`/api/sessions/${sessionId}`);
+      if (!res.ok) throw new Error("Session not found");
+      const data = await res.json();
+      const runs = data.runs || [];
+
+      if (welcomeHero) welcomeHero.style.display = "none";
+      setChatReadingMode(true);
+      messageFeed.innerHTML = "";
+
+      if (runs.length === 0) {
+        resetToWelcomeScreen();
+        return;
+      }
+
+      // Render TOÀN BỘ CÁC CÂU HỎI VÀ TRẢ LỜI CỦA ĐOẠN CHAT NÀY THEO THỨ TỰ
+      for (let i = 0; i < runs.length; i++) {
+        const run = runs[i];
+        appendUserMessage(run.question || "Nội dung câu hỏi");
+
+        const messageCard = createAgentSkeleton();
+        messageFeed.appendChild(messageCard);
+
+        const isLast = (i === runs.length - 1);
+        if (isLast && (run.status === "processing" || run.status === "running")) {
+          state.activeRunId = run.id;
+          activeMessageCard = messageCard;
+          setButtonState("running");
+          const startTime = performance.now();
+          messageCard._startTime = startTime;
+          messageCard._currentStepStartTime = startTime;
+          messageCard._activeStepIdx = 0;
+          messageCard._stepDurations = {};
+          updateThinkingTraces(messageCard, run, startTime);
+          clearActiveTimer();
+          activeTimerInterval = setInterval(() => {
+            const now = performance.now();
+            const elapsed = ((now - startTime) / 1000).toFixed(1);
+            const timerEls = messageCard.querySelectorAll(".live-timer, .live-body-timer");
+            timerEls.forEach(el => {
+              el.textContent = `${elapsed}s`;
+            });
+
+            // Live update for the currently active step in timeline
+            const activeStepTimeEl = messageCard.querySelector(".thinking-node.active .node-time");
+            if (activeStepTimeEl) {
+              const stepStart = messageCard._currentStepStartTime || startTime;
+              const stepElapsed = Math.max(0.1, (now - stepStart) / 1000).toFixed(1);
+              activeStepTimeEl.textContent = `${stepElapsed}s`;
+            }
+          }, 100);
+          pollRunStatus(run.id, messageCard, run.question, startTime, activeTimerInterval);
+        } else {
+          renderFinalAnswer(messageCard, run, run.question);
+        }
+      }
+
+      const lastRun = runs[runs.length - 1];
+      if (lastRun) {
+        state.activeRunId = lastRun.id;
+        const multiIds = Array.from(new Set([
+          ...(Array.isArray(lastRun.document_ids) ? lastRun.document_ids : []),
+          ...((Array.isArray(lastRun.evidence) ? lastRun.evidence : []).map(e => e && (e.document_id || e.doc_id)).filter(Boolean)),
+        ])).filter(id => state.documents.some(d => d.id === id));
+        if (multiIds.length >= 2) {
+          state.checkedDocIds.clear();
+          multiIds.forEach(id => state.checkedDocIds.add(id));
+          state.selectedDocId = multiIds[0];
+          renderDocuments();
+          syncSidecarHeaderFromEvidence(lastRun.evidence || []);
+        } else if (lastRun.document_id) {
+          selectDocument(lastRun.document_id, false);
+        }
+      }
+
+      setButtonState(promptInput && promptInput.value.trim().length > 0 ? "ready" : "idle");
+      messageFeed.scrollTo({ top: messageFeed.scrollHeight, behavior: "smooth" });
+    } catch (err) {
+      console.error("Failed to restore session details:", err);
+      resetToWelcomeScreen();
+    }
+  }
+
+  // Alias for legacy run selection if ever called
+  async function selectRun(runId) {
+    if (state.activeSessionId) {
+      await selectSession(state.activeSessionId);
+    }
+  }
+
+  function setChatReadingMode(active) {
+    document.body.classList.toggle("reading-mode", Boolean(active));
+    const mainCanvas = document.getElementById("mainCanvas");
+    if (mainCanvas) mainCanvas.classList.toggle("reading-mode", Boolean(active));
+  }
+
+  function resetToWelcomeScreen() {
+    clearActivePolling();
+    clearActiveTimer();
+    messageFeed.innerHTML = "";
+    if (welcomeHero) {
+      messageFeed.appendChild(welcomeHero);
+      welcomeHero.style.display = "flex";
+    }
+    setChatReadingMode(false);
+    state.activeRunId = null;
+    state.activeSessionId = null;
+    state.selectedDocId = null;
+    state.checkedDocIds.clear();
+    localStorage.removeItem("researchdesk_active_run");
+    localStorage.removeItem("researchdesk_active_session");
+    updateSidecarEvidence([]);
+    
+    // Uncheck all document checkboxes
+    if (docList) {
+      docList.querySelectorAll(".doc-item").forEach(d => {
+        d.classList.remove("selected");
+        const chk = d.querySelector("input[type='checkbox']");
+        if (chk) chk.checked = false;
+      });
+    }
+    if (activeDocName) {
+      activeDocName.innerHTML = state.autoScout ? '<span style="color:#1d4ed8; font-weight:600">Auto-Scout (ArXiv Toàn Cầu)</span>' : 'Chưa chọn tài liệu';
+    }
+    updateDocDeleteUI();
+    renderActiveScopeBar();
+    if (chatHistoryList) {
+      chatHistoryList.querySelectorAll(".history-item").forEach(el => el.classList.remove("active"));
+    }
+    if (promptInput) {
+      promptInput.value = "";
+      promptInput.style.height = "48px";
+      setButtonState("idle");
+      promptInput.focus();
+    }
+  }
+
+  function formatRunTime(isoStr) {
+    if (!isoStr) return "";
+    try {
+      const d = new Date(isoStr);
+      const now = new Date();
+      const diffMs = now - d;
+      const diffMins = Math.floor(diffMs / (1000 * 60));
+      const diffHours = Math.floor(diffMs / (1000 * 60 * 60));
+      const diffDays = Math.floor(diffMs / (1000 * 60 * 60 * 24));
+
+      if (diffMins < 5) return "Vừa xong";
+      if (diffMins < 60) return `${diffMins} phút trước`;
+      if (diffHours < 24) return `${diffHours} giờ trước`;
+      if (diffDays === 1) return "Hôm qua";
+      return `${d.getDate()}/${d.getMonth() + 1}`;
+    } catch (e) {
+      return "";
+    }
+  }
+
+  // ==================== 3. LOAD DOCUMENTS ====================
+  async function loadDocuments() {
+    try {
+      const res = await fetch("/api/documents");
+      const data = await res.json();
+      state.documents = data.documents || [];
+      if (docCount) docCount.textContent = state.documents.length;
+      if (docCountBadge) docCountBadge.textContent = state.documents.length;
+      renderDocuments();
+      if (state.documents.length > 0 && !state.selectedDocId && state.checkedDocIds.size === 0 && !state.autoScout) {
+        selectDocument(state.documents[0].id, false);
+      }
+    } catch (err) {
+      console.error("Failed to load documents:", err);
+      docList.innerHTML = `<div class="doc-empty-state">Lỗi nạp kho tài liệu</div>`;
+    }
+  }
+
+  function updateDocDeleteUI() {
+    const count = state.checkedDocIds.size;
+    if (delDocsCountBadge) {
+      if (count > 0) {
+        delDocsCountBadge.style.display = "inline";
+        delDocsCountBadge.textContent = String(count);
+      } else {
+        delDocsCountBadge.style.display = "none";
+      }
+    }
+    const dot = document.getElementById("docMoreDot");
+    if (dot) {
+      dot.style.display = count > 0 ? "block" : "none";
+    }
+    const label = document.getElementById("deleteDocsBtnLabel");
+    if (label) {
+      label.textContent = count > 0 ? `Xóa (${count}) tài liệu đã chọn` : "Xóa tài liệu đã chọn";
+    }
+    if (deleteDocsBtn) {
+      deleteDocsBtn.classList.toggle("has-selection", count > 0 || state.docSelectMode);
+      deleteDocsBtn.title = count > 0
+        ? `Xóa ${count} tài liệu đã tích chọn`
+        : "Chọn nhiều hoặc ít tài liệu để xóa";
+    }
+    if (docBulkBar) {
+      docBulkBar.style.display = (state.docSelectMode || count > 1) ? "flex" : "none";
+    }
+    if (confirmBulkDelDocsBtn) {
+      confirmBulkDelDocsBtn.textContent = count > 0 ? `Xóa (${count})` : "Xóa";
+    }
+    if (selectAllDocsChk) {
+      selectAllDocsChk.checked = state.documents.length > 0 && count === state.documents.length;
+    }
+    renderActiveScopeBar();
+  }
+
+  function renderActiveScopeBar() {
+    if (!activeScopeBar) return;
+    if (state.autoScout) {
+      activeScopeBar.innerHTML = `
+        <span class="scope-pill scope-pill-scout" title="Agent 0 đang bật tự động tìm bài báo trên ArXiv &amp; CrossRef">
+          <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"></circle><line x1="2" y1="12" x2="22" y2="12"></line><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"></path></svg>
+          <span class="scope-pill-label">Auto-Scout (ArXiv Toàn Cầu)</span>
+          <button type="button" class="scope-pill-remove" data-remove-scout="1" title="Tắt Auto-Scout" aria-label="Tắt Auto-Scout">×</button>
+        </span>
+      `;
+      const rmBtn = activeScopeBar.querySelector("[data-remove-scout]");
+      if (rmBtn) rmBtn.addEventListener("click", () => toggleAutoScout(false));
+      return;
+    }
+
+    const activeIds = Array.from(state.checkedDocIds || []);
+    if (!activeIds.length && state.selectedDocId) {
+      activeIds.push(state.selectedDocId);
+    }
+
+    const resolvedDocs = activeIds
+      .map(id => state.documents.find(d => d.id === id))
+      .filter(Boolean);
+
+    if (!resolvedDocs.length) {
+      activeScopeBar.innerHTML = `
+        <span class="scope-pill-empty">
+          <span>Chưa chọn tài liệu nghiên cứu</span>
+          <button type="button" class="scope-quick-scout-btn" data-enable-scout="1">Bật Auto-Scout</button>
+        </span>
+      `;
+      const enBtn = activeScopeBar.querySelector("[data-enable-scout]");
+      if (enBtn) enBtn.addEventListener("click", () => toggleAutoScout(true));
+      return;
+    }
+
+    const maxVisible = 3;
+    const shown = resolvedDocs.slice(0, maxVisible);
+    const overflowCount = resolvedDocs.length - shown.length;
+    const pillsHtml = shown.map(doc => `
+      <span class="scope-pill" title="${escapeHtml(doc.name || doc.title || doc.id)}">
+        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="flex-shrink:0; opacity:0.75;"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline></svg>
+        <span class="scope-pill-label">${escapeHtml(doc.name || doc.title || doc.id)}</span>
+        <button type="button" class="scope-pill-remove" data-remove-doc="${escapeHtml(doc.id)}" title="Bỏ chọn tài liệu này" aria-label="Bỏ chọn">×</button>
+      </span>
+    `).join("");
+
+    const overflowHtml = overflowCount > 0
+      ? `<span class="scope-pill scope-pill-more" title="${escapeHtml(resolvedDocs.slice(maxVisible).map(d => d.name).join(', '))}">+${overflowCount} tài liệu khác</span>`
+      : "";
+
+    const compareBadge = resolvedDocs.length >= 2
+      ? `<span class="scope-pill scope-pill-compare">So sánh ${resolvedDocs.length} bài</span>`
+      : "";
+
+    activeScopeBar.innerHTML = pillsHtml + overflowHtml + compareBadge;
+    activeScopeBar.querySelectorAll("[data-remove-doc]").forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.removeDoc;
+        if (id) toggleDocCheckbox(id, false, false);
+      });
+    });
+  }
+
+  function renderDocuments() {
+    if (!docList) return;
+    if (!state.documents.length) {
+      docList.innerHTML = `<div class="doc-empty-state">Kho tài liệu trống</div>`;
+      if (activeDocName && !state.autoScout) activeDocName.textContent = "Chưa có tài liệu";
+      state.checkedDocIds.clear();
+      updateDocDeleteUI();
+      return;
+    }
+
+    // Keep checkedDocIds only for existing documents
+    const validIds = new Set(state.documents.map(d => d.id));
+    Array.from(state.checkedDocIds).forEach(id => {
+      if (!validIds.has(id)) state.checkedDocIds.delete(id);
+    });
+
+    docList.innerHTML = state.documents.map((doc) => {
+      const isChecked = state.checkedDocIds.has(doc.id);
+      const isSelected = state.selectedDocId === doc.id || isChecked;
+      return `
+        <div class="doc-item ${isSelected ? 'selected' : ''}" data-id="${doc.id}">
+          <input type="checkbox" ${isChecked ? 'checked' : ''} title="Tích chọn tài liệu">
+          <span class="doc-name" title="${escapeHtml(doc.name)}">${escapeHtml(doc.name)}</span>
+          <div class="more-dots-wrap doc-more-dots-wrap">
+            <button class="more-dots-btn doc-more-dots-btn" data-id="${doc.id}" title="Tùy chọn tài liệu" aria-label="Tùy chọn">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor">
+                <circle cx="12" cy="5" r="2.2"></circle>
+                <circle cx="12" cy="12" r="2.2"></circle>
+                <circle cx="12" cy="19" r="2.2"></circle>
+              </svg>
+            </button>
+            <div class="more-dots-menu doc-dots-menu">
+              <button class="more-dots-menu-item doc-view-action" data-id="${doc.id}" title="Mở hiển thị tài liệu này">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+                <span>Xem tài liệu</span>
+              </button>
+              <button class="more-dots-menu-item doc-delete-action" data-id="${doc.id}" title="Xóa tài liệu khỏi kho" style="color: #ef4444;">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="3 6 5 6 21 6"></polyline>
+                  <path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"></path>
+                  <line x1="10" y1="11" x2="10" y2="17"></line>
+                  <line x1="14" y1="11" x2="14" y2="17"></line>
+                </svg>
+                <span>Xóa</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+    }).join("");
+
+    if (!state.selectedDocId && activeDocName && !state.autoScout) {
+      activeDocName.textContent = "Chưa chọn tài liệu";
+    }
+
+    docList.querySelectorAll(".doc-item").forEach(item => {
+      const docId = item.dataset.id;
+      const chk = item.querySelector("input[type='checkbox']");
+
+      // Clicking the checkbox toggles multi-select
+      if (chk) {
+        chk.addEventListener("click", (e) => {
+          e.stopPropagation();
+          toggleDocCheckbox(docId, chk.checked);
+        });
+      }
+
+      // Clicking the row: immediately select & display the file (nhấn phát là hiện file luôn)
+      item.addEventListener("click", (e) => {
+        if (e.target.closest(".doc-more-dots-wrap") || e.target.closest("input[type='checkbox']")) {
+          return;
+        }
+        toggleDocCheckbox(docId, true, false);
+        viewDocumentInSidecar(docId);
+      });
+    });
+
+    // Toggle 3-dots menu on document item
+    docList.querySelectorAll(".doc-more-dots-btn").forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const menu = btn.parentElement.querySelector(".doc-dots-menu");
+        const row = btn.closest(".doc-item");
+        const isOpen = menu && menu.classList.contains("open");
+        closeAllMoreDotsMenus();
+        if (!isOpen && menu) {
+          menu.classList.add("open");
+          btn.classList.add("open");
+          if (row) row.classList.add("menu-open");
+
+          // Smart positioning to avoid clipping at the bottom of document list
+          const rect = menu.getBoundingClientRect();
+          const listRect = docList.getBoundingClientRect();
+          if (rect.bottom > listRect.bottom + 15 && rect.top - rect.height > listRect.top) {
+            menu.style.top = "auto";
+            menu.style.bottom = "calc(100% + 2px)";
+          } else {
+            menu.style.top = "calc(100% + 2px)";
+            menu.style.bottom = "auto";
+          }
+        }
+      });
+    });
+
+    // Action: Xem tài liệu
+    docList.querySelectorAll(".doc-view-action").forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeAllMoreDotsMenus();
+        const docId = btn.dataset.id;
+        toggleDocCheckbox(docId, true, false);
+        viewDocumentInSidecar(docId);
+      });
+    });
+
+    // Action: Xóa tài liệu
+    docList.querySelectorAll(".doc-delete-action").forEach(btn => {
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        closeAllMoreDotsMenus();
+        const docId = btn.dataset.id;
+        deleteSingleDocument(docId);
+      });
+    });
+
+    updateDocDeleteUI();
+  }
+
+  function toggleDocCheckbox(docId, isChecked, updatePdf = true) {
+    if (state.autoScout && isChecked) {
+      state.autoScout = false;
+      if (autoScoutToggleBtn) autoScoutToggleBtn.classList.remove("active");
+    }
+
+    if (isChecked) {
+      state.checkedDocIds.add(docId);
+      state.selectedDocId = docId;
+    } else {
+      state.checkedDocIds.delete(docId);
+      if (state.selectedDocId === docId) {
+        const remaining = Array.from(state.checkedDocIds);
+        state.selectedDocId = remaining.length > 0 ? remaining[remaining.length - 1] : null;
+      }
+    }
+
+    if (docList) {
+      docList.querySelectorAll(".doc-item").forEach(d => {
+        const id = d.dataset.id;
+        const checked = state.checkedDocIds.has(id);
+        d.classList.toggle("selected", checked || state.selectedDocId === id);
+        const chk = d.querySelector("input[type='checkbox']");
+        if (chk) chk.checked = checked;
+      });
+    }
+
+    if (state.selectedDocId) {
+      const doc = state.documents.find(d => d.id === state.selectedDocId);
+      if (doc && activeDocName) {
+        activeDocName.textContent = state.checkedDocIds.size > 1
+          ? `${doc.name} (+${state.checkedDocIds.size - 1})`
+          : doc.name;
+        if (updatePdf) {
+          viewDocumentInSidecar(doc.id);
+        }
+      }
+    } else if (activeDocName && !state.autoScout) {
+      activeDocName.textContent = "Chưa chọn tài liệu";
+    }
+
+    updateDocDeleteUI();
+  }
+
+  function selectDocument(docId, updatePdf = true) {
+    if (state.autoScout) {
+      state.autoScout = false;
+      if (autoScoutToggleBtn) autoScoutToggleBtn.classList.remove("active");
+    }
+    state.checkedDocIds.clear();
+    if (docId) {
+      state.checkedDocIds.add(docId);
+      state.selectedDocId = docId;
+    } else {
+      state.selectedDocId = null;
+    }
+    if (docList) {
+      docList.querySelectorAll(".doc-item").forEach(d => {
+        const match = d.dataset.id === docId;
+        d.classList.toggle("selected", match);
+        const chk = d.querySelector("input[type='checkbox']");
+        if (chk) chk.checked = match;
+      });
+    }
+    const doc = state.documents.find(d => d.id === docId);
+    if (doc && activeDocName) {
+      activeDocName.textContent = doc.name;
+      if (updatePdf) {
+        viewDocumentInSidecar(doc.id);
+      }
+    }
+    updateDocDeleteUI();
+  }
+
+  async function deleteSingleDocument(docId) {
+    const doc = state.documents.find(d => d.id === docId);
+    const docName = doc ? (doc.name || doc.title || docId) : docId;
+    if (!confirm(`Bạn có chắc chắn muốn xóa tài liệu "${docName}" khỏi Kho Tài Liệu?`)) {
+      return;
+    }
+
+    try {
+      const res = await fetch(`/api/documents/${encodeURIComponent(docId)}`, { method: "DELETE" });
+      if (!res.ok) {
+        await fetch("/api/documents/batch-delete", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ doc_ids: [docId] }),
+        });
+      }
+      state.checkedDocIds.delete(docId);
+      if (state.selectedDocId === docId) {
+        state.selectedDocId = null;
+        if (activeDocName && !state.autoScout) {
+          activeDocName.textContent = "Chưa chọn tài liệu";
+        }
+        if (pdfFrame) {
+          pdfFrame.src = "about:blank";
+        }
+        currentPdfDoc = null;
+        currentPdfUrl = null;
+        const pdfjsContainer = document.getElementById("pdfjsContainer");
+        const pdfjsToolbar = document.getElementById("pdfjsToolbar");
+        if (pdfjsContainer) pdfjsContainer.style.display = "none";
+        if (pdfjsToolbar) pdfjsToolbar.style.display = "none";
+        const sidecarDocTitle = document.getElementById("sidecarDocTitle");
+        if (sidecarDocTitle) {
+          sidecarDocTitle.textContent = "Chưa có tài liệu được chọn";
+        }
+      }
+      await loadDocuments();
+      updateDocDeleteUI();
+      showToast(`Đã xóa tài liệu "${docName}"`, "success");
+    } catch (err) {
+      console.error("Failed to delete document:", err);
+      showToast("Không thể xóa tài liệu. Vui lòng thử lại!", "error");
+    }
+  }
+
+  async function deleteCheckedDocuments() {
+    const idsToDelete = Array.from(state.checkedDocIds);
+    if (!idsToDelete.length) {
+      // Toggle bulk selection bar so user can tick 1 or many documents
+      state.docSelectMode = !state.docSelectMode;
+      updateDocDeleteUI();
+      return;
+    }
+
+    if (!confirm(`Bạn có chắc chắn muốn xóa ${idsToDelete.length} tài liệu đã chọn khỏi Kho Tài Liệu?`)) {
+      return;
+    }
+
+    try {
+      const res = await fetch("/api/documents/batch-delete", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ doc_ids: idsToDelete }),
+      });
+      if (!res.ok) {
+        for (const id of idsToDelete) {
+          await fetch(`/api/documents/${encodeURIComponent(id)}`, { method: "DELETE" });
+        }
+      }
+      state.checkedDocIds.clear();
+      if (idsToDelete.includes(state.selectedDocId)) {
+        state.selectedDocId = null;
+      }
+      state.docSelectMode = false;
+      await loadDocuments();
+      updateDocDeleteUI();
+    } catch (err) {
+      console.error("Failed to delete documents:", err);
+    }
+  }
+
+  const toggleDocSelectModeBtn = document.getElementById("toggleDocSelectModeBtn");
+  if (toggleDocSelectModeBtn) {
+    toggleDocSelectModeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeAllSectionDropdowns();
+      state.docSelectMode = !state.docSelectMode;
+      updateDocDeleteUI();
+      renderDocuments(state.documents);
+    });
+  }
+
+  if (deleteDocsBtn) {
+    deleteDocsBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      closeAllSectionDropdowns();
+      deleteCheckedDocuments();
+    });
+  }
+
+  if (selectAllDocsChk) {
+    selectAllDocsChk.addEventListener("change", () => {
+      if (selectAllDocsChk.checked) {
+        state.documents.forEach(d => state.checkedDocIds.add(d.id));
+        if (!state.selectedDocId && state.documents.length > 0) {
+          state.selectedDocId = state.documents[0].id;
+        }
+      } else {
+        state.checkedDocIds.clear();
+        state.selectedDocId = null;
+      }
+      renderDocuments();
+    });
+  }
+
+  if (confirmBulkDelDocsBtn) {
+    confirmBulkDelDocsBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      if (state.checkedDocIds.size === 0) {
+        showToast("Vui lòng tích chọn ít nhất 1 tài liệu để xóa.", "warn");
+        return;
+      }
+      deleteCheckedDocuments();
+    });
+  }
+
+  if (cancelBulkDelDocsBtn) {
+    cancelBulkDelDocsBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      state.checkedDocIds.clear();
+      state.selectedDocId = null;
+      state.docSelectMode = false;
+      renderDocuments();
+    });
+  }
+
+  // Auto-Scout Toggle Functionality (Agent 0 - Global ArXiv Discovery)
+  function toggleAutoScout(forceState) {
+    state.autoScout = typeof forceState === "boolean" ? forceState : !state.autoScout;
+
+    if (state.autoScout) {
+      // 1. Chuyển nút sang màu xanh nhẹ
+      if (autoScoutToggleBtn) autoScoutToggleBtn.classList.add("active");
+
+      // 2. Bỏ tích TẤT CẢ các bài báo trong kho
+      state.selectedDocId = null;
+      state.checkedDocIds.clear();
+      if (docList) {
+        docList.querySelectorAll(".doc-item").forEach(d => {
+          d.classList.remove("selected");
+          const chk = d.querySelector("input[type='checkbox']");
+          if (chk) chk.checked = false;
+        });
+      }
+
+      // 3. Cập nhật nhãn phạm vi trên thanh Canvas Header & Scope Bar
+      if (activeDocName) {
+        activeDocName.innerHTML = `<span style="color:#1d4ed8; font-weight:600">Auto-Scout (ArXiv Toàn Cầu)</span>`;
+      }
+    } else {
+      // Tắt chế độ Auto-Scout
+      if (autoScoutToggleBtn) autoScoutToggleBtn.classList.remove("active");
+      if (activeDocName) {
+        activeDocName.textContent = "Chưa chọn tài liệu";
+      }
+    }
+    updateDocDeleteUI();
+    renderActiveScopeBar();
+  }
+
+  if (autoScoutToggleBtn) {
+    autoScoutToggleBtn.addEventListener("click", () => {
+      toggleAutoScout();
+    });
+  }
+
+  // Quick Search Filter with Diacritics Removal
+  if (docSearchInput) {
+    docSearchInput.addEventListener("input", () => {
+      const term = removeDiacritics(docSearchInput.value);
+      if (!docList) return;
+      document.querySelectorAll(".doc-item").forEach(item => {
+        const text = removeDiacritics(item.querySelector(".doc-name").textContent);
+        item.style.display = text.includes(term) ? "flex" : "none";
+      });
+    });
+  }
+
+  // ==================== 4. SUBMIT QUERY ====================
+  
+  function getRecentChatHistory(maxTurns = 3) {
+    const history = [];
+    const cards = Array.from(document.querySelectorAll("#messageFeed .message-card"));
+    for (const card of cards) {
+      const userBubble = card.querySelector(".user-query-bubble");
+      if (userBubble) {
+        history.push({ role: "user", content: userBubble.textContent.trim() });
+      }
+      const ansBlock = card.querySelector(".direct-qa-view") || card.querySelector(".report-markdown-view");
+      if (ansBlock) {
+        history.push({ role: "assistant", content: ansBlock.textContent.slice(0, 250).trim() });
+      }
+    }
+    return history.slice(-maxTurns * 2);
+  }
+
+  async function submitQuery(queryText) {
+    if (sendBtn && sendBtn.classList.contains("running")) {
+      console.warn("Một tác vụ đang được thực thi. Vui lòng đợi hoặc bấm nút Dừng màu đỏ trước khi gửi câu hỏi mới.");
+      return;
+    }
+    const text = (queryText || promptInput.value || "").trim();
+    if (!text) return;
+
+    clearActivePolling();
+    promptInput.value = "";
+    promptInput.style.height = "48px";
+    setButtonState("running");
+
+    if (welcomeHero) welcomeHero.style.display = "none";
+    setChatReadingMode(true);
+    const userMsgCard = appendUserMessage(text);
+
+    // KIỂM TRA KẾT NỐI MÔ HÌNH: Nếu người dùng chọn mô hình chưa kết nối (VD: Kaggle FN / Kaggle Max chưa kết nối)
+    const hasUnconnectedModel = Array.from(document.querySelectorAll(".agent-model-select")).some(select => {
+      const val = select.value || "";
+      const selectedOpt = select.options[select.selectedIndex];
+      const optText = selectedOpt ? selectedOpt.textContent : "";
+      if (optText.includes("Chưa kết nối") || (selectedOpt && selectedOpt.dataset.connected === "false")) {
+        return true;
+      }
+      if ((val.startsWith("kaggle") || val.startsWith("gpu")) && !state.isKaggleOnline) {
+        return true;
+      }
+      if (val === "gemini" && !state.isGeminiOnline) {
+        return true;
+      }
+      return false;
+    });
+
+    if (hasUnconnectedModel) {
+      const errCard = document.createElement("div");
+      errCard.className = "message-card";
+      errCard.innerHTML = `
+        <div class="agent-response-container">
+          <div class="agent-output-block" style="padding: 14px 18px; border-left: 3px solid #ef4444; background: #fef2f2; border-radius: 8px;">
+            <div style="font-size: 13.5px; color: #991b1b; font-weight: 500; line-height: 1.6;">
+              Chưa kết nối được hãy kết nối lại.
+            </div>
+          </div>
+        </div>
+      `;
+      messageFeed.appendChild(errCard);
+      messageFeed.scrollTo({ top: messageFeed.scrollHeight, behavior: "smooth" });
+      setButtonState("idle");
+      return;
+    }
+
+    const checkedList = Array.from(state.checkedDocIds || []);
+    const docIds = checkedList.length > 0 
+      ? checkedList 
+      : (state.selectedDocId ? [state.selectedDocId] : []);
+
+    // KIỂM TRA ĐIỀU KIỆN BẮT BUỘC: Chưa chọn tài liệu VÀ Chưa bật Auto-Scout
+    if (docIds.length === 0 && !state.autoScout) {
+      const promptCard = document.createElement("div");
+      promptCard.className = "message-card";
+      promptCard.innerHTML = `
+        <div class="agent-response-container">
+          <div class="agent-output-block" style="padding: 16px 20px; border-left: 4px solid #2563eb; background: #f8fafc; border-radius: 8px;">
+            <div style="font-size: 14px; color: #1e293b; line-height: 1.6; font-weight: 500;">
+              ℹ️ Vui lòng <b>chọn một tài liệu</b> trong kho hoặc bật <b>Auto-Scout</b> để bắt đầu nghiên cứu.
+            </div>
+            <div style="font-size: 12.5px; color: #64748b; margin-top: 6px; line-height: 1.5;">
+              • Tích chọn 1 hoặc nhiều tệp PDF nghiên cứu ở cột Kho Tài Liệu bên trái.<br>
+              • Hoặc bật <b>Auto-Scout</b> để hệ thống tự động tìm bài báo trên ArXiv &amp; CrossRef.
+            </div>
+          </div>
+        </div>
+      `;
+      messageFeed.appendChild(promptCard);
+      messageFeed.scrollTo({ top: messageFeed.scrollHeight, behavior: "smooth" });
+      setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
+      return;
+    }
+
+    const isAutoScout = state.autoScout;
+    const initialTask = isAutoScout ? "Agent 0 đang trinh sát ArXiv & CrossRef" : "Đang đọc hiểu tài liệu và đối soát";
+    const messageCard = createAgentSkeleton(initialTask);
+    activeMessageCard = messageCard;
+    messageFeed.appendChild(messageCard);
+
+    // Cuộn câu hỏi lên ngang tầm giữa màn hình (center) để nội dung bên dưới rộng rãi, không bị thanh chat che
+    setTimeout(() => {
+      if (userMsgCard) {
+        userMsgCard.scrollIntoView({ behavior: "smooth", block: "center" });
+      } else {
+        messageCard.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }, 60);
+
+    // Live Stopwatch Timer
+    const startTime = performance.now();
+    messageCard._startTime = startTime;
+    messageCard._currentStepStartTime = startTime;
+    messageCard._activeStepIdx = 0;
+    messageCard._stepDurations = {};
+    clearActiveTimer();
+    const timerInterval = setInterval(() => {
+      const now = performance.now();
+      const elapsed = ((now - startTime) / 1000).toFixed(1);
+      const timerEls = messageCard.querySelectorAll(".live-timer, .live-body-timer");
+      timerEls.forEach(el => {
+        el.textContent = `${elapsed}s`;
+      });
+
+      // Live update for the currently active step in timeline
+      const activeStepTimeEl = messageCard.querySelector(".thinking-node.active .node-time");
+      if (activeStepTimeEl) {
+        const stepStart = messageCard._currentStepStartTime || startTime;
+        const stepElapsed = Math.max(0.1, (now - stepStart) / 1000).toFixed(1);
+        activeStepTimeEl.textContent = `${stepElapsed}s`;
+      }
+    }, 100);
+    activeTimerInterval = timerInterval;
+
+    const submission = { cancelRequested: false };
+    pendingSubmission = submission;
+
+    try {
+      const selectedAgentModes = getSelectedAgentModes();
+      const isCustomMix = isCustomAgentMix();
+      const currentMode = isCustomMix ? "custom" : getCurrentSelectedMode();
+      messageCard._submittedMode = currentMode;
+      const payload = {
+        query: text,
+        document_ids: docIds,
+        auto_scout: isAutoScout,
+        mode: currentMode,
+        model: isCustomMix ? null : currentMode,
+        agent_modes: isCustomMix ? selectedAgentModes : null,
+        max_iterations: state.maxReflectionLoops ?? 2,
+        parallel_retrieval: true,
+        comparison_plan: docIds.length >= 2,
+        chat_history: getRecentChatHistory(3),
+        session_id: state.activeSessionId || null,
+      };
+      if (Number.isInteger(state.tokenBudget) && state.tokenBudget > 0) {
+        payload.token_budget = state.tokenBudget;
+      }
+
+      const res = await fetch("/api/runs", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+
+      if (!res.ok) {
+        clearActiveTimer();
+        throw new Error("HTTP " + res.status);
+      }
+      const data = await res.json();
+      state.activeRunId = data.id;
+      pendingSubmission = null;
+      if (submission.cancelRequested) await requestRunCancellation(data.id);
+      if (data.session_id) {
+        state.activeSessionId = data.session_id;
+        localStorage.setItem("researchdesk_active_session", data.session_id);
+      }
+      setButtonState("running");
+      await loadChatHistory();
+
+      pollRunStatus(data.id, messageCard, text, startTime, timerInterval);
+    } catch (err) {
+      clearActiveTimer();
+      console.error("Submission failed:", err);
+      updateAgentSkeletonError(messageCard, "Không thể kết nối đến máy chủ.");
+      activeMessageCard = null;
+      setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
+    } finally {
+      if (pendingSubmission === submission) pendingSubmission = null;
+    }
+  }
+
+  // ==================== 5. POLLING STATUS ====================
+  function pollRunStatus(runId, messageCard, query, startTime, timerInterval) {
+    const maxPolls = 900;
+    let polls = 0;
+    let consecutiveErrors = 0;
+    let isStopped = false;
+
+    clearActivePolling();
+    setButtonState("running");
+
+    async function pollStep() {
+      if (isStopped) return;
+      polls++;
+      try {
+        const res = await fetch(`/api/runs/${runId}`);
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+        consecutiveErrors = 0;
+
+        updateThinkingTraces(messageCard, data, startTime);
+
+        if (data.status === "completed") {
+          isStopped = true;
+          if (timerInterval) clearInterval(timerInterval);
+          clearActiveTimer();
+          clearActivePolling();
+          activeMessageCard = null;
+          const finalElapsed = startTime ? ((performance.now() - startTime) / 1000).toFixed(1) : null;
+          updateThinkingTraces(messageCard, data, startTime, true, finalElapsed);
+          if ((data.document_ids || []).some(id => !state.documents.some(doc => doc.id === id))) {
+            await loadDocuments();
+          }
+          renderFinalAnswer(messageCard, data, query, finalElapsed);
+          await loadChatHistory();
+          updateGeminiUsageBadge();
+          setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
+          return;
+        } else if (data.status === "failed" || data.status === "cancelled") {
+          isStopped = true;
+          if (timerInterval) clearInterval(timerInterval);
+          clearActiveTimer();
+          clearActivePolling();
+          activeMessageCard = null;
+          updateThinkingTraces(messageCard, data, startTime, true);
+          const errMsg = data.status === "cancelled"
+            ? "Đã dừng quá trình thực thi theo yêu cầu người dùng."
+            : (data.error || "Quá trình nghiên cứu và đối soát tài liệu thất bại.");
+          updateAgentSkeletonError(messageCard, errMsg);
+          await loadChatHistory();
+          updateGeminiUsageBadge();
+          setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
+          return;
+        } else if (polls >= maxPolls) {
+          isStopped = true;
+          if (timerInterval) clearInterval(timerInterval);
+          clearActiveTimer();
+          clearActivePolling();
+          activeMessageCard = null;
+          const finalElapsed = startTime ? ((performance.now() - startTime) / 1000).toFixed(1) : null;
+          updateThinkingTraces(messageCard, data, startTime, true, finalElapsed);
+          if (data && (data.final_report || data.answer)) {
+            renderFinalAnswer(messageCard, data, query, finalElapsed);
+          } else {
+            updateAgentSkeletonError(messageCard, "Quá thời gian xử lý yêu cầu (timeout). Vui lòng thử lại hoặc giảm độ phức tạp truy vấn.");
+          }
+          await loadChatHistory();
+          updateGeminiUsageBadge();
+          setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
+          return;
+        } else {
+          setButtonState("running");
+          if (polls % 2 === 0) {
+            updateGeminiUsageBadge();
+          }
+        }
+      } catch (e) {
+        console.error("Polling error:", e);
+        consecutiveErrors++;
+        if (consecutiveErrors >= 10) {
+          isStopped = true;
+          if (timerInterval) clearInterval(timerInterval);
+          clearActiveTimer();
+          clearActivePolling();
+          activeMessageCard = null;
+          updateAgentSkeletonError(messageCard, "Mất kết nối với máy chủ khi đang theo dõi tiến trình (Network error).");
+          setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
+          return;
+        }
+      }
+
+      if (!isStopped) {
+        const delay = consecutiveErrors > 0 ? Math.min(1000 * Math.pow(1.5, consecutiveErrors), 5000) : 450;
+        activePollTimeout = setTimeout(pollStep, delay);
+      }
+    }
+
+    activePollTimeout = setTimeout(pollStep, 100);
+  }
+
+  function appendUserMessage(text) {
+    const div = document.createElement("div");
+    div.className = "message-card user-message-card";
+    div.innerHTML = `
+      <div class="user-query-row">
+        <div class="user-query-bubble">${escapeHtml(text)}</div>
+      </div>
+    `;
+    messageFeed.appendChild(div);
+    return div;
+  }
+
+  function createAgentSkeleton(initialTask = "Đang đọc hiểu tài liệu và đối soát") {
+    const div = document.createElement("div");
+    div.className = "message-card";
+    div.innerHTML = `
+      <div class="agent-response-container">
+        <div class="thinking-accordion open">
+          <div class="thinking-header">
+            <div class="thinking-title">
+              <span class="thinking-sparkle">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/>
+                </svg>
+              </span>
+              <span class="thinking-label thinking-shimmer">Thinking</span>
+              <span class="thinking-dots-anim"><span>.</span><span>.</span><span>.</span></span>
+              <span class="thinking-timer live-timer">0.0s</span>
+              <span class="thinking-task-sep">•</span>
+              <span class="thinking-task-text live-task-text">${escapeHtml(initialTask)}</span>
+            </div>
+            <div class="thinking-chevron-wrap">
+              <svg class="thinking-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="6 9 12 15 18 9"></polyline>
+              </svg>
+            </div>
+          </div>
+          <div class="thinking-collapsible-wrapper">
+            <div class="thinking-body thinking-traces-body">
+              <div class="thinking-timeline thinking-traces-content">
+                <div class="thinking-node active">
+                  <div class="node-rail">
+                    <span class="node-status-icon active" title="Đang thực thi">
+                      <svg class="node-spinner" width="13" height="13" viewBox="0 0 24 24" fill="none">
+                        <circle cx="12" cy="12" r="9" stroke="#e4e4e7" stroke-width="2.5"></circle>
+                        <path d="M12 3a9 9 0 0 1 9 9" stroke="#18181b" stroke-width="2.5" stroke-linecap="round"></path>
+                      </svg>
+                    </span>
+                  </div>
+                  <div class="node-content">
+                    <span class="node-badge">SUPERVISOR</span>
+                    <span class="node-text">Đang phân rã câu hỏi theo các góc nhìn nghiên cứu...</span>
+                  </div>
+                  <div class="node-time live-step-timer">0.1s</div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const header = div.querySelector(".thinking-header");
+    const acc = div.querySelector(".thinking-accordion");
+    header.addEventListener("click", () => acc.classList.toggle("open"));
+    return div;
+  }
+
+  function formatAgentBadge(rawBadge) {
+    if (!rawBadge) return "SYSTEM";
+    const s = String(rawBadge).toLowerCase().trim();
+    if (s.includes("supervisor") || s.includes("plan")) return "SUPERVISOR";
+    if (s.includes("scout")) return "SCOUT";
+    if (s.includes("retrieval") || s.includes("retriever")) return "RETRIEVAL";
+    if (s.includes("reader")) return "READER";
+    if (s.includes("summarizer")) return "SUMMARIZER";
+    if (s.includes("fact") || s.includes("check") || s.includes("nli")) return "FACT-CHECK";
+    if (s.includes("writer")) return "WRITER";
+    if (s.includes("critic")) return "CRITIC";
+    return rawBadge.replace(/^(cpu_min_|cpumin_|cpu_max_|cpumax_|hybrid_|gemini_|gpu_ft_|gpu_max_|gpuft_|gpumax_|kaggle_fn_|kaggle_max_)/i, "").replace(/agent$/i, "").toUpperCase();
+  }
+
+  function formatActionText(rawAction) {
+    if (!rawAction) return "Đang xử lý...";
+    const text = String(rawAction).trim();
+    const actionMap = {
+      "agent_handoff": "Đã gửi yêu cầu bổ sung",
+      "agent_handoff_received": "Đã nhận yêu cầu bổ sung",
+      "bypass_discovery": "Bỏ qua trinh sát (tài liệu đã có sẵn trong kho)",
+      "gpu_ft_retrieval_completed": "Truy hồi tài liệu khoa học hoàn tất",
+      "gpu_ft_reading_completed": "Đọc hiểu cấu trúc văn bản & BBox hoàn tất",
+      "gpu_ft_page_summary_completed": "Tổng hợp trích đoạn & luận điểm hoàn tất",
+      "gpu_ft_summarization_completed": "Tổng hợp trích đoạn & luận điểm hoàn tất",
+      "gpu_ft_fact_check_completed": "Thẩm định đối soát luận điểm hoàn tất",
+      "gpu_ft_report_written": "Biên soạn báo cáo học thuật hoàn tất",
+      "gpu_max_retrieval_completed": "Truy hồi đa tầng FTS5 + BM25 hoàn tất",
+      "gpu_max_reading_completed": "Bóc tách layout PDF & bảng biểu hoàn tất",
+      "gpu_max_page_summary_completed": "Tổng hợp trích dẫn sâu hoàn tất",
+      "gpu_max_summarization_completed": "Tổng hợp trích dẫn sâu hoàn tất",
+      "gpu_max_fact_check_completed": "Kiểm chứng MiniCheck NLI hoàn tất",
+      "gpu_max_report_written": "Biên tập báo cáo chuẩn học thuật hoàn tất",
+      "kaggle_fn_retrieval_completed": "Truy hồi tài liệu khoa học hoàn tất",
+      "kaggle_fn_reading_completed": "Đọc hiểu cấu trúc văn bản & BBox hoàn tất",
+      "kaggle_fn_summarization_completed": "Tổng hợp trích đoạn & luận điểm hoàn tất",
+      "kaggle_fn_fact_check_completed": "Thẩm định đối soát luận điểm hoàn tất",
+      "kaggle_fn_report_written": "Biên soạn báo cáo học thuật hoàn tất",
+      "kaggle_max_retrieval_completed": "Truy hồi đa tầng FTS5 + BM25 hoàn tất",
+      "kaggle_max_reading_completed": "Bóc tách layout PDF & bảng biểu hoàn tất",
+      "kaggle_max_summarization_completed": "Tổng hợp trích dẫn sâu hoàn tất",
+      "kaggle_max_fact_check_completed": "Kiểm chứng MiniCheck NLI hoàn tất",
+      "kaggle_max_report_written": "Biên tập báo cáo chuẩn học thuật hoàn tất",
+      "cpu_min_agentic_retrieval_completed": "Truy hồi tài liệu khoa học hoàn tất",
+      "cpu_min_reading_completed": "Đọc hiểu cấu trúc văn bản & BBox hoàn tất",
+      "cpu_min_page_summary_completed": "Tổng hợp trích đoạn & luận điểm hoàn tất",
+      "cpu_min_fact_check_completed": "Thẩm định đối soát luận điểm hoàn tất",
+      "cpu_min_report_written": "Biên soạn báo cáo học thuật hoàn tất",
+      "cpu_max_agentic_retrieval_completed": "Truy hồi đa tầng FTS5 + BM25 hoàn tất",
+      "cpu_max_reading_completed": "Bóc tách layout PDF & bảng biểu hoàn tất",
+      "cpu_max_page_summary_completed": "Tổng hợp trích dẫn sâu hoàn tất",
+      "cpu_max_fact_check_completed": "Kiểm chứng MiniCheck NLI hoàn tất",
+      "cpu_max_report_written": "Biên tập báo cáo chuẩn học thuật hoàn tất",
+      "gemini_retrieval_completed": "Truy hồi tài liệu khoa học hoàn tất",
+      "gemini_reading_completed": "Đọc hiểu cấu trúc văn bản PDF hoàn tất",
+      "gemini_summarization_completed": "Tổng hợp luận điểm khoa học & trích dẫn sâu hoàn tất",
+      "gemini_fact_check_completed": "Thẩm định đối soát luận điểm & chống ảo giác hoàn tất",
+      "gemini_report_written": "Biên soạn báo cáo khoa học hoàn tất",
+      "hybrid_retrieval_completed": "Truy hồi tài liệu đa tầng hoàn tất",
+      "hybrid_reading_completed": "Đọc hiểu cấu trúc văn bản hoàn tất",
+      "hybrid_summarization_completed": "Tổng hợp trích dẫn sâu hoàn tất",
+      "hybrid_fact_check_completed": "Kiểm chứng đối kháng NLI hoàn tất",
+      "hybrid_report_written": "Biên soạn báo cáo học thuật hoàn tất"
+    };
+    const cleanKey = text.toLowerCase().replace(/\s+/g, "_");
+    if (actionMap[cleanKey]) return actionMap[cleanKey];
+    if (actionMap[text]) return actionMap[text];
+    return text.replace(/_/g, " ");
+  }
+
+  function getNextActiveAgent(lastTrace) {
+    if (!lastTrace) {
+      return { badge: "SUPERVISOR", text: "Đang phân tích mục tiêu & phân rã câu hỏi nghiên cứu..." };
+    }
+    const action = String(lastTrace.action || "").toLowerCase();
+    const agent = String(lastTrace.agent || lastTrace.node || "").toLowerCase();
+    const s = `${action} ${agent}`;
+
+    if ((action === "agent_handoff" || action === "agent_handoff_received") && lastTrace.recipient) {
+      return { badge: formatAgentBadge(lastTrace.recipient), text: "Đang xử lý yêu cầu bổ sung..." };
+    }
+    if (s.includes("supervisor") || s.includes("phân tích mục tiêu") || s.includes("router")) {
+      return { badge: "RETRIEVAL", text: "Đang truy hồi tài liệu khoa học đa tầng (FTS5 + BM25)..." };
+    }
+    if (s.includes("scout") || s.includes("trinh sát")) {
+      return { badge: "RETRIEVAL", text: "Đang truy hồi tài liệu khoa học đa tầng (FTS5 + BM25)..." };
+    }
+    if (s.includes("retrieval") || s.includes("truy hồi")) {
+      return { badge: "READER", text: "Đang đọc hiểu cấu trúc văn bản PDF, bảng biểu & BBox..." };
+    }
+    if (s.includes("reading") || s.includes("reader") || s.includes("đọc hiểu")) {
+      return { badge: "SUMMARIZER", text: "Đang tổng hợp luận điểm khoa học & trích dẫn sâu..." };
+    }
+    if (s.includes("summariz") || s.includes("tổng hợp")) {
+      return { badge: "FACT-CHECK", text: "Đang thẩm định đối soát luận điểm & kiểm chứng NLI..." };
+    }
+    if (s.includes("fact") || s.includes("check") || s.includes("thẩm định")) {
+      return { badge: "WRITER", text: "Đang biên tập báo cáo khoa học theo chuẩn học thuật..." };
+    }
+    return null;
+  }
+
+  function isLowLevelTelemetryTrace(t) {
+    if (!t || typeof t !== "object") return false;
+    const raw = String(t.action || "").toLowerCase().trim();
+    return (
+      raw === "provider_token_usage" ||
+      raw === "token_usage" ||
+      raw === "llm_usage" ||
+      raw === "worker_inference_telemetry" ||
+      raw === "heartbeat" ||
+      raw.endsWith("_token_usage")
+    );
+  }
+
+  function computeRunDurationSeconds(data, finalElapsed = null) {
+    if (finalElapsed !== null && finalElapsed !== undefined && String(finalElapsed).trim() !== "") {
+      const n = Number(finalElapsed);
+      if (Number.isFinite(n) && n > 0) return n.toFixed(1);
+    }
+    if (!data || typeof data !== "object") return null;
+    const directCandidates = [
+      data.duration_seconds,
+      data.elapsed_seconds,
+      data.total_seconds,
+      data.run_manifest && data.run_manifest.duration_seconds,
+      data.result && data.result.duration_seconds,
+    ];
+    for (const c of directCandidates) {
+      const n = Number(c);
+      if (Number.isFinite(n) && n > 0) return n.toFixed(1);
+    }
+    const traces = Array.isArray(data.reasoning_trace) ? data.reasoning_trace : [];
+    const numericTimestamps = traces
+      .map(t => Number(t && t.timestamp))
+      .filter(ts => Number.isFinite(ts) && ts > 0);
+    if (numericTimestamps.length >= 2) {
+      const span = numericTimestamps[numericTimestamps.length - 1] - numericTimestamps[0];
+      if (span >= 0.05 && span < 7200) return span.toFixed(1);
+    }
+    const startIso = data.created_at || data.started_at;
+    const endIso = data.completed_at || data.updated_at;
+    if (startIso && endIso) {
+      const sMs = Date.parse(startIso);
+      const eMs = Date.parse(endIso);
+      if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs > sMs) {
+        const secs = (eMs - sMs) / 1000;
+        if (secs >= 0.05 && secs < 7200) return secs.toFixed(1);
+      }
+    }
+    return null;
+  }
+
+  function updateThinkingTraces(messageCard, data, startTime = null, isCompleted = false, finalElapsed = null) {
+    const traceBox = messageCard.querySelector(".thinking-traces-content");
+    if (!traceBox) return;
+
+    const rawTraces = data?.reasoning_trace ?? data?.data?.handoffs ?? [];
+    const traces = Array.isArray(rawTraces) ? rawTraces : [];
+    const runIsDone = isCompleted || (data && (data.status === "completed" || data.status === "failed"));
+    const now = performance.now();
+    const baseStart = startTime || messageCard._startTime || now;
+    if (!messageCard._startTime && startTime) {
+      messageCard._startTime = startTime;
+    }
+
+    if (messageCard._prevTraceCount === undefined) {
+      messageCard._prevTraceCount = 0;
+      messageCard._currentStepStartTime = baseStart;
+    }
+
+    if (traces.length > messageCard._prevTraceCount) {
+      messageCard._prevTraceCount = traces.length;
+      messageCard._currentStepStartTime = now;
+    }
+
+    // 1. Filter noisy low-level telemetry & collapse consecutive identical (badge, action) rows
+    const groupedRows = [];
+    traces.forEach((t, idx) => {
+      if (isLowLevelTelemetryTrace(t)) return;
+      const rawAction = String(t.action || "Đang xử lý...");
+      const handoffMessage = (rawAction === "agent_handoff" || rawAction === "agent_handoff_received")
+        ? (t.message || data?.events?.[idx]?.message) : null;
+      const action = handoffMessage || formatActionText(rawAction);
+      let badge = "SUPERVISOR";
+
+      if (rawAction.includes("Phân tích") || rawAction.includes("mục tiêu") || t.stage === "Thought") {
+        badge = "SUPERVISOR";
+      } else if (rawAction.includes("Truy hồi") || rawAction.includes("FTS5") || rawAction.includes("STORM") || t.stage === "Action") {
+        badge = "RETRIEVAL";
+      } else if (rawAction.includes("PyMuPDF") || rawAction.includes("BBox") || t.stage === "Observation") {
+        badge = "READER";
+      } else if (rawAction.includes("vòng tự sửa sai") || rawAction.includes("bù khuyết") || rawAction.includes("Critic") || t.stage === "Reflection") {
+        badge = "INNER CRITIC";
+      } else if (rawAction.includes("Đối soát") || rawAction.includes("Adversarial") || rawAction.includes("NLI")) {
+        badge = "CROSS-NLI";
+      } else if (rawAction.includes("Ký duyệt") || rawAction.includes("báo cáo") || t.stage === "Decision") {
+        badge = "WRITER";
+      } else if (t.agent) {
+        badge = formatAgentBadge(t.agent);
+      }
+
+      let stepSecs = 0.1;
+      if (typeof t.duration === "number" && Number.isFinite(t.duration)) {
+        stepSecs = Math.max(0.1, t.duration);
+      } else if (typeof t.duration === "string") {
+        const parsed = parseFloat(t.duration);
+        if (Number.isFinite(parsed)) stepSecs = Math.max(0.1, parsed);
+      } else if (t.timestamp && idx > 0 && traces[idx - 1].timestamp) {
+        const diff = Number(t.timestamp) - Number(traces[idx - 1].timestamp);
+        if (Number.isFinite(diff) && diff > 0) stepSecs = Math.max(0.1, diff);
+      }
+
+      const prev = groupedRows[groupedRows.length - 1];
+      if (prev && prev.badge === badge && prev.action === action) {
+        prev.count += 1;
+        prev.totalSecs += stepSecs;
+      } else {
+        groupedRows.push({ badge, action, count: 1, totalSecs: stepSecs });
+      }
+    });
+
+    let html = "";
+    groupedRows.forEach((row) => {
+      const durationStr = `${row.totalSecs.toFixed(1)}s`;
+      const repeatHtml = row.count > 1 ? `<span class="node-repeat-badge">×${row.count}</span>` : "";
+      html += `
+        <div class="thinking-node completed">
+          <div class="node-rail">
+            <span class="node-status-icon completed" title="Hoàn tất">
+              <svg class="node-check" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#18181b" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </span>
+          </div>
+          <div class="node-content">
+            <span class="node-badge">${escapeHtml(row.badge)}</span>
+            <span class="node-text" title="${escapeHtml(row.action)}">${escapeHtml(row.action)}</span>
+            ${repeatHtml}
+          </div>
+          <div class="node-time">${escapeHtml(durationStr)}</div>
+        </div>
+      `;
+    });
+
+    // 2. If the run is STILL PROCESSING, append the NEXT CURRENTLY RUNNING agent!
+    if (!runIsDone) {
+      const lastTrace = traces.length > 0 ? traces[traces.length - 1] : null;
+      const nextActive = getNextActiveAgent(lastTrace);
+
+      if (nextActive) {
+        const stepStart = messageCard._currentStepStartTime || baseStart;
+        const activeElapsed = Math.max(0.1, (now - stepStart) / 1000).toFixed(1);
+
+        html += `
+          <div class="thinking-node active">
+            <div class="node-rail">
+              <span class="node-status-icon active" title="Đang thực thi">
+                <svg class="node-spinner" width="13" height="13" viewBox="0 0 24 24" fill="none">
+                  <circle cx="12" cy="12" r="9" stroke="#e4e4e7" stroke-width="2.5"></circle>
+                  <path d="M12 3a9 9 0 0 1 9 9" stroke="#18181b" stroke-width="2.5" stroke-linecap="round"></path>
+                </svg>
+              </span>
+            </div>
+            <div class="node-content">
+              <span class="node-badge">${escapeHtml(nextActive.badge)}</span>
+              <span class="node-text">${escapeHtml(nextActive.text)}</span>
+            </div>
+            <div class="node-time">${activeElapsed}s</div>
+          </div>
+        `;
+
+        const taskText = messageCard.querySelector(".live-task-text");
+        if (taskText) {
+          taskText.textContent = nextActive.text;
+        }
+      }
+    }
+
+    traceBox.innerHTML = html;
+  }
+
+  function stopAllThinkingSpinners() {
+    document.querySelectorAll(".thinking-node.active").forEach(node => {
+      node.remove();
+    });
+    document.querySelectorAll(".thinking-accordion").forEach(acc => {
+      const sparkle = acc.querySelector(".thinking-sparkle");
+      if (sparkle) {
+        sparkle.classList.add("completed");
+        const svg = sparkle.querySelector("svg");
+        if (svg) svg.style.animation = "none";
+      }
+      const dots = acc.querySelector(".thinking-dots-anim");
+      if (dots) {
+        dots.style.display = "none";
+      }
+      const shimmer = acc.querySelector(".thinking-shimmer");
+      if (shimmer) {
+        shimmer.classList.remove("thinking-shimmer");
+        shimmer.classList.add("thinking-label-completed");
+      }
+    });
+  }
+
+  function updateAgentSkeletonError(messageCard, errorMsg, isCancelled = false) {
+    if (!messageCard) return;
+    const acc = messageCard.querySelector(".thinking-accordion");
+    if (acc) {
+      acc.classList.remove("open");
+      const titleDiv = acc.querySelector(".thinking-title");
+      if (titleDiv) {
+        const timerEl = acc.querySelector(".live-timer");
+        const elapsed = timerEl ? timerEl.textContent : "";
+        const label = isCancelled ? "Đã dừng" : "Lỗi thực thi";
+        titleDiv.innerHTML = `
+          <span class="thinking-sparkle ${isCancelled ? 'cancelled' : 'failed'}">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <circle cx="12" cy="12" r="10"></circle>
+              <line x1="15" y1="9" x2="9" y2="15"></line>
+              <line x1="9" y1="9" x2="15" y2="15"></line>
+            </svg>
+          </span>
+          <span class="thinking-label-completed">${label}</span>
+          ${elapsed ? `<span class="thinking-timer">${elapsed}</span>` : ""}
+          <span class="thinking-task-sep">•</span>
+          <span class="thinking-task-text">${escapeHtml(errorMsg)}</span>
+        `;
+      }
+      const activeNode = acc.querySelector(".thinking-node.active");
+      if (activeNode) {
+        activeNode.remove();
+      }
+      const dots = acc.querySelector(".thinking-dots-anim");
+      if (dots) dots.style.display = "none";
+      const sparkle = acc.querySelector(".thinking-sparkle");
+      if (sparkle) {
+        sparkle.classList.add("completed");
+        const svg = sparkle.querySelector("svg");
+        if (svg) svg.style.animation = "none";
+      }
+    }
+
+    const container = messageCard.querySelector(".agent-response-container");
+    if (container) {
+      let statusBox = container.querySelector(".agent-status-box");
+      if (!statusBox) {
+        statusBox = document.createElement("div");
+        statusBox.className = "agent-status-box agent-output-block";
+        statusBox.style.marginTop = "10px";
+        container.appendChild(statusBox);
+      }
+      statusBox.innerHTML = `
+        <div class="direct-qa-view" style="padding: 12px 16px; background: ${isCancelled ? '#f8fafc' : '#fef2f2'}; border-left: 3px solid ${isCancelled ? '#94a3b8' : '#ef4444'}; border-radius: 8px;">
+          <p class="text-sm ${isCancelled ? 'text-neutral-500' : 'text-red-700'}" style="margin: 0; font-size: 13px; font-weight: 500;">${escapeHtml(errorMsg)}</p>
+        </div>
+      `;
+    }
+  }
+
+  // ==================== 6. RENDER FINAL ANSWER ====================
+  function buildFigureBoxPayload(ref) {
+    if (!ref || typeof ref !== "object") return null;
+    if (!ref.bbox && !ref.pdfjs_region) return null;
+    return {
+      bbox: Array.isArray(ref.bbox) ? ref.bbox : null,
+      pdfjs_region: ref.pdfjs_region && typeof ref.pdfjs_region === "object" ? ref.pdfjs_region : null,
+      label: ref.label || "Hình trích xuất",
+      figure_id: ref.figure_id || "",
+    };
+  }
+
+  function normalizeFigureCaptionText(raw) {
+    return String(raw || "")
+      .replace(/ﬁ/g, "fi")
+      .replace(/ﬂ/g, "fl")
+      .replace(/ﬀ/g, "ff")
+      .replace(/ﬃ/g, "ffi")
+      .replace(/ﬄ/g, "ffl")
+      .replace(/þ/g, "+")
+      .replace(/\(\s*\+\s*/g, "(+ ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  function appendAnswerFigures(container, figures, options = {}) {
+    if (!container || !Array.isArray(figures)) return;
+    const singleDoc = Boolean(options && options.singleDoc);
+    for (const ref of figures) {
+      if (!ref || typeof ref.document_id !== "string" || !ref.document_id
+          || /[/\\]/.test(ref.document_id) || /^\.{1,2}$/.test(ref.document_id)
+          || !/^[\w-]+$/.test(ref.figure_id || "")
+          || !Number.isSafeInteger(ref.page) || ref.page < 1) continue;
+      const base = "/api/documents/" + encodeURIComponent(ref.document_id);
+      const src = base + "/figures/" + encodeURIComponent(ref.figure_id);
+      const cleanCaption = normalizeFigureCaptionText(ref.caption || ref.label || "");
+      const figureBox = buildFigureBoxPayload(ref);
+      const openFramedFigure = (ev) => {
+        if (ev) {
+          ev.preventDefault();
+          ev.stopPropagation();
+        }
+        jumpToPdfPage(ref.page, ref.document_id, cleanCaption, {
+          exactDocument: false,
+          figureBox,
+        });
+      };
+
+      const figure = document.createElement("figure");
+      figure.className = "answer-figure";
+      const img = document.createElement("img");
+      img.alt = cleanCaption || "Hình trích từ tài liệu";
+      img.title = "Nhấn để mở trang PDF gốc và đóng khung vùng ảnh này";
+      img.loading = "lazy";
+      img.addEventListener("click", openFramedFigure);
+      img.addEventListener("error", () => {
+        img.hidden = true;
+        const message = document.createElement("span");
+        message.textContent = "Không tải được hình gốc.";
+        figure.prepend(message);
+      }, { once: true });
+      img.src = src;
+
+      const caption = document.createElement("figcaption");
+      if (cleanCaption) {
+        const titleSpan = document.createElement("span");
+        titleSpan.textContent = cleanCaption;
+        caption.append(titleSpan);
+      }
+      const locateLink = document.createElement("a");
+      locateLink.href = base + "/file#page=" + ref.page;
+      locateLink.className = "figure-locate-link";
+      locateLink.title = "Nhấn để mở trang PDF gốc với khung viền nổi bật quanh ảnh";
+      locateLink.textContent = singleDoc
+        ? ("Đóng khung trên PDF · Trang " + ref.page)
+        : ("Đóng khung trên PDF · " + (ref.document_name || "PDF") + " (Trang " + ref.page + ")");
+      locateLink.addEventListener("click", openFramedFigure);
+      caption.append(locateLink);
+
+      const extLink = document.createElement("a");
+      extLink.href = base + "/file#page=" + ref.page;
+      extLink.target = "_blank";
+      extLink.rel = "noopener noreferrer";
+      extLink.className = "figure-ext-link";
+      extLink.title = "Mở file PDF trong tab mới";
+      extLink.textContent = "↗";
+      caption.append(extLink);
+
+      figure.append(img, caption);
+      container.append(figure);
+    }
+  }
+
+  function renderFinalAnswer(messageCard, data, query, finalElapsed = null) {
+    if (!messageCard) return;
+    const container = messageCard.querySelector(".agent-response-container");
+    if (!container) return;
+    const rawEvidence = data?.result?.evidence ?? data?.evidence ?? data?.evidence_spans;
+    const evidence = Array.isArray(rawEvidence) ? rawEvidence : [];
+    const figures = data?.result?.figures ?? data?.figures ?? [];
+    const citations = readCitationReferences(data, evidence, figures);
+    const singleDoc = isSingleDocumentMode(data, citations, evidence);
+
+    try {
+      const acc = messageCard.querySelector(".thinking-accordion");
+      if (acc) {
+        acc.classList.remove("open");
+        try { updateThinkingTraces(messageCard, data, null, true, finalElapsed); } catch (e) {}
+        const titleDiv = acc.querySelector(".thinking-title");
+        if (titleDiv) {
+          const durationSec = computeRunDurationSeconds(data, finalElapsed);
+          const timeStr = durationSec ? `${durationSec}s` : "";
+          const runMode = resolveRunExecutionMode(data, messageCard);
+          const modeLabel = MODE_LABELS[runMode] || (runMode ? runMode.toUpperCase() : "");
+          const modeSuffix = modeLabel ? ` • <strong>${modeLabel}</strong>` : "";
+          const labelHtml = timeStr
+            ? `<span class="thinking-label-completed">Thought for</span><span class="thinking-timer">${timeStr}</span>`
+            : `<span class="thinking-label-completed">Quá trình suy luận</span>`;
+          titleDiv.innerHTML = `
+            <span class="thinking-sparkle completed">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+              </svg>
+            </span>
+            ${labelHtml}
+            <span class="thinking-task-sep">•</span>
+            <span class="thinking-task-text">Đã hoàn tất xử lý và đối soát${modeSuffix}</span>
+          `;
+        }
+      }
+
+      try { updateSidecarEvidence(evidence, figures); } catch (e) { console.warn("updateSidecarEvidence:", e); }
+
+      const report = (data && (data.report || data.final_report || (data.result && data.result.report))) || "";
+      if (report) {
+        const reportPane = document.getElementById("sidecarReportPane");
+        if (reportPane) {
+          try {
+            const rawSidecar = report
+              .split("<!-- DUAL_REPORT_SPLIT -->")[0]
+              .replace(/^###\s*Câu trả lời Trực tiếp\s*$/gim, "")
+              .replace(/^>\s*\*\*Câu trả lời (?:trực tiếp|Trực tiếp):\*\*\s*/gim, "")
+              .trim();
+            const cleanReportForSidecar = singleDoc ? stripSingleDocFilenameCitations(rawSidecar) : rawSidecar;
+            reportPane.innerHTML = `
+              <div class="sidecar-report-content report-markdown-view">
+                ${renderMarkdown(cleanReportForSidecar, citations, { singleDoc })}
+              </div>
+            `;
+            appendAnswerFigures(reportPane.firstElementChild, figures, { singleDoc });
+          } catch (e) { console.warn("sidecarReportPane render:", e); }
+        }
+      }
+
+      // 1. Extract the clean conversational AI answer (never dump raw dual-report chrome, repeated titles, or audit ledger)
+      const rawReportClean = (report || "").replace(/<!--\s*DUAL_REPORT_SPLIT\s*-->[\s\S]*$/i, "").trim();
+
+      // Detect leading low-confidence notice & verification status for a sleek top callout banner
+      let confidenceNotice = "";
+      let reportWithoutNotice = rawReportClean;
+      const confMatch = reportWithoutNotice.match(
+        /^(?:>\s*)?(?:\*\*)?(?:Độ\s+tin\s+cậy\s+thấp|Low\s+confidence)\.?(?:\*\*)?[^\n]*\s*\n+/i
+      );
+      if (confMatch) {
+        confidenceNotice = confMatch[0].replace(/^>\s*/, "").replace(/\*\*/g, "").trim();
+        reportWithoutNotice = reportWithoutNotice.slice(confMatch[0].length).trim();
+      }
+      const statusMatch = reportWithoutNotice.match(
+        />\s*\*\*(?:Trạng thái Thẩm định|Verification Status):\*\*\s*\[`?([A-Z_]+)`?\]/i
+      );
+      const reportStatusCode = (statusMatch ? statusMatch[1] : ((data && data.answer_status) || "")).toUpperCase();
+
+      let mainAnswer = "";
+      const sec1Match = reportWithoutNotice.match(
+        /##\s*1\.\s*(?:Nội\s*dung\s*Trả\s*lời(?:\s*&\s*Luận\s*điểm\s*Đã\s*Xác\s*minh)?|Verified\s*Answer(?:\s*&\s*Key\s*Findings)?|Tóm\s*tắt\s*Tổng\s*quan|Executive\s*Summary)[^\n]*\n([\s\S]*?)(?=\n##\s*[2-9]\.|\n#\s+[A-ZÀ-ỸĐ0-9]|\n<!--|$)/i
+      );
+      const directAnsMatch = reportWithoutNotice.match(
+        /(?:>\s*\*\*Câu trả lời Trực tiếp:\*\*|###\s*Câu trả lời Trực tiếp)[\s\*]*([\s\S]*?)(?=\n---|##\s*1|$)/i
+      );
+
+      if (sec1Match && sec1Match[1].trim() && !sec1Match[1].includes("Thông tin nghiên cứu học thuật xác thực liên quan đến: tóm tắt.")) {
+        mainAnswer = sec1Match[1].trim();
+      } else if (directAnsMatch && directAnsMatch[1].trim()) {
+        mainAnswer = directAnsMatch[1].trim();
+      } else if (reportWithoutNotice) {
+        // Figure reports or custom single-section answers: strip repeated report title, raw status line, and trailing reference bibliography
+        const stripped = reportWithoutNotice
+          .replace(/^#\s+(?:Báo cáo Nghiên cứu|Research Report|Thông báo Hệ thống|System Notice)[^\n]*\n+/i, "")
+          .replace(/^>\s*\*\*(?:Trạng thái Thẩm định|Verification Status|Trạng thái|Status):\*\*[^\n]*\n+/im, "")
+          .replace(/^-{3,}\s*\n+/m, "")
+          .replace(/\n+(?:###?\s*(?:Nguồn trích dẫn PDF|PDF Evidence References|2\.\s*Danh mục Tài liệu Trích dẫn|2\.\s*Evidence References)[\s\S]*)$/i, "")
+          .trim();
+        mainAnswer = stripped || ((data && data.answer && data.answer.trim()) ? data.answer.trim() : "");
+      }
+
+      if (!mainAnswer && data && data.answer && data.answer.trim()) {
+        mainAnswer = data.answer.trim();
+      }
+      if (!mainAnswer) {
+        const claims = (data && data.verified_claims) || [];
+        if (claims.length > 0) {
+          mainAnswer = claims.map((c, i) => `${i + 1}. ${c.claim || c.text || c.evidence}`).join("\n\n");
+        } else {
+          mainAnswer = "Đã thẩm định và hoàn tất quy trình nghiên cứu.";
+        }
+      }
+
+      // Format multi-claim flat walls of plain prose into a crisp lead paragraph + clean bullet list
+      // (NEVER bulletize when lists, headings, blockquotes, code blocks, tables, or `$$` display equations exist)
+      if (mainAnswer && !/^(?:\s*[-\*•]|\s*\d+\.\s|\s*#|\s*>|\s*```|\s*\||\s*\$\$)/m.test(mainAnswer) && !mainAnswer.includes("$$")) {
+        const blocks = mainAnswer.split(/\n{2,}/).map(b => b.trim()).filter(Boolean);
+        if (blocks.length >= 3) {
+          mainAnswer = blocks[0] + "\n\n" + blocks.slice(1).map(b => `- ${b}`).join("\n");
+        }
+      }
+
+      let statusCalloutHtml = "";
+      if (confidenceNotice || reportStatusCode === "INSUFFICIENT_EVIDENCE" || reportStatusCode === "NOT_FOUND_IN_DOCUMENT") {
+        const calloutText = confidenceNotice || "Bằng chứng trong tài liệu hiện tại chưa đủ để xác nhận toàn bộ câu trả lời.";
+        statusCalloutHtml = `
+          <div class="chat-status-callout callout-warn">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0; margin-top:1px;">
+              <circle cx="12" cy="12" r="10"></circle><line x1="12" y1="8" x2="12" y2="12"></line><line x1="12" y1="16" x2="12.01" y2="16"></line>
+            </svg>
+            <span>${escapeHtml(calloutText)}</span>
+          </div>
+        `;
+      } else if (reportStatusCode === "CLARIFICATION_NEEDED") {
+        statusCalloutHtml = `
+          <div class="chat-status-callout callout-info">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0; margin-top:1px;">
+              <circle cx="12" cy="12" r="10"></circle><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"></path><line x1="12" y1="17" x2="12.01" y2="17"></line>
+            </svg>
+            <span>Cần làm rõ thêm phạm vi câu hỏi hoặc tài liệu mục tiêu.</span>
+          </div>
+        `;
+      }
+
+      const displayAnswer = singleDoc ? stripSingleDocFilenameCitations(mainAnswer) : mainAnswer;
+      const exportQuestion = (query || (data && data.question) || "Kết quả Nghiên cứu").trim();
+      const exportMarkdownText = exportQuestion
+        ? `# ${exportQuestion}\n\n${displayAnswer}`
+        : displayAnswer;
+
+      const card = document.createElement("div");
+      card.className = "agent-output-block";
+      card.innerHTML = `
+        <!-- Chatbot AI Primary Answer -->
+        <div class="chatbot-answer-container">
+          ${statusCalloutHtml}
+          <div class="chatbot-answer-body">
+            ${renderMarkdown(displayAnswer, citations, { singleDoc })}
+          </div>
+
+          <!-- Chatbot Action Toolbar (Feedback, Reload, Copy, Export MD/PDF) -->
+          <div class="chat-action-bar">
+            <div class="chat-action-left">
+              <button type="button" class="chat-act-btn btn-like" data-action="like" title="Đánh giá hữu ích" aria-label="Hữu ích">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 9V5a3 3 0 0 0-3-3l-4 9v11h11.28a2 2 0 0 0 2-1.7l1.38-9a2 2 0 0 0-2-2.3zM7 22H4a2 2 0 0 1-2-2v-7a2 2 0 0 1 2-2h3"></path></svg>
+              </button>
+              <button type="button" class="chat-act-btn btn-dislike" data-action="dislike" title="Báo chưa chính xác" aria-label="Chưa chuẩn">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 15v4a3 3 0 0 0 3 3l4-9V2H5.72a2 2 0 0 0-2 1.7l-1.38 9a2 2 0 0 0 2 2.3zm7-13h3a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-3"></path></svg>
+              </button>
+              <button type="button" class="chat-act-btn btn-reload" data-action="reload" title="Tạo lại câu trả lời" aria-label="Tạo lại câu trả lời">
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"></polyline><polyline points="1 20 1 14 7 14"></polyline><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"></path></svg>
+              </button>
+              <span class="chat-action-divider" aria-hidden="true"></span>
+              <button type="button" class="chat-act-pill btn-copy" data-action="copy" title="Sao chép câu trả lời" aria-label="Sao chép câu trả lời">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"></rect><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path></svg>
+                <span>Sao chép</span>
+              </button>
+            </div>
+            <div class="chat-action-right">
+              <button type="button" class="chat-act-pill btn-export-md" data-action="export-md" title="Tải kết quả dạng Markdown (.md)" aria-label="Tải Markdown">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+                <span>.MD</span>
+              </button>
+              <button type="button" class="chat-act-pill btn-export-pdf" data-action="export-pdf" title="In / Xuất kết quả dạng PDF (.pdf)" aria-label="Xuất PDF">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M6 9V2h12v7"></path><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8"></rect></svg>
+                <span>.PDF</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      appendAnswerFigures(card.querySelector(".chatbot-answer-body"), figures, { singleDoc });
+
+      // Like / Dislike feedback state persisted per runId
+      const feedbackKey = `researchdesk_feedback_${(data && data.id) || query || "default"}`;
+      const likeBtn = card.querySelector(".btn-like");
+      const dislikeBtn = card.querySelector(".btn-dislike");
+      const syncFeedbackButtons = (val) => {
+        if (likeBtn) likeBtn.classList.toggle("active-like", val === "like");
+        if (dislikeBtn) dislikeBtn.classList.toggle("active-dislike", val === "dislike");
+      };
+      try {
+        syncFeedbackButtons(localStorage.getItem(feedbackKey) || "");
+      } catch (_) {}
+
+      if (likeBtn) {
+        likeBtn.addEventListener("click", () => {
+          const next = likeBtn.classList.contains("active-like") ? "" : "like";
+          try {
+            if (next) localStorage.setItem(feedbackKey, next);
+            else localStorage.removeItem(feedbackKey);
+          } catch (_) {}
+          syncFeedbackButtons(next);
+          if (next) showToast("Cảm ơn đánh giá hữu ích của bạn!", "success", 2000);
+        });
+      }
+      if (dislikeBtn) {
+        dislikeBtn.addEventListener("click", () => {
+          const next = dislikeBtn.classList.contains("active-dislike") ? "" : "dislike";
+          try {
+            if (next) localStorage.setItem(feedbackKey, next);
+            else localStorage.removeItem(feedbackKey);
+          } catch (_) {}
+          syncFeedbackButtons(next);
+          if (next) showToast("Đã ghi nhận phản hồi để cải thiện độ chính xác.", "info", 2200);
+        });
+      }
+
+      // Reload / regenerate button
+      const reloadBtn = card.querySelector(".btn-reload");
+      if (reloadBtn) {
+        reloadBtn.addEventListener("click", () => {
+          if (sendBtn && sendBtn.classList.contains("running")) {
+            showToast("Đang xử lý một yêu cầu khác. Vui lòng đợi hoặc bấm Dừng trước.", "warn");
+            return;
+          }
+          const retryQuery = (query || (data && data.question) || "").trim();
+          if (!retryQuery) {
+            showToast("Không tìm thấy câu hỏi gốc để chạy lại.", "warn");
+            return;
+          }
+          showToast("Đang tạo lại câu trả lời...", "info", 1800);
+          submitQuery(retryQuery);
+        });
+      }
+
+      // Export Markdown button
+      const exportMdBtn = card.querySelector(".btn-export-md");
+      if (exportMdBtn) {
+        exportMdBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const blob = new Blob([exportMarkdownText || report], { type: "text/markdown;charset=utf-8" });
+          const link = document.createElement("a");
+          link.href = URL.createObjectURL(blob);
+          link.download = `ket_qua_nghien_cuu_${new Date().toISOString().slice(0, 10)}.md`;
+          document.body.appendChild(link);
+          link.click();
+          document.body.removeChild(link);
+          URL.revokeObjectURL(link.href);
+          showToast("Đã tải xuống tệp Markdown (.md)", "success", 2000);
+        });
+      }
+
+      // Export PDF button (Print layout with full KaTeX & Academic CSS)
+      const exportPdfBtn = card.querySelector(".btn-export-pdf");
+      if (exportPdfBtn) {
+        exportPdfBtn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const bodyPane = card.querySelector(".chatbot-answer-body");
+          const rawHtml = bodyPane ? bodyPane.innerHTML : "";
+          const safeTitle = escapeHtml(exportQuestion || "Kết quả Nghiên cứu Khoa học");
+          const sanitizedHtml = (typeof DOMPurify !== "undefined" && DOMPurify.sanitize)
+            ? DOMPurify.sanitize(rawHtml, { FORBID_TAGS: ["script", "iframe", "object", "embed"] })
+            : rawHtml.replace(/<script\b[^<]*(?:(?!<\/script>)<[^<]*)*<\/script>/gi, "")
+                     .replace(/<iframe\b[^<]*(?:(?!<\/iframe>)<[^<]*)*<\/iframe>/gi, "");
+
+          const printWin = window.open("", "_blank", "width=880,height=920");
+          if (printWin) {
+            const printDate = new Date().toLocaleDateString("vi-VN", { year: "numeric", month: "long", day: "numeric" });
+            printWin.document.write(`
+              <!DOCTYPE html>
+              <html lang="vi">
+              <head>
+                <meta charset="utf-8">
+                <title>${safeTitle}</title>
+                <link rel="preconnect" href="https://fonts.googleapis.com">
+                <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+                <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=STIX+Two+Text:ital,wght@0,400..700;1,400..700&display=swap" rel="stylesheet">
+                <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
+                <style>
+                  body {
+                    font-family: "STIX Two Text", "Latin Modern Roman", "CMU Serif", "Cambria", "Georgia", "Times New Roman", serif;
+                    max-width: 720px;
+                    margin: 0 auto;
+                    padding: 36px 40px;
+                    color: #111111;
+                    line-height: 1.64;
+                    font-size: 11.5pt;
+                    font-kerning: normal;
+                    font-variant-ligatures: common-ligatures contextual;
+                    font-feature-settings: "kern" 1, "liga" 1, "clig" 1;
+                    text-rendering: optimizeLegibility;
+                  }
+                  .latex-doc-header { text-align: center; margin-bottom: 22px; padding-bottom: 14px; border-bottom: 1.5pt solid #111111; }
+                  .latex-doc-header h1 { font-size: 16.5pt; font-weight: 700; line-height: 1.32; margin: 0 0 6px 0; color: #09090b; border: none; padding: 0; }
+                  .latex-doc-meta { font-size: 9.5pt; font-style: italic; color: #52525b; }
+                  h1 { font-size: 15pt; font-weight: 700; border-bottom: 1.2pt solid #18181b; padding-bottom: 4px; margin: 18px 0 10px; color: #09090b; }
+                  h2 { font-size: 13pt; font-weight: 700; margin: 18px 0 8px; color: #09090b; border-bottom: 0.6pt solid #d4d4d8; padding-bottom: 3px; }
+                  h3 { font-size: 11.8pt; font-weight: 700; margin: 14px 0 6px; color: #18181b; }
+                  h4 { font-size: 11pt; font-weight: 700; font-style: italic; margin: 11px 0 5px; color: #27272a; }
+                  p { margin: 0 0 9pt; text-align: justify; hyphens: auto; color: #111111; }
+                  li { margin-bottom: 5pt; line-height: 1.6; color: #111111; }
+                  strong { font-weight: 700; color: #09090b; }
+                  table { width: 100%; border-collapse: collapse; margin: 14px 0; font-size: 10pt; font-variant-numeric: lining-nums tabular-nums; border-top: 1.4pt solid #111111; border-bottom: 1.4pt solid #111111; page-break-inside: auto; }
+                  tr { page-break-inside: avoid; }
+                  th { padding: 6px 9px; text-align: left; font-weight: 700; color: #09090b; background: transparent; border-bottom: 0.8pt solid #3f3f46; }
+                  td { padding: 6px 9px; text-align: left; vertical-align: top; border-bottom: 0.4pt solid #e4e4e7; }
+                  tr:last-child td { border-bottom: none; }
+                  blockquote { border-left: 2pt solid #27272a; margin: 12px 0; padding: 7px 14px; background: #fafaf9; font-style: italic; color: #27272a; }
+                  code { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace; background: #f4f4f5; padding: 1px 4px; font-size: 9pt; border-radius: 3px; }
+                  pre { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace; background: #fafaf9; border: 0.6pt solid #e4e4e7; border-left: 2pt solid #27272a; padding: 10px 12px; font-size: 9pt; line-height: 1.5; overflow-x: auto; page-break-inside: avoid; }
+                  .math-block { margin: 11px 0; padding: 8px 12px; text-align: center; page-break-inside: avoid; }
+                  .katex { font-size: 1.0em; }
+                  .status-pill { display: inline-block; font-family: "Inter", sans-serif; padding: 1px 7px; border-radius: 999px; font-size: 8.5pt; font-weight: 600; background: #f1f5f9; border: 0.6pt solid #cbd5e1; }
+                  .status-pill-ok { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
+                  .inline-citation-badge { display: inline-block; font-family: "Inter", sans-serif; padding: 0.5px 6px; border-radius: 999px; font-size: 8.5pt; background: #f4f4f5; border: 0.6pt solid #d4d4d8; color: #3f3f46; }
+                  .answer-figure { margin: 14px 0; text-align: center; page-break-inside: avoid; }
+                  .answer-figure img { max-width: 100%; max-height: 420px; border: 0.6pt solid #d4d4d8; border-radius: 4px; }
+                  .answer-figure figcaption { margin-top: 6px; font-size: 9.8pt; color: #27272a; }
+                  .figure-locate-link, .figure-ext-link { display: none; }
+                  @media print { body { max-width: none; padding: 0; } @page { size: A4; margin: 2.2cm; } }
+                </style>
+              </head>
+              <body>
+                <header class="latex-doc-header">
+                  <h1>${safeTitle}</h1>
+                  <div class="latex-doc-meta">ResearchDesk · Báo cáo Nghiên cứu · ${escapeHtml(printDate)}</div>
+                </header>
+                ${sanitizedHtml}
+                <script>
+                  window.onload = function() {
+                    const triggerPrint = () => setTimeout(() => { window.print(); }, 250);
+                    if (document.fonts && document.fonts.ready) {
+                      document.fonts.ready.then(triggerPrint).catch(triggerPrint);
+                    } else {
+                      triggerPrint();
+                    }
+                  };
+                <\/script>
+              </body>
+              </html>
+            `);
+            printWin.document.close();
+          } else {
+            showToast("Trình duyệt đang chặn cửa sổ pop-up in PDF.", "warn");
+          }
+        });
+      }
+
+      const checkSvgHtml = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"></polyline></svg>';
+
+      // Copy primary answer button with checkmark swap + toast
+      const copyBtn = card.querySelector(".btn-copy");
+      if (copyBtn) {
+        const origHtml = copyBtn.innerHTML;
+        copyBtn.addEventListener("click", async () => {
+          await copyTextToClipboard(displayAnswer);
+          copyBtn.title = "Đã sao chép";
+          copyBtn.classList.add("copied");
+          copyBtn.innerHTML = `${checkSvgHtml}<span>Đã chép</span>`;
+          showToast("Đã sao chép câu trả lời", "success", 1900);
+          setTimeout(() => {
+            copyBtn.title = "Sao chép câu trả lời";
+            copyBtn.classList.remove("copied");
+            copyBtn.innerHTML = origHtml;
+          }, 1800);
+        });
+      }
+
+      container.appendChild(card);
+      card.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (err) {
+      console.error("[ResearchDesk] Critical error in renderFinalAnswer:", err);
+      const fallbackCard = document.createElement("div");
+      fallbackCard.className = "agent-output-block";
+      const fallbackRaw = (data && (data.final_report || data.report || data.answer)) || "Đã thẩm định và hoàn tất nghiên cứu.";
+      const fallbackText = singleDoc ? stripSingleDocFilenameCitations(fallbackRaw) : fallbackRaw;
+      fallbackCard.innerHTML = `
+        <div class="chatbot-answer-container" style="padding:14px; background:#ffffff; border-radius:8px; line-height:1.6;">
+          <div class="chatbot-answer-body">
+            ${renderMarkdown(fallbackText, citations, { singleDoc })}
+          </div>
+        </div>
+      `;
+      container.appendChild(fallbackCard);
+      appendAnswerFigures(fallbackCard.querySelector(".chatbot-answer-body"), figures, { singleDoc });
+      fallbackCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
+  }
+
+  // ==================== 7. UPDATE SIDECAR EVIDENCE ====================
+  function renderSidecarQuoteHtml(rawQuote) {
+    const quoteStr = String(rawQuote || "").trim();
+    if (!quoteStr) return "";
+    const hasMath = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]|(?<!\\)\$[^$\n]+?\$|\\\([\s\S]+?\\\)/.test(quoteStr);
+    if (!hasMath) {
+      return `“${escapeHtml(quoteStr)}”`;
+    }
+    const mathTokens = [];
+    const renderPiece = (expr, displayMode) => {
+      const idx = mathTokens.length;
+      const cleaned = normalizeUnicodeMathForKatex((expr || "").trim());
+      let html = "";
+      if (typeof window !== "undefined" && window.katex && typeof window.katex.renderToString === "function") {
+        try {
+          html = window.katex.renderToString(cleaned, { displayMode, throwOnError: false });
+          html = displayMode
+            ? `<div class="ev-math-block">${html}</div>`
+            : `<span class="ev-math-inline">${html}</span>`;
+        } catch (_err) {
+          html = "";
+        }
+      }
+      if (!html) {
+        html = displayMode
+          ? `<div class="ev-math-block">${escapeHtml(cleaned)}</div>`
+          : `<code class="mono-code">${escapeHtml(cleaned)}</code>`;
+      }
+      const tok = `@@EVMATH${idx}@@`;
+      mathTokens.push({ tok, html });
+      return tok;
+    };
+    let staged = quoteStr.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (_m, d1, d2) => renderPiece(d1 || d2, true));
+    staged = staged.replace(/(?<!\\)\$([^\$\n]+?)\$|\\\(([\s\S]+?)\\\)/g, (_m, i1, i2) => renderPiece(i1 || i2, false));
+    // Also render bare LaTeX symbols in Vision equation legends (e.g. `\widehat{m}_t`, `\beta_1`, `\theta_t`, `\epsilon`)
+    staged = staged.replace(
+      /\\(?:widehat|widetilde|hat|tilde|bar|mathbf|mathcal|mathbb|sqrt|alpha|beta|gamma|delta|epsilon|varepsilon|theta|lambda|mu|sigma|tau|phi|psi|omega|nabla|partial)(?:\{[^{}]+\})*(?:[_^](?:\{[^{}]+\}|\\[a-zA-Z]+|[A-Za-z0-9]+))*/g,
+      (bareSym) => renderPiece(bareSym, false)
+    );
+    // Also render bare single-letter math subscript/superscript symbols in legends (e.g. `g_t`, `m_t`, `v_t`, `x_i`)
+    // while strictly skipping `@@EVMATH0@@` placeholders and multi-letter `snake_case` identifiers
+    staged = staged.replace(
+      /@@EVMATH\d+@@|(?<![A-Za-z0-9_\\])([A-Za-z](?:_(?:\{[^{}]+\}|[A-Za-z0-9]+)|\^(?:\{[^{}]+\}|[A-Za-z0-9]+))+)(?![A-Za-z0-9_])/g,
+      (m, bareVar) => bareVar ? renderPiece(bareVar, false) : m
+    );
+    let safe = escapeHtml(staged);
+    mathTokens.forEach(({ tok, html }) => {
+      safe = safe.replace(tok, () => html);
+    });
+    return safe;
+  }
+
+  function cleanDisplayDocTitle(rawTitle) {
+    return String(rawTitle || "")
+      .replace(/^(?:gemini|doc)_corpus_[a-f0-9]+_/i, "")
+      .replace(/^(?:gemini|doc)_[a-f0-9]+_/i, "")
+      .replace(/\.(?:pdf|md|txt)$/i, "")
+      .replace(/_/g, " ")
+      .trim();
+  }
+
+  function syncSidecarHeaderFromEvidence(evidence) {
+    const sidecarDocTitle = document.getElementById("sidecarDocTitle");
+    if (!sidecarDocTitle) return;
+    if (evidence && evidence.length > 0) {
+      const seenLabels = [];
+      const seenKeys = new Set();
+      for (const ev of evidence) {
+        const docId = ev.document_id || ev.doc_id || ev.filename || "";
+        const docObj = docId ? resolveTargetDocument(docId) : null;
+        const rawTitle = (docObj && (docObj.title || docObj.name)) || ev.doc_title || ev.title || docId || "";
+        const label = cleanDisplayDocTitle(rawTitle);
+        const key = label.toLowerCase();
+        if (label && !seenKeys.has(key)) {
+          seenKeys.add(key);
+          seenLabels.push(label);
+        }
+      }
+      if (seenLabels.length >= 2) {
+        const summaryTitle = seenLabels.length === 2
+          ? `${seenLabels[0]} + ${seenLabels[1]}`
+          : `${seenLabels[0]} + ${seenLabels[1]} (+${seenLabels.length - 2})`;
+        sidecarDocTitle.textContent = summaryTitle;
+        sidecarDocTitle.title = `Đối soát ${seenLabels.length} tài liệu: ${seenLabels.join(", ")}`;
+        return;
+      }
+      if (seenLabels.length === 1) {
+        const rawPage = Number(evidence[0].page ?? evidence[0].page_no);
+        const pageSuffix = Number.isSafeInteger(rawPage) && rawPage > 0 ? ` • Trang ${rawPage}` : "";
+        sidecarDocTitle.textContent = `${seenLabels[0]}${pageSuffix}`;
+        sidecarDocTitle.title = `${seenLabels[0]}${pageSuffix}`;
+        return;
+      }
+    }
+    const selectedIds = Array.from(state.checkedDocIds || []);
+    if (selectedIds.length === 1) {
+      const docObj = resolveTargetDocument(selectedIds[0]);
+      if (docObj) {
+        const displayTitle = cleanDisplayDocTitle(docObj.title || docObj.name) || "Tài liệu học thuật";
+        sidecarDocTitle.textContent = displayTitle;
+        sidecarDocTitle.title = displayTitle;
+        return;
+      }
+    } else if (selectedIds.length > 1) {
+      const names = selectedIds
+        .map(id => {
+          const d = resolveTargetDocument(id);
+          return d ? cleanDisplayDocTitle(d.title || d.name) : "";
+        })
+        .filter(Boolean);
+      const multiLabel = names.length >= 2
+        ? (names.length === 2 ? `${names[0]} + ${names[1]}` : `${names[0]} + ${names[1]} (+${names.length - 2})`)
+        : `So sánh ${selectedIds.length} tài liệu`;
+      sidecarDocTitle.textContent = multiLabel;
+      sidecarDocTitle.title = names.length ? `Đang đối soát: ${names.join(", ")}` : `Đang đối soát ${selectedIds.length} tài liệu`;
+    }
+  }
+
+  function matchFigureForEvidence(ev, figuresList) {
+    const figs = Array.isArray(figuresList) ? figuresList : [];
+    if (!figs.length || !ev) return null;
+    const chunkId = String(ev.chunk_id || ev.source_unit_id || ev.unit_id || "");
+    if (chunkId.startsWith("fig-")) {
+      const figId = chunkId.split(":")[0];
+      const exact = figs.find(f => f && f.figure_id === figId);
+      if (exact) return buildFigureBoxPayload(exact);
+    }
+    const rawPage = Number(ev.page ?? ev.page_no);
+    const quoteStr = String(ev.quote || ev.text || "").trim();
+    const isFigQuote = /^(?:fig(?:ure)?\.?|hình(?:\s+vẽ)?|biểu\s+đồ|sơ\s+đồ)\s*[A-Z]?\d+/i.test(quoteStr)
+      || /\b(?:illustrated\s+in|shown\s+in)\s+fig(?:ure)?\.?\s*[A-Z]?\d+/i.test(quoteStr);
+    if (isFigQuote && Number.isSafeInteger(rawPage) && rawPage > 0) {
+      const evDocKey = normalizeDocLookupKey(ev.document_id || ev.doc_id || ev.filename || "");
+      const pageMatch = figs.find(f => {
+        if (!f || Number(f.page) !== rawPage) return false;
+        if (!evDocKey) return true;
+        const fDocKey = normalizeDocLookupKey(f.document_id || f.document_name || "");
+        return f.document_id === ev.document_id || !fDocKey || fDocKey === evDocKey || fDocKey.includes(evDocKey) || evDocKey.includes(fDocKey);
+      });
+      if (pageMatch) return buildFigureBoxPayload(pageMatch);
+    }
+    return null;
+  }
+
+  function updateSidecarEvidence(evidence, figures = []) {
+    const safeEvidence = Array.isArray(evidence) ? evidence : [];
+    const safeFigures = Array.isArray(figures) ? figures : [];
+    state.activeEvidence = safeEvidence;
+    state.activeFigures = safeFigures;
+    evidenceCountBadge.textContent = `${safeEvidence.length} trích dẫn`;
+    syncSidecarHeaderFromEvidence(safeEvidence);
+
+    if (!safeEvidence.length) {
+      sidecarEvidenceList.innerHTML = `
+        <div class="empty-sidecar">
+          <p>Không có trích dẫn trực tiếp nào cho câu hỏi này.</p>
+        </div>
+      `;
+      return;
+    }
+
+    const uniqueDocs = new Set(safeEvidence.map(ev => ev.document_id || ev.doc_id || ev.filename || "").filter(Boolean));
+    const showDocLabel = uniqueDocs.size > 1;
+
+    sidecarEvidenceList.innerHTML = safeEvidence.map((ev, idx) => {
+      const rawPage = parseInt(ev.page ?? ev.page_no, 10);
+      const pageNum = Number.isSafeInteger(rawPage) && rawPage > 0 ? rawPage : null;
+      const quoteStr = ev.quote || ev.text || '';
+      const docId = ev.document_id || ev.doc_id || ev.filename || "";
+      const docObj = docId ? resolveTargetDocument(docId) : null;
+      const shortDocName = ((docObj && (docObj.title || docObj.name)) || docId || "")
+        .replace(/^(?:gemini|doc)_[a-f0-9]+_/i, "")
+        .replace(/\.(?:pdf|md|txt)$/i, "")
+        .replace(/_/g, " ")
+        .trim();
+      let matchScore = 100;
+      if (typeof ev.score === 'number' && !isNaN(ev.score)) {
+        matchScore = Math.max(10, Math.min(100, Math.round(ev.score > 1 ? ev.score : ev.score * 100)));
+      } else if (typeof ev.confidence_score === 'number' && !isNaN(ev.confidence_score)) {
+        matchScore = Math.max(10, Math.min(100, Math.round(ev.confidence_score > 1 ? ev.confidence_score : ev.confidence_score * 100)));
+      }
+      const hasDisplayMath = /\$\$[\s\S]+?\$\$|\\\[[\s\S]+?\\\]/.test(quoteStr);
+      const matchedFig = matchFigureForEvidence(ev, safeFigures);
+      return `
+        <div class="evidence-card-mono" data-idx="${idx}" title="Nhấn để mở trang PDF gốc và đánh dấu vị trí trích dẫn">
+          <div class="ev-header">
+            <div class="ev-header-left">
+              <span class="ev-badge-mono">${matchScore}% Khớp</span>
+              ${matchedFig ? `<span class="ev-doc-chip" style="background:#fffbeb;border-color:#fde68a;color:#b45309;">Khung ${escapeHtml(matchedFig.label || "Hình")}</span>` : ""}
+              ${showDocLabel && shortDocName ? `<span class="ev-doc-chip" title="${escapeHtml(shortDocName)}">${escapeHtml(shortDocName.slice(0, 26))}</span>` : ""}
+            </div>
+            <span class="ev-page">${pageNum ? `Trang ${pageNum}` : "Chưa xác định trang"}</span>
+          </div>
+          <div class="ev-quote${hasDisplayMath ? " ev-quote-math" : ""}">${renderSidecarQuoteHtml(quoteStr)}</div>
+        </div>
+      `;
+    }).join("");
+
+    sidecarEvidenceList.querySelectorAll(".evidence-card-mono").forEach(card => {
+      card.addEventListener("click", () => {
+        const idx = Number(card.dataset.idx);
+        const ev = safeEvidence[idx];
+        if (!ev) return;
+        const parsedPage = parseInt(ev.page ?? ev.page_no, 10);
+        const pageNum = Number.isSafeInteger(parsedPage) && parsedPage > 0 ? parsedPage : 1;
+        const docId = ev.document_id || ev.doc_id || ev.filename || state.selectedDocId || null;
+        const regions = Array.isArray(ev.regions) && ev.regions.length
+          ? ev.regions
+          : (Array.isArray(ev.bbox) && ev.bbox.length >= 4 ? [{ page: pageNum, bbox: ev.bbox }] : []);
+        const figureBox = matchFigureForEvidence(ev, safeFigures);
+        jumpToPdfPage(pageNum, docId, ev.quote || ev.text || "", {
+          exactDocument: false,
+          regions,
+          figureBox,
+        });
+      });
+    });
+  }
+
+  function switchSidecarTab(targetTab) {
+    document.querySelectorAll(".sidecar-tabs .tab-btn").forEach(t => {
+      t.classList.toggle("active", t.dataset.tab === targetTab);
+    });
+    ["evidenceTab", "pdfViewerTab", "reportViewTab"].forEach(id => {
+      const el = document.getElementById(id);
+      if (el) {
+        const isActive = (id === targetTab);
+        el.classList.toggle("active", isActive);
+        el.style.display = isActive ? "flex" : "none";
+      }
+    });
+    if ((targetTab === "reportViewTab" || targetTab === "evidenceTab") && Array.isArray(state.activeEvidence) && state.activeEvidence.length > 0) {
+      syncSidecarHeaderFromEvidence(state.activeEvidence);
+    }
+  }
+
+  // ==================== PDF.JS TEXT LAYER & EXACT CITATION HIGHLIGHT OVERLAY ====================
+  let currentPdfDoc = null;
+  let currentPdfUrl = null;
+  let currentPdfPage = 1;
+  let currentPdfScale = 1.0;
+  let pdfAutoFitMode = true;
+  let currentHighlightPhrase = null;
+  let currentHighlightRegions = [];
+  let currentFigureBox = null;
+  let isPdfjsRendering = false;
+  let pdfRenderJobCounter = 0;
+  let activePdfCanvasTask = null;
+
+  function computePdfFitWidthScale(page, containerEl) {
+    const baseViewport = page.getViewport({ scale: 1.0 });
+    const rawW = (containerEl && containerEl.clientWidth)
+      || (sidecar && sidecar.clientWidth)
+      || 480;
+    const availW = Math.max(260, rawW - 28);
+    const ratio = availW / Math.max(1, baseViewport.width);
+    return Math.min(1.85, Math.max(0.55, Math.round(ratio * 100) / 100));
+  }
+
+  function syncPdfFitWidthButton() {
+    const fitBtn = document.getElementById("pdfFitWidthBtn");
+    if (fitBtn) fitBtn.classList.toggle("active", pdfAutoFitMode);
+  }
+
+  function normalizeDocLookupKey(str) {
+    if (!str) return "";
+    return String(str)
+      .replace(/^(?:gemini|doc)_corpus_[a-f0-9]+_/i, "")
+      .replace(/^(?:gemini|doc)_[a-f0-9]+_/i, "")
+      .replace(/^(?:gemini|doc)_/i, "")
+      .replace(/\.(?:pdf|md|txt)$/i, "")
+      .replace(/[_\s-]+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function resolveTargetDocument(docId) {
+    const docs = state.documents || [];
+    if (docId) {
+      const rawId = String(docId).trim();
+      const normKey = normalizeDocLookupKey(rawId);
+      // 1. Exact ID or name match
+      let found = docs.find(d => d.id === rawId || d.doc_id === rawId || d.name === rawId);
+      if (found) return found;
+      // 2. Normalized title/filename match
+      if (normKey) {
+        found = docs.find(d => {
+          const dNormId = normalizeDocLookupKey(d.id || "");
+          const dNormName = normalizeDocLookupKey(d.name || d.title || "");
+          return dNormId === normKey || dNormName === normKey ||
+                 (dNormId && (dNormId.includes(normKey) || normKey.includes(dNormId))) ||
+                 (dNormName && (dNormName.includes(normKey) || normKey.includes(dNormName)));
+        });
+        if (found) return found;
+      }
+    }
+    if (state.selectedDocId) {
+      const sel = docs.find(d => d.id === state.selectedDocId);
+      if (sel) return sel;
+    }
+    return docs[0] || null;
+  }
+
+  function computeOverlayRectFromDescriptor(desc, viewport, scale) {
+    if (!desc || !viewport) return null;
+    const regionObj = desc.pdfjs_region && typeof desc.pdfjs_region === "object" ? desc.pdfjs_region : desc;
+    const normBox = Array.isArray(regionObj.normalized_bbox) && regionObj.normalized_bbox.length >= 4
+      ? regionObj.normalized_bbox
+      : null;
+    if (normBox) {
+      const [nx0, ny0, nx1, ny1] = normBox.map(Number);
+      if ([nx0, ny0, nx1, ny1].every(Number.isFinite) && nx1 > nx0 && ny1 > ny0) {
+        return {
+          left: nx0 * viewport.width,
+          top: ny0 * viewport.height,
+          width: (nx1 - nx0) * viewport.width,
+          height: (ny1 - ny0) * viewport.height,
+        };
+      }
+    }
+    const rawBox = (Array.isArray(regionObj.visual_bbox) && regionObj.visual_bbox.length >= 4)
+      ? regionObj.visual_bbox
+      : ((Array.isArray(regionObj.bbox) && regionObj.bbox.length >= 4) ? regionObj.bbox : null);
+    if (rawBox) {
+      const [x0, y0, x1, y1] = rawBox.map(Number);
+      if ([x0, y0, x1, y1].every(Number.isFinite) && x1 > x0 && y1 > y0) {
+        const effScale = Number.isFinite(scale) && scale > 0 ? scale : 1.0;
+        return {
+          left: x0 * effScale,
+          top: y0 * effScale,
+          width: (x1 - x0) * effScale,
+          height: (y1 - y0) * effScale,
+        };
+      }
+    }
+    return null;
+  }
+
+  function renderPdfRegionOverlays(highlightLayer, viewport, scale, regions = [], figureBox = null, textMatchedCount = 0, { clearLayer = true } = {}) {
+    if (!highlightLayer) return null;
+    if (clearLayer) highlightLayer.innerHTML = "";
+    let primaryOverlayEl = null;
+
+    // 1. Prominent framed bounding box for extracted Figures
+    if (figureBox) {
+      const rect = computeOverlayRectFromDescriptor(figureBox, viewport, scale);
+      if (rect) {
+        const pad = 4;
+        const frame = document.createElement("div");
+        frame.className = "pdf-figure-frame";
+        frame.style.left = `${Math.max(0, rect.left - pad)}px`;
+        frame.style.top = `${Math.max(0, rect.top - pad)}px`;
+        frame.style.width = `${Math.min(viewport.width, rect.width + pad * 2)}px`;
+        frame.style.height = `${Math.min(viewport.height, rect.height + pad * 2)}px`;
+
+        const badge = document.createElement("span");
+        badge.className = "pdf-figure-frame-badge";
+        badge.textContent = `Khung ảnh trích xuất · ${figureBox.label || "Figure"}`;
+        frame.appendChild(badge);
+
+        highlightLayer.appendChild(frame);
+        primaryOverlayEl = frame;
+      }
+    }
+
+    // 2. Coordinate-backed yellow highlight boxes when text-layer match is absent (e.g., equations/tables with bbox)
+    if (Array.isArray(regions) && regions.length > 0 && textMatchedCount === 0) {
+      for (const reg of regions) {
+        if (!reg || (reg.page && Number(reg.page) !== currentPdfPage)) continue;
+        const rect = computeOverlayRectFromDescriptor(reg, viewport, scale);
+        if (!rect) continue;
+        const box = document.createElement("div");
+        box.className = "pdf-region-yellow-box";
+        box.style.left = `${Math.max(0, rect.left - 2)}px`;
+        box.style.top = `${Math.max(0, rect.top - 2)}px`;
+        box.style.width = `${Math.min(viewport.width, rect.width + 4)}px`;
+        box.style.height = `${Math.min(viewport.height, rect.height + 4)}px`;
+        highlightLayer.appendChild(box);
+        if (!primaryOverlayEl) primaryOverlayEl = box;
+      }
+    }
+
+    return primaryOverlayEl;
+  }
+
+  async function renderPdfWithHighlight(docFileUrl, pageNo, highlightText = null, { regions = [], figureBox = null } = {}) {
+    const pdfjsContainer = document.getElementById("pdfjsContainer");
+    const pdfjsToolbar = document.getElementById("pdfjsToolbar");
+    const pdfWrapper = document.getElementById("pdfFrameWrapper");
+    const mdViewer = document.getElementById("docMdViewer");
+    const canvas = document.getElementById("pdfCanvas");
+    const pageWrapper = document.getElementById("pdfPageWrapper");
+    const highlightLayer = document.getElementById("pdfHighlightLayer");
+    const textLayerDiv = document.getElementById("pdfTextLayer");
+
+    if (typeof window.pdfjsLib === "undefined" || !canvas || !textLayerDiv) {
+      console.warn("PDF.js library not ready, falling back to native iframe");
+      if (pdfjsContainer) pdfjsContainer.style.display = "none";
+      if (pdfjsToolbar) pdfjsToolbar.style.display = "none";
+      if (pdfWrapper) pdfWrapper.style.display = "block";
+      return false;
+    }
+
+    const myJobId = ++pdfRenderJobCounter;
+    if (activePdfCanvasTask && typeof activePdfCanvasTask.cancel === "function") {
+      try { activePdfCanvasTask.cancel(); } catch (_) {}
+      activePdfCanvasTask = null;
+    }
+
+    try {
+      isPdfjsRendering = true;
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = "assets/vendor/pdf.worker.min.js";
+
+      // Immediately hide native iframe & markdown viewer so two viewers never stack
+      if (pdfWrapper) {
+        pdfWrapper.style.display = "none";
+        if (pdfFrame && pdfFrame.src !== "about:blank") {
+          pdfFrame.src = "about:blank";
+        }
+      }
+      if (mdViewer) mdViewer.style.display = "none";
+
+      let pdfDocToUse = currentPdfDoc;
+      if (currentPdfUrl !== docFileUrl || !pdfDocToUse) {
+        const initCtx = canvas.getContext("2d");
+        if (initCtx) initCtx.clearRect(0, 0, canvas.width, canvas.height);
+        textLayerDiv.innerHTML = "";
+        if (highlightLayer) highlightLayer.innerHTML = "";
+        currentPdfDoc = null;
+
+        const loadedDoc = await window.pdfjsLib.getDocument(docFileUrl).promise;
+        if (myJobId !== pdfRenderJobCounter) return true;
+        currentPdfUrl = docFileUrl;
+        currentPdfDoc = loadedDoc;
+        pdfDocToUse = loadedDoc;
+      }
+
+      const targetPage = Math.min(Math.max(1, parseInt(pageNo, 10) || 1), pdfDocToUse.numPages);
+      const page = await pdfDocToUse.getPage(targetPage);
+      if (myJobId !== pdfRenderJobCounter) return true;
+
+      currentPdfPage = targetPage;
+      currentHighlightPhrase = highlightText;
+      currentHighlightRegions = Array.isArray(regions) ? regions : [];
+      currentFigureBox = figureBox || null;
+      if (pdfjsContainer) pdfjsContainer.style.display = "block";
+      if (pdfAutoFitMode) {
+        currentPdfScale = computePdfFitWidthScale(page, pdfjsContainer);
+      }
+      syncPdfFitWidthButton();
+      const viewport = page.getViewport({ scale: currentPdfScale });
+
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      const ctx = canvas.getContext("2d");
+      canvas.width = Math.floor(viewport.width * dpr);
+      canvas.height = Math.floor(viewport.height * dpr);
+      canvas.style.width = `${viewport.width}px`;
+      canvas.style.height = `${viewport.height}px`;
+      if (ctx) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+      if (pageWrapper) {
+        pageWrapper.style.width = `${viewport.width}px`;
+        pageWrapper.style.height = `${viewport.height}px`;
+        pageWrapper.style.setProperty("--scale-factor", String(currentPdfScale));
+      }
+      if (highlightLayer) {
+        highlightLayer.innerHTML = "";
+        highlightLayer.style.width = `${viewport.width}px`;
+        highlightLayer.style.height = `${viewport.height}px`;
+      }
+
+      textLayerDiv.innerHTML = "";
+      textLayerDiv.style.width = `${viewport.width}px`;
+      textLayerDiv.style.height = `${viewport.height}px`;
+      textLayerDiv.style.setProperty("--scale-factor", String(currentPdfScale));
+
+      // 1. Render HiDPI canvas with cancellation guard
+      activePdfCanvasTask = page.render({ canvasContext: ctx, viewport });
+      await activePdfCanvasTask.promise;
+      activePdfCanvasTask = null;
+      if (myJobId !== pdfRenderJobCounter) return true;
+
+      // 2. Render text layer (retain textDivs 1-to-1 mapping for exact sub-word highlight projection)
+      const textContent = await page.getTextContent();
+      if (myJobId !== pdfRenderJobCounter) return true;
+
+      const textDivs = [];
+      if (window.pdfjsLib.renderTextLayer) {
+        textLayerDiv.innerHTML = "";
+        await window.pdfjsLib.renderTextLayer({
+          textContentSource: textContent,
+          container: textLayerDiv,
+          viewport: viewport,
+          textDivs: textDivs,
+        }).promise;
+      }
+      if (myJobId !== pdfRenderJobCounter) return true;
+
+      // 3. Apply pixel-accurate, line-merged warm yellow highlight ribbons from PDF-engine coordinates
+      const { matchedCount, firstMatchedSpan, firstHighlightEl } = applyYellowHighlightOnTextLayer(
+        textLayerDiv,
+        highlightText,
+        {
+          textContent,
+          textDivs,
+          viewport,
+          pageWrapper,
+          highlightLayer,
+          regions: currentHighlightRegions,
+          scale: currentPdfScale,
+        }
+      );
+
+      // 4. Render coordinate overlays (framed box for Figures + fallback yellow region boxes when no text match)
+      const primaryOverlayEl = renderPdfRegionOverlays(
+        highlightLayer,
+        viewport,
+        currentPdfScale,
+        currentHighlightRegions,
+        currentFigureBox,
+        matchedCount,
+        { clearLayer: false }
+      );
+
+      // Show PDF.js view and ensure native iframe stays hidden
+      if (pdfWrapper) pdfWrapper.style.display = "none";
+      if (pdfjsContainer) pdfjsContainer.style.display = "block";
+      if (pdfjsToolbar) pdfjsToolbar.style.display = "flex";
+
+      // Update toolbar page indicator
+      const pageInd = document.getElementById("pdfPageIndicator");
+      if (pageInd) pageInd.textContent = `Trang ${currentPdfPage} / ${pdfDocToUse.numPages}`;
+      const zoomInd = document.getElementById("pdfZoomIndicator");
+      if (zoomInd) zoomInd.textContent = `${Math.round(currentPdfScale * 100)}%`;
+
+      // Smoothly scroll to the framed figure (priority) or first highlighted yellow ribbon
+      const scrollTarget = primaryOverlayEl || firstHighlightEl || firstMatchedSpan;
+      if (scrollTarget) {
+        setTimeout(() => {
+          try {
+            scrollTarget.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+          } catch (_) {}
+        }, 80);
+      }
+
+      isPdfjsRendering = false;
+      return true;
+    } catch (err) {
+      if (err && err.name === "RenderingCancelledException") {
+        return true;
+      }
+      if (myJobId !== pdfRenderJobCounter) {
+        return true;
+      }
+      console.warn("Failed to render page with PDF.js:", err);
+      isPdfjsRendering = false;
+      if (pdfjsContainer) pdfjsContainer.style.display = "none";
+      if (pdfjsToolbar) pdfjsToolbar.style.display = "none";
+      if (pdfWrapper) pdfWrapper.style.display = "block";
+      return false;
+    }
+  }
+
+  function multiplyPdfTransform(m1, m2) {
+    return [
+      m1[0] * m2[0] + m1[2] * m2[1],
+      m1[1] * m2[0] + m1[3] * m2[1],
+      m1[0] * m2[2] + m1[2] * m2[3],
+      m1[1] * m2[2] + m1[3] * m2[3],
+      m1[0] * m2[4] + m1[2] * m2[5] + m1[4],
+      m1[1] * m2[4] + m1[3] * m2[5] + m1[5],
+    ];
+  }
+
+  function normPdfHighlightString(input) {
+    let s = String(input || "")
+      .replace(/ﬁ/g, "fi")
+      .replace(/ﬂ/g, "fl")
+      .replace(/ﬀ/g, "ff")
+      .replace(/ﬃ/g, "ffi")
+      .replace(/ﬄ/g, "ffl")
+      .replace(/þ/g, "+")
+      .replace(/[−–—]/g, "-")
+      .replace(/[“”«»]/g, '"')
+      .replace(/[‘’]/g, "'");
+    if (typeof removeDiacritics === "function") {
+      s = removeDiacritics(s);
+    }
+    return s
+      .toLowerCase()
+      .replace(/([a-z0-9])-\s+([a-z])/g, "$1$2")
+      .replace(/[\r\n\t]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+  }
+
+  const _PDF_LIGATURE_MAP = {
+    "ﬁ": "fi",
+    "ﬂ": "fl",
+    "ﬀ": "ff",
+    "ﬃ": "ffi",
+    "ﬄ": "ffl",
+    "þ": "+",
+    "−": "-",
+    "–": "-",
+    "—": "-",
+    "“": '"',
+    "”": '"',
+    "«": '"',
+    "»": '"',
+    "‘": "'",
+    "’": "'",
+  };
+  const _PDF_MATH_GLYPH_RE = /[αβγδεϵθλμσςφϕψωπδΔΣΩ∇√∑∏←→≤≥≠≈±]/;
+
+  function normalizePdfCharUnit(rawCh) {
+    let mapped = _PDF_LIGATURE_MAP[rawCh] || rawCh;
+    if (typeof removeDiacritics === "function" && !/^[a-zA-Z0-9\s.,;:!?%()[\]{}\-_/+*=<>'"|]+$/.test(mapped) && !_PDF_MATH_GLYPH_RE.test(mapped)) {
+      mapped = removeDiacritics(mapped);
+    }
+    return _PDF_MATH_GLYPH_RE.test(mapped) ? mapped : mapped.toLowerCase();
+  }
+
+  function isPdfTokenCoreChar(ch, prevCh, nextCh) {
+    if (!ch || /\s/.test(ch)) return false;
+    if (/[a-z0-9]/.test(ch)) return true;
+    if (_PDF_MATH_GLYPH_RE.test(ch)) return true;
+    if (ch === "%" && prevCh && /[0-9]/.test(prevCh)) return true;
+    if ((ch === "." || ch === ",") && prevCh && nextCh && /[0-9]/.test(prevCh) && /[0-9]/.test(nextCh)) return true;
+    if (ch === "-" && nextCh && /[0-9]/.test(nextCh) && (!prevCh || !/[a-z0-9]/.test(prevCh))) return true;
+    return false;
+  }
+
+  function isInWordHyphen(ch, prevCh, nextCh) {
+    return ch === "-" && Boolean(prevCh && nextCh && /[a-z]/.test(prevCh) && /[a-z]/.test(nextCh));
+  }
+
+  function tokenizeMappedCharStream(mappedChars) {
+    const tokens = [];
+    let curNorm = "";
+    let curSegments = [];
+    const flush = () => {
+      if (!curNorm) return;
+      // Merge adjacent character ranges on the same item
+      const merged = [];
+      for (const seg of curSegments) {
+        const last = merged[merged.length - 1];
+        if (last && last.itemIdx === seg.itemIdx && seg.charStart <= last.charEnd + 1) {
+          last.charEnd = Math.max(last.charEnd, seg.charEnd);
+        } else {
+          merged.push({ itemIdx: seg.itemIdx, charStart: seg.charStart, charEnd: seg.charEnd });
+        }
+      }
+      tokens.push({ norm: curNorm, segments: merged });
+      curNorm = "";
+      curSegments = [];
+    };
+
+    for (let i = 0; i < mappedChars.length; i++) {
+      const entry = mappedChars[i];
+      if (entry.sep) {
+        flush();
+        continue;
+      }
+      const ch = entry.ch;
+      const prevCh = i > 0 && !mappedChars[i - 1].sep ? mappedChars[i - 1].ch : "";
+      const nextCh = i + 1 < mappedChars.length && !mappedChars[i + 1].sep ? mappedChars[i + 1].ch : "";
+
+      if (isInWordHyphen(ch, prevCh, nextCh)) {
+        // Bridge hyphenated/line-wrapped words into one normalized token while retaining highlight coverage of the hyphen
+        if (curNorm) {
+          curSegments.push({ itemIdx: entry.itemIdx, charStart: entry.charStart, charEnd: entry.charEnd });
+        }
+        continue;
+      }
+      if (isPdfTokenCoreChar(ch, prevCh, nextCh)) {
+        curNorm += ch;
+        curSegments.push({ itemIdx: entry.itemIdx, charStart: entry.charStart, charEnd: entry.charEnd });
+      } else {
+        flush();
+      }
+    }
+    flush();
+    return tokens;
+  }
+
+  function tokenizeHighlightQuote(rawStr) {
+    const cleaned = String(rawStr || "")
+      .replace(/\*\*([^*\n]+?)\*\*/g, "$1")
+      .replace(/__([^_\n]+?)__/g, "$1")
+      .replace(/`([^`\n]+?)`/g, "$1")
+      .replace(/^\s*[-*•]\s+/gm, "")
+      .replace(/([a-zA-Z0-9])-\s+([a-zA-Z])/g, "$1$2");
+    const mapped = [];
+    for (let i = 0; i < cleaned.length; i++) {
+      const rawCh = cleaned[i];
+      if (/[\r\n\t\s]/.test(rawCh)) {
+        if (mapped.length && !mapped[mapped.length - 1].sep) mapped.push({ sep: true, ch: " " });
+        continue;
+      }
+      const normUnit = normalizePdfCharUnit(rawCh);
+      for (let k = 0; k < normUnit.length; k++) {
+        mapped.push({ ch: normUnit[k], itemIdx: 0, charStart: i, charEnd: i + 1, sep: false });
+      }
+    }
+    return tokenizeMappedCharStream(mapped).map(t => t.norm);
+  }
+
+  function tokensRoughlyEqual(a, b) {
+    if (!a || !b) return false;
+    if (a === b) return true;
+    // Never fuzzy-match distinct numbers
+    if (/^\d/.test(a) || /^\d/.test(b)) {
+      return a.replace(/%$/, "") === b.replace(/%$/, "") && (a.endsWith("%") || b.endsWith("%"));
+    }
+    if (a.length >= 4 && b.length >= 4) {
+      if (Math.abs(a.length - b.length) <= 2 && (a.startsWith(b) || b.startsWith(a))) return true;
+      if (a.length >= 5 && b.length >= 5 && Math.abs(a.length - b.length) <= 1) {
+        let diffs = 0;
+        let i = 0;
+        let j = 0;
+        while (i < a.length && j < b.length) {
+          if (a[i] === b[j]) { i++; j++; continue; }
+          diffs++;
+          if (diffs > 1) return false;
+          if (a.length > b.length) i++;
+          else if (b.length > a.length) j++;
+          else { i++; j++; }
+        }
+        diffs += (a.length - i) + (b.length - j);
+        return diffs <= 1;
+      }
+    }
+    return false;
+  }
+
+  function buildPdfHighlightItems(textLayerDiv, { textContent = null, textDivs = null, viewport = null, pageWrapper = null, scale = 1.0 } = {}) {
+    const allSpans = Array.isArray(textDivs) && textDivs.length
+      ? textDivs
+      : Array.from(textLayerDiv.querySelectorAll("span"));
+    const wrapRect = pageWrapper ? pageWrapper.getBoundingClientRect() : textLayerDiv.getBoundingClientRect();
+    const hasWrapRect = Boolean(wrapRect && wrapRect.width > 0 && wrapRect.height > 0);
+    const items = [];
+
+    if (textContent && Array.isArray(textContent.items) && viewport && Array.isArray(viewport.transform)) {
+      let spanCursor = 0;
+      for (const rawItem of textContent.items) {
+        if (!rawItem || typeof rawItem.str !== "string" || !rawItem.str.length) continue;
+        let linkedSpan = null;
+        for (let probe = spanCursor; probe < Math.min(allSpans.length, spanCursor + 8); probe++) {
+          if (allSpans[probe] && allSpans[probe].textContent === rawItem.str) {
+            linkedSpan = allSpans[probe];
+            spanCursor = probe + 1;
+            break;
+          }
+        }
+        if (!rawItem.str.trim()) continue;
+
+        let left = 0;
+        let top = 0;
+        let right = 0;
+        let bottom = 0;
+        let baseline = 0;
+        let fontHeight = 10 * scale;
+        let usedPdfCoords = false;
+
+        if (Array.isArray(rawItem.transform) && rawItem.transform.length >= 6) {
+          const tx = multiplyPdfTransform(viewport.transform, rawItem.transform);
+          const [a, b, c, d, vx, vy] = tx;
+          const angle = Math.atan2(b, a);
+          const fh = Math.hypot(c, d) || Math.hypot(a, b) || (Number(rawItem.height) ? Number(rawItem.height) * viewport.scale : 0) || (10 * viewport.scale);
+          fontHeight = Math.max(4, fh);
+          if (Math.abs(angle) < 0.08 && Number(rawItem.width) > 0) {
+            left = vx;
+            right = vx + Number(rawItem.width) * viewport.scale;
+            top = vy - fontHeight * 0.82;
+            bottom = vy + fontHeight * 0.20;
+            baseline = vy;
+            usedPdfCoords = true;
+          }
+        }
+
+        if (!usedPdfCoords && linkedSpan && hasWrapRect) {
+          const r = linkedSpan.getBoundingClientRect();
+          if (r && r.width > 0 && r.height > 0) {
+            left = r.left - wrapRect.left;
+            top = r.top - wrapRect.top;
+            right = r.right - wrapRect.left;
+            bottom = r.bottom - wrapRect.top;
+            fontHeight = Math.max(4, r.height);
+            baseline = bottom - fontHeight * 0.18;
+            usedPdfCoords = true;
+          }
+        }
+        if (!usedPdfCoords) continue;
+
+        items.push({
+          idx: items.length,
+          str: rawItem.str,
+          text: rawItem.str.trim(),
+          norm: normPdfHighlightString(rawItem.str),
+          span: linkedSpan,
+          left,
+          top,
+          right,
+          bottom,
+          width: Math.max(0.5, right - left),
+          baseline,
+          fontHeight,
+        });
+      }
+      if (items.length > 0) return items;
+    }
+
+    // Fallback when textContent/viewport is absent (DOM spans only)
+    for (const sp of allSpans) {
+      if (!sp) continue;
+      const str = sp.textContent || "";
+      if (!str.trim()) continue;
+      let left = parseFloat(sp.style?.left || "0") || sp.offsetLeft || 0;
+      let top = parseFloat(sp.style?.top || "0") || sp.offsetTop || 0;
+      let width = sp.offsetWidth || Math.max(8, str.length * 5.5 * scale);
+      let height = sp.offsetHeight || Math.max(10, 11 * scale);
+      if (hasWrapRect && typeof sp.getBoundingClientRect === "function") {
+        const r = sp.getBoundingClientRect();
+        if (r && r.width > 0 && r.height > 0) {
+          left = r.left - wrapRect.left;
+          top = r.top - wrapRect.top;
+          width = r.width;
+          height = r.height;
+        }
+      }
+      items.push({
+        idx: items.length,
+        str,
+        text: str.trim(),
+        norm: normPdfHighlightString(str),
+        span: sp,
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+        width: Math.max(0.5, width),
+        baseline: top + height * 0.82,
+        fontHeight: Math.max(4, height),
+      });
+    }
+    return items;
+  }
+
+  function tokenizePdfItems(items, viewportWidth = 800) {
+    const mapped = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      if (i > 0) {
+        const prev = items[i - 1];
+        const sameLine = Math.abs(it.baseline - prev.baseline) <= Math.max(4.2, prev.fontHeight * 0.45);
+        const gap = it.left - prev.right;
+        const tightKerningSplit =
+          sameLine &&
+          gap < Math.max(1.2, prev.fontHeight * 0.14) &&
+          gap > -prev.fontHeight * 0.65 &&
+          !/\s$/.test(prev.str) &&
+          !/^\s/.test(it.str);
+        const softLineWrapHyphen =
+          !sameLine &&
+          it.baseline > prev.baseline &&
+          (it.baseline - prev.baseline) <= Math.max(22, prev.fontHeight * 2.3) &&
+          Math.abs(it.left - prev.left) < Math.max(180, viewportWidth * 0.46) &&
+          /[a-zA-Z]-$/.test(prev.str.trimEnd()) &&
+          /^[a-zA-Z]/.test(it.str.trimStart());
+        if (!tightKerningSplit && !softLineWrapHyphen) {
+          if (mapped.length && !mapped[mapped.length - 1].sep) {
+            mapped.push({ sep: true, ch: " " });
+          }
+        }
+      }
+
+      const s = it.str;
+      for (let c = 0; c < s.length; c++) {
+        const rawCh = s[c];
+        if (/[\r\n\t\s]/.test(rawCh)) {
+          if (mapped.length && !mapped[mapped.length - 1].sep) {
+            mapped.push({ sep: true, ch: " " });
+          }
+          continue;
+        }
+        const normUnit = normalizePdfCharUnit(rawCh);
+        for (let k = 0; k < normUnit.length; k++) {
+          mapped.push({ ch: normUnit[k], itemIdx: i, charStart: c, charEnd: c + 1, sep: false });
+        }
+      }
+    }
+    return tokenizeMappedCharStream(mapped);
+  }
+
+  function computeSubItemPdfRect(item, charStart, charEnd) {
+    const str = item.str || "";
+    const len = str.length;
+    if (!len) {
+      return { left: item.left, top: item.top, right: item.right, bottom: item.bottom, baseline: item.baseline, fontHeight: item.fontHeight };
+    }
+    const leadWs = str.length - str.trimStart().length;
+    const trailEnd = str.trimEnd().length;
+    const cs = Math.max(0, Math.min(len, charStart));
+    const ce = Math.max(cs, Math.min(len, charEnd));
+
+    // Full item coverage -> exact PDF-engine box (0.0px drift!) unless large padding whitespace surrounds the text
+    if (cs <= leadWs && ce >= trailEnd && leadWs <= 1 && (len - trailEnd) <= 1) {
+      return { left: item.left, top: item.top, right: item.right, bottom: item.bottom, baseline: item.baseline, fontHeight: item.fontHeight };
+    }
+
+    // Sub-item partial match -> project proportional DOM Range measurement onto exact PDF horizontal bounds
+    let f0 = cs / len;
+    let f1 = ce / len;
+    if (item.span && item.span.firstChild && item.span.firstChild.nodeType === Node.TEXT_NODE) {
+      const tn = item.span.firstChild;
+      if (tn.length >= ce && cs < ce && typeof document.createRange === "function") {
+        try {
+          const fullRect = item.span.getBoundingClientRect();
+          if (fullRect && fullRect.width > 1) {
+            const rng = document.createRange();
+            rng.setStart(tn, cs);
+            rng.setEnd(tn, ce);
+            const subRect = rng.getBoundingClientRect();
+            if (subRect && subRect.width > 0.5) {
+              const pf0 = Math.max(0, Math.min(1, (subRect.left - fullRect.left) / fullRect.width));
+              const pf1 = Math.max(pf0, Math.min(1, (subRect.right - fullRect.left) / fullRect.width));
+              if (pf1 - pf0 > 0.005) {
+                f0 = pf0;
+                f1 = pf1;
+              }
+            }
+          }
+        } catch (_) {}
+      }
+    }
+
+    const left = item.left + f0 * item.width;
+    const right = item.left + Math.max(f1, f0 + 0.01) * item.width;
+    return {
+      left,
+      top: item.top,
+      right: Math.max(left + 2, right),
+      bottom: item.bottom,
+      baseline: item.baseline,
+      fontHeight: item.fontHeight,
+    };
+  }
+
+  function mergeLineHighlightRects(rects, viewport, pdfScale = 1.0, { maxHorizontalGap = null } = {}) {
+    if (!Array.isArray(rects) || !rects.length) return [];
+    const sorted = rects
+      .filter(r => r && Number.isFinite(r.left) && Number.isFinite(r.top) && r.right > r.left && r.bottom > r.top)
+      .sort((a, b) => (a.baseline - b.baseline) || (a.left - b.left));
+    if (!sorted.length) return [];
+
+    // 1. Group rects into visual lines by baseline proximity
+    const lines = [];
+    for (const r of sorted) {
+      let bestLine = null;
+      let bestDist = Infinity;
+      for (let i = lines.length - 1; i >= Math.max(0, lines.length - 6); i--) {
+        const ln = lines[i];
+        const tol = Math.max(4.5, ln.fontHeight * 0.55, r.fontHeight * 0.55);
+        const dist = Math.abs(ln.baseline - r.baseline);
+        if (dist <= tol && dist < bestDist) {
+          bestDist = dist;
+          bestLine = ln;
+        }
+      }
+      if (bestLine) {
+        bestLine.rects.push(r);
+        if (r.right - r.left >= 10) {
+          bestLine.baselines.push(r.baseline);
+          bestLine.baselines.sort((x, y) => x - y);
+          bestLine.baseline = bestLine.baselines[Math.floor(bestLine.baselines.length / 2)];
+          bestLine.fontHeights.push(r.fontHeight);
+          bestLine.fontHeights.sort((x, y) => x - y);
+          bestLine.fontHeight = bestLine.fontHeights[Math.floor(bestLine.fontHeights.length / 2)];
+        }
+      } else {
+        lines.push({
+          baseline: r.baseline,
+          baselines: [r.baseline],
+          fontHeight: r.fontHeight,
+          fontHeights: [r.fontHeight],
+          rects: [r],
+        });
+      }
+    }
+
+    // 2. Within each line, merge adjacent rects into smooth horizontal ribbons (never bridging 2-column gutters!)
+    const maxW = viewport ? viewport.width : 4000;
+    const maxH = viewport ? viewport.height : 4000;
+    const padX = Math.max(2, 2.2 * pdfScale);
+    const padY = Math.max(0.5, 0.75 * pdfScale);
+    const ribbons = [];
+
+    for (const ln of lines) {
+      ln.rects.sort((a, b) => a.left - b.left);
+      const horizLimit = maxHorizontalGap != null
+        ? maxHorizontalGap
+        : Math.max(22 * pdfScale, ln.fontHeight * 2.4);
+
+      const segGroups = [[ln.rects[0]]];
+      for (let i = 1; i < ln.rects.length; i++) {
+        const cur = ln.rects[i];
+        const grp = segGroups[segGroups.length - 1];
+        const grpMaxRight = grp.reduce((m, x) => Math.max(m, x.right), -Infinity);
+        if (cur.left - grpMaxRight <= horizLimit) {
+          grp.push(cur);
+        } else {
+          segGroups.push([cur]);
+        }
+      }
+
+      for (const grp of segGroups) {
+        let minLeft = Infinity;
+        let maxRight = -Infinity;
+        // Compute dominant body-sized vertical bounds so tiny sub/superscripts never skew the whole line height
+        const normalRects = grp.filter(x => x.fontHeight >= ln.fontHeight * 0.72);
+        const refRects = normalRects.length ? normalRects : grp;
+        const tops = refRects.map(x => x.top).sort((a, b) => a - b);
+        const bottoms = refRects.map(x => x.bottom).sort((a, b) => a - b);
+        let ribTop = tops[Math.floor(tops.length * 0.25)];
+        let ribBottom = bottoms[Math.floor(bottoms.length * 0.75)];
+
+        for (const r of grp) {
+          if (r.left < minLeft) minLeft = r.left;
+          if (r.right > maxRight) maxRight = r.right;
+          // Gently cover taller glyphs without letting anomalous outliers explode the box
+          if (r.top < ribTop && (ribTop - r.top) <= ln.fontHeight * 0.45) ribTop = r.top;
+          if (r.bottom > ribBottom && (r.bottom - ribBottom) <= ln.fontHeight * 0.35) ribBottom = r.bottom;
+        }
+
+        const left = Math.max(0, minLeft - padX);
+        const top = Math.max(0, ribTop - padY);
+        const right = Math.min(maxW, maxRight + padX);
+        const bottom = Math.min(maxH, ribBottom + padY);
+        if (right > left + 1 && bottom > top + 1) {
+          ribbons.push({ left, top, width: right - left, height: bottom - top });
+        }
+      }
+    }
+
+    ribbons.sort((a, b) => (a.top - b.top) || (a.left - b.left));
+
+    // 3. De-overlap vertically adjacent ribbons so tight single-spaced lines NEVER create dark multiplied seams
+    const minInterLineGap = Math.max(0.5, 0.6 * pdfScale);
+    for (let i = 0; i < ribbons.length; i++) {
+      const a = ribbons[i];
+      const aBottom = a.top + a.height;
+      const aRight = a.left + a.width;
+      for (let j = i + 1; j < ribbons.length; j++) {
+        const b = ribbons[j];
+        if (b.top >= aBottom + minInterLineGap) break;
+        const bRight = b.left + b.width;
+        const horizOverlap = a.left < bRight && b.left < aRight;
+        if (horizOverlap && aBottom > b.top - minInterLineGap) {
+          const mid = (aBottom + b.top) / 2;
+          const newABottom = Math.max(a.top + 2, mid - minInterLineGap / 2);
+          const newBTop = Math.min(b.top + b.height - 2, mid + minInterLineGap / 2);
+          a.height = Math.max(2, newABottom - a.top);
+          const oldBBottom = b.top + b.height;
+          b.top = newBTop;
+          b.height = Math.max(2, oldBBottom - newBTop);
+        }
+      }
+    }
+    return ribbons;
+  }
+
+  function applyYellowHighlightOnTextLayer(textLayerDiv, highlightText, options = {}) {
+    if (!highlightText || !textLayerDiv) return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
+    const rawQuote = String(highlightText).trim().replace(/^[“"']+|[”"']+$/g, "").trim();
+    if (!rawQuote) return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
+
+    const pdfScale = Math.max(
+      0.5,
+      Number(options.scale) ||
+        parseFloat(textLayerDiv.style?.getPropertyValue?.("--scale-factor") || "") ||
+        (typeof currentPdfScale === "number" ? currentPdfScale : 1.0) ||
+        1.0
+    );
+    const viewport = options.viewport || null;
+    const highlightLayer = options.highlightLayer || null;
+    const items = buildPdfHighlightItems(textLayerDiv, { ...options, scale: pdfScale });
+    if (!items.length) return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
+
+    const sameLineTol = Math.max(3.8, 4.6 * pdfScale);
+    const paraGapLimit = Math.max(16, 22 * pdfScale);
+    const viewportWidth = viewport ? viewport.width : 800;
+
+    // Optional backend region bboxes to break ties when a short quote appears twice on the same page
+    const regionRects = [];
+    if (Array.isArray(options.regions) && viewport) {
+      for (const reg of options.regions) {
+        if (!reg || (reg.page && Number(reg.page) !== currentPdfPage)) continue;
+        const rr = computeOverlayRectFromDescriptor(reg, viewport, pdfScale);
+        if (rr) regionRects.push({ left: rr.left, top: rr.top, right: rr.left + rr.width, bottom: rr.top + rr.height });
+      }
+    }
+
+    const rectOverlapsRegion = (r) => {
+      if (!regionRects.length || !r) return false;
+      for (const rr of regionRects) {
+        const pad = 14 * pdfScale;
+        if (r.right >= rr.left - pad && r.left <= rr.right + pad && r.bottom >= rr.top - pad && r.top <= rr.bottom + pad) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+    // Helper: group items into visual lines (column-aware by default so 2-column papers never bleed across gutters)
+    const buildVisualLines = ({ splitColumns = true } = {}) => {
+      const valid = items.filter(it => it.norm.length > 0);
+      const sortedItems = [...valid].sort((a, b) => (a.baseline - b.baseline) || (a.left - b.left));
+      const rawLines = [];
+      for (const it of sortedItems) {
+        let bestLine = null;
+        let bestDist = Infinity;
+        for (let li = rawLines.length - 1; li >= Math.max(0, rawLines.length - 5); li--) {
+          const d = Math.abs(rawLines[li].top - it.baseline);
+          if (d <= sameLineTol && d < bestDist) {
+            bestDist = d;
+            bestLine = rawLines[li];
+          }
+        }
+        if (bestLine) {
+          bestLine.items.push(it);
+          if (it.text.length >= 3) {
+            bestLine.anchorTops.push(it.baseline);
+            bestLine.anchorTops.sort((x, y) => x - y);
+            bestLine.top = bestLine.anchorTops[Math.floor(bestLine.anchorTops.length / 2)];
+          }
+        } else {
+          rawLines.push({ top: it.baseline, anchorTops: [it.baseline], items: [it] });
+        }
+      }
+
+      const finalLines = [];
+      for (const ln of rawLines) {
+        ln.items.sort((a, b) => a.left - b.left);
+        if (!splitColumns || ln.items.length <= 1) {
+          ln.text = ln.items.map(x => x.norm).join(" ");
+          finalLines.push(ln);
+          continue;
+        }
+        const medianFh = ln.items[Math.floor(ln.items.length / 2)].fontHeight || (10 * pdfScale);
+        const gutterLimit = Math.max(28 * pdfScale, medianFh * 3.0);
+        let seg = [ln.items[0]];
+        for (let k = 1; k < ln.items.length; k++) {
+          const prev = ln.items[k - 1];
+          const cur = ln.items[k];
+          if (cur.left - prev.right > gutterLimit) {
+            finalLines.push({ top: ln.top, items: seg, text: seg.map(x => x.norm).join(" ") });
+            seg = [cur];
+          } else {
+            seg.push(cur);
+          }
+        }
+        finalLines.push({ top: ln.top, items: seg, text: seg.map(x => x.norm).join(" ") });
+      }
+      finalLines.sort((a, b) => (a.top - b.top) || (a.items[0].left - b.items[0].left));
+      return finalLines;
+    };
+
+    // Collector: accumulates exact per-item character intervals & emits smooth merged ribbons
+    const itemIntervals = new Map();
+    const addItemRange = (itemIdx, charStart, charEnd) => {
+      const it = items[itemIdx];
+      if (!it) return;
+      const cs = Math.max(0, Math.min(it.str.length, charStart));
+      const ce = Math.max(cs, Math.min(it.str.length, charEnd));
+      if (ce <= cs) return;
+      const existing = itemIntervals.get(itemIdx);
+      if (existing) {
+        existing.charStart = Math.min(existing.charStart, cs);
+        existing.charEnd = Math.max(existing.charEnd, ce);
+      } else {
+        itemIntervals.set(itemIdx, { charStart: cs, charEnd: ce });
+      }
+    };
+    const addFullItem = (it) => {
+      if (!it) return;
+      addItemRange(it.idx, 0, it.str.length);
+    };
+
+    const pageTokens = tokenizePdfItems(items, viewportWidth);
+    const addTokenSpan = (startTok, endTok) => {
+      const lo = Math.max(0, startTok);
+      const hi = Math.min(pageTokens.length - 1, endTok);
+      for (let t = lo; t <= hi; t++) {
+        for (const seg of pageTokens[t].segments) {
+          addItemRange(seg.itemIdx, seg.charStart, seg.charEnd);
+        }
+      }
+      // Include a leading opening symbol (`(`, `[`, `$`) on the first token if present directly before charStart
+      if (hi >= lo && pageTokens[lo]?.segments?.length) {
+        const firstSeg = pageTokens[lo].segments[0];
+        const firstItem = items[firstSeg.itemIdx];
+        if (firstItem && firstSeg.charStart > 0) {
+          const prevCh = firstItem.str[firstSeg.charStart - 1];
+          if (/[([$]/.test(prevCh) && rawQuote.includes(prevCh)) {
+            addItemRange(firstSeg.itemIdx, firstSeg.charStart - 1, firstSeg.charEnd);
+          }
+        }
+      }
+      // Include a single trailing closing punctuation mark (`.`, `%`, `)`, `]`) on the final token so punctuation isn't clipped
+      if (hi >= lo && pageTokens[hi]?.segments?.length) {
+        const lastSeg = pageTokens[hi].segments[pageTokens[hi].segments.length - 1];
+        const lastItem = items[lastSeg.itemIdx];
+        if (lastItem && lastSeg.charEnd < lastItem.str.length) {
+          const nextCh = lastItem.str[lastSeg.charEnd];
+          if (/[.,;:!?%)\]]/.test(nextCh)) {
+            addItemRange(lastSeg.itemIdx, lastSeg.charStart, lastSeg.charEnd + 1);
+          }
+        }
+      }
+    };
+
+    const tokenSpanOverlapsRegion = (startTok, endTok) => {
+      if (!regionRects.length) return false;
+      const lo = Math.max(0, startTok);
+      const hi = Math.min(pageTokens.length - 1, endTok);
+      for (let t = lo; t <= hi; t++) {
+        const seg = pageTokens[t].segments[0];
+        if (seg && items[seg.itemIdx] && rectOverlapsRegion(items[seg.itemIdx])) return true;
+      }
+      return false;
+    };
+
+    const finalizeHighlights = ({ isTable = false } = {}) => {
+      if (itemIntervals.size === 0) {
+        return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
+      }
+
+      const orderedEntries = Array.from(itemIntervals.entries()).sort((a, b) => a[0] - b[0]);
+      let firstMatchedSpan = null;
+      const rawRects = [];
+
+      for (const [itemIdx, range] of orderedEntries) {
+        const it = items[itemIdx];
+        if (!it) continue;
+        if (!firstMatchedSpan && it.span) firstMatchedSpan = it.span;
+        rawRects.push(computeSubItemPdfRect(it, range.charStart, range.charEnd));
+      }
+
+      // Render smooth, pixel-aligned line-merged ribbons onto #pdfHighlightLayer when available
+      if (highlightLayer && viewport) {
+        const ribbons = mergeLineHighlightRects(rawRects, viewport, pdfScale, {
+          maxHorizontalGap: isTable ? Math.max(48 * pdfScale, 4.5 * 11 * pdfScale) : null,
+        });
+        let firstHighlightEl = null;
+        for (const rib of ribbons) {
+          const el = document.createElement("div");
+          el.className = "pdf-text-highlight-ribbon";
+          el.style.left = `${rib.left.toFixed(2)}px`;
+          el.style.top = `${rib.top.toFixed(2)}px`;
+          el.style.width = `${rib.width.toFixed(2)}px`;
+          el.style.height = `${rib.height.toFixed(2)}px`;
+          highlightLayer.appendChild(el);
+          if (!firstHighlightEl) firstHighlightEl = el;
+        }
+        return {
+          matchedCount: ribbons.length || orderedEntries.length,
+          firstMatchedSpan,
+          firstHighlightEl,
+        };
+      }
+
+      // Graceful DOM-span fallback when called without highlightLayer/viewport
+      let count = 0;
+      for (const [itemIdx] of orderedEntries) {
+        const sp = items[itemIdx]?.span;
+        if (sp) {
+          sp.classList.add("pdf-highlight-match");
+          count++;
+        }
+      }
+      return { matchedCount: count, firstMatchedSpan, firstHighlightEl: firstMatchedSpan };
+    };
+
+    // ==================== MODE B: Multi-row Markdown Pipe Table Matching ====================
+    if (/^\s*\|.+\|\s*$/m.test(rawQuote) || (rawQuote.includes("|") && rawQuote.split("|").length >= 4)) {
+      const tableRows = rawQuote
+        .split(/\r?\n/)
+        .map(r => r.trim())
+        .filter(r => r.includes("|") && !/^\|?[\s|:\-]+\|?$/.test(r));
+      const matchTableOnLines = (candidateLines) => {
+        const usedLineIndices = new Set();
+        const matchedItems = [];
+        for (const rowStr of tableRows) {
+          const cells = rowStr
+            .split("|")
+            .map(c => normPdfHighlightString(c))
+            .filter(c => c && !/^[:\-\s]+$/.test(c));
+          const numericCells = [];
+          const textCells = [];
+          for (const c of cells) {
+            const nums = c.match(/\d+(?:\.\d+)?%?/g) || [];
+            nums.forEach(n => { if (n.length >= 2) numericCells.push(n); });
+            if (!nums.length && c.length >= 2 && !/^(col_\d+|datasets?|metrics?)$/.test(c)) {
+              textCells.push(c);
+            }
+          }
+          const uniqueNums = Array.from(new Set(numericCells));
+          const uniqueTexts = Array.from(new Set(textCells));
+          if (!(uniqueNums.length >= 2 || (uniqueNums.length >= 1 && uniqueTexts.length >= 1))) continue;
+
+          let bestIdx = -1;
+          let bestScore = 0;
+          for (let li = 0; li < candidateLines.length; li++) {
+            if (usedLineIndices.has(li)) continue;
+            const ln = candidateLines[li];
+            let score = 0;
+            let hits = 0;
+            for (const n of uniqueNums) {
+              if (ln.text.includes(n)) { score += 2.5; hits += 1; }
+            }
+            for (const t of uniqueTexts) {
+              if (ln.text.includes(t)) { score += 1.5; hits += 1; }
+            }
+            if (hits >= 2) {
+              if (ln.items.some(it => rectOverlapsRegion(it))) score *= 1.25;
+              if (score > bestScore) {
+                bestScore = score;
+                bestIdx = li;
+              }
+            }
+          }
+          if (bestIdx !== -1 && bestScore >= 3.5) {
+            usedLineIndices.add(bestIdx);
+            matchedItems.push(...candidateLines[bestIdx].items);
+          }
+        }
+        return matchedItems;
+      };
+
+      // Try column-scoped lines first so single-column tables in 2-column papers NEVER bleed into adjacent prose!
+      let matchedTableItems = matchTableOnLines(buildVisualLines({ splitColumns: true }));
+      if (!matchedTableItems.length) {
+        matchedTableItems = matchTableOnLines(buildVisualLines({ splitColumns: false }));
+      }
+      if (matchedTableItems.length) {
+        matchedTableItems.forEach(addFullItem);
+        return finalizeHighlights({ isTable: true });
+      }
+    }
+
+    // ==================== MODE C: Precision Vision LaTeX / Equation / Algorithm Line Matching ====================
+    const displayMathBlocks = [];
+    for (const m of rawQuote.matchAll(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g)) {
+      const body = (m[1] ?? m[2] ?? "").trim();
+      if (body) displayMathBlocks.push(body);
+    }
+    const hasDisplayMath = displayMathBlocks.length > 0;
+    const isMathQuote = hasDisplayMath || /\\[a-z]+/i.test(rawQuote);
+
+    const extractLatexEquationLines = () => {
+      if (!displayMathBlocks.length) return [];
+      const out = [];
+      for (const blk of displayMathBlocks) {
+        const unwrapped = blk
+          .replace(/\\begin\{(?:aligned|align\*?|gather\*?|eqnarray\*?|cases|split)\}/gi, "")
+          .replace(/\\end\{(?:aligned|align\*?|gather\*?|eqnarray\*?|cases|split)\}/gi, "")
+          .trim();
+        for (const piece of unwrapped.split(/\\\\/)) {
+          const clean = piece.trim();
+          if (clean.length >= 2) out.push(clean);
+        }
+      }
+      return out;
+    };
+
+    const _LATEX_TO_GLYPHS = [
+      [/\\alpha\b/i, ["α"]],
+      [/\\beta\b/i, ["β"]],
+      [/\\gamma\b/i, ["γ"]],
+      [/\\delta\b/i, ["δ", "∆", "Δ"]],
+      [/\\(?:var)?epsilon\b/i, ["ϵ", "ε"]],
+      [/\\theta\b/i, ["θ"]],
+      [/\\lambda\b/i, ["λ"]],
+      [/\\mu\b/i, ["μ"]],
+      [/\\sigma\b/i, ["σ", "Σ"]],
+      [/\\eta\b/i, ["η"]],
+      [/\\rho\b/i, ["ρ"]],
+      [/\\tau\b/i, ["τ"]],
+      [/\\(?:var)?phi\b/i, ["φ", "ϕ"]],
+      [/\\psi\b/i, ["ψ"]],
+      [/\\omega\b/i, ["ω", "Ω"]],
+      [/\\pi\b/i, ["π"]],
+      [/\\leftarrow\b/i, ["←"]],
+      [/\\rightarrow\b/i, ["→"]],
+      [/\\sqrt\b/i, ["√"]],
+      [/\\nabla\b/i, ["∇"]],
+      [/\\sum\b/i, ["∑"]],
+      [/\\prod\b/i, ["∏"]],
+      [/\\odot\b/i, ["⊙"]],
+    ];
+
+    const extractLatexLineSignature = (eqRaw) => {
+      const eq = String(eqRaw || "")
+        .replace(/\\(?:left|right|displaystyle|limits|quad|qquad)\b|\\[,;!]/g, " ")
+        .replace(/&/g, " ")
+        .trim();
+      const relMatch = eq.match(/(\\leftarrow|\\rightarrow|\\approx|\\le(?:q)?|\\ge(?:q)?|\\in|=|←|→|≤|≥|≈)/);
+      const relMap = {
+        "\\leftarrow": "←", "←": "←",
+        "\\rightarrow": "→", "→": "→",
+        "\\approx": "≈", "≈": "≈",
+        "\\le": "≤", "\\leq": "≤", "≤": "≤",
+        "\\ge": "≥", "\\geq": "≥", "≥": "≥",
+        "\\in": "∈",
+        "=": "=",
+      };
+      const rel = relMatch ? (relMap[relMatch[0]] || "=") : "";
+      const relIdx = relMatch ? eq.indexOf(relMatch[0]) : -1;
+      const lhsRaw = relIdx >= 0 ? eq.slice(0, relIdx).trim() : "";
+      const rhsRaw = relIdx >= 0 ? eq.slice(relIdx + relMatch[0].length).trim() : eq;
+
+      const lhsHat = /\\(?:wide)?hat\b|\\(?:wide)?tilde\b|\\bar\b|[\u0302\u0303]/.test(lhsRaw);
+      let lhsMapped = lhsRaw
+        .replace(/\\(?:wide)?hat|\\(?:wide)?tilde|\\bar|\\mathbf|\\mathcal|\\mathbb|\\mathrm|\\text/g, "");
+      for (const [rx, glyphs] of _LATEX_TO_GLYPHS) {
+        lhsMapped = lhsMapped.replace(new RegExp(rx.source, "gi"), glyphs[0]);
+      }
+      const lhsCore = lhsMapped
+        .replace(/\\[a-z]+/gi, "")
+        .replace(/[^a-zA-Z0-9αβγδεϵθλμσςφϕψωπδΔΣΩ]/g, "")
+        .split("")
+        .map(ch => (_PDF_MATH_GLYPH_RE.test(ch) ? ch : ch.toLowerCase()))
+        .join("");
+      const lhsBase = lhsCore ? lhsCore[0] : "";
+
+      const glyphGroups = [];
+      for (const [rx, glyphs] of _LATEX_TO_GLYPHS) {
+        if (rx.test(eq)) glyphGroups.push(glyphs);
+      }
+      const nums = Array.from(new Set(eq.match(/\b\d+\.\d+%?|\b\d{2,}%?/g) || []));
+      return {
+        eq,
+        rel,
+        lhsCore,
+        lhsBase,
+        lhsHat,
+        glyphGroups,
+        nums,
+        hasDiv: /\/|\\frac\b/.test(rhsRaw),
+        hasPlus: /\+/.test(rhsRaw),
+        hasDot: /\\cdot\b|·|⋅/.test(rhsRaw),
+        hasBeta1: /\\beta(?:_\{?1\}?(?:\^\{?[a-z0-9]+\}?)?|\^\{?[a-z0-9]+\}?_\{?1\}?)/i.test(eq),
+        hasBeta2: /\\beta(?:_\{?2\}?(?:\^\{?[a-z0-9]+\}?)?|\^\{?[a-z0-9]+\}?_\{?2\}?)/i.test(eq),
+        hasSquare: /\^\{?2\}?|²/.test(rhsRaw),
+        hasTMinus1: /_\{?t\s*-\s*1\}?/.test(rhsRaw),
+        hasPlusOne: /\+\s*1\b/.test(rhsRaw),
+        hasZeroAssign: /^\s*0\s*$/.test(rhsRaw),
+      };
+    };
+
+    const scoreLatexLineAgainstPdfLine = (sig, pdfLine, pdfRawText) => {
+      const raw = String(pdfRawText || "");
+      const norm = pdfLine.text || normPdfHighlightString(raw);
+      const compactNorm = norm.replace(/(\d)\s*\.\s*(\d)/g, "$1.$2");
+      let score = 0;
+      let anchorHits = 0;
+
+      const pdfRelMatch = raw.match(/[←→=≤≥≈∈]/);
+      const pdfRel = pdfRelMatch ? pdfRelMatch[0] : "";
+      const pdfRelIdx = pdfRelMatch ? raw.indexOf(pdfRel) : -1;
+      const pdfLhs = pdfRelIdx >= 0 ? raw.slice(0, pdfRelIdx) : "";
+      const pdfRhs = pdfRelIdx >= 0 ? raw.slice(pdfRelIdx + 1) : raw;
+
+      // Relation operator matching (strongly penalizes non-equation `Require:` prose lines)
+      if (sig.rel === "←") {
+        if (pdfRel === "←") { score += 2.6; anchorHits += 1; }
+        else if (pdfRel === "=") { score += 0.7; }
+        else { score -= 2.2; }
+      } else if (sig.rel === "=") {
+        if (pdfRel === "=") { score += 2.0; anchorHits += 1; }
+        else if (pdfRel === "←") { score += 1.3; anchorHits += 1; }
+        else { score -= 1.2; }
+      } else if (sig.rel) {
+        if (raw.includes(sig.rel)) { score += 1.8; anchorHits += 1; }
+      }
+
+      // LHS variable + Computer Modern hat (`bm` / `mb` / `m̂`) matching
+      if (sig.lhsBase && pdfLhs) {
+        const lhsCompact = pdfLhs
+          .replace(/[^a-zA-Z0-9αβγδεϵθλμσςφϕψωπδΔΣΩ\u0302\u0303]/g, "")
+          .split("")
+          .map(ch => (_PDF_MATH_GLYPH_RE.test(ch) ? ch : ch.toLowerCase()))
+          .join("");
+        const escapedBase = sig.lhsBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const pdfHasHat = sig.lhsBase !== "b" &&
+          new RegExp(`(?:b${escapedBase}|${escapedBase}b|${escapedBase}[\u0302\u0303])`).test(lhsCompact);
+        const lhsClean = pdfHasHat
+          ? lhsCompact.replace(new RegExp(`b(?=${escapedBase})|(?<=${escapedBase})b|[\u0302\u0303]`, "g"), "")
+          : lhsCompact;
+
+        if (lhsClean === sig.lhsCore || (sig.lhsCore.length >= 2 && lhsClean.endsWith(sig.lhsCore) && lhsClean.length <= sig.lhsCore.length + 2)) {
+          score += 3.2;
+          anchorHits += 1;
+          if (sig.lhsHat && pdfHasHat) { score += 2.4; anchorHits += 1; }
+          else if (sig.lhsHat && !pdfHasHat) { score -= 0.9; }
+          else if (!sig.lhsHat && pdfHasHat) { score -= 1.4; }
+        } else if (lhsClean.includes(sig.lhsBase) && lhsClean.length <= sig.lhsCore.length + 3) {
+          score += 0.9;
+        } else {
+          score -= 1.2;
+        }
+      }
+
+      // RHS structural discriminators
+      if (sig.hasDiv) {
+        if (pdfRhs.includes("/")) { score += 1.8; anchorHits += 1; }
+      } else if (pdfRhs.includes("/") && sig.rel === "←") {
+        score -= 0.6;
+      }
+      if (sig.hasPlusOne) {
+        if (/\+\s*1\b/.test(pdfRhs)) { score += 2.4; anchorHits += 1; }
+        else if (/^\s*0(?:\s|\(|$)/.test(pdfRhs)) { score -= 2.0; }
+      }
+      if (sig.hasZeroAssign) {
+        if (/^\s*0(?:\s|\(|$)/.test(pdfRhs)) { score += 2.4; anchorHits += 1; }
+        else { score -= 1.4; }
+      }
+      if (sig.hasPlus && pdfRhs.includes("+")) score += 0.8;
+      if (sig.hasDot && /[·⋅]/.test(pdfRhs)) { score += 0.9; anchorHits += 1; }
+
+      const pdfHasB1 = /β\s*[a-z]?\s*1\b/i.test(pdfRhs);
+      const pdfHasB2 = /β\s*[a-z]?\s*2\b/i.test(pdfRhs);
+      if (sig.hasBeta1 && !sig.hasBeta2) {
+        if (pdfHasB1) { score += 2.2; anchorHits += 1; }
+        else if (pdfHasB2) { score -= 1.6; }
+      }
+      if (sig.hasBeta2 && !sig.hasBeta1) {
+        if (pdfHasB2) { score += 2.2; anchorHits += 1; }
+        else if (pdfHasB1) { score -= 1.6; }
+      }
+      if (sig.hasSquare && (/g\s*2\b|²|\^\s*2/.test(pdfRhs))) { score += 1.4; anchorHits += 1; }
+      if (sig.hasTMinus1 && /t\s*[−-]\s*1/.test(pdfRhs)) { score += 1.0; anchorHits += 1; }
+
+      for (const glyphs of sig.glyphGroups) {
+        if (glyphs.some(g => raw.includes(g))) {
+          const isRare = glyphs[0] === "√" || glyphs[0] === "∇" || glyphs[0] === "∑" || glyphs[0] === "∏" || glyphs[0] === "ϵ" || glyphs[0] === "α";
+          score += isRare ? 1.8 : 1.05;
+          anchorHits += 1;
+        }
+      }
+      for (const num of sig.nums) {
+        if (compactNorm.includes(num)) {
+          score += num.includes(".") ? 3.2 : 1.5;
+          anchorHits += 1;
+        }
+      }
+      if (pdfLine.items.some(it => rectOverlapsRegion(it))) score *= 1.18;
+      return { score, anchorHits };
+    };
+
+    const runModeCMathHighlight = () => {
+      if (!isMathQuote) return null;
+      const lines = buildVisualLines({ splitColumns: true });
+      if (!lines.length) return null;
+      const rawLineTexts = lines.map(ln => ln.items.map(x => x.text).join(" "));
+      const eqLines = extractLatexEquationLines();
+
+      // C1: Multi-line aligned / algorithm block sequence matching (matches ALL K lines 1-to-1 monotonically)
+      if (eqLines.length >= 2) {
+        const sigs = eqLines.map(extractLatexLineSignature);
+        const K = sigs.length;
+        const N = lines.length;
+        if (N >= K) {
+          const scores = Array.from({ length: K }, (_, k) =>
+            Array.from({ length: N }, (_, p) => scoreLatexLineAgainstPdfLine(sigs[k], lines[p], rawLineTexts[p]))
+          );
+          const NEG_INF = -1e9;
+          const dp = Array.from({ length: K }, () => new Float64Array(N).fill(NEG_INF));
+          const prev = Array.from({ length: K }, () => new Int32Array(N).fill(-1));
+          for (let p = 0; p < N; p++) {
+            dp[0][p] = scores[0][p].score;
+          }
+          for (let k = 1; k < K; k++) {
+            for (let p = k; p < N; p++) {
+              let bestPrevScore = NEG_INF;
+              let bestPrevIdx = -1;
+              // Allow consecutive step of 1 or 2 lines (in case one equation wraps onto 2 visual lines)
+              for (let step = 1; step <= 2 && p - step >= k - 1; step++) {
+                const pp = p - step;
+                if (dp[k - 1][pp] <= NEG_INF / 2) continue;
+                const yGap = lines[p].top - lines[pp].top;
+                const xJump = Math.abs(lines[p].items[0].left - lines[pp].items[0].left);
+                if (yGap > paraGapLimit * 2.4 || xJump > viewportWidth * 0.42) continue;
+                const gapPenalty = step === 2 ? -0.45 : 0;
+                const cand = dp[k - 1][pp] + scores[k][p].score + gapPenalty;
+                if (cand > bestPrevScore) {
+                  bestPrevScore = cand;
+                  bestPrevIdx = pp;
+                }
+              }
+              dp[k][p] = bestPrevScore;
+              prev[k][p] = bestPrevIdx;
+            }
+          }
+          let bestEnd = -1;
+          let bestTotal = NEG_INF;
+          for (let p = K - 1; p < N; p++) {
+            if (dp[K - 1][p] > bestTotal) {
+              bestTotal = dp[K - 1][p];
+              bestEnd = p;
+            }
+          }
+          if (bestEnd !== -1 && bestTotal >= K * 2.8) {
+            const chain = new Array(K);
+            let cur = bestEnd;
+            for (let k = K - 1; k >= 0; k--) {
+              chain[k] = cur;
+              cur = prev[k][cur];
+            }
+            const positiveCount = chain.filter((pIdx, k) => pIdx >= 0 && scores[k][pIdx].score >= 2.0).length;
+            if (positiveCount >= Math.ceil(K * 0.6)) {
+              const firstIdx = chain[0];
+              const lastIdx = chain[K - 1];
+              for (let p = firstIdx; p <= lastIdx; p++) {
+                lines[p].items.forEach(addFullItem);
+              }
+              return finalizeHighlights();
+            }
+          }
+        }
+      }
+
+      // C2: Single-equation / formula band matching
+      const eqNumMatch = rawQuote.match(/\(\s*(\d{1,2})\s*\)/);
+      const eqNumTok = eqNumMatch ? `(${eqNumMatch[1]})` : null;
+      const rawNums = Array.from(new Set(rawQuote.match(/\b\d+\.\d+%?|\b\d{2,}%?/g) || []));
+      const singleSig = extractLatexLineSignature(eqLines.length === 1 ? eqLines[0] : rawQuote);
+
+      const mathGlyphGroups = singleSig.glyphGroups;
+      const hasSub1 = singleSig.hasBeta1 || /\b(?:first|1st)\b/i.test(rawQuote.split("$$")[0] || "");
+      const hasSub2 = singleSig.hasBeta2 || /\b(?:second|2nd)\b/i.test(rawQuote.split("$$")[0] || "");
+
+      const latexStop = new Set([
+        "text", "mathrm", "frac", "left", "right", "mathcal", "mathbb", "mathbf", "widehat", "widetilde",
+        "leftarrow", "rightarrow", "cdot", "sqrt", "sum", "prod", "begin", "end", "aligned", "quad", "qquad",
+        "the", "and", "for", "with", "from", "that", "this", "rule", "formula", "equation", "function", "steps",
+      ]);
+      // Only take caption prose BEFORE `$$` (strip trailing variable legends `(...)` AFTER `$$` so legend terms
+      // like "exponential decay rates" never hijack highlights onto unrelated `Require:` lines!)
+      const proseOnly = rawQuote
+        .replace(/\$\$[\s\S]*?\$\$\s*(?:\([^)]*:\s*[^)]*\))?/g, " ")
+        .replace(/\\\[[\s\S]*?\\\]\s*(?:\([^)]*:\s*[^)]*\))?/g, " ");
+      const proseKeywords = Array.from(new Set(
+        (normPdfHighlightString(proseOnly).match(/[a-z]{3,}/g) || []).filter(w => !latexStop.has(w))
+      ));
+
+      const scoreWindow = (winLines, winRawTexts) => {
+        const joinedNorm = winLines.map(l => l.text).join(" ");
+        const compactNorm = joinedNorm.replace(/(\d)\s*\.\s*(\d)/g, "$1.$2");
+        const joinedRaw = winRawTexts.join(" ");
+        let score = 0;
+        let anchorHits = 0;
+
+        const sigRes = scoreLatexLineAgainstPdfLine(
+          singleSig,
+          { text: joinedNorm, items: winLines.flatMap(l => l.items) },
+          joinedRaw
+        );
+        score += sigRes.score;
+        anchorHits += sigRes.anchorHits;
+
+        if (eqNumTok && joinedNorm.includes(eqNumTok)) {
+          score += 4.5;
+          anchorHits += 2;
+        }
+        for (const num of rawNums) {
+          if (!singleSig.nums.includes(num) && compactNorm.includes(num)) {
+            score += num.includes(".") ? 3.0 : 1.3;
+            anchorHits += 1;
+          }
+        }
+        for (const kw of proseKeywords) {
+          const stem = kw.length >= 6 ? kw.slice(0, kw.length - 1) : kw;
+          if (joinedNorm.includes(kw) || (stem.length >= 5 && joinedNorm.includes(stem))) {
+            score += 1.4;
+            anchorHits += 1;
+          }
+        }
+        if (hasSub1 && !hasSub2 && /β\s*[a-z]?\s*1\b|first|1st/i.test(joinedRaw)) score += 0.8;
+        if (hasSub2 && !hasSub1 && /β\s*[a-z]?\s*2\b|second|2nd/i.test(joinedRaw)) score += 0.8;
+        return { score, anchorHits };
+      };
+
+      const maxWin = 2;
+      let bestSingle = null;
+      let bestSingleScore = 0;
+      let bestSingleHits = 0;
+      let bestMulti = null;
+      let bestMultiScore = 0;
+      let bestMultiHits = 0;
+
+      for (let i = 0; i < lines.length; i++) {
+        const r1 = scoreWindow([lines[i]], [rawLineTexts[i]]);
+        if (r1.anchorHits >= 2 && r1.score > bestSingleScore) {
+          bestSingleScore = r1.score;
+          bestSingleHits = r1.anchorHits;
+          bestSingle = [lines[i]];
+        }
+        for (let winLen = 2; winLen <= maxWin && i + winLen <= lines.length; winLen++) {
+          const sliceLines = lines.slice(i, i + winLen);
+          let hasParaGap = false;
+          for (let g = 1; g < sliceLines.length; g++) {
+            const dx = Math.abs(sliceLines[g].items[0].left - sliceLines[g - 1].items[0].left);
+            if (sliceLines[g].top - sliceLines[g - 1].top > paraGapLimit || dx > viewportWidth * 0.4) {
+              hasParaGap = true;
+              break;
+            }
+          }
+          if (hasParaGap) break;
+          const rM = scoreWindow(sliceLines, rawLineTexts.slice(i, i + winLen));
+          if (rM.anchorHits >= 2 && rM.score > bestMultiScore) {
+            bestMultiScore = rM.score;
+            bestMultiHits = rM.anchorHits;
+            bestMulti = sliceLines;
+          }
+        }
+      }
+
+      let chosenBand = null;
+      if (bestSingle && bestSingleScore >= 3.0) {
+        if (bestMulti && bestMultiScore > bestSingleScore * 1.30 && bestMultiHits > bestSingleHits) {
+          chosenBand = bestMulti;
+        } else {
+          chosenBand = bestSingle;
+        }
+      } else if (bestMulti && bestMultiScore >= 3.2) {
+        chosenBand = bestMulti;
+      }
+
+      if (chosenBand) {
+        const bandItems = chosenBand.flatMap(ln => ln.items);
+        const isSentenceEndItem = (idx) => {
+          const txt = (bandItems[idx]?.text || "").trim();
+          const nextTxt = (bandItems[idx + 1]?.text || "").trim();
+          if (!txt || !/[.!?]$/.test(txt)) return false;
+          if (/\d\.$/.test(txt) && /^\d/.test(nextTxt)) return false;
+          if (txt === "." && idx > 0 && /^\d+$/.test((bandItems[idx - 1]?.text || "").trim()) && /^\d/.test(nextTxt)) return false;
+          if (/(?:e\.g|i\.e|al|vs|eq|fig|sec|ref|dr|no)\.$/i.test(txt)) return false;
+          return !nextTxt || /^[A-ZÀ-Ỹ]/.test(nextTxt);
+        };
+        const isAnchorItem = (idx) => {
+          const it = bandItems[idx];
+          if (!it) return false;
+          const winCompact = bandItems
+            .slice(Math.max(0, idx - 1), Math.min(bandItems.length, idx + 2))
+            .map(x => x.norm)
+            .join(" ")
+            .replace(/(\d)\s*\.\s*(\d)/g, "$1.$2");
+          if (eqNumTok && it.norm.includes(eqNumTok)) return true;
+          for (const num of rawNums) {
+            if (it.norm.includes(num) || (num.includes(".") && winCompact.includes(num) && /[\d.]/.test(it.text))) return true;
+          }
+          for (const glyphs of mathGlyphGroups) {
+            if (glyphs.some(g => it.text.includes(g))) return true;
+          }
+          for (const kw of proseKeywords) {
+            const stem = kw.length >= 6 ? kw.slice(0, kw.length - 1) : kw;
+            if (it.norm.includes(kw) || (stem.length >= 5 && it.norm.includes(stem))) return true;
+          }
+          return false;
+        };
+
+        let firstAnchor = -1;
+        let lastAnchor = -1;
+        for (let k = 0; k < bandItems.length; k++) {
+          if (isAnchorItem(k)) {
+            if (firstAnchor === -1) firstAnchor = k;
+            lastAnchor = k;
+          }
+        }
+        let trimStart = 0;
+        let trimStartChar = 0;
+        let trimEnd = bandItems.length - 1;
+        let trimEndChar = bandItems[trimEnd]?.str?.length || 0;
+        if (firstAnchor !== -1 && lastAnchor !== -1) {
+          // Walk backward from firstAnchor (including inside firstAnchor itself!) for sentence boundary `. A...`
+          for (let k = firstAnchor; k >= 0; k--) {
+            const rawStr = bandItems[k]?.str || "";
+            if (k < firstAnchor && isSentenceEndItem(k)) {
+              trimStart = k + 1;
+              trimStartChar = 0;
+              break;
+            }
+            // Mid-item sentence boundary, e.g. `. Good default settings...` or `gt. Good default...`
+            const midBoundaryMatches = Array.from(rawStr.matchAll(/[.!?]\s+(?=[A-ZÀ-Ỹ])/g)).filter((m) => {
+              const before = rawStr.slice(Math.max(0, m.index - 5), m.index + 1);
+              return !/(?:e\.g|i\.e|al|vs|eq|fig|sec|ref|dr|no)\.$/i.test(before);
+            });
+            if (midBoundaryMatches.length) {
+              // On firstAnchor, only trim boundaries BEFORE the first anchor glyph/number inside that item
+              const lastBoundary = midBoundaryMatches[midBoundaryMatches.length - 1];
+              const nextCharPos = lastBoundary.index + lastBoundary[0].length;
+              if (k < firstAnchor || nextCharPos < rawStr.length) {
+                trimStart = k;
+                trimStartChar = nextCharPos;
+                break;
+              }
+            }
+          }
+          // Walk forward from lastAnchor for sentence boundary `. A...` or end-of-item `.`
+          for (let k = lastAnchor; k < bandItems.length; k++) {
+            const rawStr = bandItems[k]?.str || "";
+            const midEndMatches = Array.from(rawStr.matchAll(/[.!?](?=\s+[A-ZÀ-Ỹ])/g)).filter((m) => {
+              const before = rawStr.slice(Math.max(0, m.index - 5), m.index + 1);
+              return !/(?:e\.g|i\.e|al|vs|eq|fig|sec|ref|dr|no)\.$/i.test(before);
+            });
+            const midEndMatch = midEndMatches.length ? midEndMatches[0] : null;
+            if (midEndMatch) {
+              const periodEnd = midEndMatch.index + 1;
+              // Ensure we don't chop before an anchor token on lastAnchor itself
+              if (k > lastAnchor || periodEnd >= Math.min(rawStr.length, 3)) {
+                trimEnd = k;
+                trimEndChar = periodEnd;
+                break;
+              }
+            }
+            if (isSentenceEndItem(k)) {
+              trimEnd = k;
+              trimEndChar = rawStr.length;
+              break;
+            }
+          }
+        }
+        for (let k = trimStart; k <= trimEnd; k++) {
+          const it = bandItems[k];
+          if (!it) continue;
+          const cs = k === trimStart ? trimStartChar : 0;
+          const ce = k === trimEnd ? trimEndChar : it.str.length;
+          if (ce > cs) addItemRange(it.idx, cs, ce);
+        }
+        return finalizeHighlights();
+      }
+      return null;
+    };
+
+    // ==================== MODE A1 & A2: Token-Sequence Alignment + Bi-Directional Boundary Expansion ====================
+    const quoteWithoutMath = rawQuote.replace(/\$\$[\s\S]*?\$\$/g, " ").replace(/\\\[[\s\S]*?\\\]/g, " ").replace(/\|/g, " ");
+    const normQuoteFull = normPdfHighlightString(quoteWithoutMath).replace(/^[:;,\s]+|[:;,\s]+$/g, "").trim();
+    const quoteTokens = tokenizeHighlightQuote(quoteWithoutMath);
+
+    // For Display-Math / Vision-Equation quotes (`$$...$$` / `\[...\]`), run MODE C FIRST so synthetic captions
+    // or trailing variable legends `(t: timestep, ..., exponential decay rates)` NEVER hijack onto `Require:` lines!
+    if (hasDisplayMath) {
+      const mathResult = runModeCMathHighlight();
+      if (mathResult && mathResult.matchedCount > 0) return mathResult;
+      itemIntervals.clear();
+    }
+
+    const findExactTokenOccurrences = (needle) => {
+      const hits = [];
+      if (!needle.length || needle.length > pageTokens.length) return hits;
+      const first = needle[0];
+      for (let i = 0; i <= pageTokens.length - needle.length; i++) {
+        if (pageTokens[i].norm !== first) continue;
+        let ok = true;
+        for (let j = 1; j < needle.length; j++) {
+          if (pageTokens[i + j].norm !== needle[j]) { ok = false; break; }
+        }
+        if (ok) hits.push(i);
+      }
+      return hits;
+    };
+
+    const _BOUNDARY_STOP_WORDS = new Set([
+      "a", "an", "the", "of", "to", "in", "on", "at", "by", "for", "with", "as", "is", "are", "was", "were", "be",
+      "and", "or", "it", "its", "this", "that", "from", "we", "our", "cua", "va", "la", "cac", "cho", "voi", "trong",
+    ]);
+    const isSameParagraphJump = (tokIdxA, tokIdxB) => {
+      const segA = pageTokens[tokIdxA]?.segments?.[0];
+      const segB = pageTokens[tokIdxB]?.segments?.[0];
+      if (!segA || !segB) return true;
+      const itA = items[segA.itemIdx];
+      const itB = items[segB.itemIdx];
+      if (!itA || !itB) return true;
+      return Math.abs(itA.baseline - itB.baseline) <= paraGapLimit * 1.65;
+    };
+
+    const expandBoundaries = (qStartIdx, qEndIdx, pStartIdx, pEndIdx, qList) => {
+      let qL = qStartIdx;
+      let pL = pStartIdx;
+      while (qL > 0 && pL > 0) {
+        let matched = false;
+        for (let dp = 1; dp <= 3 && pL - dp >= 0 && !matched; dp++) {
+          if (!isSameParagraphJump(pL - dp, pL)) break;
+          for (let dq = 1; dq <= 2 && qL - dq >= 0; dq++) {
+            const pNorm = pageTokens[pL - dp].norm;
+            const qNorm = qList[qL - dq];
+            if (dp > 1 && (_BOUNDARY_STOP_WORDS.has(pNorm) || (pNorm.length < 3 && !/^\d/.test(pNorm)))) {
+              continue;
+            }
+            if (tokensRoughlyEqual(pNorm, qNorm)) {
+              pL -= dp;
+              qL -= dq;
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched) break;
+      }
+
+      let qR = qEndIdx;
+      let pR = pEndIdx;
+      while (qR < qList.length - 1 && pR < pageTokens.length - 1) {
+        let matched = false;
+        for (let dp = 1; dp <= 3 && pR + dp < pageTokens.length && !matched; dp++) {
+          if (!isSameParagraphJump(pR, pR + dp)) break;
+          for (let dq = 1; dq <= 2 && qR + dq < qList.length; dq++) {
+            const pNorm = pageTokens[pR + dp].norm;
+            const qNorm = qList[qR + dq];
+            if (dp > 1 && (_BOUNDARY_STOP_WORDS.has(pNorm) || (pNorm.length < 3 && !/^\d/.test(pNorm)))) {
+              continue;
+            }
+            if (tokensRoughlyEqual(pNorm, qNorm)) {
+              pR += dp;
+              qR += dq;
+              matched = true;
+              break;
+            }
+          }
+        }
+        if (!matched) break;
+      }
+      return { pStart: pL, pEnd: pR };
+    };
+
+    if (quoteTokens.length >= 2 && pageTokens.length > 0) {
+      // A1-full: Exact contiguous match of the entire quote token sequence
+      const fullHits = findExactTokenOccurrences(quoteTokens);
+      if (fullHits.length > 0) {
+        const chosenStart = fullHits.find(h => tokenSpanOverlapsRegion(h, h + quoteTokens.length - 1)) ?? fullHits[0];
+        addTokenSpan(chosenStart, chosenStart + quoteTokens.length - 1);
+        if (isMathQuote) {
+          const lines = buildVisualLines({ splitColumns: true });
+          const matchedLine = lines.find(ln => ln.items.some(it => itemIntervals.has(it.idx)));
+          if (matchedLine) matchedLine.items.forEach(addFullItem);
+        }
+        return finalizeHighlights();
+      }
+
+      // A1-clauses: Multi-sentence / ellipsis-separated exact clause matching
+      const clauses = quoteWithoutMath
+        .split(/(?<=[.!?])\s+|\n+|\.{3,}|…/)
+        .map(s => tokenizeHighlightQuote(s))
+        .filter(toks => toks.length >= 3);
+      if (clauses.length >= 2) {
+        let clauseTokCovered = 0;
+        for (const clToks of clauses) {
+          const cHits = findExactTokenOccurrences(clToks);
+          if (cHits.length > 0) {
+            const best = cHits.find(h => tokenSpanOverlapsRegion(h, h + clToks.length - 1)) ?? cHits[0];
+            addTokenSpan(best, best + clToks.length - 1);
+            clauseTokCovered += clToks.length;
+          }
+        }
+        if (clauseTokCovered >= Math.max(4, Math.floor(quoteTokens.length * 0.45))) {
+          return finalizeHighlights();
+        }
+        itemIntervals.clear();
+      }
+
+      // A2: All-occurrence shingle clustering (step=1, zero skipped words) + Bi-Directional Boundary Expansion
+      const kShingle = quoteTokens.length >= 4 ? 3 : 2;
+      if (quoteTokens.length >= kShingle && pageTokens.length >= kShingle) {
+        const pageIndex = new Map();
+        for (let p = 0; p <= pageTokens.length - kShingle; p++) {
+          const key = pageTokens.slice(p, p + kShingle).map(t => t.norm).join(" ");
+          const arr = pageIndex.get(key);
+          if (arr) arr.push(p);
+          else pageIndex.set(key, [p]);
+        }
+
+        const anchors = [];
+        for (let q = 0; q <= quoteTokens.length - kShingle; q++) {
+          const key = quoteTokens.slice(q, q + kShingle).join(" ");
+          const positions = pageIndex.get(key);
+          if (!positions) continue;
+          // Ignore ultra-generic 2-word phrases occurring everywhere on the page
+          if (kShingle === 2 && positions.length > 6) continue;
+          for (const p of positions) {
+            anchors.push({ qStart: q, qEnd: q + kShingle - 1, pStart: p, pEnd: p + kShingle - 1 });
+          }
+        }
+
+        if (anchors.length > 0) {
+          anchors.sort((a, b) => (a.pStart - b.pStart) || (a.qStart - b.qStart));
+          const maxPageSpan = Math.max(Math.ceil(quoteTokens.length * 1.45), 24);
+          let bestCluster = null;
+          let bestScore = -1;
+
+          for (let i = 0; i < anchors.length; i++) {
+            const seed = anchors[i];
+            const coveredQ = new Set();
+            let qMin = seed.qStart;
+            let qMax = seed.qEnd;
+            let pMin = seed.pStart;
+            let pMax = seed.pEnd;
+            for (let t = seed.qStart; t <= seed.qEnd; t++) coveredQ.add(t);
+
+            for (let j = i + 1; j < anchors.length; j++) {
+              const cand = anchors[j];
+              if (cand.pEnd - seed.pStart > maxPageSpan) break;
+              if (cand.qStart >= qMin - 2) {
+                for (let t = cand.qStart; t <= cand.qEnd; t++) coveredQ.add(t);
+                if (cand.qStart < qMin) qMin = cand.qStart;
+                if (cand.qEnd > qMax) qMax = cand.qEnd;
+                if (cand.pEnd > pMax) pMax = cand.pEnd;
+              }
+            }
+
+            const coverageRatio = coveredQ.size / quoteTokens.length;
+            const spanCompactness = coveredQ.size / Math.max(1, pMax - pMin + 1);
+            let score = coveredQ.size * 2.0 + coverageRatio * 6.0 + spanCompactness * 1.5;
+            if (tokenSpanOverlapsRegion(pMin, pMax)) score *= 1.25;
+            if (score > bestScore) {
+              bestScore = score;
+              bestCluster = { qMin, qMax, pMin, pMax, coveredCount: coveredQ.size };
+            }
+          }
+
+          if (bestCluster && (bestCluster.coveredCount >= 3 || bestCluster.coveredCount >= quoteTokens.length * 0.5)) {
+            const expanded = expandBoundaries(
+              bestCluster.qMin,
+              bestCluster.qMax,
+              bestCluster.pMin,
+              bestCluster.pMax,
+              quoteTokens
+            );
+            addTokenSpan(expanded.pStart, expanded.pEnd);
+            if (isMathQuote && bestCluster.coveredCount <= 8) {
+              const lines = buildVisualLines({ splitColumns: true });
+              const matchedLine = lines.find(ln => ln.items.some(it => itemIntervals.has(it.idx)));
+              if (matchedLine) matchedLine.items.forEach(addFullItem);
+            }
+            return finalizeHighlights();
+          }
+        }
+      }
+    }
+
+    // ==================== MODE C (Fallback for inline LaTeX quotes without $$...$$) ====================
+    if (isMathQuote && !hasDisplayMath) {
+      const mathResult = runModeCMathHighlight();
+      if (mathResult && mathResult.matchedCount > 0) return mathResult;
+      itemIntervals.clear();
+    }
+
+    // ==================== MODE D: Adaptive Proportional Token-Cluster Fallback (No Fixed 10-Span Cap) ====================
+    const stopWords = new Set([
+      "cua", "cho", "cac", "khi", "voi", "mot", "nhu", "nay", "nhung", "trong", "duoc",
+      "theo", "tren", "duoi", "hoac", "nhieu", "hon", "cung", "can", "the", "and", "for",
+      "with", "that", "this", "from", "are", "was", "were", "have", "has", "had",
+    ]);
+    const targetTokens = new Set(
+      quoteTokens.filter(w => (w.length >= 3 || /^\d+(?:\.\d+)?%?$/.test(w)) && !stopWords.has(w))
+    );
+    if (!targetTokens.size || !pageTokens.length) {
+      return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
+    }
+
+    const adaptiveWinLimit = Math.min(
+      pageTokens.length,
+      Math.max(Math.ceil(quoteTokens.length * 1.45), 24)
+    );
+    let bestWin = null;
+    let bestWinScore = 0;
+
+    for (let i = 0; i < pageTokens.length; i++) {
+      if (!targetTokens.has(pageTokens[i].norm)) continue;
+      const seen = new Set([pageTokens[i].norm]);
+      let lastHit = i;
+      const endLim = Math.min(pageTokens.length, i + adaptiveWinLimit);
+      for (let j = i + 1; j < endLim; j++) {
+        if (targetTokens.has(pageTokens[j].norm)) {
+          seen.add(pageTokens[j].norm);
+          lastHit = j;
+        }
+        if (seen.size >= 2) {
+          const spanLen = lastHit - i + 1;
+          const density = seen.size / Math.max(1, spanLen * 0.55);
+          let score = seen.size * 2.2 + density;
+          if (tokenSpanOverlapsRegion(i, lastHit)) score *= 1.25;
+          if (score > bestWinScore) {
+            bestWinScore = score;
+            bestWin = [i, lastHit];
+          }
+        }
+      }
+    }
+
+    if (bestWin) {
+      let [pStart, pEnd] = bestWin;
+      // Align boundary to leading/trailing quote tokens when present right next to the cluster
+      const qFirstIdx = quoteTokens.findIndex(t => t === pageTokens[pStart].norm);
+      const qLastIdx = quoteTokens.lastIndexOf(pageTokens[pEnd].norm);
+      if (qFirstIdx !== -1 && qLastIdx !== -1 && qLastIdx >= qFirstIdx) {
+        const exp = expandBoundaries(qFirstIdx, qLastIdx, pStart, pEnd, quoteTokens);
+        pStart = exp.pStart;
+        pEnd = exp.pEnd;
+      }
+      addTokenSpan(pStart, pEnd);
+    }
+
+    return finalizeHighlights();
+  }
+
+  // Bind PDF.js Toolbar Controls
+  const prevBtn = document.getElementById("pdfPrevPageBtn");
+  if (prevBtn) {
+    prevBtn.addEventListener("click", () => {
+      if (currentPdfDoc && currentPdfPage > 1) {
+        renderPdfWithHighlight(currentPdfUrl, currentPdfPage - 1, null, { regions: [], figureBox: null });
+      }
+    });
+  }
+  const nextBtn = document.getElementById("pdfNextPageBtn");
+  if (nextBtn) {
+    nextBtn.addEventListener("click", () => {
+      if (currentPdfDoc && currentPdfPage < currentPdfDoc.numPages) {
+        renderPdfWithHighlight(currentPdfUrl, currentPdfPage + 1, null, { regions: [], figureBox: null });
+      }
+    });
+  }
+  const fitWidthBtn = document.getElementById("pdfFitWidthBtn");
+  if (fitWidthBtn) {
+    fitWidthBtn.addEventListener("click", () => {
+      pdfAutoFitMode = true;
+      syncPdfFitWidthButton();
+      if (currentPdfDoc && currentPdfUrl) {
+        renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+          regions: currentHighlightRegions,
+          figureBox: currentFigureBox,
+        });
+      }
+    });
+  }
+  const zoomInBtn = document.getElementById("pdfZoomInBtn");
+  if (zoomInBtn) {
+    zoomInBtn.addEventListener("click", () => {
+      if (currentPdfDoc && currentPdfScale < 2.5) {
+        pdfAutoFitMode = false;
+        syncPdfFitWidthButton();
+        currentPdfScale = Math.min(2.5, Math.round((currentPdfScale + 0.15) * 100) / 100);
+        renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+          regions: currentHighlightRegions,
+          figureBox: currentFigureBox,
+        });
+      }
+    });
+  }
+  const zoomOutBtn = document.getElementById("pdfZoomOutBtn");
+  if (zoomOutBtn) {
+    zoomOutBtn.addEventListener("click", () => {
+      if (currentPdfDoc && currentPdfScale > 0.55) {
+        pdfAutoFitMode = false;
+        syncPdfFitWidthButton();
+        currentPdfScale = Math.max(0.55, Math.round((currentPdfScale - 0.15) * 100) / 100);
+        renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+          regions: currentHighlightRegions,
+          figureBox: currentFigureBox,
+        });
+      }
+    });
+  }
+
+  // ==================== JUMP TO EXACT PDF PAGE ====================
+  async function jumpToPdfPage(pageNo = 1, docId = null, highlightText = null, { exactDocument = false, regions = [], figureBox = null } = {}) {
+    let targetDoc = docId
+      ? (state.documents.find(doc => doc.id === docId) || resolveTargetDocument(docId))
+      : resolveTargetDocument(null);
+    if (!targetDoc) {
+      await loadDocuments();
+      targetDoc = docId
+        ? (state.documents.find(doc => doc.id === docId) || resolveTargetDocument(docId))
+        : resolveTargetDocument(null);
+    }
+    if (!targetDoc) return;
+
+    openSidecar();
+    switchSidecarTab("pdfViewerTab");
+
+    state.selectedDocId = targetDoc.id;
+    const p = Math.max(1, parseInt(pageNo, 10) || 1);
+
+    // Update sidecar title and pop-out URL
+    const sidecarDocTitle = document.getElementById("sidecarDocTitle");
+    if (sidecarDocTitle) {
+      const displayTitle = targetDoc.title || targetDoc.name || "Tài liệu học thuật";
+      sidecarDocTitle.textContent = `${displayTitle} • Trang ${p}`;
+      sidecarDocTitle.title = `${displayTitle} (Đang xem trang ${p})`;
+    }
+
+    const docFileUrl = `/api/documents/${encodeURIComponent(targetDoc.id)}/file`;
+    const openExtBtn = document.getElementById("openExternalPdfBtn");
+    if (openExtBtn) {
+      const externalUrl = exactDocument ? docFileUrl : (targetDoc.source_url || docFileUrl);
+      openExtBtn.href = `${externalUrl}#page=${p}`;
+      openExtBtn.title = `Mở tài liệu tại Trang ${p} trong tab mới`;
+      openExtBtn.style.display = "inline-flex";
+    }
+
+    const downloadBtn = document.getElementById("downloadDocBtn");
+    if (downloadBtn) {
+      downloadBtn.href = docFileUrl;
+      downloadBtn.download = targetDoc.name || "academic_paper.pdf";
+      downloadBtn.style.display = "inline-flex";
+    }
+
+    const mdViewer = document.getElementById("docMdViewer");
+    if (mdViewer) mdViewer.style.display = "none";
+
+    // Attempt interactive PDF.js rendering with Warm Yellow Highlight & Figure Bounding Frame
+    const renderedPdfjs = await renderPdfWithHighlight(docFileUrl, p, highlightText, { regions, figureBox });
+    if (renderedPdfjs) {
+      const pdfWrapper = document.getElementById("pdfFrameWrapper");
+      if (pdfWrapper) pdfWrapper.style.display = "none";
+      if (pdfFrame && pdfFrame.src !== "about:blank") pdfFrame.src = "about:blank";
+      return;
+    }
+
+    // Fallback to Native Chromium iframe ONLY if PDF.js is unavailable
+    const pdfjsContainer = document.getElementById("pdfjsContainer");
+    const pdfjsToolbar = document.getElementById("pdfjsToolbar");
+    if (pdfjsContainer) pdfjsContainer.style.display = "none";
+    if (pdfjsToolbar) pdfjsToolbar.style.display = "none";
+
+    const pdfWrapper = document.getElementById("pdfFrameWrapper");
+    if (pdfWrapper) pdfWrapper.style.display = "block";
+    const targetUrl = `${docFileUrl}#page=${p}&zoom=page-fit`;
+
+    try {
+      const currentSrc = pdfFrame.src || "";
+      if (currentSrc.includes(`/api/documents/${encodeURIComponent(targetDoc.id)}/file`)) {
+        pdfFrame.src = "about:blank";
+        setTimeout(() => {
+          pdfFrame.src = targetUrl;
+        }, 40);
+      } else {
+        pdfFrame.src = targetUrl;
+      }
+    } catch (e) {
+      pdfFrame.src = targetUrl;
+    }
+  }
+
+  async function viewDocumentInSidecar(docId) {
+    let doc = resolveTargetDocument(docId);
+    if (!doc) {
+      doc = { id: docId, name: docId };
+    }
+    state.selectedDocId = doc.id;
+
+    const sidecarDocTitle = document.getElementById("sidecarDocTitle");
+    if (sidecarDocTitle) {
+      const displayTitle = doc.title || doc.name || "Tài liệu học thuật";
+      sidecarDocTitle.textContent = displayTitle;
+      sidecarDocTitle.title = displayTitle;
+    }
+
+    const docFileUrl = `/api/documents/${encodeURIComponent(doc.id)}/file`;
+    const docNameLow = (doc.name || "").toLowerCase();
+    const docPathLow = (doc.path || "").toLowerCase();
+    const hasPdf = Boolean(doc.has_pdf || doc.doc_type === "pdf" || docNameLow.endsWith(".pdf") || docPathLow.endsWith(".pdf"));
+
+    // Download button: ONLY show if real PDF exists
+    const downloadBtn = document.getElementById("downloadDocBtn");
+    if (downloadBtn) {
+      if (hasPdf) {
+        downloadBtn.href = docFileUrl;
+        downloadBtn.download = doc.name || "academic_paper.pdf";
+        downloadBtn.style.display = "inline-flex";
+      } else {
+        downloadBtn.style.display = "none";
+      }
+    }
+
+    // Open in new tab button
+    const openExtBtn = document.getElementById("openExternalPdfBtn");
+    if (openExtBtn) {
+      const extTarget = doc.source_url || docFileUrl;
+      openExtBtn.href = extTarget;
+      openExtBtn.title = doc.source_url ? "Mở bài báo gốc tại trang xuất bản" : "Mở tệp trong tab mới";
+      openExtBtn.style.display = "inline-flex";
+    }
+
+    // Update Tab 1 Label
+    const tabPdfLabel = document.getElementById("tabPdfLabel");
+    if (tabPdfLabel) {
+      tabPdfLabel.textContent = hasPdf ? "Bài Báo PDF Gốc" : "Hồ Sơ & Tham Chiếu Gốc";
+    }
+
+    const pdfWrapper = document.getElementById("pdfFrameWrapper");
+    const mdViewer = document.getElementById("docMdViewer");
+    const pdfjsContainer = document.getElementById("pdfjsContainer");
+    const pdfjsToolbar = document.getElementById("pdfjsToolbar");
+
+    // Increment render job counter to cancel any in-flight PDF.js highlight render
+    pdfRenderJobCounter++;
+    if (activePdfCanvasTask && typeof activePdfCanvasTask.cancel === "function") {
+      try { activePdfCanvasTask.cancel(); } catch (_) {}
+      activePdfCanvasTask = null;
+    }
+
+    openSidecar();
+    switchSidecarTab("pdfViewerTab");
+
+    if (hasPdf) {
+      if (mdViewer) mdViewer.style.display = "none";
+      const renderedPdfjs = await renderPdfWithHighlight(docFileUrl, 1, null, { regions: [], figureBox: null });
+      if (renderedPdfjs) {
+        if (pdfWrapper) pdfWrapper.style.display = "none";
+        if (pdfFrame && pdfFrame.src !== "about:blank") pdfFrame.src = "about:blank";
+        return;
+      }
+
+      // Fallback to native Chromium iframe ONLY if PDF.js is unavailable
+      if (pdfjsContainer) pdfjsContainer.style.display = "none";
+      if (pdfjsToolbar) pdfjsToolbar.style.display = "none";
+      if (pdfWrapper) pdfWrapper.style.display = "block";
+      if (pdfFrame) {
+        pdfFrame.src = `${docFileUrl}#page=1`;
+      }
+    } else {
+      if (pdfjsContainer) pdfjsContainer.style.display = "none";
+      if (pdfjsToolbar) pdfjsToolbar.style.display = "none";
+      if (pdfWrapper) pdfWrapper.style.display = "none";
+      if (pdfFrame && pdfFrame.src !== "about:blank") pdfFrame.src = "about:blank";
+      if (mdViewer) {
+        mdViewer.style.display = "block";
+        const titleStr = doc.title || doc.name || "Tài liệu học thuật";
+        const authorsStr = (doc.authors && doc.authors.length) ? (Array.isArray(doc.authors) ? doc.authors.join(", ") : doc.authors) : "Nhóm nghiên cứu";
+        const sourceStr = doc.source || "Kho Lưu Trữ Học Thuật Quốc Tế";
+        const sourceUrl = doc.source_url || "";
+        const yearStr = doc.year || 2024;
+        const abstractStr = doc.abstract || "";
+
+        mdViewer.innerHTML = `
+          <div class="academic-ref-profile" style="padding: 24px 28px; max-width: 800px; margin: 0 auto; color: #18181b;">
+            <div style="display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; background: #f4f4f5; border: 1px solid #e4e4e7; border-radius: 4px; font-size: 11.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; color: #52525b; margin-bottom: 14px;">
+              <span>Tham chiếu bài báo gốc</span>
+              <span>•</span>
+              <span>Xuất bản ${escapeHtml(String(yearStr))}</span>
+            </div>
+            
+            <h2 style="font-size: 20px; font-weight: 700; line-height: 1.4; margin: 0 0 12px 0; color: #09090b;">
+              ${escapeHtml(titleStr)}
+            </h2>
+            
+            <div style="font-size: 13.5px; color: #52525b; margin-bottom: 8px;">
+              <b>Tác giả:</b> ${escapeHtml(authorsStr)}
+            </div>
+            <div style="font-size: 13.5px; color: #52525b; margin-bottom: 18px;">
+              <b>Nguồn xuất bản:</b> ${escapeHtml(sourceStr)}
+            </div>
+
+            ${sourceUrl ? `
+              <div style="margin: 18px 0 24px 0; padding: 16px; background: #fafafa; border: 1px solid #e4e4e7; border-radius: 8px;">
+                <div style="font-size: 12.5px; color: #71717a; margin-bottom: 10px;">
+                  Tài liệu này được công bố chính thức trên trang của nhà xuất bản / cơ sở dữ liệu học thuật. Nhấn nút bên dưới để truy cập trực tiếp bài báo gốc:
+                </div>
+                <a href="${escapeHtml(sourceUrl)}" target="_blank" rel="noopener noreferrer" style="display: inline-flex; align-items: center; gap: 8px; padding: 10px 20px; background: #18181b; color: #ffffff; text-decoration: none; border-radius: 6px; font-size: 13.5px; font-weight: 600; transition: background 0.15s ease;">
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/>
+                    <polyline points="15 3 21 3 21 9"/>
+                    <line x1="10" y1="14" x2="21" y2="3"/>
+                  </svg>
+                  <span>Truy Cập Bài Báo Gốc Tại Nhà Xuất Bản ↗</span>
+                </a>
+              </div>
+            ` : ""}
+
+            <div style="margin-top: 20px; padding-top: 18px; border-top: 1px solid #e4e4e7;">
+              <h3 style="font-size: 14.5px; font-weight: 700; margin: 0 0 10px 0; text-transform: uppercase; letter-spacing: 0.03em; color: #18181b;">
+                Tóm Tắt Nội Dung Nghiên Cứu (Abstract)
+              </h3>
+              <p style="font-size: 14px; line-height: 1.75; color: #3f3f46; white-space: pre-wrap; margin: 0;">
+                ${escapeHtml(abstractStr || "Đang cập nhật tóm tắt từ hệ thống...")}
+              </p>
+            </div>
+          </div>
+        `;
+      }
+    }
+
+    openSidecar();
+    switchSidecarTab("pdfViewerTab");
+  }
+
+  const sidebarResizer = document.getElementById("sidebarResizer");
+  const sidecarResizer = document.getElementById("sidecarResizer");
+
+  function syncSidecarResizerVisibility() {
+    if (sidecarResizer && sidecar) {
+      sidecarResizer.classList.toggle("hidden-resizer", sidecar.classList.contains("collapsed"));
+    }
+  }
+
+  function initPaneResizers() {
+    const rootStyle = document.documentElement.style;
+    const MIN_SIDEBAR_W = 228;
+    const savedSidebarW = parseInt(localStorage.getItem("researchdesk_sidebar_w") || "", 10);
+    if (Number.isFinite(savedSidebarW) && savedSidebarW >= MIN_SIDEBAR_W && savedSidebarW <= 440) {
+      rootStyle.setProperty("--sidebar-w", `${savedSidebarW}px`);
+    } else if (Number.isFinite(savedSidebarW) && savedSidebarW < MIN_SIDEBAR_W) {
+      rootStyle.setProperty("--sidebar-w", `${MIN_SIDEBAR_W}px`);
+      localStorage.setItem("researchdesk_sidebar_w", String(MIN_SIDEBAR_W));
+    }
+    const savedSidecarW = parseInt(localStorage.getItem("researchdesk_sidecar_w") || "", 10);
+    if (Number.isFinite(savedSidecarW) && savedSidecarW >= 300 && savedSidecarW <= Math.floor(window.innerWidth * 0.72)) {
+      rootStyle.setProperty("--sidecar-w", `${savedSidecarW}px`);
+    }
+    syncSidecarResizerVisibility();
+
+    const attachDrag = (handleEl, side) => {
+      if (!handleEl) return;
+      handleEl.addEventListener("dblclick", () => {
+        if (side === "left") {
+          localStorage.removeItem("researchdesk_sidebar_w");
+          rootStyle.removeProperty("--sidebar-w");
+        } else {
+          localStorage.removeItem("researchdesk_sidecar_w");
+          rootStyle.removeProperty("--sidecar-w");
+          if (pdfAutoFitMode && currentPdfDoc && currentPdfUrl) {
+            requestAnimationFrame(() => {
+              renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+                regions: currentHighlightRegions,
+                figureBox: currentFigureBox,
+              });
+            });
+          }
+        }
+      });
+
+      handleEl.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        handleEl.classList.add("dragging");
+        document.body.classList.add("is-resizing");
+        try { handleEl.setPointerCapture(e.pointerId); } catch (_) {}
+
+        const onMove = (ev) => {
+          const vw = window.innerWidth;
+          const minCenter = 320;
+          if (side === "left") {
+            const sidecarOpen = sidecar && !sidecar.classList.contains("collapsed");
+            const sidecarW = sidecarOpen ? sidecar.getBoundingClientRect().width : 0;
+            const maxLeft = Math.max(MIN_SIDEBAR_W, Math.min(440, vw - sidecarW - minCenter));
+            const nextW = Math.round(Math.min(maxLeft, Math.max(MIN_SIDEBAR_W, ev.clientX)));
+            rootStyle.setProperty("--sidebar-w", `${nextW}px`);
+          } else {
+            const sidebarOpen = sidebar && !sidebar.classList.contains("collapsed");
+            const sidebarW = sidebarOpen ? sidebar.getBoundingClientRect().width : 0;
+            const maxRight = Math.max(300, Math.min(Math.floor(vw * 0.72), vw - sidebarW - minCenter));
+            const nextW = Math.round(Math.min(maxRight, Math.max(300, vw - ev.clientX)));
+            rootStyle.setProperty("--sidecar-w", `${nextW}px`);
+          }
+        };
+
+        const onUp = (ev) => {
+          handleEl.classList.remove("dragging");
+          document.body.classList.remove("is-resizing");
+          try { handleEl.releasePointerCapture(ev.pointerId); } catch (_) {}
+          window.removeEventListener("pointermove", onMove);
+          window.removeEventListener("pointerup", onUp);
+          window.removeEventListener("pointercancel", onUp);
+          if (side === "left" && sidebar) {
+            localStorage.setItem("researchdesk_sidebar_w", String(Math.round(sidebar.getBoundingClientRect().width)));
+          } else if (side === "right" && sidecar) {
+            localStorage.setItem("researchdesk_sidecar_w", String(Math.round(sidecar.getBoundingClientRect().width)));
+            if (pdfAutoFitMode && currentPdfDoc && currentPdfUrl) {
+              requestAnimationFrame(() => {
+                renderPdfWithHighlight(currentPdfUrl, currentPdfPage, currentHighlightPhrase, {
+                  regions: currentHighlightRegions,
+                  figureBox: currentFigureBox,
+                });
+              });
+            }
+          }
+        };
+
+        window.addEventListener("pointermove", onMove);
+        window.addEventListener("pointerup", onUp);
+        window.addEventListener("pointercancel", onUp);
+      });
+    };
+
+    attachDrag(sidebarResizer, "left");
+    attachDrag(sidecarResizer, "right");
+  }
+
+  function openSidecar() {
+    if (sidecar) {
+      sidecar.classList.remove("collapsed");
+      if (toggleSidecarBtn) toggleSidecarBtn.classList.add("active");
+      syncSidecarResizerVisibility();
+    }
+  }
+
+  function toggleSidecar() {
+    if (!sidecar) return;
+    const isNowCollapsed = sidecar.classList.toggle("collapsed");
+    if (toggleSidecarBtn) {
+      toggleSidecarBtn.classList.toggle("active", !isNowCollapsed);
+    }
+    syncSidecarResizerVisibility();
+    if (!isNowCollapsed) {
+      if (state.selectedDocId) {
+        viewDocumentInSidecar(state.selectedDocId);
+      } else if (state.documents.length > 0) {
+        viewDocumentInSidecar(state.documents[0].id);
+      }
+    }
+  }
+
+  function toggleSidebar() {
+    if (sidebar) {
+      const isNowCollapsed = sidebar.classList.toggle("collapsed");
+      if (toggleSidebarBtn) {
+        toggleSidebarBtn.classList.toggle("active", !isNowCollapsed);
+      }
+    }
+  }
+
+  // Initial sync for panel buttons & pane resizers
+  if (sidebar && toggleSidebarBtn) {
+    toggleSidebarBtn.classList.toggle("active", !sidebar.classList.contains("collapsed"));
+  }
+  if (sidecar && toggleSidecarBtn) {
+    toggleSidecarBtn.classList.toggle("active", !sidecar.classList.contains("collapsed"));
+  }
+  initPaneResizers();
+
+  if (toggleSidebarBtn) toggleSidebarBtn.addEventListener("click", toggleSidebar);
+  if (toggleSidecarBtn) toggleSidecarBtn.addEventListener("click", toggleSidecar);
+  if (closeSidecarBtn) {
+    closeSidecarBtn.addEventListener("click", () => {
+      if (sidecar) sidecar.classList.add("collapsed");
+      if (toggleSidecarBtn) toggleSidecarBtn.classList.remove("active");
+      syncSidecarResizerVisibility();
+    });
+  }
+
+  // Return to main Welcome screen (used by Logo click and "Mới" button)
+  function returnToHomeScreen() {
+    state.activeSessionId = null;
+    state.activeRunId = null;
+    localStorage.removeItem("researchdesk_active_run");
+    localStorage.removeItem("researchdesk_active_session");
+    resetToWelcomeScreen();
+  }
+
+  // Click Logo / Brand -> Return to main Welcome screen
+  const brandHomeBtn = document.getElementById("brandHomeBtn") || document.querySelector(".brand-badge");
+  if (brandHomeBtn) {
+    brandHomeBtn.addEventListener("click", returnToHomeScreen);
+    brandHomeBtn.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        returnToHomeScreen();
+      }
+    });
+  }
+
+  // Click "Mới" Button -> Reset session & clear active run
+  if (newChatBtn) {
+    newChatBtn.addEventListener("click", returnToHomeScreen);
+  }
+
+  if (sendBtn) sendBtn.addEventListener("click", handleSendBtnClick);
+
+  if (promptInput) {
+    promptInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        if (e.isComposing || e.keyCode === 229) return;
+        e.preventDefault();
+        if (sendBtn && sendBtn.classList.contains("running")) {
+          return;
+        }
+        submitQuery();
+      }
+    });
+
+    // Dynamic Send Button State
+    promptInput.addEventListener("input", () => {
+      promptInput.style.height = "48px";
+      promptInput.style.height = Math.min(promptInput.scrollHeight, 140) + "px";
+      if (!sendBtn.classList.contains("running")) {
+        const hasVal = promptInput.value.trim().length > 0;
+        setButtonState(hasVal ? "ready" : "idle");
+      }
+    });
+  }
+
+  suggestionCards.forEach(card => {
+    card.addEventListener("click", () => {
+      submitQuery(card.dataset.query);
+    });
+  });
+
+  document.querySelectorAll(".sidecar-tabs .tab-btn").forEach(tab => {
+    tab.addEventListener("click", () => {
+      switchSidecarTab(tab.dataset.tab);
+    });
+  });
+
+  // ==================== 8. PDF UPLOAD ====================
+  if (uploadPdfBtn && pdfFileInput) {
+    uploadPdfBtn.addEventListener("click", () => {
+      pdfFileInput.click();
+    });
+
+    pdfFileInput.addEventListener("change", async () => {
+      const file = pdfFileInput.files[0];
+      if (!file) return;
+
+      const originalBtnHtml = uploadPdfBtn.innerHTML;
+      uploadPdfBtn.innerHTML = `
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" class="animate-spin"><circle cx="12" cy="12" r="10"></circle></svg>
+      `;
+      uploadPdfBtn.style.opacity = "0.7";
+
+      uploadPdfBtn.disabled = true;
+
+      try {
+        const formData = new FormData();
+        formData.append("file", file);
+
+        const res = await fetch("/api/documents/upload", {
+          method: "POST",
+          body: formData,
+        });
+
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const data = await res.json();
+        
+        await loadDocuments();
+        
+        if (data.document && data.document.id) {
+          state.selectedDocId = data.document.id;
+          state.checkedDocIds.add(data.document.id);
+          activeDocName.textContent = data.document.name;
+          renderDocuments();
+          showToast(`Đã tải lên "${data.document.name}"`, "success");
+        }
+      } catch (err) {
+        console.error("PDF Upload Error:", err);
+        showToast("Lỗi khi tải tệp lên: " + err.message, "error", 3600);
+      } finally {
+        uploadPdfBtn.innerHTML = originalBtnHtml;
+        uploadPdfBtn.style.opacity = "1";
+        uploadPdfBtn.disabled = false;
+        pdfFileInput.value = "";
+      }
+    });
+  }
+
+  // ==================== 9. MODEL POPOVER ====================
+  function positionAgentMatrixPopover() {
+    if (!agentMatrixPopover || !agentMatrixPopover.classList.contains("open")) return;
+    agentMatrixPopover.style.left = "0px";
+    agentMatrixPopover.style.width = "";
+    const canvasEl = document.getElementById("mainCanvas");
+    const anchorRect = modelDropdownBtn.getBoundingClientRect();
+    const availTop = Math.max(240, anchorRect.top - 22);
+    agentMatrixPopover.style.maxHeight = `${Math.min(620, Math.floor(availTop))}px`;
+    if (canvasEl) {
+      const cRect = canvasEl.getBoundingClientRect();
+      const targetW = Math.max(340, Math.min(486, Math.floor(cRect.width - 28)));
+      agentMatrixPopover.style.width = `${targetW}px`;
+      const popRect = agentMatrixPopover.getBoundingClientRect();
+      if (popRect.right > cRect.right - 12) {
+        const shift = popRect.right - (cRect.right - 12);
+        const maxShift = Math.max(0, anchorRect.left - (cRect.left + 12));
+        agentMatrixPopover.style.left = `${-Math.min(shift, maxShift)}px`;
+      }
+    }
+  }
+
+  if (modelDropdownBtn && agentMatrixPopover) {
+    modelDropdownBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      agentMatrixPopover.classList.toggle("open");
+      if (agentMatrixPopover.classList.contains("open")) {
+        positionAgentMatrixPopover();
+        updateGeminiUsageBadge();
+        checkKaggleStatus();
+        checkOllamaStatus();
+      }
+    });
+
+    window.addEventListener("resize", () => {
+      if (agentMatrixPopover.classList.contains("open")) {
+        positionAgentMatrixPopover();
+      }
+    });
+
+    if (closePopoverBtn) {
+      closePopoverBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        agentMatrixPopover.classList.remove("open");
+      });
+    }
+
+    document.addEventListener("click", (e) => {
+      if (!agentMatrixPopover.contains(e.target) && !modelDropdownBtn.contains(e.target)) {
+        agentMatrixPopover.classList.remove("open");
+      }
+    });
+  }
+
+  // ==================== 10. SYSTEM CONFIG & KAGGLE ====================
+  function updateModelOptionsAvailability(isKaggleOnline, isGeminiOnline, isOllamaOnline) {
+    if (isKaggleOnline !== undefined) state.isKaggleOnline = Boolean(isKaggleOnline);
+    if (isGeminiOnline !== undefined) state.isGeminiOnline = Boolean(isGeminiOnline);
+    if (isOllamaOnline !== undefined) state.isOllamaOnline = Boolean(isOllamaOnline);
+
+    // 1. Cập nhật các nút Quick Select (Chỉ làm mờ và chặn các chế độ phụ thuộc tuyệt đối vào Kaggle GPU)
+    const gpuButtons = document.querySelectorAll('.quick-select-btn[data-mode="gpu_finetune"], .quick-select-btn[data-mode="gpu_max"]');
+    gpuButtons.forEach(btn => {
+      if (!state.isKaggleOnline) {
+        btn.classList.add("mode-offline-dimmed");
+        btn.classList.remove("active");
+        btn.title = "⚠️ Cụm Kaggle GPU chưa kết nối (Offline). Hãy khởi động Kaggle và nhập URL để kích hoạt.";
+      } else {
+        btn.classList.remove("mode-offline-dimmed");
+      }
+    });
+
+    // Hybrid luôn khả dụng (tự điều phối Kaggle GPU khi Online, hoặc Gemini API + CPU cục bộ khi GPU tắt)
+    const hybridBtn = document.querySelector('.quick-select-btn[data-mode="hybrid"]');
+    if (hybridBtn) {
+      hybridBtn.classList.remove("mode-offline-dimmed");
+      hybridBtn.title = state.isKaggleOnline
+        ? "Hybrid (Kaggle GPU + Gemini/CPU — Đang sẵn sàng đầy đủ)"
+        : "Hybrid (Tự động chuyển sang Gemini API + CPU cục bộ khi Kaggle GPU tắt)";
+    }
+
+    // Cập nhật trạng thái GPU Max (Khi Online nhưng chưa tiến hành hoán đổi VRAM sang 32B)
+    const gpuMaxBtn = document.querySelector('.quick-select-btn[data-mode="gpu_max"]');
+    if (gpuMaxBtn) {
+      if (state.isKaggleOnline && !isGpuMaxActive) {
+        gpuMaxBtn.classList.add("gpu-max-unswapped");
+        gpuMaxBtn.title = "⚡ GPU Max (Đại mô hình 32B AWQ - Nhấp để tiến hành hoán đổi VRAM)";
+      } else {
+        gpuMaxBtn.classList.remove("gpu-max-unswapped");
+        if (state.isKaggleOnline && isGpuMaxActive) {
+          gpuMaxBtn.title = "GPU Max (Đang hoạt động trên 32GB VRAM)";
+        }
+      }
+    }
+
+    const cpuMaxBtn = document.querySelector('.quick-select-btn[data-mode="cpu_max"]');
+    const cpuMaxSplit = document.getElementById("cpuMaxSplit");
+    if (cpuMaxBtn && cpuMaxSplit) {
+      if (!state.isOllamaOnline) {
+        cpuMaxSplit.classList.add("mode-offline-dimmed");
+        cpuMaxBtn.classList.add("mode-offline-dimmed");
+        cpuMaxBtn.classList.remove("active");
+        cpuMaxBtn.title = "⚠️ Máy chủ Ollama CPU Max đang TẮT (OFF). Hãy nhấn nút [OFF] màu đỏ bên cạnh để bật.";
+      } else {
+        cpuMaxSplit.classList.remove("mode-offline-dimmed");
+        cpuMaxBtn.classList.remove("mode-offline-dimmed");
+        cpuMaxBtn.title = "Áp dụng CPU Max cho toàn bộ 5 Agent";
+      }
+    }
+
+    // 2. Cập nhật thẻ select của từng Agent
+    agentModelSelects.forEach(select => {
+      const options = select.options;
+      for (let i = 0; i < options.length; i++) {
+        const opt = options[i];
+        if (opt.value.startsWith("kaggle") || opt.value.startsWith("gpu")) {
+          opt.disabled = !state.isKaggleOnline;
+          if (!state.isKaggleOnline) {
+            opt.dataset.connected = "false";
+            opt.classList.add("model-option-disabled");
+            if (!opt.textContent.includes("(Chưa kết nối)")) {
+              opt.textContent = opt.textContent.replace(/\s*\(.*?\)/, "") + " (Chưa kết nối)";
+            }
+          } else {
+            opt.dataset.connected = "true";
+            opt.classList.remove("model-option-disabled");
+            opt.textContent = opt.textContent.replace(/\s*\(.*?\)/, "") + " (Sẵn sàng)";
+          }
+        } else if (opt.value === "hybrid") {
+          opt.disabled = false;
+          opt.dataset.connected = "true";
+          opt.classList.remove("model-option-disabled");
+          opt.textContent = state.isKaggleOnline ? "Hybrid (GPU + API)" : "Hybrid (API + CPU)";
+        } else if (opt.value === "cpu_max") {
+          opt.disabled = !state.isOllamaOnline;
+          if (!state.isOllamaOnline) {
+            opt.classList.add("model-option-disabled");
+            if (!opt.textContent.includes("(Đang tắt)")) {
+              opt.textContent = opt.textContent.replace(/\s*\(.*?\)/, "") + " (Đang tắt)";
+            }
+          } else {
+            opt.classList.remove("model-option-disabled");
+            opt.textContent = opt.textContent.replace(/\s*\(.*?\)/, "") + " (Sẵn sàng)";
+          }
+        } else if (opt.value === "gemini") {
+          opt.disabled = false;
+          if (!isGeminiOnline) {
+            opt.dataset.connected = "false";
+            opt.classList.add("model-option-disabled");
+            if (!opt.textContent.includes("(Chưa kết nối)")) {
+              opt.textContent = opt.textContent.replace(/\s*\(.*?\)/, "") + " (Chưa kết nối)";
+            }
+          } else {
+            opt.dataset.connected = "true";
+            opt.classList.remove("model-option-disabled");
+            opt.textContent = opt.textContent.replace(/\s*\(.*?\)/, "") + " (Sẵn sàng)";
+          }
+        } else if (opt.value === "cpu_min") {
+          opt.disabled = false;
+          opt.dataset.connected = "true";
+          opt.classList.remove("model-option-disabled");
+        }
+      }
+
+      // Tự động fallback nhẹ nếu option GPU thuần hiện tại đang bị disabled (giữ nguyên rag_preferred_mode)
+      const curOpt = select.options[select.selectedIndex];
+      if (curOpt && curOpt.disabled) {
+        const preferred = localStorage.getItem("rag_preferred_mode");
+        select.value = preferred === "hybrid" ? "hybrid" : "cpu_min";
+      }
+    });
+
+    syncModelLabelsFromDropdowns();
+  }
+
+  // ==================== GEMINI USAGE QUOTA TRACKER ====================
+  let lastGeminiBadge = "0 / 1.500";
+
+  function getSelectedAgentModes() {
+    const modes = {};
+    document.querySelectorAll(".agent-model-select").forEach(select => {
+      const key = select.dataset.agent;
+      if (key && select.value) {
+        modes[key] = select.value;
+      }
+    });
+    return modes;
+  }
+
+  function isCustomAgentMix() {
+    const selects = Array.from(document.querySelectorAll(".agent-model-select"));
+    if (selects.length === 0) return false;
+    const firstVal = selects[0].value;
+    return !firstVal || !selects.every(s => s.value === firstVal);
+  }
+
+  function getCurrentSelectedMode() {
+    const selects = Array.from(document.querySelectorAll(".agent-model-select"));
+    if (selects.length > 0) {
+      const firstVal = selects[0].value;
+      if (firstVal && selects.every(s => s.value === firstVal)) {
+        return firstVal;
+      }
+    }
+    return localStorage.getItem("rag_preferred_mode") || "cpu_min";
+  }
+
+  function syncModelLabelsFromDropdowns() {
+    const selects = Array.from(document.querySelectorAll(".agent-model-select"));
+    if (!selects.length) return;
+    const allValues = selects.map(s => s.value);
+    const allSame = allValues.every(v => v === allValues[0]);
+
+    if (allSame) {
+      const mode = allValues[0];
+      const label = MODE_LABELS[mode] || mode;
+      quickSelectBtns.forEach(btn => {
+        const btnMode = btn.dataset.mode;
+        const isOffline = btn.classList.contains("mode-offline-dimmed") || (btn.parentElement && btn.parentElement.classList.contains("mode-offline-dimmed"));
+        btn.classList.toggle("active", btnMode === mode && !isOffline);
+      });
+      if (quickActivePill) quickActivePill.textContent = label;
+      if (activeModelLabel) activeModelLabel.textContent = label;
+    } else {
+      quickSelectBtns.forEach(btn => btn.classList.remove("active"));
+      if (quickActivePill) quickActivePill.textContent = "Tùy biến";
+      if (activeModelLabel) activeModelLabel.textContent = "Tùy biến";
+    }
+    updateGeminiPillVisibility();
+  }
+
+  function updateGeminiPillVisibility() {
+    const geminiPillBadge = document.getElementById("geminiPillBadge");
+    if (!geminiPillBadge) return;
+    const anyGeminiSelected = Array.from(document.querySelectorAll(".agent-model-select")).some(s => s.value === "gemini");
+    geminiPillBadge.style.display = anyGeminiSelected ? "inline-flex" : "none";
+    if (lastGeminiBadge) {
+      geminiPillBadge.textContent = lastGeminiBadge;
+    }
+  }
+
+  async function updateGeminiUsageBadge() {
+    try {
+      const res = await fetch("/api/config/gemini-usage", { cache: "no-store" });
+      if (res.status === 401) {
+        window.location.reload();
+        return;
+      }
+      if (!res.ok) return;
+      const data = await res.json();
+      const used = Number(data.used) || 0;
+      const limit = Number(data.limit) || 1500;
+      const remaining = data.remaining !== undefined ? Number(data.remaining) : Math.max(0, limit - used);
+      const limitFormatted = limit.toLocaleString("vi-VN");
+      lastGeminiBadge = data.badge || `${used} / ${limitFormatted}`;
+      const tooltipText = `Hôm nay (${data.date || "Hôm nay"}): Đã dùng ${used} / ${limitFormatted} lượt gọi Gemini API (Còn lại: ${remaining} lượt)`;
+      
+      const popoverBadge = document.getElementById("geminiPopoverBadge");
+      if (popoverBadge) {
+        popoverBadge.textContent = lastGeminiBadge;
+        popoverBadge.title = tooltipText;
+      }
+      
+      const pillBadge = document.getElementById("geminiPillBadge");
+      if (pillBadge) {
+        pillBadge.textContent = lastGeminiBadge;
+        pillBadge.title = tooltipText;
+      }
+      updateGeminiPillVisibility();
+    } catch (e) {
+      console.warn("Failed to update Gemini usage:", e);
+    }
+  }
+
+  // Ollama CPU Status Check & 1-Click Power Button (top-level scope inside DOMContentLoaded)
+  const ollamaToggleBtn = document.getElementById("ollamaToggleBtn");
+
+  async function checkOllamaStatus() {
+    if (!ollamaToggleBtn) return false;
+    try {
+      const res = await fetch("/api/config/local-cpu/test");
+      const data = await res.json();
+      const isOnline = Boolean(data.is_online);
+      state.isOllamaOnline = isOnline;
+      if (isOnline) {
+        ollamaToggleBtn.className = "split-action-btn online";
+        ollamaToggleBtn.innerHTML = '<span class="action-text">ON</span>';
+        ollamaToggleBtn.title = "Ollama CPU đang chạy (Online).";
+      } else {
+        ollamaToggleBtn.className = "split-action-btn offline";
+        ollamaToggleBtn.innerHTML = '<span class="action-text">OFF</span>';
+        ollamaToggleBtn.title = "Ollama CPU chưa bật. Nhấp để bật ngay.";
+      }
+      updateModelOptionsAvailability(state.isKaggleOnline, state.isGeminiOnline, isOnline);
+      return isOnline;
+    } catch (e) {
+      state.isOllamaOnline = false;
+      if (ollamaToggleBtn) {
+        ollamaToggleBtn.className = "split-action-btn offline";
+        ollamaToggleBtn.innerHTML = '<span class="action-text">OFF</span>';
+        ollamaToggleBtn.title = "Chưa kết nối server CPU. Nhấp để bật.";
+      }
+      updateModelOptionsAvailability(state.isKaggleOnline, state.isGeminiOnline, false);
+      return false;
+    }
+  }
+
+  if (ollamaToggleBtn) {
+    ollamaToggleBtn.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      e.preventDefault();
+
+      ollamaToggleBtn.className = "split-action-btn loading";
+      ollamaToggleBtn.innerHTML = '<span class="action-text">...</span>';
+      ollamaToggleBtn.disabled = true;
+
+      try {
+        const res = await fetch("/api/config/local-cpu/start", { method: "POST" });
+        const data = await res.json();
+
+        if (data.is_online) {
+          ollamaToggleBtn.className = "split-action-btn online";
+          ollamaToggleBtn.innerHTML = '<span class="action-text">ON</span>';
+          ollamaToggleBtn.title = "Ollama CPU đang chạy (Online)";
+          state.isOllamaOnline = true;
+          updateModelOptionsAvailability(undefined, undefined, true);
+          setAllAgentsMode("cpu_max");
+          showToast(data.message || "Đã khởi động Ollama CPU thành công.", "success");
+        } else {
+          ollamaToggleBtn.className = "split-action-btn offline";
+          ollamaToggleBtn.innerHTML = '<span class="action-text">OFF</span>';
+          showToast(data.message || "Chưa thể khởi động Ollama tự động. Hãy chạy 'ollama serve' trong terminal.", "warn", 4000);
+        }
+      } catch (err) {
+        ollamaToggleBtn.className = "split-action-btn offline";
+        ollamaToggleBtn.innerHTML = '<span class="action-text">OFF</span>';
+        showToast("Lỗi khi yêu cầu bật Ollama: " + err.message, "error", 3600);
+      } finally {
+        ollamaToggleBtn.disabled = false;
+      }
+    });
+  }
+
+  async function loadSystemConfig() {
+    try {
+      const res = await fetch("/api/config");
+      const config = await res.json();
+
+      if (config.remote_worker && config.remote_worker !== "Local API") {
+        kaggleUrlInput.value = config.remote_worker;
+      }
+
+      await checkKaggleStatus();
+      // Tự động kiểm tra lại khi người dùng quay lại tab trình duyệt
+      window.addEventListener("focus", () => {
+        checkKaggleStatus();
+        checkOllamaStatus();
+      });
+
+      // Heartbeat kiểm tra định kỳ mỗi 15 giây
+      setInterval(() => {
+        checkKaggleStatus();
+        checkOllamaStatus();
+      }, 15000);
+      checkOllamaStatus();
+
+
+      // Khôi phục cấu hình từng Agent (Tùy biến) nếu người dùng đã chỉnh tay, ngược lại khôi phục preset chung
+      let restoredCustom = false;
+      try {
+        const rawCustom = localStorage.getItem("rag_custom_agent_modes");
+        if (rawCustom) {
+          const parsed = JSON.parse(rawCustom);
+          if (parsed && typeof parsed === "object" && Object.keys(parsed).length > 0) {
+            document.querySelectorAll(".agent-model-select").forEach(select => {
+              const key = select.dataset.agent;
+              let val = parsed[key];
+              if (val === "gpu_ft" || val === "kaggle_fn" || val === "fn" || val === "ft") {
+                val = "gpu_finetune";
+              }
+              if (val === "gpu_max" && !isGpuMaxActive) {
+                val = state.isKaggleOnline ? "gpu_finetune" : "hybrid";
+              }
+              if (val && Array.from(select.options).some(o => o.value === val)) {
+                select.value = val;
+              }
+            });
+            syncModelLabelsFromDropdowns();
+            await fetch("/api/config/agents", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ agent_modes: getSelectedAgentModes() }),
+            });
+            restoredCustom = true;
+          }
+        }
+      } catch (_) {}
+      if (!restoredCustom) {
+        let savedMode = localStorage.getItem("rag_preferred_mode") || "hybrid";
+        if (savedMode === "gpu_ft" || savedMode === "kaggle_fn" || savedMode === "fn" || savedMode === "ft") {
+          savedMode = "gpu_finetune";
+        }
+        if (savedMode === "gpu_max" && !isGpuMaxActive) {
+          savedMode = state.isKaggleOnline ? "gpu_finetune" : "hybrid";
+        }
+        await setAllAgentsMode(savedMode);
+      }
+      await updateGeminiUsageBadge();
+    } catch (e) {
+      console.warn("Failed to load /api/config:", e);
+    }
+  }
+
+  let kaggleFailCount = 0;
+
+  async function checkKaggleStatus() {
+    try {
+      const res = await fetch("/api/config/remote-url/test");
+      const data = await res.json();
+      const isOnline = Boolean(data.is_online);
+      if (isOnline) {
+        kaggleFailCount = 0;
+        state.isKaggleOnline = true;
+        const activeMode = (data.active_mode || (data.raw_health && data.raw_health.active_mode) || "").toLowerCase();
+        isGpuMaxActive = Boolean(activeMode === "gpu_max");
+        if (kaggleStatusBadge) {
+          kaggleStatusBadge.textContent = "Online";
+          kaggleStatusBadge.className = "kaggle-status-badge online";
+        }
+        updateGpuMutualExclusionUI(isGpuMaxActive);
+        updateModelOptionsAvailability(true, state.isGeminiOnline, state.isOllamaOnline);
+        return true;
+      }
+
+      kaggleFailCount += 1;
+      if (state.isKaggleOnline && kaggleFailCount < 3) {
+        return true;
+      }
+
+      state.isKaggleOnline = false;
+      isGpuMaxActive = false;
+      if (kaggleStatusBadge) {
+        kaggleStatusBadge.textContent = "Offline";
+        kaggleStatusBadge.className = "kaggle-status-badge";
+      }
+      updateGpuMutualExclusionUI(false);
+      updateModelOptionsAvailability(false, state.isGeminiOnline, state.isOllamaOnline);
+      return false;
+    } catch (e) {
+      kaggleFailCount += 1;
+      if (state.isKaggleOnline && kaggleFailCount < 3) {
+        return true;
+      }
+      state.isKaggleOnline = false;
+      isGpuMaxActive = false;
+      if (kaggleStatusBadge) {
+        kaggleStatusBadge.textContent = "Offline";
+        kaggleStatusBadge.className = "kaggle-status-badge";
+      }
+      updateGpuMutualExclusionUI(false);
+      updateModelOptionsAvailability(false, state.isGeminiOnline, state.isOllamaOnline);
+      return false;
+    }
+  }
+
+  if (saveKaggleBtn && kaggleUrlInput) {
+    saveKaggleBtn.addEventListener("click", async () => {
+      const url = kaggleUrlInput.value.trim();
+      if (!url) {
+        showToast("Vui lòng nhập link Cloudflare hoặc Ngrok (ví dụ: https://xxxx.trycloudflare.com)", "warn", 3200);
+        return;
+      }
+
+      saveKaggleBtn.textContent = "...";
+      saveKaggleBtn.disabled = true;
+
+      try {
+        const res = await fetch("/api/config/remote-url", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ remote_url: url }),
+        });
+
+        const data = await res.json();
+        const isOnline = Boolean(data.is_online);
+        
+        await fetch("/api/config/mode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: isOnline ? "kaggle_gpu" : "local_api" }),
+        });
+
+        updateModelOptionsAvailability(isOnline, true);
+
+        if (isOnline) {
+          if (kaggleStatusBadge) {
+            kaggleStatusBadge.textContent = "Online";
+            kaggleStatusBadge.className = "kaggle-status-badge online";
+          }
+          const preferred = localStorage.getItem("rag_preferred_mode");
+          const defaultOnlineMode = isGpuMaxActive
+            ? "gpu_max"
+            : (preferred === "hybrid" ? "hybrid" : "gpu_finetune");
+          await setAllAgentsMode(defaultOnlineMode);
+          showToast("Kết nối Kaggle Dual T4 thành công! " + (data.details || "2x GPU sẵn sàng."), "success", 3500);
+        } else {
+          if (kaggleStatusBadge) {
+            kaggleStatusBadge.textContent = "Offline";
+            kaggleStatusBadge.className = "kaggle-status-badge";
+          }
+          syncModelLabelsFromDropdowns();
+          showToast("Chưa thể kết nối đến Kaggle: " + (data.details || "Worker chưa phản hồi. Đợi mô hình nạp xong rồi bấm Lưu lại."), "warn", 4500);
+        }
+        saveKaggleBtn.textContent = "Đã lưu";
+
+        setTimeout(() => {
+          saveKaggleBtn.textContent = "Lưu";
+          saveKaggleBtn.disabled = false;
+        }, 1800);
+      } catch (err) {
+        console.error("Save Kaggle URL Error:", err);
+        showToast("Lỗi khi lưu URL: " + err.message, "error", 3600);
+        saveKaggleBtn.textContent = "Lưu";
+        saveKaggleBtn.disabled = false;
+      }
+    });
+  }
+
+  
+  // Autonomous Reflection Loops Control
+  const loopBtns = document.querySelectorAll(".loop-select-btn");
+  const loopsStatusVal = document.getElementById("reflectionLoopsStatus");
+  if (loopBtns.length > 0) {
+    const curLoops = state.maxReflectionLoops || 2;
+    loopBtns.forEach(btn => {
+      btn.classList.toggle("active", parseInt(btn.dataset.loops, 10) === curLoops);
+      btn.addEventListener("click", () => {
+        const loops = parseInt(btn.dataset.loops, 10) || 2;
+        state.maxReflectionLoops = loops;
+        localStorage.setItem("researchdesk_loops", loops);
+        loopBtns.forEach(b => b.classList.toggle("active", b === btn));
+        if (loopsStatusVal) {
+          const labels = { 1: "1 Vòng (Nhanh)", 2: "2 Vòng (Khuyên dùng)", 3: "3 Vòng (Chuyên sâu)" };
+          loopsStatusVal.textContent = labels[loops] || `${loops} Vòng`;
+        }
+      });
+    });
+    if (loopsStatusVal) {
+      const labels = { 1: "1 Vòng (Nhanh)", 2: "2 Vòng (Khuyên dùng)", 3: "3 Vòng (Chuyên sâu)" };
+      loopsStatusVal.textContent = labels[curLoops] || `${curLoops} Vòng`;
+    }
+  }
+
+  // Tự động phân tích và chọn mô hình tối ưu nhất cho 5 Agent
+  if (autoSelectBestBtn) {
+    autoSelectBestBtn.addEventListener("click", async () => {
+      const origHtml = autoSelectBestBtn.innerHTML;
+      autoSelectBestBtn.innerHTML = `
+        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
+        <span>Đang phân tích...</span>
+      `;
+      autoSelectBestBtn.disabled = true;
+
+      try {
+        const res = await fetch("/api/config/agents/auto-select", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        });
+        const data = await res.json();
+
+        if (data.status === "success" && data.agent_modes) {
+          // Cập nhật lại giá trị trên từng dropdown
+          document.querySelectorAll(".agent-model-select").forEach(select => {
+            const agentKey = select.dataset.agent;
+            let targetMode = data.agent_modes[agentKey];
+            if (targetMode === "cpu") targetMode = "cpu_min";
+            if (targetMode === "model" || targetMode === "kaggle" || targetMode === "kaggle_max") targetMode = "gpu_max";
+            if (targetMode === "kaggle_fn" || targetMode === "fn" || targetMode === "gpu_ft") targetMode = "gpu_finetune";
+            if (targetMode === "api") targetMode = "gemini";
+            if (targetMode) {
+              const opt = Array.from(select.options).find(o => o.value === targetMode);
+              if (opt && !opt.disabled) {
+                select.value = targetMode;
+              }
+            }
+          });
+
+          syncModelLabelsFromDropdowns();
+          try {
+            if (isCustomAgentMix()) {
+              localStorage.setItem("rag_custom_agent_modes", JSON.stringify(getSelectedAgentModes()));
+            } else {
+              localStorage.removeItem("rag_custom_agent_modes");
+              localStorage.setItem("rag_preferred_mode", getCurrentSelectedMode());
+            }
+          } catch (_) {}
+
+          autoSelectBestBtn.innerHTML = `
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="20 6 9 17 4 12"></polyline></svg>
+            <span>Đã tối ưu!</span>
+          `;
+        }
+      } catch (err) {
+        console.warn("Auto-select error:", err);
+      } finally {
+        setTimeout(() => {
+          autoSelectBestBtn.innerHTML = origHtml;
+          autoSelectBestBtn.disabled = false;
+        }, 1600);
+      }
+    });
+  }
+
+  async function setAllAgentsMode(mode) {
+    let canonMode = mode;
+    if (canonMode === "kaggle_fn" || canonMode === "fn" || canonMode === "gpu_ft" || canonMode === "ft") canonMode = "gpu_finetune";
+    try {
+      localStorage.setItem("rag_preferred_mode", canonMode);
+      localStorage.removeItem("rag_custom_agent_modes");
+    } catch (_) {}
+    const agentModes = {};
+    document.querySelectorAll(".agent-model-select").forEach(select => {
+      const agentKey = select.dataset.agent;
+      select.value = canonMode;
+      if (!select.value) {
+        const matchingOpt = Array.from(select.options).find(o => o.value === canonMode);
+        if (matchingOpt) select.value = matchingOpt.value;
+      }
+      if (!select.value) {
+        select.value = "cpu_min";
+      }
+      agentModes[agentKey] = select.value;
+    });
+
+    syncModelLabelsFromDropdowns();
+    updateGeminiUsageBadge();
+
+    try {
+      await fetch("/api/config/agents", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ agent_modes: agentModes }),
+      });
+    } catch (e) {
+      console.warn("Failed to persist agent modes:", e);
+    }
+  }
+
+  // ==================== HOT-SWAP GPU VRAM MUTUAL EXCLUSION ====================
+  let isGpuMaxActive = false;
+
+  function updateGpuMutualExclusionUI(is32b) {
+    isGpuMaxActive = Boolean(is32b);
+    const hotSwapBanner = document.getElementById("hotSwapBanner");
+    const gpuFnBtn = document.querySelector('.quick-select-btn[data-mode="gpu_finetune"]');
+
+    if (isGpuMaxActive) {
+      if (hotSwapBanner) hotSwapBanner.classList.add("show");
+      if (gpuFnBtn) {
+        gpuFnBtn.classList.add("vram-locked-dimmed");
+        gpuFnBtn.title = "⚠️ Đang khóa: Toàn bộ 32GB VRAM đang được GPU Max 32B độc chiếm.";
+      }
+      document.querySelectorAll(".agent-model-select").forEach(sel => {
+        Array.from(sel.options).forEach(opt => {
+          if (opt.value === "gpu_finetune") {
+            opt.disabled = true;
+          }
+        });
+      });
+    } else {
+      if (hotSwapBanner) hotSwapBanner.classList.remove("show");
+      if (gpuFnBtn) {
+        gpuFnBtn.classList.remove("vram-locked-dimmed");
+        gpuFnBtn.title = "Áp dụng GPU Finetune (Cụm 7 Mô Hình SOTA) cho toàn bộ 5 Agent";
+      }
+      document.querySelectorAll(".agent-model-select").forEach(sel => {
+        Array.from(sel.options).forEach(opt => {
+          if (opt.value === "gpu_finetune") {
+            opt.disabled = false;
+          }
+        });
+      });
+    }
+  }
+
+  function showHotSwapModalDialog(targetMode) {
+    const isTo32B = (targetMode === "gpu_max");
+    const targetTitle = isTo32B ? "GPU Max (Đại mô hình Qwen-32B AWQ)" : "Cụm 7 Mô Hình SOTA Finetune";
+    const estimatedSeconds = isTo32B ? 85 : 40;
+
+    const existing = document.getElementById("hotSwapModalOverlay");
+    if (existing) existing.remove();
+
+    const overlay = document.createElement("div");
+    overlay.id = "hotSwapModalOverlay";
+    overlay.className = "hot-swap-overlay";
+    overlay.innerHTML = `
+      <div class="hot-swap-card">
+        <div class="hot-swap-header">
+          <div class="hot-swap-icon-badge">⚡</div>
+          <div class="hot-swap-title">Tiến hành Hoán đổi VRAM</div>
+        </div>
+        <div class="hot-swap-desc" id="hotSwapDescText">
+          Để kích hoạt <strong>${targetTitle}</strong>, hệ thống cần tiến hành hoán đổi VRAM trên cụm Dual Tesla T4 (khoảng ${estimatedSeconds}s).
+          <br><br>
+          Bạn có muốn tiến hành hoán đổi VRAM ngay bây giờ không?
+        </div>
+        
+        <div class="hot-swap-actions" id="hotSwapActionBtns">
+          <button class="hot-swap-btn btn-cancel" id="hotSwapCancelBtn">Huỷ</button>
+          <button class="hot-swap-btn btn-ok" id="hotSwapConfirmBtn">OK</button>
+        </div>
+
+        <div class="hot-swap-progress-section" id="hotSwapProgressSection" style="display: none;">
+          <div class="hot-swap-progress-bar-bg">
+            <div class="hot-swap-progress-bar-fill" id="hotSwapProgressBar"></div>
+          </div>
+          <div class="hot-swap-status-text">
+            <span class="hot-swap-pulse-dot" id="hotSwapPulseDot"></span>
+            <span id="hotSwapStatusLabel">Đang tải tài nguyên...</span>
+            <span class="hot-swap-countdown-badge" id="hotSwapCountdown">${estimatedSeconds}s</span>
+          </div>
+          <div style="margin-top: 6px; display: flex; justify-content: center;">
+            <button class="hot-swap-btn btn-cancel" id="hotSwapAbortBtn" style="font-size: 12px; padding: 4px 14px;">Đóng</button>
+          </div>
+        </div>
+      </div>
+    `;
+    document.body.appendChild(overlay);
+
+    const cancelBtn = document.getElementById("hotSwapCancelBtn");
+    const confirmBtn = document.getElementById("hotSwapConfirmBtn");
+    const abortBtn = document.getElementById("hotSwapAbortBtn");
+    const descText = document.getElementById("hotSwapDescText");
+    const actionsGroup = document.getElementById("hotSwapActionBtns");
+    const progressSection = document.getElementById("hotSwapProgressSection");
+    const progressBar = document.getElementById("hotSwapProgressBar");
+    const statusLabel = document.getElementById("hotSwapStatusLabel");
+    const countdownBadge = document.getElementById("hotSwapCountdown");
+
+    let isClosed = false;
+    let pollTimer = null;
+    let progressTimer = null;
+
+    function cleanup() {
+      isClosed = true;
+      if (progressTimer) clearInterval(progressTimer);
+      if (pollTimer) clearInterval(pollTimer);
+      overlay.remove();
+    }
+
+    cancelBtn.addEventListener("click", cleanup);
+    if (abortBtn) abortBtn.addEventListener("click", cleanup);
+
+    confirmBtn.addEventListener("click", async () => {
+      // 1. Chuyển đổi giao diện sang thanh tiến trình trắng đen
+      actionsGroup.style.display = "none";
+      progressSection.style.display = "flex";
+      descText.innerHTML = `Hệ thống đang điều phối hoán đổi VRAM trên cụm Dual Tesla T4 để kích hoạt <strong>${targetTitle}</strong>. Quá trình nạp trọng số diễn ra tự động...`;
+
+      let progress = 0;
+      let remaining = estimatedSeconds;
+      progressTimer = setInterval(() => {
+        progress += (100 / (estimatedSeconds * 10));
+        if (progress > 94) progress = 94;
+        if (progressBar) progressBar.style.width = progress + "%";
+        remaining -= 0.1;
+        if (countdownBadge) {
+          if (remaining > 0) {
+            countdownBadge.textContent = Math.ceil(remaining) + "s";
+          } else {
+            countdownBadge.textContent = Math.abs(Math.floor(remaining)) + "s+";
+            if (statusLabel && (statusLabel.textContent === "Đang tải tài nguyên..." || statusLabel.textContent.includes("tải"))) {
+              statusLabel.textContent = "Đang khởi tạo engine inference...";
+            }
+          }
+        }
+      }, 100);
+
+      // 2. Thăm dò real-time trạng thái supervisor
+      pollTimer = setInterval(async () => {
+        if (isClosed) return;
+        try {
+          const res = await fetch("/api/remote/gpu-status");
+          if (!res.ok) return;
+          const statusData = await res.json();
+          if (statusData.switch_message) {
+            statusLabel.textContent = statusData.switch_message;
+          }
+          const isTargetActive = (statusData.active_mode === targetMode);
+          const isNotSwitching = !statusData.is_switching;
+          const isWorkerHealthy = statusData.worker_health && (statusData.worker_health.worker_status === "online" || !statusData.worker_health.error);
+          if (isTargetActive && (isNotSwitching || isWorkerHealthy)) {
+            completeSuccess();
+          }
+        } catch (_) {}
+      }, 2000);
+
+      async function completeSuccess() {
+        if (isClosed) return;
+        clearInterval(progressTimer);
+        clearInterval(pollTimer);
+        if (progressBar) progressBar.style.width = "100%";
+        if (statusLabel) statusLabel.textContent = "Hoàn tất nạp mô hình!";
+        if (countdownBadge) countdownBadge.textContent = "Xong";
+
+        setTimeout(async () => {
+          cleanup();
+          isGpuMaxActive = isTo32B;
+          await setAllAgentsMode(targetMode);
+          updateGpuMutualExclusionUI(isTo32B);
+        }, 400);
+      }
+
+      // 3. Gửi lệnh hoán đổi
+      try {
+        const res = await fetch("/api/remote/switch-mode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ target_mode: targetMode })
+        });
+        const data = await res.json();
+
+        if (isClosed) return;
+
+        if (!res.ok) {
+          clearInterval(progressTimer);
+          clearInterval(pollTimer);
+          if (progressBar) progressBar.style.backgroundColor = "#ef4444";
+          if (statusLabel) statusLabel.textContent = "Lỗi: " + (data.detail || res.statusText);
+          if (countdownBadge) countdownBadge.style.display = "none";
+          descText.innerHTML = `<span style="color:#b91c1c; font-weight:500;">Không thể hoàn tất hoán đổi VRAM: ${data.detail || "Worker gặp lỗi trên Kaggle."}</span>`;
+          return;
+        }
+
+        completeSuccess();
+      } catch (err) {
+        if (isClosed) return;
+        clearInterval(progressTimer);
+        clearInterval(pollTimer);
+        if (progressBar) progressBar.style.backgroundColor = "#ef4444";
+        if (statusLabel) statusLabel.textContent = "Không thể kết nối đến Kaggle: " + err.message;
+        descText.innerHTML = `<span style="color:#b91c1c; font-weight:500;">Mất kết nối tới máy chủ Kaggle: ${err.message}.</span>`;
+      }
+    });
+  }
+
+  // Hook revert button
+  const revertTo7ModelsBtn = document.getElementById("revertTo7ModelsBtn");
+  if (revertTo7ModelsBtn) {
+    revertTo7ModelsBtn.addEventListener("click", () => {
+      showHotSwapModalDialog("gpu_finetune");
+    });
+  }
+
+  quickSelectBtns.forEach(btn => {
+    btn.addEventListener("click", async () => {
+      const mode = btn.dataset.mode;
+      if (btn.classList.contains("mode-offline-dimmed") || (btn.parentElement && btn.parentElement.classList.contains("mode-offline-dimmed"))) {
+        if (mode === "cpu_max") {
+          showToast("Máy chủ Ollama (CPU Max) đang tắt. Hãy bấm nút [OFF] ngay bên cạnh để bật.", "warn", 3500);
+        } else if (mode.startsWith("gpu")) {
+          showToast("Cụm Kaggle GPU chưa kết nối. Hãy dán link Tunnel bên dưới và bấm Lưu.", "warn", 3500);
+        }
+        return;
+      }
+      if (btn.classList.contains("vram-locked-dimmed")) {
+        showToast("GPU Max 32B đang độc chiếm VRAM. Hãy bấm 'Đổi về 7 Mô Hình' trước.", "warn", 3500);
+        return;
+      }
+      if (mode === "gpu_max" && !isGpuMaxActive) {
+        showHotSwapModalDialog("gpu_max");
+        return;
+      }
+      setAllAgentsMode(mode);
+      if (mode !== "gpu_max") {
+        updateGpuMutualExclusionUI(false);
+      }
+    });
+  });
+
+  agentModelSelects.forEach(select => {
+    select.addEventListener("change", async () => {
+      const agent = select.dataset.agent;
+      const mode = select.value;
+
+      syncModelLabelsFromDropdowns();
+      try {
+        if (isCustomAgentMix()) {
+          localStorage.setItem("rag_custom_agent_modes", JSON.stringify(getSelectedAgentModes()));
+        } else {
+          localStorage.removeItem("rag_custom_agent_modes");
+          localStorage.setItem("rag_preferred_mode", mode);
+        }
+      } catch (_) {}
+
+      try {
+        await fetch("/api/config/agents", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ agent, mode }),
+        });
+      } catch (e) {
+        console.warn("Failed to update agent mode:", e);
+      }
+    });
+  });
+
+  function escapeHtml(str) {
+    if (!str) return "";
+    return String(str)
+      .replace(/&/g, "&amp;")
+      .replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;")
+      .replace(/'/g, "&#039;");
+  }
+
+  function readCitationReferences(data, evidence, figures = []) {
+    const source = data?.result?.citation_references ?? data?.citation_references;
+    const citations = new Map();
+    if (!source || typeof source !== "object") return citations;
+
+    const evidenceById = new Map(evidence.filter(span => span?.id).map(span => [span.id, span]));
+    const documentsById = new Map(state.documents.map(doc => [doc.id, doc]));
+    const listFormat = Array.isArray(source);
+    for (const [key, ref] of Object.entries(source)) {
+      const refId = Number(ref?.ref_id ?? (listFormat ? undefined : key));
+      const documentId = ref?.document_id;
+      const page = Number(ref?.page);
+      if (!Number.isSafeInteger(refId) || refId < 1 || !Number.isSafeInteger(page) || page < 1 ||
+          typeof documentId !== "string" || !documentId.trim()) continue;
+      if (citations.has(refId)) {
+        citations.set(refId, null);
+        continue;
+      }
+
+      const span = evidenceById.get(ref.evidence_id);
+      const match = (span?.document_id === documentId || span?.doc_id === documentId) &&
+        Number(span.page ?? span.page_no) === page;
+      const doc = documentsById.get(documentId);
+      const name = doc?.name || doc?.title || ref.filename || documentId;
+      const regions = [];
+      if (ref.pdfjs_region && typeof ref.pdfjs_region === "object") {
+        regions.push({ page, ...ref.pdfjs_region });
+      } else if (Array.isArray(ref.bbox) && ref.bbox.length >= 4) {
+        regions.push({ page, bbox: ref.bbox });
+      } else if (match && Array.isArray(span?.regions) && span.regions.length) {
+        regions.push(...span.regions);
+      }
+      const figureBox = match ? matchFigureForEvidence(span, figures) : null;
+      citations.set(refId, {
+        documentId,
+        page,
+        name,
+        quote: match ? (span.quote || span.text || "") : "",
+        regions,
+        figureBox,
+      });
+    }
+    return citations;
+  }
+
+  function isSingleDocumentMode(data, citations, evidence = []) {
+    const docIds = new Set();
+    if (Array.isArray(data?.document_ids)) {
+      data.document_ids.filter(Boolean).forEach(id => docIds.add(String(id)));
+    }
+    if (Array.isArray(data?.documents)) {
+      data.documents.forEach(d => {
+        const id = d && (d.id || d.document_id);
+        if (id) docIds.add(String(id));
+      });
+    }
+    if (citations && typeof citations.values === "function") {
+      for (const c of citations.values()) {
+        if (c && c.documentId) docIds.add(String(c.documentId));
+      }
+    }
+    if (Array.isArray(evidence)) {
+      for (const ev of evidence) {
+        const id = ev && (ev.document_id || ev.doc_id);
+        if (id) docIds.add(String(id));
+      }
+    }
+    if (docIds.size > 1) return false;
+    if (docIds.size === 1) return true;
+    return state.checkedDocIds.size <= 1;
+  }
+
+  function stripSingleDocFilenameCitations(text) {
+    if (!text) return "";
+    return String(text).replace(
+      /(?:`[^`\n]+?\.pdf`|\b[\w./-]+\.pdf)\s*\(\s*(trang|page)\s*(\d+)\s*\)/gi,
+      (_m, label, pageNum) => `${label.toLowerCase() === "page" ? "Page" : "Trang"} ${pageNum}`
+    );
+  }
+
+  function renderCitationButton({ documentId, page, name, quote, regions, figureBox }, marker = "", options = {}) {
+    const singleDoc = Boolean(options && options.singleDoc);
+    const shortName = name.length > 20 ? name.slice(0, 18) + "..." : name;
+    const regionsAttr = Array.isArray(regions) && regions.length
+      ? ` data-regions="${escapeHtml(JSON.stringify(regions))}"`
+      : "";
+    const figAttr = figureBox
+      ? ` data-figure-box="${escapeHtml(JSON.stringify(figureBox))}"`
+      : "";
+    const badgeLabel = singleDoc
+      ? `Trang ${page}`
+      : `${marker}${escapeHtml(shortName)} • Trang ${page}`;
+    return `<button type="button" class="inline-citation-badge" data-doc="${escapeHtml(documentId)}" data-page="${page}" data-quote="${escapeHtml(quote)}"${regionsAttr}${figAttr} title="Mở ${escapeHtml(name)} tại trang ${page}">${badgeLabel}</button>`;
+  }
+
+  function renderUnverifiedCitation(marker) {
+    return `<span title="Trích dẫn chưa xác minh">${marker}</span>`;
+  }
+
+  // Shared Unicode-to-LaTeX math normalizer for KaTeX (chat + sidecar)
+  function normalizeUnicodeMathForKatex(input) {
+    let out = (input || "")
+      .replace(/−/g, "-")
+      .replace(/×/g, " \\times ")
+      .replace(/⋅/g, " \\cdot ")
+      .replace(/≤/g, " \\le ")
+      .replace(/≥/g, " \\ge ")
+      .replace(/≠/g, " \\ne ")
+      .replace(/≈/g, " \\approx ")
+      .replace(/∈/g, " \\in ")
+      .replace(/∑/g, " \\sum ")
+      .replace(/∏/g, " \\prod ")
+      .replace(/∫/g, " \\int ")
+      .replace(/√\s*\(([^)]+)\)/g, "\\sqrt{$1}")
+      .replace(/√\s*([A-Za-z0-9_]+)/g, "\\sqrt{$1}")
+      .replace(/²/g, "^{2}")
+      .replace(/³/g, "^{3}")
+      .replace(/₁/g, "_{1}")
+      .replace(/₂/g, "_{2}");
+    // Auto-align \begin{aligned}...\end{aligned} blocks lacking `&` markers so KaTeX aligns cleanly
+    // along relation operators (`\leftarrow`, `=`, etc.) instead of shoving every row flush-right.
+    out = out.replace(/\\begin\{aligned\}([\s\S]*?)\\end\{aligned\}/g, (match, body) => {
+      if (body.includes("&") || !body.includes("\\\\")) return match;
+      const rows = body.split("\\\\");
+      const alignedRows = rows.map(row => {
+        const trimmed = row.trim();
+        if (!trimmed) return row;
+        const relMatch = trimmed.match(/(\\leftarrow|\\rightarrow|\\leftrightarrow|\\approx|\\equiv|\\propto|\\le(?:q)?|\\ge(?:q)?|\\neq|=)/);
+        if (relMatch) {
+          const idx = trimmed.indexOf(relMatch[0]);
+          return `${trimmed.slice(0, idx)}&${trimmed.slice(idx)}`;
+        }
+        return `&${trimmed}`;
+      });
+      return `\\begin{aligned}${alignedRows.join(" \\\\ ")}\\end{aligned}`;
+    });
+    return out;
+  }
+
+  // Enhanced Markdown Renderer with Code Blocks, Lists, Tables, Semantic Badges & KaTeX
+  function renderMarkdown(md, citations, options = {}) {
+    if (!md) return "";
+    const singleDoc = Boolean(options && options.singleDoc);
+    // Strip internal HTML splitter comments so they NEVER leak into visible UI
+    let text = String(md).replace(/<!--[\s\S]*?-->/g, "").trim();
+
+    // 1. Pre-process code blocks and mathematical formula blocks ($$...$$, \[...\], $...$, \(...\))
+    const codeBlocks = [];
+    text = text.replace(/```([a-z0-9_-]*)\n([\s\S]*?)```/gim, (match, lang, code) => {
+      const idx = codeBlocks.length;
+      codeBlocks.push(`<pre class="code-block"><code class="language-${lang}">${escapeHtml(code.trim())}</code></pre>`);
+      return `@@CODEBLOCK${idx}@@`;
+    });
+
+    // 1b. Self-healing LaTeX recovery for historical saved runs & LLM mixed-dollar outputs
+    //     (heals split exponents `$\epsilon = 10$^{-8}` and bare/fragmented equations `m_t \leftarrow $\beta_1$ \cdot m_{t-1}`)
+    const repairBrokenAndBareLatex = (rawMd) => {
+      if (!rawMd || (!rawMd.includes("\\") && !rawMd.includes("$"))) return rawMd;
+      const inlineCodes = [];
+      let work = rawMd.replace(/`[^`\n]+`/g, (m) => {
+        const idx = inlineCodes.length;
+        inlineCodes.push(m);
+        return `@@INLINECODE${idx}@@`;
+      });
+
+      // Step A: Re-attach split scientific exponents / subscripts dangling immediately after a closing `$`
+      work = work.replace(
+        /(\$[^$\n]+?)\$(\s*(?:\^\s*(?:\{[^{}]+\}|[+-]?[A-Za-z0-9]+)|_\s*(?:\{[^{}]+\}|[A-Za-z0-9]+))+)/g,
+        "$1$2$"
+      );
+
+      const _BARE_CMD_RE = /\\(?:leftarrow|rightarrow|gets|mapsto|cdot|times|widehat|widetilde|hat|tilde|sqrt|frac|dfrac|nabla|partial|sum|prod|alpha|beta|gamma|delta|epsilon|varepsilon|theta|vartheta|lambda|mu|nu|xi|pi|rho|sigma|tau|phi|varphi|psi|omega|approx|propto|le|ge|leq|geq|neq|in)\b/;
+      const _BARE_REL_RE = /(?::=|\\leftarrow|\\gets|\\rightarrow|\\mapsto|\\approx|\\propto|(?<![<>!=])=(?!=))/;
+      const _VI_PROSE_RE = /[àáảãạăắằẳẵặâấầẩẫậđèéẻẽẹêếềểễệìíỉĩịòóỏõọôốồổỗộơớờởỡợùúủũụưứừửữựỳýỷỹỵ]/i;
+      const _PROSE_STOP_WORDS = new Set(["is", "are", "was", "of", "in", "to", "at", "by", "as", "or", "on", "for", "and", "the", "with", "la", "va", "co", "gom", "cua", "cho", "voi", "trong"]);
+
+      const lines = work.split(/\r?\n/);
+      let inDisplay = false;
+      const repaired = lines.map((ln) => {
+        const trimmed = ln.trim();
+        if (trimmed === "$$") {
+          inDisplay = !inDisplay;
+          return ln;
+        }
+        if (inDisplay || trimmed.startsWith("#") || trimmed.startsWith("|") || trimmed.startsWith(">") || ln.includes("$$")) {
+          return ln;
+        }
+        const outsideDollar = ln.replace(/(?<!\\)\$[^$\n]+?(?<!\\)\$/g, " ");
+        if (!_BARE_CMD_RE.test(outsideDollar)) return ln;
+
+        let cur = ln;
+        // Step B: If a bare math equation with a relation (`\leftarrow`, `=`) exists outside `$...$`,
+        // merge fragmented inline `$...$` pieces inside that equation and wrap the complete equation cleanly.
+        if (_BARE_REL_RE.test(outsideDollar)) {
+          const merged = cur.replace(/(?<!\\)\$([^$\n]{1,40}?)(?<!\\)\$/g, (m, inner) =>
+            _VI_PROSE_RE.test(inner) ? m : inner
+          );
+          const relM = merged.match(_BARE_REL_RE);
+          if (relM) {
+            const relPos = relM.index;
+            const relEnd = relPos + relM[0].length;
+            // Scan left from relPos over balanced brackets, \commands, subscripted tokens, and short math variables
+            let eqStart = relPos;
+            let i = relPos - 1;
+            let pd = 0, bd = 0, kd = 0;
+            while (i >= 0) {
+              const ch = merged[i];
+              if (ch === "$" || ch === ":") break;
+              if (ch === ")") { pd++; eqStart = i; i--; continue; }
+              if (ch === "(") { if (pd > 0) { pd--; eqStart = i; i--; continue; } break; }
+              if (ch === "}") { bd++; eqStart = i; i--; continue; }
+              if (ch === "{") { if (bd > 0) { bd--; eqStart = i; i--; continue; } break; }
+              if (ch === "]") { kd++; eqStart = i; i--; continue; }
+              if (ch === "[") { if (kd > 0) { kd--; eqStart = i; i--; continue; } break; }
+              if (pd > 0 || bd > 0 || kd > 0) { eqStart = i; i--; continue; }
+              if (ch === " " || ch === "\t") {
+                let j = i;
+                while (j >= 0 && (merged[j] === " " || merged[j] === "\t")) j--;
+                if (j < 0) break;
+                const pCh = merged[j];
+                if ("})]^_+-*/|".includes(pCh)) { eqStart = j; i = j; continue; }
+                let k = j;
+                while (k >= 0 && /[A-Za-z0-9_^\\]/.test(merged[k])) k--;
+                const tok = merged.slice(k + 1, j + 1);
+                const prevCharBeforeTok = k >= 0 ? merged[k] : "";
+                if (
+                  tok &&
+                  !_VI_PROSE_RE.test(prevCharBeforeTok) &&
+                  (tok.startsWith("\\") || tok.includes("_") || tok.includes("^") || (tok.length <= 2 && !_PROSE_STOP_WORDS.has(tok.toLowerCase())))
+                ) {
+                  eqStart = k + 1;
+                  i = k;
+                  continue;
+                }
+                break;
+              }
+              if ("_^+-*/|,.'\\".includes(ch)) { eqStart = i; i--; continue; }
+              if (/[A-Za-z0-9]/.test(ch)) {
+                let k = i;
+                while (k >= 0 && /[A-Za-z0-9_^\\]/.test(merged[k])) k--;
+                const tok = merged.slice(k + 1, i + 1);
+                if (tok.startsWith("\\") || tok.includes("_") || tok.includes("^") || tok.length <= 2) {
+                  eqStart = k + 1;
+                  i = k;
+                  continue;
+                }
+                break;
+              }
+              break;
+            }
+            // Scan right from relEnd respecting `{...}` brace depth, stopping before `[1]`, sentence `.`, or Vietnamese prose
+            let braceF = 0;
+            let idxF = relEnd;
+            while (idxF < merged.length) {
+              const chF = merged[idxF];
+              if (chF === "{") { braceF++; idxF++; continue; }
+              if (chF === "}") { if (braceF > 0) braceF--; idxF++; continue; }
+              if (braceF === 0) {
+                if (chF === "$") break;
+                if (/^\s*\[\d+\]/.test(merged.slice(idxF))) break;
+                if (/^\.\s*(?:\[\d+\]|[A-ZÀ-Ỹ]|$)/.test(merged.slice(idxF))) break;
+                const viM = merged.slice(idxF).match(/^\s+([A-Za-zÀ-Ỹà-ỹ]+)/);
+                if (viM && _VI_PROSE_RE.test(viM[1])) break;
+              }
+              idxF++;
+            }
+            const eqCandidate = merged.slice(eqStart, idxF).trim().replace(/\.$/, "");
+            if (eqCandidate.length >= 4 && _BARE_CMD_RE.test(eqCandidate) && !eqCandidate.includes("$")) {
+              const prefix = merged.slice(0, eqStart);
+              const suffix = merged.slice(idxF);
+              cur = `${prefix}$${eqCandidate}$${suffix}`;
+            }
+          }
+        }
+
+        // Step C: Wrap any remaining stray bare LaTeX symbols outside `$...$`
+        const parts = cur.split(/((?<!\\)\$[^$\n]+?(?<!\\)\$)/);
+        return parts.map((p) => {
+          if (p.startsWith("$") && p.endsWith("$")) return p;
+          return p.replace(
+            /(\\(?:alpha|beta|gamma|delta|epsilon|varepsilon|theta|vartheta|lambda|mu|nu|xi|pi|rho|sigma|Sigma|tau|phi|varphi|psi|omega|Omega|Delta|Gamma|Lambda|Phi|Psi|Theta|tilde|hat|widehat|widetilde|bar|overline|mathbf|boldsymbol|mathcal|mathbb|sqrt|nabla|partial|leftarrow|gets|rightarrow|mapsto|cdot|times)(?:\{[^{}]+\})*(?:[_^](?:\{[^{}]+\}|\\[a-zA-Z]+|[A-Za-z0-9]+))*)/g,
+            "$$$1$$".replace(/\$\$/g, "$")
+          );
+        }).join("");
+      });
+
+      work = repaired.join("\n");
+      inlineCodes.forEach((ic, idx) => {
+        work = work.replace(`@@INLINECODE${idx}@@`, () => ic);
+      });
+      return work;
+    };
+    text = repairBrokenAndBareLatex(text);
+
+    const mathBlocks = [];
+    const stashMath = (rawExpr, displayMode) => {
+      const idx = mathBlocks.length;
+      const expr = (rawExpr || "").trim();
+      const katexExpr = normalizeUnicodeMathForKatex(expr);
+      let rendered = "";
+      if (typeof window !== "undefined" && window.katex && typeof window.katex.renderToString === "function") {
+        try {
+          rendered = window.katex.renderToString(katexExpr, { displayMode, throwOnError: false });
+          rendered = displayMode
+            ? `<div class="math-block katex-block-wrap">${rendered}</div>`
+            : `<span class="math-inline">${rendered}</span>`;
+        } catch (_err) {
+          rendered = "";
+        }
+      }
+      if (!rendered) {
+        rendered = displayMode
+          ? `<div class="math-block">${escapeHtml(expr)}</div>`
+          : `<code class="mono-code math-inline">${escapeHtml(expr)}</code>`;
+      }
+      const token = displayMode ? `@@MATHBLOCKD${idx}@@` : `@@MATHBLOCKI${idx}@@`;
+      mathBlocks.push({ token, html: rendered });
+      return token;
+    };
+    text = text.replace(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g, (m, d1, d2) => {
+      if (d2 !== undefined) {
+        const inner = d2.trim();
+        // Never treat escaped citation brackets like \[149\] or \[2, 3\] as LaTeX display math!
+        if (/^[uU]?\d+(?:\s*[,–-]\s*[uU]?\d+)*$/.test(inner)) {
+          return `\\[${inner}]`;
+        }
+        // Reject accidental capture between two separate escaped citations across prose
+        if (inner.length > 180 && !/[\\=^_{}+<>∑∏∫√]/.test(inner)) {
+          return m;
+        }
+      }
+      return stashMath(d1 || d2, true);
+    });
+    text = text.replace(/(?<!\\)\$([^\$\n]+?)\$|\\\(([\s\S]+?)\\\)/g, (_m, i1, i2) => stashMath(i1 || i2, false));
+    // Convert stray bare LaTeX comparison/operator macros outside math delimiters (`(\ge 11)` -> `(≥ 11)`)
+    text = text
+      .replace(/\\(?:geq|ge)\b/g, "≥")
+      .replace(/\\(?:leq|le)\b/g, "≤")
+      .replace(/\\(?:neq|ne)\b/g, "≠")
+      .replace(/\\approx\b/g, "≈")
+      .replace(/\\pm\b/g, "±");
+
+    // 2. Escape HTML
+    let html = escapeHtml(text);
+
+    // Restore code blocks using callback so `$&` / `$$` inside code snippets are never mangled
+    codeBlocks.forEach((cb, idx) => {
+      html = html.replace(`@@CODEBLOCK${idx}@@`, () => cb);
+    });
+
+    // 3. Inline code & Semantic Status Pills
+    html = html.replace(/`([^`]+)`/gim, '<code class="mono-code">$1</code>');
+    html = html
+      .replace(/(?:<code class="mono-code">)?\[SUPPORT\s*-\s*KHỚP\s*100%\](?:<\/code>)?/gi, '<span class="status-pill status-pill-ok">✓ Khớp 100%</span>')
+      .replace(/(?:<code class="mono-code">)?\[SUPPORT\s*-\s*XÁC\s*MINH\](?:<\/code>)?/gi, '<span class="status-pill status-pill-ok">✓ Đã xác minh</span>')
+      .replace(/(?:<code class="mono-code">)?\[PASS\s*-\s*VERIFIED\](?:<\/code>)?/gi, '<span class="status-pill status-pill-ok">✓ Pass</span>')
+      .replace(/(?:<code class="mono-code">)?\[TRÍCH\s*DẪN\s*NGUYÊN\s*VĂN\](?:<\/code>)?/gi, '<span class="status-pill status-pill-info">Trích dẫn gốc</span>')
+      .replace(/\[<code class="mono-code">(?:ANSWERED_DIRECT_QUOTE|ANSWERED)<\/code>\]/gi, '<span class="status-pill status-pill-ok">✓ Đã xác minh</span>')
+      .replace(/\[<code class="mono-code">(?:INSUFFICIENT_EVIDENCE|NOT_FOUND_IN_DOCUMENT)<\/code>\]/gi, '<span class="status-pill status-pill-warn">Chưa đủ bằng chứng</span>')
+      .replace(/\[<code class="mono-code">CLARIFICATION_NEEDED<\/code>\]/gi, '<span class="status-pill status-pill-info">Cần làm rõ</span>');
+
+    // 4. Headers (ensure newline separation even if glued to previous sentence)
+    html = html.replace(/([^\n])\s*(#{1,4}\s+[^\n]+)/g, '$1\n\n$2\n');
+    html = html.replace(/^#### (.*$)/gim, '<h4 class="chat-h4">$1</h4>');
+    html = html.replace(/^### (.*$)/gim, '<h3 class="chat-h3">$1</h3>');
+    html = html.replace(/^## (.*$)/gim, '<h2 class="chat-h2">$1</h2>');
+    html = html.replace(/^# (.*$)/gim, '<h1 class="chat-h1">$1</h1>');
+
+    // 5. Bold & Italic (line-scoped so asterisks in formulas or across lines never corrupt paragraphs)
+    html = html.replace(/\*\*([^*\n]+?)\*\*/g, '<strong>$1</strong>');
+    html = html.replace(/(?<!\*)\*([^*\n]+?)\*(?!\*)/g, '<em>$1</em>');
+
+    // 5.5 Markdown Tables (with GFM column alignment & escaped-pipe tolerance)
+    html = html.replace(/(?:^|\n)((?:\|[^\r\n]+\|\r?\n?)+)/g, (match, tableBlock) => {
+      const rows = tableBlock.trim().split(/\r?\n/).map(r => r.trim()).filter(Boolean);
+      if (rows.length < 2) return match;
+      const splitCells = (row) => row.replace(/\\\|/g, "&#124;").split('|').slice(1, -1).map(c => c.trim());
+      const hasSeparator = /^\|[\s|:\-]+\|$/.test(rows[1]);
+      const aligns = hasSeparator
+        ? splitCells(rows[1]).map(sep => {
+            const left = sep.startsWith(':');
+            const right = sep.endsWith(':');
+            if (left && right) return 'center';
+            if (right) return 'right';
+            return 'left';
+          })
+        : [];
+      const parseRow = (row, isHeader = false) => {
+        const cells = splitCells(row);
+        const tag = isHeader ? 'th' : 'td';
+        return '<tr>' + cells.map((c, idx) => {
+          const align = aligns[idx] ? ` style="text-align:${aligns[idx]}"` : '';
+          return `<${tag}${align}>${c}</${tag}>`;
+        }).join('') + '</tr>';
+      };
+      const thead = '<thead>' + parseRow(rows[0], true) + '</thead>';
+      const dataRows = hasSeparator ? rows.slice(2) : rows.slice(1);
+      const tbody = '<tbody>' + dataRows.map(r => parseRow(r, false)).join('') + '</tbody>';
+      return `\n<div class="chat-table-wrapper"><table class="chat-table">${thead}${tbody}</table></div>\n`;
+    });
+
+    // 5.6 Ensure inline numbered items glued after ':' or ';' start on fresh lines without breaking 'Figure 3.' or 'Table 2.'
+    // (NOTE: Do NOT split mid-line `- ` or `* ` — that destroys hyphenated prose, math `(1 - \beta_1)`, and status badges!)
+    html = html.replace(/([:\;])[ \t]+([0-9]+\.\s+(?:\*\*|<strong>|[A-ZÀ-ỸĐ]))/gi, '$1\n\n$2');
+    html = html.replace(/([\.\!\?])[ \t]+(•\s+)/g, '$1\n$2');
+
+    // 6. Clean up extra whitespace before punctuation and tidy orphan leading comma after display-math blocks
+    html = html.replace(/[ \t]+([,\.])/g, '$1');
+    html = html.replace(/(@@MATHBLOCKD\d+@@)[ \t]*\n*[,;][ \t]+([a-zà-ỹ])/g, (_m, tok, ch) => `${tok}\n\n${ch.toUpperCase()}`);
+
+    // 7. Structured List Parsing with Lookahead & Tag Symmetry
+    const lines = html.split(/\r?\n/);
+    const processedLines = [];
+    let currentListType = null; // null | 'ul' | 'ol'
+
+    function closeCurrentList() {
+      if (currentListType === 'ul') {
+        processedLines.push('</ul>');
+      } else if (currentListType === 'ol') {
+        processedLines.push('</ol>');
+      }
+      currentListType = null;
+    }
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+
+      // Blank line handling: Check lookahead to prevent breaking loose lists
+      if (trimmed.length === 0) {
+        let nextListType = null;
+        for (let j = i + 1; j < lines.length; j++) {
+          const nextTrimmed = lines[j].trim();
+          if (nextTrimmed.length === 0) continue;
+          if (nextTrimmed.match(/^(\s*)[-\*•]\s+/)) {
+            nextListType = 'ul';
+          } else if (nextTrimmed.match(/^(\s*)\d+\.\s+/)) {
+            nextListType = 'ol';
+          }
+          break;
+        }
+
+        if (currentListType && nextListType === currentListType) {
+          // Keep current list open across blank line between items
+          continue;
+        } else {
+          closeCurrentList();
+          continue;
+        }
+      }
+
+      if (/^[-*_]{3,}$/.test(trimmed)) {
+        closeCurrentList();
+        processedLines.push('<hr class="chat-hr">');
+        continue;
+      }
+
+      const ulMatch = line.match(/^(\s*)[-\*•]\s+(.*)$/);
+      const olMatch = line.match(/^(\s*)(\d+)\.\s+(.*)$/);
+
+      if (ulMatch) {
+        if (currentListType !== 'ul') {
+          closeCurrentList();
+          processedLines.push('<ul class="chat-bullet-list">');
+          currentListType = 'ul';
+        }
+        const isSub = ulMatch[1].length >= 2;
+        const subClass = isSub ? ' class="chat-sub-bullet"' : '';
+        processedLines.push(`<li${subClass}>${ulMatch[2]}</li>`);
+      } else if (olMatch) {
+        if (currentListType !== 'ol') {
+          closeCurrentList();
+          const startNum = parseInt(olMatch[2], 10);
+          const startAttr = Number.isFinite(startNum) && startNum > 1 ? ` start="${startNum}"` : '';
+          processedLines.push(`<ol class="chat-number-list"${startAttr}>`);
+          currentListType = 'ol';
+        }
+        processedLines.push(`<li>${olMatch[3]}</li>`);
+      } else {
+        closeCurrentList();
+        if (line.startsWith('&gt; ')) {
+          processedLines.push(`<blockquote class="chat-blockquote">${line.slice(5)}</blockquote>`);
+        } else if (!line.startsWith('<h1') && !line.startsWith('<h2') && !line.startsWith('<h3') && !line.startsWith('<h4') && !line.startsWith('<hr') && !line.startsWith('<pre') && !line.startsWith('<div') && !/^@@MATHBLOCKD\d+@@$/.test(line.trim())) {
+          processedLines.push(`<p class="chat-paragraph">${line}</p>`);
+        } else {
+          processedLines.push(line);
+        }
+      }
+    }
+    closeCurrentList();
+
+    // Replace citation markers & unescape Markdown punctuation BEFORE restoring KaTeX HTML so
+    // LaTeX `\\` matrix line-breaks, `\_`, `\|`, and `[1]` inside `<annotation>` are NEVER corrupted.
+    let finalHtml = processedLines.join("\n");
+    const withCitations = finalHtml.replace(
+      /<code\b[^>]*>[\s\S]*?<\/code>|(\\?)\[(u?\d+(?:[ \t]*,[ \t]*u?\d+)*)\](?:[ \t]*(?:<em>)?\([ \t]*Trang[ \t]*(\d+)[ \t]*\)(?:<\/em>)?)?/gi,
+      (match, escaped, markers, statedPage) => {
+        if (!markers) return match;
+        if (escaped) return renderUnverifiedCitation(match.slice(1));
+        const ids = markers.split(",").map(marker => marker.trim());
+        if (statedPage && (ids.length !== 1 || citations.get(Number(ids[0]))?.page !== Number(statedPage))) {
+          return renderUnverifiedCitation(match);
+        }
+        if (!ids.some(id => citations.get(Number(id)))) return renderUnverifiedCitation(match);
+        const seenSinglePages = new Set();
+        return ids.map(id => {
+          const citation = citations.get(Number(id));
+          if (!citation) return renderUnverifiedCitation(`[${id}]`);
+          if (singleDoc) {
+            if (seenSinglePages.has(citation.page)) return "";
+            seenSinglePages.add(citation.page);
+          }
+          return renderCitationButton(citation, `[${id}] `, { singleDoc });
+        }).filter(Boolean).join(" ");
+      }
+    );
+    let unescapedHtml = withCitations.replace(
+      /(<(?:code|pre)\b[^>]*>[\s\S]*?<\/(?:code|pre)>)|\\([_*#|<>!~[\]\\`])/gi,
+      (m, codeSpan, ch) => codeSpan ? codeSpan : ch
+    );
+
+    // Restore protected KaTeX math blocks LAST using callback `() => html` so `$$` / `$&` in annotations stay intact
+    mathBlocks.forEach(({ token, html: mb }) => {
+      unescapedHtml = unescapedHtml.replace(token, () => mb);
+    });
+    return unescapedHtml;
+  }
+
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if (sidecar) sidecar.classList.add("collapsed");
+      if (toggleSidecarBtn) toggleSidecarBtn.classList.remove("active");
+      syncSidecarResizerVisibility();
+      if (agentMatrixPopover) agentMatrixPopover.classList.remove("open");
+    }
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+      e.preventDefault();
+      if (newChatBtn) newChatBtn.click();
+    }
+    if (e.ctrlKey && e.key.toLowerCase() === "b") {
+      e.preventDefault();
+      toggleSidecar();
+    }
+  });
+
+  // ==================== 11. INITIALIZATION & SESSION RESTORE ====================
+  
+  function resolveContextualQuoteForBadge(button, fallbackQuote) {
+    const pageNum = parseInt(button?.dataset?.page || "", 10);
+    const targetDoc = String(button?.dataset?.doc || "").trim();
+
+    // Collect text + KaTeX annotation from the clicked paragraph and its immediately following display formula block
+    const hostBlock = button.closest("p, li, td, div.chat-paragraph") || button.parentElement;
+    let ctxText = hostBlock ? (hostBlock.textContent || "") : "";
+    let singleStepTex = "";
+    const hostAnnotations = hostBlock ? Array.from(hostBlock.querySelectorAll("annotation")).map(a => (a.textContent || "").trim()).filter(Boolean) : [];
+    const nextEl = hostBlock ? hostBlock.nextElementSibling : null;
+    if (nextEl && (nextEl.classList.contains("math-block") || nextEl.classList.contains("math-display-block") || nextEl.querySelector?.("annotation"))) {
+      const nextAnns = Array.from(nextEl.querySelectorAll("annotation"))
+        .map(a => (a.textContent || "").trim())
+        .filter(Boolean);
+      const texAnn = nextAnns.join(" ");
+      ctxText += " " + (texAnn || nextEl.textContent || "");
+      if (nextAnns.length === 1 && !/\\begin\{aligned\}|\\\\/.test(nextAnns[0])) {
+        singleStepTex = nextAnns[0];
+      }
+    }
+    if (!singleStepTex && hostAnnotations.length === 1 && /\\leftarrow|=/.test(hostAnnotations[0]) && !/\\begin\{aligned\}|\\\\/.test(hostAnnotations[0])) {
+      singleStepTex = hostAnnotations[0];
+    }
+
+    // If `fallbackQuote` is a multi-equation `\begin{aligned}` block and the user clicked a badge directly next
+    // to ONE specific step formula (e.g. `m_t \leftarrow ...`), narrow the highlight target to that exact step!
+    const rawFb = String(fallbackQuote || "");
+    if (singleStepTex && /\\begin\{aligned\}|\\\\/.test(rawFb)) {
+      const dispM = rawFb.match(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/);
+      if (dispM) {
+        const inner = (dispM[1] ?? dispM[2] ?? "")
+          .replace(/\\begin\{(?:aligned|align\*?|gather\*?|eqnarray\*?|split)\}/gi, "")
+          .replace(/\\end\{(?:aligned|align\*?|gather\*?|eqnarray\*?|split)\}/gi, "")
+          .trim();
+        const subEqs = inner.split(/\\\\/).map(s => s.trim()).filter(s => s.length >= 2);
+        if (subEqs.length >= 2) {
+          const normTex = (s) => String(s || "")
+            .replace(/\\(?:left|right|displaystyle|quad|qquad|hat|widehat|tilde|widetilde|bar)/g, (m) => (m.includes("hat") ? "HAT" : ""))
+            .replace(/[^a-zA-Z0-9\\+\-/*=()^_]/g, "")
+            .toLowerCase();
+          const targetNorm = normTex(singleStepTex);
+          let bestSub = "";
+          let bestOverlap = 0;
+          for (const sub of subEqs) {
+            const subNorm = normTex(sub);
+            if (subNorm === targetNorm || subNorm.includes(targetNorm) || targetNorm.includes(subNorm)) {
+              bestSub = sub;
+              bestOverlap = 1.0;
+              break;
+            }
+            const tToks = new Set(singleStepTex.match(/\\[a-z]+|[a-zA-Z0-9]+/g) || []);
+            const sToks = new Set(sub.match(/\\[a-z]+|[a-zA-Z0-9]+/g) || []);
+            let common = 0;
+            tToks.forEach(tok => { if (sToks.has(tok)) common++; });
+            const ratio = common / Math.max(1, Math.max(tToks.size, sToks.size));
+            if (ratio > bestOverlap) {
+              bestOverlap = ratio;
+              bestSub = sub;
+            }
+          }
+          if (bestSub && bestOverlap >= 0.65) {
+            return `$$${bestSub}$$`;
+          }
+        }
+      }
+    }
+
+    const samePageEv = Array.isArray(state.activeEvidence)
+      ? state.activeEvidence.filter(ev => {
+          if (!ev || Number(ev.page ?? ev.page_no) !== pageNum || !(ev.quote || ev.text)) return false;
+          const evDoc = String(ev.document_id || ev.doc_id || "").trim();
+          return !targetDoc || !evDoc || evDoc === targetDoc;
+        })
+      : [];
+    if (samePageEv.length <= 1) return fallbackQuote;
+
+    const normCtx = normPdfHighlightString(ctxText);
+    const ctxNums = new Set(ctxText.match(/\b\d+\.\d+%?|\b\d{2,}%?/g) || []);
+    const ctxLatex = new Set((ctxText.match(/\\[a-z]+(?:_\{?[0-9a-z]+\}?)?/gi) || []).map(s => s.toLowerCase()));
+
+    const scoreCandidateQuote = (qStr) => {
+      const q = String(qStr || "");
+      if (!q.trim()) return 0;
+      let score = 0;
+      for (const n of (q.match(/\b\d+\.\d+%?|\b\d{2,}%?/g) || [])) {
+        if (ctxNums.has(n)) score += 3.5;
+      }
+      for (const ltx of (q.match(/\\[a-z]+(?:_\{?[0-9a-z]+\}?)?/gi) || [])) {
+        if (ctxLatex.has(ltx.toLowerCase())) score += 2.2;
+      }
+      if (/\\beta_1|first moment/i.test(q) && (/\\beta_1|bậc nhất|bac nhat|first/i.test(ctxText))) score += 4.0;
+      if (/\\beta_2|second moment/i.test(q) && (/\\beta_2|bậc hai|bac hai|second/i.test(ctxText))) score += 4.0;
+      if (/\\theta|parameter update/i.test(q) && (/\\theta|cập nhật tham số|cap nhat tham so|update/i.test(ctxText))) score += 4.0;
+      if (/default|0\.001|0\.999/i.test(q) && (/mặc định|mac dinh|siêu tham số|sieu tham so|0\.001|0\.999/i.test(ctxText))) score += 4.0;
+      for (const w of (normPdfHighlightString(q.replace(/\$\$[\s\S]*?\$\$/g, " ")).match(/[a-z]{4,}/g) || [])) {
+        if (normCtx.includes(w)) score += 1.0;
+      }
+      return score;
+    };
+
+    const hasExplicitQuote = Boolean(String(fallbackQuote || "").trim());
+    const fallbackScore = hasExplicitQuote ? scoreCandidateQuote(fallbackQuote) : 0;
+
+    let bestEv = null;
+    let bestScore = 0;
+    for (const ev of samePageEv) {
+      const s = scoreCandidateQuote(ev.quote || ev.text || "");
+      if (s > bestScore) {
+        bestScore = s;
+        bestEv = ev;
+      }
+    }
+    // Never overwrite a valid, already-bound quote unless another same-document span matches decisively stronger
+    if (bestEv && (!hasExplicitQuote ? bestScore >= 2.5 : bestScore >= fallbackScore + 4.0)) {
+      return bestEv.quote || bestEv.text || fallbackQuote;
+    }
+    return fallbackQuote;
+  }
+
+  function handleCitationClick(event) {
+    const button = event.target.closest(".inline-citation-badge");
+    if (!button) return false;
+    event.preventDefault();
+    event.stopPropagation();
+    let regions = [];
+    let figureBox = null;
+    try {
+      if (button.dataset.regions) regions = JSON.parse(button.dataset.regions);
+    } catch (_) {}
+    try {
+      if (button.dataset.figureBox) figureBox = JSON.parse(button.dataset.figureBox);
+    } catch (_) {}
+    const resolvedQuote = resolveContextualQuoteForBadge(button, button.dataset.quote);
+    jumpToPdfPage(button.dataset.page, button.dataset.doc, resolvedQuote, {
+      exactDocument: false,
+      regions,
+      figureBox,
+    });
+    return true;
+  }
+
+  document.getElementById("sidecarReportPane")?.addEventListener("click", handleCitationClick);
+  if (messageFeed) {
+    messageFeed.addEventListener("click", (e) => {
+      if (handleCitationClick(e)) return;
+
+      const pageBtn = e.target.closest(".inline-page-badge");
+      if (pageBtn) {
+        e.preventDefault();
+        e.stopPropagation();
+        const pNum = pageBtn.dataset.page || 1;
+        const dId = pageBtn.dataset.doc || state.selectedDocId;
+        jumpToPdfPage(pNum, dId);
+        return;
+      }
+    });
+  }
+
+  async function init() {
+    try {
+      await loadDocuments();
+      await loadChatHistory();
+      await loadSystemConfig();
+
+      // KHÔI PHỤC ĐOẠN CHAT ĐANG MỞ HOẶC ĐOẠN CHAT MỚI NHẤT TRÊN TRANG
+      const savedSession = localStorage.getItem("researchdesk_active_session");
+      if (savedSession && state.sessions.some(s => s.id === savedSession)) {
+        await selectSession(savedSession);
+      } else if (state.sessions.length > 0) {
+        await selectSession(state.sessions[0].id);
+      } else {
+        resetToWelcomeScreen();
+      }
+    } catch (err) {
+      console.error("Initialization error:", err);
+    }
+  }
+
+  const authDialog = document.getElementById("workspaceAuthDialog");
+  const authForm = document.getElementById("workspaceAuthForm");
+  const authMessage = document.getElementById("workspaceAuthMessage");
+  const passwordInput = document.getElementById("workspacePassword");
+  const logoutButton = document.getElementById("workspaceLogout");
+
+  authDialog.addEventListener("cancel", (event) => event.preventDefault());
+  authForm.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const submitButton = authForm.querySelector("button[type=submit]");
+    submitButton.disabled = true;
+    authMessage.textContent = "";
+    try {
+      const response = await fetch("/api/auth/login", {
+        method: "POST",
+        headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({password: passwordInput.value}),
+      });
+      if (response.ok) {
+        window.location.reload();
+        return;
+      }
+      authMessage.textContent = response.status === 401
+        ? "Mật khẩu không đúng."
+        : "Không thể đăng nhập. Hãy thử lại sau.";
+      passwordInput.focus();
+    } catch {
+      authMessage.textContent = "Không kết nối được tới ResearchDesk.";
+    } finally {
+      passwordInput.value = "";
+      submitButton.disabled = false;
+    }
+  });
+
+  logoutButton.addEventListener("click", async () => {
+    try {
+      const response = await fetch("/api/auth/logout", {method: "POST"});
+      if (!response.ok) throw new Error("Logout failed");
+      window.location.reload();
+    } catch {
+      showToast("Không thể đăng xuất. Hãy thử lại.", "error");
+    }
+  });
+
+  async function startWorkspace() {
+    try {
+      const response = await fetch("/api/auth/status", {cache: "no-store"});
+      if (!response.ok) throw new Error("Authentication status unavailable");
+      const auth = await response.json();
+      if (auth.authenticated) {
+        logoutButton.hidden = auth.dev_mode;
+        setInterval(updateGeminiUsageBadge, 15000);
+        await init();
+        return;
+      }
+      authForm.hidden = !auth.configured;
+      if (!auth.configured) {
+        authMessage.textContent = "Máy chủ chưa cấu hình mật khẩu workspace.";
+      }
+    } catch {
+      authForm.hidden = true;
+      authMessage.textContent = "Không kết nối được tới ResearchDesk.";
+    }
+    authDialog.showModal();
+  }
+
+  startWorkspace();
+});
+
+
+// ==================== SLASH COMMANDS AUTOCOMPLETE SYSTEM ====================
+const SLASH_COMMANDS = [
+  {
+    cmd: "/tom-tat",
+    label: "Tóm tắt tài liệu",
+    desc: "Tóm tắt tổng quan nội dung, đóng góp cốt lõi và kết quả chính của tài liệu nghiên cứu.",
+    prompt: "Tóm tắt tổng quan nội dung, các đóng góp cốt lõi và kết quả chính của tài liệu nghiên cứu.",
+    category: "Phân tích",
+    icon: "⌘"
+  },
+  {
+    cmd: "/so-sanh",
+    label: "So sánh đối chiếu",
+    desc: "So sánh chi tiết các tài liệu đã chọn về phương pháp, kiến trúc, ưu nhược điểm và benchmark.",
+    prompt: "So sánh chi tiết các tài liệu đã chọn về phương pháp tiếp cận, kiến trúc kỹ thuật, ưu nhược điểm và kết quả thực nghiệm.",
+    category: "Phân tích",
+    icon: "⇄"
+  },
+  {
+    cmd: "/dong-gop",
+    label: "Đóng góp & Điểm mới",
+    desc: "Trích xuất những điểm mới và đóng góp khoa học cốt lõi (Novel contributions).",
+    prompt: "Trích xuất và phân tích các đóng góp khoa học mới (novelty & contributions) được đề xuất trong tài liệu.",
+    category: "Phân tích",
+    icon: "✦"
+  },
+  {
+    cmd: "/phuong-phap",
+    label: "Phương pháp & Kiến trúc",
+    desc: "Phân tích chi tiết kiến trúc mô hình, pipeline thuật toán hoặc quy trình thực hiện.",
+    prompt: "Phân tích chi tiết phương pháp đề xuất, kiến trúc mô hình/thuật toán và quy trình thực hiện.",
+    category: "Kỹ thuật",
+    icon: "⚙"
+  },
+  {
+    cmd: "/kiem-chung",
+    label: "Kiểm chứng sự thật",
+    desc: "Fact-check đối soát thông tin dựa trên bằng chứng nguyên văn trích dẫn từ tài liệu.",
+    prompt: "Kiểm chứng tính xác thực của thông tin sau dựa trên bằng chứng nguyên văn trích dẫn từ tài liệu: ",
+    category: "Kiểm chứng",
+    icon: "✓"
+  },
+  {
+    cmd: "/so-lieu",
+    label: "Bảng số liệu & Benchmark",
+    desc: "Trích xuất toàn bộ bảng số liệu định lượng, kết quả benchmark và metric đánh giá.",
+    prompt: "Trích xuất các số liệu thực nghiệm định lượng, bảng benchmark và metric so sánh hiệu năng quan trọng nhất.",
+    category: "Kỹ thuật",
+    icon: "▦"
+  },
+  {
+    cmd: "/thuat-ngu",
+    label: "Giải thích thuật ngữ",
+    desc: "Liệt kê các thuật ngữ chuyên môn, khái niệm cốt lõi và từ viết tắt kèm định nghĩa.",
+    prompt: "Liệt kê các thuật ngữ chuyên môn, khái niệm cốt lõi và từ viết tắt trong tài liệu kèm theo định nghĩa chi tiết.",
+    category: "Khái niệm",
+    icon: "§"
+  },
+  {
+    cmd: "/trich-dan",
+    label: "Bằng chứng nguyên văn",
+    desc: "Trích xuất các đoạn văn nguyên văn quan trọng nhất (verbatim quotes) kèm vị trí và số trang.",
+    prompt: "Trích xuất các đoạn văn nguyên văn quan trọng nhất (verbatim quotes) kèm vị trí/ngữ cảnh liên quan đến chủ đề: ",
+    category: "Kiểm chứng",
+    icon: "❝"
+  },
+  {
+    cmd: "/khoang-trong",
+    label: "Khoảng trống nghiên cứu",
+    desc: "Chỉ ra các hạn chế (limitations) và hướng phát triển tương lai được tác giả đề cập.",
+    prompt: "Chỉ ra các hạn chế (limitations), khoảng trống nghiên cứu (research gaps) và hướng phát triển tương lai được tác giả đề cập.",
+    category: "Phân tích",
+    icon: "◌"
+  },
+  {
+    cmd: "/cau-hoi",
+    label: "Tạo câu hỏi phản biện",
+    desc: "Sinh 5-10 câu hỏi phản biện chuyên sâu và câu hỏi thảo luận học thuật.",
+    prompt: "Tạo 5-10 câu hỏi phản biện chuyên sâu và câu hỏi thảo luận học thuật xoay quanh nội dung và giả định của bài báo.",
+    category: "Học thuật",
+    icon: "?"
+  },
+  {
+    cmd: "/scout",
+    label: "Dò quét nhanh (Scout)",
+    desc: "Dò quét nhanh cấu trúc, mục lục, phạm vi chủ đề và các phần chính trong tài liệu.",
+    prompt: "Dò quét nhanh cấu trúc, mục lục, phạm vi chủ đề và các phần chính trong toàn bộ tài liệu.",
+    category: "Học thuật",
+    icon: "/"
+  },
+  {
+    cmd: "/cpu-min",
+    label: "Chế độ CPU Min",
+    desc: "Kích hoạt chế độ siêu nhẹ (Zero-Ollama, RAM < 100MB, tốc độ < 1 giây).",
+    action: "set_mode_cpu_min",
+    category: "Hệ thống",
+    icon: "●"
+  },
+  {
+    cmd: "/cpu-max",
+    label: "Chế độ CPU Max",
+    desc: "Kích hoạt chế độ đa tác nhân tối đa (Deep Reasoning, Full Fact-checking).",
+    action: "set_mode_cpu_max",
+    category: "Hệ thống",
+    icon: "▲"
+  },
+  {
+    cmd: "/xuat-bao-cao",
+    label: "Xuất báo cáo Markdown",
+    desc: "Tải toàn bộ kết quả nghiên cứu và bằng chứng hiện tại về máy dưới dạng file .md.",
+    action: "export_report",
+    category: "Hệ thống",
+    icon: "↓"
+  },
+  {
+    cmd: "/clear",
+    label: "Xóa & Làm mới",
+    desc: "Làm mới khung nhập và đặt lại trạng thái hiển thị.",
+    action: "clear_input",
+    category: "Hệ thống",
+    icon: "✕"
+  }
+];
+
+function initSlashCommandsAutosuggest({ textarea, container, onAction }) {
+  if (!textarea || !container) return;
+
+  const popup = document.createElement("div");
+  popup.className = "slash-command-popup";
+  popup.style.display = "none";
+  container.appendChild(popup);
+
+  let activeIndex = 0;
+  let currentMatches = [];
+  let isPopupOpen = false;
+
+  function getBadgeClass(cat) {
+    switch (cat) {
+      case "Phân tích": return "slash-badge-phan-tich";
+      case "Kỹ thuật": return "slash-badge-ky-thuat";
+      case "Kiểm chứng": return "slash-badge-kiem-chung";
+      case "Khái niệm": return "slash-badge-khai-niem";
+      case "Học thuật": return "slash-badge-hoc-thuat";
+      case "Hệ thống": return "slash-badge-he-thong";
+      default: return "slash-badge-he-thong";
+    }
+  }
+
+  function render(matches) {
+    currentMatches = matches;
+    if (matches.length === 0) {
+      popup.innerHTML = `
+        <div class="slash-empty-state">Không có lệnh nào khớp với từ khóa</div>
+      `;
+      popup.style.display = "flex";
+      isPopupOpen = true;
+      return;
+    }
+
+    if (activeIndex >= matches.length) activeIndex = 0;
+
+    const listHtml = matches.map((m, idx) => `
+      <li class="slash-command-item ${idx === activeIndex ? "active" : ""}" data-index="${idx}">
+        <span class="slash-cmd-icon">${m.icon}</span>
+        <div class="slash-cmd-main">
+          <div class="slash-cmd-top-row">
+            <span class="slash-cmd-name">${m.cmd}</span>
+            <span class="slash-cmd-label">${m.label}</span>
+            <span class="slash-cmd-badge ${getBadgeClass(m.category)}">${m.category}</span>
+          </div>
+          <span class="slash-cmd-desc">${m.desc}</span>
+        </div>
+      </li>
+    `).join("");
+
+    popup.innerHTML = `
+      <ul class="slash-command-list">${listHtml}</ul>
+      <div class="slash-command-footer">
+        <div class="slash-hints">
+          <span><kbd>↑</kbd> <kbd>↓</kbd> Di chuyển</span>
+          <span><kbd>↵</kbd> hoặc <kbd>Tab</kbd> Chọn</span>
+          <span><kbd>Esc</kbd> Đóng</span>
+        </div>
+      </div>
+    `;
+
+    popup.style.display = "flex";
+    isPopupOpen = true;
+
+    const activeEl = popup.querySelector(".slash-command-item.active");
+    if (activeEl) activeEl.scrollIntoView({ block: "nearest" });
+
+    popup.querySelectorAll(".slash-command-item").forEach(itemEl => {
+      itemEl.addEventListener("mousedown", (e) => {
+        e.preventDefault();
+        const idx = parseInt(itemEl.dataset.index, 10);
+        executeSelection(currentMatches[idx]);
+      });
+    });
+  }
+
+  function close() {
+    popup.style.display = "none";
+    isPopupOpen = false;
+    currentMatches = [];
+    activeIndex = 0;
+  }
+
+  function executeSelection(item) {
+    if (!item) return;
+
+    if (item.action) {
+      close();
+      const val = textarea.value;
+      const pos = textarea.selectionStart;
+      const before = val.substring(0, pos);
+      const after = val.substring(pos);
+      const slashIdx = before.lastIndexOf("/");
+      if (slashIdx !== -1) {
+        textarea.value = (before.substring(0, slashIdx) + after).trim();
+        textarea.dispatchEvent(new Event("input", { bubbles: true }));
+      }
+      if (onAction) onAction(item.action, item);
+      return;
+    }
+
+    // Show ONLY item.cmd (e.g. "/tom-tat ") in input box, NOT the entire long prompt!
+    const val = textarea.value;
+    const pos = textarea.selectionStart;
+    const before = val.substring(0, pos);
+    const after = val.substring(pos);
+    const slashIdx = before.lastIndexOf("/");
+    const prefix = slashIdx !== -1 ? before.substring(0, slashIdx) : "";
+    
+    const insertion = item.cmd + " ";
+    textarea.value = prefix + insertion + after;
+    close();
+
+    textarea.dispatchEvent(new Event("input", { bubbles: true }));
+    textarea.focus();
+    const newPos = prefix.length + insertion.length;
+    textarea.setSelectionRange(newPos, newPos);
+  }
+
+  // Keydown capture to intercept navigation and selection before form submissions
+  textarea.addEventListener("keydown", (e) => {
+    if (!isPopupOpen) return;
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      e.stopPropagation();
+      activeIndex = (activeIndex + 1) % currentMatches.length;
+      render(currentMatches);
+      return;
+    }
+
+    if (e.key === "ArrowUp") {
+      e.preventDefault();
+      e.stopPropagation();
+      activeIndex = (activeIndex - 1 + currentMatches.length) % currentMatches.length;
+      render(currentMatches);
+      return;
+    }
+
+    if (e.key === "Enter" || e.key === "Tab") {
+      if (currentMatches.length > 0) {
+        e.preventDefault();
+        e.stopPropagation();
+        executeSelection(currentMatches[activeIndex]);
+        return;
+      }
+    }
+
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      close();
+      return;
+    }
+  }, true);
+
+  // Input detection
+  textarea.addEventListener("input", () => {
+    const val = textarea.value;
+    const pos = textarea.selectionStart;
+    const before = val.substring(0, pos);
+
+    const match = before.match(/(?:^|\s)\/([a-zA-Z0-9_-]*)$/);
+    if (match) {
+      const query = match[1].toLowerCase();
+      const filtered = SLASH_COMMANDS.filter(c => {
+        const cmdClean = c.cmd.replace(/^\//, "").toLowerCase();
+        const lbl = c.label.toLowerCase();
+        const d = c.desc.toLowerCase();
+        return cmdClean.includes(query) || lbl.includes(query) || d.includes(query);
+      });
+      activeIndex = 0;
+      render(filtered);
+    } else {
+      if (isPopupOpen) close();
+    }
+  });
+
+  document.addEventListener("click", (e) => {
+    if (isPopupOpen && !popup.contains(e.target) && e.target !== textarea) {
+      close();
+    }
+  });
+}
+
+
+// Hook Slash Commands Autocomplete into Omni Input Dock
+const monoInputEl = document.getElementById("promptInput");
+const monoDockEl = document.querySelector(".input-dock-mono");
+if (monoInputEl && monoDockEl) {
+  initSlashCommandsAutosuggest({
+    textarea: monoInputEl,
+    container: monoDockEl,
+    onAction: async (action) => {
+      const notify = (msg, type = "info") => {
+        if (typeof window.showResearchDeskToast === "function") {
+          window.showResearchDeskToast(msg, type, 2800);
+        }
+      };
+      if (action === "set_mode_cpu_min") {
+        const btn = document.querySelector('.quick-select-btn[data-mode="cpu_min"]');
+        if (btn) btn.click();
+        notify("Đã chuyển sang chế độ CPU Min (siêu nhẹ, phản hồi nhanh).", "success");
+      } else if (action === "set_mode_cpu_max") {
+        const btn = document.querySelector('.quick-select-btn[data-mode="cpu_max"]');
+        if (btn) btn.click();
+      } else if (action === "export_report") {
+        const exportBtns = document.querySelectorAll(".btn-export-md");
+        const latestExportBtn = exportBtns.length ? exportBtns[exportBtns.length - 1] : null;
+        if (latestExportBtn) {
+          latestExportBtn.click();
+        } else {
+          notify("Chưa có báo cáo nào hoàn tất để tải xuống.", "warn");
+        }
+      } else if (action === "clear_input") {
+        monoInputEl.value = "";
+        monoInputEl.style.height = "48px";
+        monoInputEl.dispatchEvent(new Event("input", { bubbles: true }));
+        monoInputEl.focus();
+      }
+    }
+  });
+}

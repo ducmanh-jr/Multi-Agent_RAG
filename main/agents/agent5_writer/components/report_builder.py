@@ -614,9 +614,9 @@ def build_academic_report(
                 for p in parts
             )
         out_seg = _fix_minor_latex_typos(segment)
-        # 1. Bare inline LaTeX assignment, e.g. `\alpha_N = 0.076` or `\tilde{\beta}_t = 0.02`
+        # 1. Bare inline LaTeX assignment, e.g. `\alpha_N = 0.076`, `\epsilon = 10^{-8}`, `\tilde{\beta}_t = 0.02`
         out_seg = re.sub(
-            r"(?<!\$)(\\(?:[a-zA-Z]+)(?:\{[^{}]+\})*(?:[_^](?:\{[^{}]+\}|\\[a-zA-Z]+|[A-Za-z0-9]+))*\s*(?:=|:=|\\leftarrow|\\gets|\\rightarrow|\\mapsto|\\approx|\\sim|\\propto)\s*[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)(?!\$)",
+            r"(?<!\$)(\\(?:[a-zA-Z]+)(?:\{[^{}]+\})*(?:[_^](?:\{[^{}]+\}|\\[a-zA-Z]+|[A-Za-z0-9]+))*\s*(?:=|:=|\\leftarrow|\\gets|\\rightarrow|\\mapsto|\\approx|\\sim|\\propto)\s*[+-]?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?(?:\s*\^\s*(?:\{[^{}]+\}|[+-]?\d+))?)(?!\$)",
             r"$\1$",
             out_seg,
         )
@@ -744,6 +744,25 @@ def build_academic_report(
                 new_lines.append(ln)
                 continue
             ln_fixed = _fix_minor_latex_typos(ln) if ("\\" in ln or _BARE_LATEX_TYPO_RE.search(ln)) else ln
+            # Repair split scientific exponents dangling right after a closing `$` (e.g. `$\epsilon = 10$^{-8}` -> `$\epsilon = 10^{-8}$`)
+            if "$" in ln_fixed:
+                ln_fixed = re.sub(
+                    r"(\$[^$\n]+?)\$(\s*(?:\^\s*(?:\{[^{}]+\}|[+-]?[A-Za-z0-9]+)|_\s*(?:\{[^{}]+\}|[A-Za-z0-9]+))+)",
+                    r"\1\2$",
+                    ln_fixed,
+                )
+            # If a bare LaTeX equation on this line was fragmented by partial `$...$` wraps around individual Greek symbols
+            # (e.g. `m_t \leftarrow $\beta_1$ \cdot m_{t-1}`), merge those inline math fragments before equation detection.
+            if "$" in ln_fixed and "$$" not in ln_fixed:
+                outside_dollar = re.sub(r"(?<!\\)\$[^$\n]+?(?<!\\)\$", " ", ln_fixed)
+                if _DISPLAY_LATEX_CMD_RE.search(outside_dollar) and _MATH_RELATION_RE.search(outside_dollar):
+                    ln_merged = re.sub(
+                        r"(?<!\\)\$([^$\n]{1,40}?)(?<!\\)\$",
+                        lambda m: m.group(1) if not _VI_NON_ASCII_RE.search(m.group(1)) else m.group(0),
+                        ln_fixed,
+                    )
+                    if _find_bare_equation_span(ln_merged) is not None:
+                        ln_fixed = ln_merged
             if _DISPLAY_LATEX_CMD_RE.search(ln_fixed):
                 span = _find_bare_equation_span(ln_fixed)
                 if span is not None:

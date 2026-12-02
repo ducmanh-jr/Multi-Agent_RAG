@@ -1,5 +1,5 @@
 /**
- * Antigravity Interactive Background for ResearchDesk (web_demo2)
+ * Antigravity Interactive Background for ResearchDesk (web)
  * Ported directly from antigravity-basic.html
  * - Upward floating geometric particles (Circle, Square, Triangle)
  * - Mouse repulsion / physics interaction

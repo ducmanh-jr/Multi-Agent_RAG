@@ -53,7 +53,7 @@ from api import auth
 from api.citations import citation_references, format_run_evidence
 from api.figures import answer_figures
 from api.research_runs import ResearchRequest, ResearchRunService, run_answer_status
-from api.run_manifest import RUN_MANIFEST_ACTION, get_run_manifest
+from api.run_manifest import RUN_MANIFEST_ACTION, get_run_manifest, resolve_run_execution_mode
 from api.schemas import CreateRunRequest, DirectResearchRequest, RenameSessionRequest
 from api.sessions import (
     HANDOFF_ACTIONS as _HANDOFF_ACTIONS,
@@ -153,7 +153,7 @@ async def workspace_middleware(request: Request, call_next):
         response.headers["Cache-Control"] = "private, no-store"
         return response
     response = await call_next(request)
-    if request.url.path.startswith("/demo2") or request.url.path.endswith((".js", ".css", ".html")):
+    if request.url.path in {"/", "/index.html"} or request.url.path.startswith(("/web", "/assets")) or request.url.path.endswith((".js", ".css", ".html")):
         response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
@@ -1819,11 +1819,16 @@ def get_run_status(run_id: str):
 
 
 
+    manifest = get_run_manifest(run_record)
+    resolved_mode = resolve_run_execution_mode(run_record, manifest)
+
     return {
 
         **run_record,
 
-        "run_manifest": get_run_manifest(run_record),
+        "run_manifest": manifest,
+        "execution_mode": resolved_mode,
+        "mode": resolved_mode,
 
         "report": run_record.get("final_report"),
 
@@ -1932,10 +1937,14 @@ async def resume_run_endpoint(run_id: str, mode: Optional[str] = None):
         raise HTTPException(status_code=404, detail="Run not found.")
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc))
+    manifest = get_run_manifest(run.record)
+    resolved_mode = resolve_run_execution_mode(run.record, manifest)
     return {
         **run.record,
         "answer_status": run_answer_status(run.record),
-        "run_manifest": get_run_manifest(run.record),
+        "run_manifest": manifest,
+        "execution_mode": resolved_mode,
+        "mode": resolved_mode,
     }
 
 
@@ -2129,10 +2138,14 @@ async def create_run(req: CreateRunRequest):
         supervisor_mode=req.supervisor_mode,
         enable_retrieval_strategy_switch=req.enable_retrieval_strategy_switch,
     ))
+    manifest = get_run_manifest(run.record)
+    resolved_mode = resolve_run_execution_mode(run.record, manifest)
     return {
         **run.record,
         "answer_status": run_answer_status(run.record),
-        "run_manifest": get_run_manifest(run.record),
+        "run_manifest": manifest,
+        "execution_mode": resolved_mode,
+        "mode": resolved_mode,
     }
 
 
@@ -2458,23 +2471,14 @@ async def execute_research_stream(req: DirectResearchRequest):
 
 # Mount static Web Workspace UI & Assets
 
-@app.get("/demo2", include_in_schema=False)
-def redirect_to_demo2_slash():
-    return RedirectResponse(url="/demo2/", status_code=307)
-
-web_demo2_dir = os.path.join(settings.BASE_DIR, "web_demo2")
-
-if os.path.exists(web_demo2_dir):
-
-    app.mount("/demo2", StaticFiles(directory=web_demo2_dir, html=True), name="web_demo2")
-
-
+@app.get("/web", include_in_schema=False)
+@app.get("/web/", include_in_schema=False)
+def redirect_to_web_root():
+    return RedirectResponse(url="/", status_code=307)
 
 web_dir = os.path.join(settings.BASE_DIR, "web")
 
 if os.path.exists(web_dir):
-
-    app.mount("/assets", StaticFiles(directory=web_dir), name="assets")
 
     app.mount("/", StaticFiles(directory=web_dir, html=True), name="web")
 

@@ -46,7 +46,7 @@ Hệ thống RAG Đa tác tử phân tích, trích xuất và thẩm định bà
 
 ### 1.4 API Backend & Web UI
 - `main/api/app.py`: FastAPI server hỗ trợ SSE streaming sự kiện thời gian thực, upload file giới hạn 100MB, và endpoint quản trị.
-- `main/web_demo2/`: Giao diện Web Workspace hiện đại bằng HTML/CSS/JS thuần, polling có exponential backoff và hiển thị trace suy luận.
+- `main/web/`: Giao diện Web Workspace hiện đại bằng HTML/CSS/JS thuần, polling có exponential backoff và hiển thị trace suy luận.
 
 ---
 

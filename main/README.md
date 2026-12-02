@@ -1,6 +1,6 @@
 # 🖥️ Thư Mục Chính Dự Án (`main/`)
 
-`main/` là trung tâm điều phối của toàn bộ hệ thống **Multi-Agent Research RAG**, bao gồm máy chủ FastAPI, đồ thị trạng thái LangGraph, **6 chế độ thực thi độc lập** (`modes/`, trong đó `gpu_ft` là alias của `gpu_finetune`), giao diện người dùng (`web_demo2/`) và bộ kiểm thử đánh giá tự động (`eval/`, `tests/`).
+`main/` là trung tâm điều phối của toàn bộ hệ thống **Multi-Agent Research RAG**, bao gồm máy chủ FastAPI, đồ thị trạng thái LangGraph, **6 chế độ thực thi độc lập** (`modes/`, trong đó `gpu_ft` là alias của `gpu_finetune`), giao diện người dùng (`web/`) và bộ kiểm thử đánh giá tự động (`eval/`, `tests/`).
 
 ---
 
@@ -14,7 +14,7 @@
 | [`agents/`](agents/) | **Các thành phần Agent cơ sở**: Tìm kiếm học thuật ([`agent0_scout`](agents/agent0_scout/)), FTS5/BM25/Hybrid RRF ([`agent1_retrieval`](agents/agent1_retrieval/)), phân tích bố cục PDF ([`agent2_reader`](agents/agent2_reader/)), tổng hợp ([`agent3_summarizer`](agents/agent3_summarizer/)), kiểm chứng ([`agent4_fact_checker`](agents/agent4_fact_checker/)), xuất báo cáo ([`agent5_writer`](agents/agent5_writer/)). |
 | [`models/`](models/) | **Mô hình Trọng số Cục bộ Offline**: Chứa `multilingual-e5-small` (~493 MB) phục vụ riêng cho Agent 0 (Scout Paper Ranking) chạy 100% offline. |
 | [`api/`](api/) | **FastAPI Backend** (`app.py`): Quản lý phiên làm việc, tải lên PDF, cấu hình động từng Agent, chuyển đổi `POST /api/config/supervisor-mode`, tự động đăng ký Kaggle Tunnel (`POST /api/config/remote-url/register`), checkpoint/resume (`/api/runs/{id}/checkpoints`, `/resume`), và kiểm tra trạng thái phần cứng (`/api/capabilities`). |
-| [`web_demo2/`](web_demo2/) | **Giao diện Web Nghiên cứu chính**: Hỗ trợ chọn tài liệu PDF, xem trích dẫn trực tiếp, chọn chế độ thực thi nhanh hoặc tùy biến từng Agent. |
+| [`web/`](web/) | **Giao diện Web Nghiên cứu chính**: Hỗ trợ chọn tài liệu PDF, xem trích dẫn trực tiếp, chọn chế độ thực thi nhanh hoặc tùy biến từng Agent. |
 | [`eval/`](eval/) | **Bộ Benchmark & Đánh giá Trung thực**: Chứa `benchmark_120.jsonl`, cổng M0 (`m0_regression_gate.py`), bộ NLI held-out 40 cặp song ngữ EN+VI (`nli_holdout_eval.py`, `nli_holdout_40.json`), ablation `pipeline` vs `hub` và từng agent (`ablation_study.py`). |
 | [`tests/`](tests/) | **Kiểm thử Research V2** gồm các ca kiểm tra hợp đồng và các ca tích hợp graph chạy offline. |
 | [`utils/`](utils/) | Tiện ích hệ thống: `llm_client.py` (kết nối Ollama Vulkan, Gemini, Kaggle), `local_vulkan_setup.py` (thăm dò tài nguyên phần cứng), `bilingual.py`. |
@@ -24,9 +24,9 @@
 
 ## 🚀 Các Lệnh Vận Hành Chính
 
-### 1. Khởi chạy Web Workspace (`http://localhost:8000/demo2/`)
+### 1. Khởi chạy Web Workspace (`http://localhost:8000/`)
 
-Đặt `APP_AUTH_PASSWORD` trong `.env` rồi đăng nhập tại `/demo2/`. Trình duyệt dùng cookie phiên để xem PDF, hình và tải báo cáo. API client lấy token từ `POST /api/auth/login` và gửi `Authorization: Bearer <token>`. Phiên hết hạn sau 12 giờ và được lưu trong tiến trình API. Khi chạy local, `APP_DEV_MODE=true` cho phép truy cập không mật khẩu qua loopback nếu `APP_AUTH_PASSWORD` đang trống.
+Đặt `APP_AUTH_PASSWORD` trong `.env` rồi đăng nhập tại `/`. Trình duyệt dùng cookie phiên để xem PDF, hình và tải báo cáo. API client lấy token từ `POST /api/auth/login` và gửi `Authorization: Bearer <token>`. Phiên hết hạn sau 12 giờ và được lưu trong tiến trình API. Khi chạy local, `APP_DEV_MODE=true` cho phép truy cập không mật khẩu qua loopback nếu `APP_AUTH_PASSWORD` đang trống.
 
 ```bash
 cd main

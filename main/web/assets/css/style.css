@@ -28,6 +28,7 @@
 
   --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-latex: 'STIX Two Text', 'Latin Modern Roman', 'CMU Serif', 'Cambria', 'Georgia', 'Times New Roman', serif;
 }
 
 * {
@@ -2979,6 +2980,48 @@ body.is-resizing .sidecar-panel {
   align-items: center;
 }
 
+.chat-action-right {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.chat-action-divider {
+  width: 1px;
+  height: 14px;
+  background: #e4e4e7;
+  margin: 0 4px;
+}
+
+.chat-act-pill {
+  height: 28px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 0 9px;
+  background: #fafafa;
+  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+  color: #52525b;
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: all 0.15s ease;
+  white-space: nowrap;
+}
+
+.chat-act-pill:hover {
+  background: #f4f4f5;
+  color: #09090b;
+  border-color: #d4d4d8;
+}
+
+.chat-act-pill.copied {
+  color: #047857;
+  background: #ecfdf5;
+  border-color: #a7f3d0;
+}
+
 .chat-act-btn {
   width: 28px;
   height: 28px;
@@ -4457,6 +4500,7 @@ body.dark .slash-command-footer kbd {
   background: #ffffff;
   box-shadow: 0 4px 20px rgba(0, 0, 0, 0.35);
   margin: 0 auto;
+  isolation: isolate;
 }
 
 #pdfCanvas {
@@ -4530,24 +4574,44 @@ body.dark .slash-command-footer kbd {
   white-space: nowrap;
 }
 
-/* Precision Warm Academic Yellow Highlight on PDF Text Layer */
-.pdf-highlight-match {
-  background-color: rgba(253, 224, 71, 0.56) !important;
-  color: transparent !important;
-  border-radius: 2px;
-  box-shadow: 0 0 0 1.5px rgba(234, 179, 8, 0.42), inset 0 -2px 0 rgba(234, 179, 8, 0.72);
+/* Smooth Line-Merged Precision Highlight Ribbons (PDF-Coordinate Aligned) */
+.pdf-text-highlight-ribbon {
+  position: absolute;
+  background: rgba(253, 224, 71, 0.48);
+  border-radius: 3px;
+  box-shadow: inset 0 -1.5px 0 rgba(234, 179, 8, 0.42);
   mix-blend-mode: multiply;
-  animation: highlight-pulse-yellow 1.1s ease-out;
+  pointer-events: none;
+  animation: highlight-ribbon-in 0.85s ease-out;
+}
+
+@keyframes highlight-ribbon-in {
+  0% {
+    background: rgba(250, 204, 21, 0.82);
+    box-shadow: 0 0 0 2px rgba(234, 179, 8, 0.38), inset 0 -1.5px 0 rgba(217, 119, 6, 0.65);
+  }
+  100% {
+    background: rgba(253, 224, 71, 0.48);
+    box-shadow: inset 0 -1.5px 0 rgba(234, 179, 8, 0.42);
+  }
+}
+
+/* Fallback span-level highlight when PDF textContent geometry is unavailable */
+.pdf-highlight-match {
+  background-color: rgba(253, 224, 71, 0.48) !important;
+  color: transparent !important;
+  border-radius: 3px;
+  box-shadow: inset 0 -1.5px 0 rgba(234, 179, 8, 0.45);
+  mix-blend-mode: multiply;
+  animation: highlight-pulse-yellow 0.85s ease-out;
 }
 
 @keyframes highlight-pulse-yellow {
   0% {
-    background-color: rgba(250, 204, 21, 0.85) !important;
-    box-shadow: 0 0 10px rgba(234, 179, 8, 0.75);
+    background-color: rgba(250, 204, 21, 0.82) !important;
   }
   100% {
-    background-color: rgba(253, 224, 71, 0.56) !important;
-    box-shadow: 0 0 0 1.5px rgba(234, 179, 8, 0.42), inset 0 -2px 0 rgba(234, 179, 8, 0.72);
+    background-color: rgba(253, 224, 71, 0.48) !important;
   }
 }
 
@@ -4737,4 +4801,292 @@ body.dark .slash-command-footer kbd {
   flex-shrink: 0;
   margin-top: 5px;
   opacity: 0.85;
+}
+
+/* ==========================================================================
+   LATEX ACADEMIC PAPER TYPOGRAPHY FOR OUTPUT REPORTS (.chatbot-answer-body)
+   Font: STIX Two Text (AMS/IEEE/Elsevier scientific serif, full Vietnamese)
+   Harmony: Matches KaTeX Computer Modern x-height + Booktabs tables
+   ========================================================================== */
+.chatbot-answer-body {
+  font-family: var(--font-latex);
+  font-size: 16.5px;
+  line-height: 1.72;
+  color: #111111;
+  letter-spacing: 0.003em;
+  font-kerning: normal;
+  font-variant-ligatures: common-ligatures contextual;
+  font-feature-settings: "kern" 1, "liga" 1, "clig" 1;
+  text-rendering: optimizeLegibility;
+}
+
+.chatbot-answer-body strong {
+  font-weight: 700;
+  color: #09090b;
+}
+
+.chatbot-answer-body em {
+  font-style: italic;
+}
+
+.chatbot-answer-body .chat-paragraph {
+  margin-bottom: 12px;
+  color: #111111;
+  text-align: justify;
+  text-justify: inter-word;
+  hyphens: auto;
+  overflow-wrap: break-word;
+}
+
+/* LaTeX \section, \subsection, \subsubsection hierarchy */
+.chatbot-answer-body .chat-h1 {
+  font-family: var(--font-latex);
+  font-size: 21px;
+  font-weight: 700;
+  color: #09090b;
+  letter-spacing: -0.01em;
+  margin: 4px 0 14px 0;
+  padding-bottom: 6px;
+  border-bottom: 1.5px solid #18181b;
+  line-height: 1.32;
+  text-align: left;
+}
+
+.chatbot-answer-body .chat-h2 {
+  font-family: var(--font-latex);
+  font-size: 18px;
+  font-weight: 700;
+  color: #09090b;
+  letter-spacing: -0.005em;
+  margin: 22px 0 10px 0;
+  padding-bottom: 4px;
+  border-bottom: 1px solid #e4e4e7;
+  line-height: 1.36;
+  text-align: left;
+}
+
+.chatbot-answer-body .chat-h3 {
+  font-family: var(--font-latex);
+  font-size: 16.5px;
+  font-weight: 700;
+  color: #18181b;
+  margin: 16px 0 7px 0;
+  line-height: 1.4;
+  text-align: left;
+}
+
+.chatbot-answer-body .chat-h4 {
+  font-family: var(--font-latex);
+  font-size: 15.5px;
+  font-weight: 700;
+  font-style: italic;
+  color: #27272a;
+  margin: 13px 0 5px 0;
+  line-height: 1.42;
+  text-align: left;
+}
+
+/* LaTeX itemize & enumerate lists */
+.chatbot-answer-body .chat-bullet-list {
+  margin: 8px 0 14px 0;
+}
+
+.chatbot-answer-body .chat-bullet-list > li {
+  padding-left: 20px;
+  margin-bottom: 9px;
+  line-height: 1.68;
+  color: #111111;
+  text-align: left;
+}
+
+.chatbot-answer-body .chat-bullet-list > li::before {
+  content: "•";
+  left: 4px;
+  top: 0;
+  font-size: 15px;
+  color: #18181b;
+}
+
+.chatbot-answer-body .chat-bullet-list > li.chat-sub-bullet {
+  padding-left: 38px !important;
+  color: #18181b;
+}
+
+.chatbot-answer-body .chat-bullet-list > li.chat-sub-bullet::before {
+  content: "–" !important;
+  left: 20px !important;
+  font-size: 14px !important;
+  color: #52525b !important;
+}
+
+.chatbot-answer-body .chat-number-list {
+  padding-left: 24px;
+  margin: 8px 0 14px 0;
+  font-variant-numeric: lining-nums tabular-nums;
+}
+
+.chatbot-answer-body .chat-number-list > li {
+  margin-bottom: 8px;
+  line-height: 1.68;
+  color: #111111;
+  text-align: left;
+}
+
+/* LaTeX quote / theorem remark block */
+.chatbot-answer-body .chat-blockquote {
+  font-family: var(--font-latex);
+  font-size: 15.5px;
+  line-height: 1.66;
+  color: #27272a;
+  background: #fafaf9;
+  border-left: 2.5px solid #27272a;
+  border-radius: 0 4px 4px 0;
+  padding: 10px 16px;
+  margin: 12px 0 14px 0;
+  font-style: italic;
+}
+
+.chatbot-answer-body .chat-hr {
+  border: none;
+  border-top: 1px solid #d4d4d8;
+  margin: 18px 0;
+}
+
+/* LaTeX \texttt{} inline code & algorithmic code blocks */
+.chatbot-answer-body .mono-code {
+  font-family: var(--font-mono);
+  font-size: 0.82em;
+  background: #f4f4f5;
+  border: 1px solid #e4e4e7;
+  border-radius: 3px;
+  padding: 1px 5px;
+  color: #18181b;
+  letter-spacing: 0;
+}
+
+.chatbot-answer-body .code-block {
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  line-height: 1.56;
+  background: #fafaf9;
+  border: 1px solid #e4e4e7;
+  border-left: 2.5px solid #27272a;
+  border-radius: 4px;
+  padding: 12px 14px;
+  margin: 14px 0;
+  overflow-x: auto;
+  color: #18181b;
+  letter-spacing: 0;
+}
+
+/* Authentic LaTeX \usepackage{booktabs} tables (\toprule, \midrule, \bottomrule) */
+.chatbot-answer-body .chat-table-wrapper {
+  margin: 18px 0;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  background-color: #ffffff;
+}
+
+.chatbot-answer-body .chat-table {
+  font-family: var(--font-latex);
+  font-size: 14.5px;
+  line-height: 1.54;
+  font-variant-numeric: lining-nums tabular-nums;
+  border-top: 1.8px solid #18181b;
+  border-bottom: 1.8px solid #18181b;
+}
+
+.chatbot-answer-body .chat-table th {
+  background-color: #ffffff;
+  color: #09090b;
+  font-weight: 700;
+  font-size: 14px;
+  padding: 9px 12px;
+  border-bottom: 1px solid #3f3f46;
+}
+
+.chatbot-answer-body .chat-table td {
+  padding: 8px 12px;
+  color: #18181b;
+  border-bottom: 1px solid #f1f5f9;
+  vertical-align: top;
+}
+
+.chatbot-answer-body .chat-table tbody tr:nth-child(even) td {
+  background-color: #fafaf9;
+}
+
+.chatbot-answer-body .chat-table tbody tr:hover td {
+  background-color: #f4f4f5;
+}
+
+.chatbot-answer-body .chat-table tr:last-child td {
+  border-bottom: none;
+}
+
+/* Seamless KaTeX Computer Modern + STIX Two Text visual harmony */
+.chatbot-answer-body .math-block {
+  margin: 8px 0 14px 0;
+  padding: 6px 12px;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  text-align: center;
+  overflow-x: auto;
+}
+
+.chatbot-answer-body .katex {
+  font-size: 1.0em;
+}
+
+.chatbot-answer-body .math-block .katex-display {
+  margin: 0.2em 0;
+  font-size: 1.04em;
+}
+
+/* Sidecar evidence quotes match LaTeX serif elegance */
+.ev-quote,
+.ev-quote.ev-quote-math {
+  font-family: var(--font-latex);
+  font-size: 13.5px;
+  line-height: 1.62;
+}
+
+.ev-math-block {
+  background: #ffffff;
+  border: 1px solid #e4e4e7;
+}
+
+/* LaTeX academic figure block & caption */
+.chatbot-answer-body .answer-figure {
+  border: 1px solid #e4e4e7;
+  border-radius: 6px;
+  padding: 14px 16px;
+  box-shadow: none;
+}
+
+.chatbot-answer-body .answer-figure figcaption {
+  font-family: var(--font-latex);
+  font-size: 14px;
+  line-height: 1.55;
+  color: #27272a;
+}
+
+/* Keep interactive UI pills/badges crisp in sans-serif inside LaTeX prose */
+.chatbot-answer-body .inline-citation-badge,
+.chatbot-answer-body .status-pill,
+.chatbot-answer-body .answer-figure figcaption a.figure-locate-link,
+.chatbot-answer-body .answer-figure figcaption a.figure-ext-link {
+  font-family: var(--font-sans);
+  letter-spacing: 0;
+}
+
+@media (max-width: 768px) {
+  .chatbot-answer-body {
+    font-size: 15.5px;
+  }
+  .chatbot-answer-body .chat-paragraph {
+    text-align: left;
+  }
 }

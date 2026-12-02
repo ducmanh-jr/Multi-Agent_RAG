@@ -8,7 +8,7 @@ from fastapi import APIRouter, HTTPException
 
 from api.citations import citation_references, format_run_evidence
 from api.figures import answer_figures
-from api.run_manifest import get_run_manifest
+from api.run_manifest import get_run_manifest, resolve_run_execution_mode
 from api.schemas import RenameSessionRequest
 from core import db
 from core.citation_audit import get_citation_audit
@@ -61,9 +61,14 @@ def get_chat_session(session_id: str):
         spans = run.get("evidence_spans") or []
         traces = run.get("reasoning_trace") or []
         references = citation_references(traces, spans, documents)
+        manifest = get_run_manifest(run)
+        resolved_mode = resolve_run_execution_mode(run, manifest)
         run["citation_references"] = references
         run["citation_audit"] = get_citation_audit(traces)
-        run["run_manifest"] = get_run_manifest(run)
+        run["run_manifest"] = manifest
+        if resolved_mode:
+            run["execution_mode"] = resolved_mode
+            run["mode"] = resolved_mode
         run["figures"] = answer_figures(traces)
         run["evidence"] = format_run_evidence(spans, references)
         run["reasoning_trace"] = [

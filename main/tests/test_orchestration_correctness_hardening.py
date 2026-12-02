@@ -6334,15 +6334,15 @@ def test_wave13_comparison_timeout_default_240_and_kaggle_flush(monkeypatch):
     assert "flush=True" in kaggle_runner and "sys.stdout.flush()" in kaggle_runner
 
 
-def test_wave13_web_demo2_output_ui_and_markdown_contract():
+def test_wave13_web_output_ui_and_markdown_contract():
     """
-    Verifies Wave 13 UI overhaul guards in `main/web_demo2/assets/js/app.js` and `style.css`:
+    Verifies Wave 13 UI overhaul guards in `main/web/assets/js/app.js` and `style.css`:
       - Destructive mid-line `- ` regex is removed (no broken `(1 - \\beta_1)` or `[SUPPORT - KHỚP 100%]`).
       - `<!-- DUAL_REPORT_SPLIT -->` is stripped and `Nội dung Trả lời & Luận điểm Đã Xác minh` is parsed cleanly.
       - Reading mode hides `#antigravity-bg` confetti behind active answers and Sidecar renders KaTeX.
     """
-    app_js = (REPO_ROOT / "main" / "web_demo2" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
-    style_css = (REPO_ROOT / "main" / "web_demo2" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+    style_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
 
     assert "([a-z0-9à-ỹ\\.\\)\\]])[ \\t]+([-\\*•]\\s+)" not in app_js
     assert "Nội\\s*dung\\s*Trả\\s*lời" in app_js
@@ -6458,7 +6458,7 @@ def test_wave14_sidecar_doc_resolution_figure_bbox_hydration_and_ui_resizer_cont
          catalog `document_id` (eliminating dead clicks in Sidecar "Trích Dẫn Đối Soát").
       2. `pin_answer_figures` and `answer_figures` preserve & hydrate `bbox` + `pdfjs_region`
          so extracted figures draw a framed bounding box on the original PDF page.
-      3. `web_demo2` exposes draggable pane resizers, yellow highlight layer, and figure framing UI.
+      3. `web` exposes draggable pane resizers, yellow highlight layer, and figure framing UI.
     """
     import fitz
     from api.citations import format_run_evidence
@@ -6508,9 +6508,9 @@ def test_wave14_sidecar_doc_resolution_figure_bbox_hydration_and_ui_resizer_cont
     assert out_figs[0]["pdfjs_region"]["normalized_bbox"][2] > 0.8
 
     # 3. Frontend HTML/CSS/JS contracts for draggable resizers, yellow highlight, and figure bounding frame
-    index_html = (REPO_ROOT / "main" / "web_demo2" / "index.html").read_text(encoding="utf-8")
-    style_css = (REPO_ROOT / "main" / "web_demo2" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
-    app_js = (REPO_ROOT / "main" / "web_demo2" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+    index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
+    style_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
 
     assert 'id="sidebarResizer"' in index_html and 'id="sidecarResizer"' in index_html
     assert 'id="pdfHighlightLayer"' in index_html
@@ -6564,9 +6564,9 @@ def test_wave15_ui_ux_p0_p1_p2_overhaul_and_formatting_polish():
     assert "Trong đó $A_i$" in report_md
 
     # 2. Frontend P0/P1/P2 contracts in index.html, style.css, app.js
-    index_html = (REPO_ROOT / "main" / "web_demo2" / "index.html").read_text(encoding="utf-8")
-    style_css = (REPO_ROOT / "main" / "web_demo2" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
-    app_js = (REPO_ROOT / "main" / "web_demo2" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+    index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
+    style_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
 
     # P0 checks
     assert 'id="activeScopeBar"' in index_html
@@ -6936,6 +6936,476 @@ def test_wave16_generalized_stress_remediation_guards(monkeypatch, tmp_path):
     dup_lim = "A central challenge is modeling censored survival endpoints under small sample sizes."
     gaps_dedup = detect_research_gaps_and_hypotheses("limitations", [], [{"text": dup_lim}, {"text": dup_lim}])
     assert len(gaps_dedup) == 1
+
+
+def test_wave20_web_migration_single_doc_citations_hybrid_mode_and_action_bar():
+    """
+    Verifies Wave 20 UI/API upgrades:
+      1. `main/web` replaces `main/web_demo2` and serves `/` + `/assets/*` cleanly.
+      2. Single-document mode strips filenames from inline citations & figures (`Trang N`),
+         removes the trailing `Nguồn trích dẫn` footer row and `Báo cáo Học thuật & Sổ cái Đối soát` block,
+         and exposes Copy / .MD / .PDF actions on `.chat-action-bar`.
+      3. Run execution mode is persisted & resolved (`resolve_run_execution_mode` + `resolveRunExecutionMode`)
+         so Hybrid runs never drift to `CPU Min` on reload or when Kaggle GPU goes offline.
+    """
+    from fastapi.testclient import TestClient
+    from api.app import app
+    from api.run_manifest import resolve_run_execution_mode
+
+    assert (REPO_ROOT / "main" / "web" / "index.html").is_file()
+    assert not (REPO_ROOT / "main" / "web_demo2").exists()
+
+    index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+    style_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
+
+    # 1. Static serving via FastAPI at `/` and `/assets/*`
+    client = TestClient(app)
+    assert client.get("/").status_code == 200
+    assert client.get("/assets/js/app.js").status_code == 200
+    assert client.get("/assets/css/style.css").status_code == 200
+    assert client.get("/assets/vendor/pdf.worker.min.js").status_code == 200
+    assert client.get("/web", follow_redirects=False).status_code == 307
+
+    # 2. Single-doc citation formatting, removed sources footer & academic collapsible, clean action toolbar
+    assert "isSingleDocumentMode" in app_js
+    assert "stripSingleDocFilenameCitations" in app_js
+    assert "chatbot-sources-row" not in app_js
+    assert "academic-report-collapsible" not in app_js
+    assert "Báo cáo Học thuật &amp; Sổ cái Đối soát" not in app_js
+    assert 'class="chat-action-right"' in app_js
+    assert 'data-action="export-md"' in app_js
+    assert 'data-action="export-pdf"' in app_js
+    assert 'data-action="copy"' in app_js
+    assert ".chat-act-pill" in style_css
+
+    # 3. Hybrid mode persistence (backend manifest/trace resolver + frontend non-disabling Hybrid)
+    assert resolve_run_execution_mode(
+        {"reasoning_trace": []},
+        manifest={"configuration": {"execution_mode": "cpu_min", "mode_override": "hybrid", "agent_modes": {"retrieval": "hybrid"}}},
+    ) == "hybrid"
+    assert resolve_run_execution_mode(
+        {"reasoning_trace": []},
+        manifest={"configuration": {"execution_mode": "cpu_min", "mode_override": None, "agent_modes": {"retrieval": "hybrid", "writer": "hybrid"}}},
+    ) == "hybrid"
+    assert resolve_run_execution_mode(
+        {"reasoning_trace": []},
+        manifest={"configuration": {"execution_mode": "cpu_min", "mode_override": None, "agent_modes": {"retrieval": "hybrid", "writer": "gemini"}}},
+    ) == "custom"
+    assert resolve_run_execution_mode(
+        {"reasoning_trace": [{"agent": "HybridWriterAgent", "action": "hybrid_report_written"}]},
+        manifest=None,
+    ) == "hybrid"
+
+    assert "resolveRunExecutionMode(data, messageCard)" in app_js
+    assert '<option value="hybrid">Hybrid (Tự động)</option>' in index_html
+    assert 'mode-offline-dimmed" data-mode="hybrid"' not in index_html
+
+
+def test_wave21_pdf_highlight_alignment_and_completeness():
+    """
+    Verifies Wave 21 PDF highlighting upgrade:
+      1. Exact PDF-engine coordinate projection (`multiplyPdfTransform`, `buildPdfHighlightItems`,
+         `computeSubItemPdfRect`), smooth line-merged ribbons (`.pdf-text-highlight-ribbon`),
+         `isolation: isolate` on `#pdfPageWrapper`, and HiDPI canvas rendering.
+      2. Live Node.js execution of the real JS highlight engine verifies:
+         - Kerning/ligature split (`Optimiz` + `ation`, `94.` + `2%`) matches cleanly.
+         - Line-wrapped soft hyphen (`self-` + `attention`) highlights both lines cleanly.
+         - Partial single-line quote trims ribbon precisely (does not highlight full unrelated line).
+         - Bi-directional boundary expansion recovers leading & trailing words around OCR drift.
+         - Two-column gutter protection never merges column 1 and column 2 into one bar.
+         - Multi-row Markdown pipe table highlights ALL quoted rows.
+         - Duplicate phrase on same page prefers the occurrence overlapping backend `regions`.
+    """
+    import json
+    import re
+    import shutil
+    import subprocess
+
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+    style_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
+
+    assert "multiplyPdfTransform" in app_js
+    assert "buildPdfHighlightItems" in app_js
+    assert "tokenizePdfItems" in app_js
+    assert "computeSubItemPdfRect" in app_js
+    assert "mergeLineHighlightRects" in app_js
+    assert "pdf-text-highlight-ribbon" in app_js
+    assert "ctx.setTransform(dpr, 0, 0, dpr, 0, 0)" in app_js
+    assert ".pdf-text-highlight-ribbon" in style_css
+    assert "isolation: isolate;" in style_css
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return
+
+    start_marker = "  function computeOverlayRectFromDescriptor("
+    end_marker = "  // Bind PDF.js Toolbar Controls"
+    s_idx = app_js.index(start_marker)
+    e_idx = app_js.index(end_marker)
+    # Extract computeOverlayRectFromDescriptor + highlight engine helpers without renderPdfWithHighlight DOM glue
+    h_start = app_js.index("  function multiplyPdfTransform(")
+    overlay_fn = app_js[s_idx : app_js.index("  function renderPdfRegionOverlays(")]
+    highlight_block = app_js[h_start:e_idx]
+
+    harness = f"""
+const currentPdfPage = 1;
+const currentPdfScale = 1.0;
+const Node = {{ TEXT_NODE: 3 }};
+function removeDiacritics(s) {{
+  return String(s || "").normalize("NFD").replace(/[\\u0300-\\u036f]/g, "").replace(/đ/g, "d").replace(/Đ/g, "D");
+}}
+function makeEl(tag) {{
+  return {{
+    tagName: tag.toUpperCase(),
+    className: "",
+    style: {{ getPropertyValue: () => "" }},
+    children: [],
+    appendChild(c) {{ this.children.push(c); return c; }},
+    querySelectorAll() {{ return []; }},
+    getBoundingClientRect() {{ return {{ left: 0, top: 0, width: 600, height: 800 }}; }},
+  }};
+}}
+const document = {{ createElement: makeEl }};
+{overlay_fn}
+{highlight_block}
+
+const viewport = {{ width: 600, height: 800, scale: 1.0, transform: [1, 0, 0, -1, 0, 800] }};
+const textLayerDiv = makeEl("div");
+const pageWrapper = makeEl("div");
+function mkItem(str, x, yFromTop, w, h = 12) {{
+  return {{ str, width: w, height: h, transform: [h, 0, 0, h, x, 800 - yFromTop] }};
+}}
+
+function runCase(items, quote, regions = []) {{
+  const highlightLayer = makeEl("div");
+  const res = applyYellowHighlightOnTextLayer(textLayerDiv, quote, {{
+    textContent: {{ items }},
+    textDivs: [],
+    viewport,
+    pageWrapper,
+    highlightLayer,
+    regions,
+    scale: 1.0,
+  }});
+  return {{
+    matchedCount: res.matchedCount,
+    ribbons: highlightLayer.children.map(c => ({{
+      left: parseFloat(c.style.left),
+      top: parseFloat(c.style.top),
+      width: parseFloat(c.style.width),
+      height: parseFloat(c.style.height),
+    }})),
+  }};
+}}
+
+// 1. Kerning split + ligature + decimal split
+const c1 = runCase([
+  mkItem("Intro. ", 50, 100, 40),
+  mkItem("Optimiz", 95, 100, 45),
+  mkItem("ation achieves ", 140.5, 100, 80),
+  mkItem("94.", 224, 100, 16),
+  mkItem("2%", 240.2, 100, 14),
+  mkItem(" on ﬁrst test.", 255, 100, 75),
+], "Optimization achieves 94.2% on first test.");
+
+// 2. Soft line-wrap hyphenation across two lines
+const c2 = runCase([
+  mkItem("We use self-", 50, 140, 80),
+  mkItem("attention layers throughout.", 50, 156, 150),
+], "We use self-attention layers throughout.");
+
+// 3. Partial single-line highlight trims left & right cleanly
+const c3 = runCase([
+  mkItem("Unrelated intro sentence. The method reaches 94.2% accuracy here. Unrelated trailing prose.", 50, 200, 480),
+], "The method reaches 94.2% accuracy here.");
+
+// 4. Bi-directional boundary expansion around OCR glitch near start & end
+const c4 = runCase([
+  mkItem("Adam achieves fast empirical convergence on deep sparse networks.", 50, 260, 380),
+], "Adam ach1eves fast empirical convergence on deep sp4rse networks.");
+
+// 5. Two-column gutter protection (never merge col1 and col2 at same baseline)
+const c5_merged = mergeLineHighlightRects([
+  {{ left: 50, top: 90, right: 250, bottom: 103, baseline: 100, fontHeight: 12 }},
+  {{ left: 330, top: 90, right: 540, bottom: 103, baseline: 100, fontHeight: 12 }},
+], viewport, 1.0);
+
+// 6. Multi-row Markdown pipe table highlights BOTH rows
+const c6 = runCase([
+  mkItem("BioASQ 4b", 60, 300, 60), mkItem("20.01", 160, 300, 35), mkItem("27.33", 230, 300, 35),
+  mkItem("BioASQ 5b", 60, 320, 60), mkItem("28.45", 160, 320, 35), mkItem("35.10", 230, 320, 35),
+], "| BioASQ 4b | 20.01 | 27.33 |\\n| BioASQ 5b | 28.45 | 35.10 |");
+
+// 7. Duplicate phrase disambiguated by backend region bbox
+const c7 = runCase([
+  mkItem("Learning rate is 0.001 in Section 1.", 50, 100, 200),
+  mkItem("Learning rate is 0.001 in Section 4.", 50, 500, 200),
+], "Learning rate is 0.001", [{{ page: 1, bbox: [40, 480, 280, 520] }}]);
+
+// 8. Tight single-spaced lines (10px font, 10.8px leading) have ZERO vertical overlap
+const c8 = runCase([
+  mkItem("First dense academic line with tight spacing", 50, 600, 240, 10),
+  mkItem("and immediate continuation on second line.", 50, 610.8, 240, 10),
+], "First dense academic line with tight spacing and immediate continuation on second line.");
+
+// 9. Single-column table in a 2-column paper NEVER bleeds into right-column prose
+const c9 = runCase([
+  mkItem("BioASQ 4b", 50, 300, 55), mkItem("20.01", 120, 300, 30), mkItem("27.33", 165, 300, 30),
+  mkItem("Unrelated right column prose on the exact same baseline.", 330, 300, 220),
+], "| BioASQ 4b | 20.01 | 27.33 |");
+
+// 10. Boundary expansion does NOT jump across unrelated tokens to grab generic stopword 'in'
+const c10 = runCase([
+  mkItem("Works in general. Experimental Adam optimizer converges quickly on sparse gradients.", 50, 700, 460),
+], "in Exper1mental Adam optimizer converges quickly on sparse gradients.");
+
+console.log(JSON.stringify({{ c1, c2, c3, c4, c5_merged, c6, c7, c8, c9, c10 }}));
+"""
+    proc = subprocess.run([node_bin], input=harness, capture_output=True, text=True, encoding="utf-8", check=True)
+    out = json.loads(proc.stdout)
+
+    # 1. Single merged smooth ribbon starting at 'Optimiz' (~95), NOT 'Intro.' (50)
+    assert len(out["c1"]["ribbons"]) == 1
+    assert out["c1"]["ribbons"][0]["left"] > 85
+    assert out["c1"]["ribbons"][0]["left"] + out["c1"]["ribbons"][0]["width"] >= 328
+
+    # 2. Both wrapped lines highlighted cleanly (2 ribbons)
+    assert len(out["c2"]["ribbons"]) == 2
+
+    # 3. Partial line ribbon trimmed on BOTH ends (doesn't start at 50 or end at 530)
+    assert len(out["c3"]["ribbons"]) == 1
+    assert out["c3"]["ribbons"][0]["left"] > 140
+    assert out["c3"]["ribbons"][0]["left"] + out["c3"]["ribbons"][0]["width"] < 460
+
+    # 4. Bi-directional boundary expansion starts at 'Adam' (~50) and covers final word 'networks.' (~430)
+    assert len(out["c4"]["ribbons"]) == 1
+    assert out["c4"]["ribbons"][0]["left"] <= 55
+    assert out["c4"]["ribbons"][0]["left"] + out["c4"]["ribbons"][0]["width"] >= 425
+
+    # 5. Two-column gutter produces 2 separate ribbons (NEVER 1 ribbon spanning gutter!)
+    assert len(out["c5_merged"]) == 2
+
+    # 6. Multi-row pipe table produces 2 separate row ribbons
+    assert len(out["c6"]["ribbons"]) == 2
+
+    # 7. Duplicate phrase picks the second occurrence near y=500 (matching backend region bbox)
+    assert len(out["c7"]["ribbons"]) == 1
+    assert out["c7"]["ribbons"][0]["top"] > 450
+
+    # 8. Tight lines have strictly zero vertical overlap (no dark multiplied inter-line seam)
+    assert len(out["c8"]["ribbons"]) == 2
+    assert out["c8"]["ribbons"][0]["top"] + out["c8"]["ribbons"][0]["height"] < out["c8"]["ribbons"][1]["top"]
+
+    # 9. Single-column table highlights ONLY left column (right edge < 240, never touches x=330 prose)
+    assert len(out["c9"]["ribbons"]) == 1
+    assert out["c9"]["ribbons"][0]["left"] + out["c9"]["ribbons"][0]["width"] < 240
+
+    # 10. Stopword guard prevents jumping back across 'general.' to grab unrelated 'in' at x~80
+    assert len(out["c10"]["ribbons"]) == 1
+    assert out["c10"]["ribbons"][0]["left"] > 130
+
+
+def test_wave22_latex_academic_output_typography():
+    """
+    Verifies Wave 22 LaTeX academic output typography in `index.html`, `style.css`, and `app.js`:
+      - Loads `STIX Two Text` (full Vietnamese scientific serif matching KaTeX Computer Modern).
+      - Applies `--font-latex`, optical kerning/ligatures, justified prose, LaTeX section headings,
+        Booktabs table rules (`\\toprule`/`\\midrule`/`\\bottomrule`), and tabular figures to `.chatbot-answer-body`.
+      - Keeps interactive pills/badges sharp in `--font-sans`.
+      - Syncs `.PDF` print/export template in `app.js` with A4 LaTeX styling and Booktabs tables.
+    """
+    index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
+    style_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+
+    assert "STIX+Two+Text" in index_html
+    assert "--font-latex: 'STIX Two Text'" in style_css
+    assert "font-family: var(--font-latex);" in style_css
+    assert "font-variant-ligatures: common-ligatures contextual;" in style_css
+    assert "font-variant-numeric: lining-nums tabular-nums;" in style_css
+    assert ".chatbot-answer-body .chat-table" in style_css
+    assert "border-top: 1.8px solid #18181b;" in style_css
+    assert "border-bottom: 1.8px solid #18181b;" in style_css
+    assert ".chatbot-answer-body .inline-citation-badge" in style_css
+
+    assert "STIX+Two+Text" in app_js
+    assert 'class="latex-doc-header"' in app_js
+    assert "@page { size: A4; margin: 2.2cm; }" in app_js
+
+
+def test_wave22_latex_recovery_and_equation_highlighting():
+    """
+    Verifies Wave 22b end-to-end LaTeX recovery & display-equation PDF highlighting:
+      1. Backend `report_builder.py` never splits scientific exponents (`\\epsilon = 10^{-8}` -> `$\\epsilon = 10^{-8}$`)
+         and heals mixed-dollar fragmented equations (`m_t \\leftarrow $\\beta_1$ \\cdot m_{t-1}`).
+      2. Frontend `renderMarkdown` self-heals legacy broken LaTeX stored in older sessions (`10$^{-8}`,
+         mixed-dollar `\\leftarrow`/`\\cdot`/`\\widehat`/`\\sqrt`) so ZERO raw LaTeX commands leak to the UI.
+      3. `normalizeUnicodeMathForKatex` auto-aligns `\\begin{aligned}...\\end{aligned}` blocks lacking `&`
+         along relation operators (`&\\leftarrow`).
+      4. `applyYellowHighlightOnTextLayer` (MODE C1/C2):
+         - Matches multi-line `\\begin{aligned}` 7-step blocks monotonically 1-to-1 WITHOUT being hijacked
+           by trailing legend words onto unrelated `Require:` lines.
+         - Matches each individual equation line (including Computer Modern `bm`/`mb` hat order) precisely.
+         - Trims mid-item sentence boundaries (`. Good default settings...` / `10−8. All operations...`)
+           cleanly via sub-item character ranges.
+    """
+    import json
+    import re
+    import shutil
+    import subprocess
+    from agents.agent5_writer.components.report_builder import build_academic_report
+
+    # 1. Backend report_builder checks
+    claims = [
+        {
+            "text": r"Công thức cập nhật moment bậc nhất là m_t \leftarrow $\beta_1$ \cdot m_{t-1} + (1 - $\beta_1$) \cdot g_t.",
+            "evidence_ids": ["e1"],
+            "status": "SUPPORT",
+        },
+        {
+            "text": r"Các siêu tham số mặc định gồm \alpha = 0.001, \beta_1 = 0.9, \beta_2 = 0.999, \epsilon = 10^{-8}.",
+            "evidence_ids": ["e2"],
+            "status": "SUPPORT",
+        },
+    ]
+    spans = [
+        {"id": "e1", "doc_id": "adam_2014", "page_no": 2, "quote": "m_t"},
+        {"id": "e2", "doc_id": "adam_2014", "page_no": 2, "quote": "defaults"},
+    ]
+    md, _ = build_academic_report(
+        query="Trình bày công thức Adam",
+        verified_claims=claims,
+        rejected_claims=[],
+        retrieved_docs=[],
+        answer="",
+        evidence_spans=spans,
+    )
+    body = md.split("<!-- DUAL_REPORT_SPLIT -->")[0]
+    assert r"$\epsilon = 10^{-8}$" in body
+    assert r"10$^{-8}" not in body
+    assert "$$\nm_t \\leftarrow \\beta_1 \\cdot m_{t-1} + (1 - \\beta_1) \\cdot g_t\n$$" in body
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        return
+
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+    hl_src = app_js[app_js.index("  function multiplyPdfTransform(") : app_js.index("  // Bind PDF.js Toolbar Controls")]
+    md_src = app_js[app_js.index("  function normalizeUnicodeMathForKatex(") : app_js.index('  document.addEventListener("keydown"')]
+
+    # Build a faithful self-contained Algorithm 1 page layout (matching real Computer Modern PDF span splitting)
+    page_w, page_h = 595.0, 842.0
+    def _mk_item(text: str, x: float, y: float, w: float, fh: float = 9.7) -> dict:
+        return {"str": text, "transform": [fh, 0, 0, fh, x, page_h - y], "width": w, "height": fh}
+
+    alg_items = [
+        _mk_item("square gt ⊙gt. Good default settings for the tested machine learning problems are α = 0.001,", 105.0, 148.0, 385.0),
+        _mk_item("β1 = 0.9, β2 = 0.999 and ϵ = 10−8. All operations on vectors are element-wise.", 105.0, 159.0, 355.0),
+        _mk_item("Require: β1, β2 ∈ [0, 1): Exponential decay rates for the moment estimates", 105.0, 194.0, 296.0),
+        _mk_item("t ← 0 (Initialize timestep)", 114.7, 247.6, 102.0),
+        _mk_item("while θt not converged do", 114.7, 258.3, 102.0),
+        _mk_item("t ← t + 1", 124.3, 269.0, 39.0),
+        _mk_item("gt ← ∇θft(θt−1) (Get gradients w.r.t. stochastic objective at timestep t)", 124.3, 279.6, 281.0),
+        _mk_item("mt ← β1 · mt−1 + (1 − β1) · gt (Update biased first moment estimate)", 124.3, 290.3, 277.0),
+        _mk_item("vt ← β2 · vt−1 + (1 − β2) · g2 t (Update biased second raw moment estimate)", 124.3, 300.9, 299.0),
+        _mk_item("m", 124.3, 311.6, 8.6),
+        _mk_item("b", 125.9, 311.6, 5.0),
+        _mk_item("t ← mt/(1 − βt 1) (Compute bias-corrected first moment estimate)", 132.9, 311.6, 257.0),
+        _mk_item("v", 124.3, 322.3, 4.7),
+        _mk_item("b", 124.4, 322.3, 4.5),
+        _mk_item("t ← vt/(1 − βt 2) (Compute bias-corrected second raw moment estimate)", 129.0, 322.3, 282.0),
+        _mk_item("θt ← θt−1 − α · mbt/(√vbt + ϵ) (Update parameters)", 124.3, 334.1, 204.0),
+        _mk_item("end while", 114.7, 344.8, 39.5),
+    ]
+
+    legacy_md = "\n\n".join([
+        r"Công thức cập nhật moment bậc nhất là m_t \leftarrow $\beta_1$ \cdot m_{t-1} + (1 - $\beta_1$) \cdot g_t. [1]",
+        r"Công thức hiệu chỉnh độ lệch moment bậc nhất là \widehat{m}_t \leftarrow m_t / (1 - \beta_1^t). [1]",
+        r"Công thức cập nhật tham số là $\theta_t$ \leftarrow $\theta_{t-1}$ - $\alpha$ \cdot \widehat{m}_t / (\sqrt{\widehat{v}_t} + $\epsilon$). [1]",
+        r"Các siêu tham số mặc định gồm $\alpha = 0.001$, $\beta_1 = 0.9$, $\beta_2 = 0.999$, $\epsilon = 10$^{-8}. [1]",
+    ])
+
+    quotes = {
+        "aligned7": (
+            r"Adam Update Steps: $$\begin{aligned} t \leftarrow t + 1 \\ g_t \leftarrow \nabla_\theta f_t(\theta_{t-1}) "
+            r"\\ m_t \leftarrow \beta_1 \cdot m_{t-1} + (1 - \beta_1) \cdot g_t "
+            r"\\ v_t \leftarrow \beta_2 \cdot v_{t-1} + (1 - \beta_2) \cdot g_t^2 "
+            r"\\ \widehat{m}_t \leftarrow m_t / (1 - \beta_1^t) \\ \widehat{v}_t \leftarrow v_t / (1 - \beta_2^t) "
+            r"\\ \theta_t \leftarrow \theta_{t-1} - \alpha \cdot \widehat{m}_t / (\sqrt{\widehat{v}_t} + \epsilon) \end{aligned}$$ "
+            r"(t: timestep, g_t: gradient, \beta_1, \beta_2: exponential decay rates, \epsilon: small constant)"
+        ),
+        "t_step": r"$$t \leftarrow t + 1$$",
+        "m_hat": r"Bias-corrected first moment estimate: $$\widehat{m}_t \leftarrow m_t / (1 - \beta_1^t)$$",
+        "v_hat": r"Bias-corrected second moment estimate: $$\widehat{v}_t \leftarrow v_t / (1 - \beta_2^t)$$",
+        "defaults": r"Adam default settings: $$\alpha = 0.001, \beta_1 = 0.9, \beta_2 = 0.999, \epsilon = 10^{-8}$$",
+    }
+
+    harness = f"""
+const currentPdfPage = 2; const currentPdfScale = 1.0;
+const removeDiacritics = (s) => s.normalize("NFD").replace(/[\\u0300-\\u036f]/g, "");
+const escapeHtml = (s) => String(s || "").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;");
+const renderCitationButton = (c) => `<cite>Trang ${{c.page}}</cite>`;
+const renderUnverifiedCitation = (m) => m;
+const window = {{
+  katex: {{ renderToString: (expr, opts) => `<KATEX display="${{!!opts.displayMode}}">${{expr}}</KATEX>` }},
+}};
+const document = {{
+  createElement: (t) => ({{ tagName: t, className: "", style: {{}}, children: [], appendChild(c){{this.children.push(c);}} }}),
+}};
+const computeOverlayRectFromDescriptor = () => null;
+{hl_src}
+{md_src}
+
+const pdfItems = {json.dumps(alg_items, ensure_ascii=False)};
+const viewport = {{ width: {page_w}, height: {page_h}, scale: 1.0, transform: [1, 0, 0, -1, 0, {page_h}] }};
+const quotes = {json.dumps(quotes, ensure_ascii=False)};
+const hlOut = {{}};
+for (const [k, q] of Object.entries(quotes)) {{
+  const hlLayer = {{ children: [], appendChild(c){{this.children.push(c);}} }};
+  const tl = {{ style: {{ getPropertyValue: () => "1" }}, querySelectorAll: () => [], getBoundingClientRect: () => ({{ left: 0, top: 0, width: {page_w}, height: {page_h} }}) }};
+  applyYellowHighlightOnTextLayer(tl, q, {{ viewport, scale: 1.0, highlightLayer: hlLayer, textContent: {{ items: pdfItems }} }});
+  hlOut[k] = hlLayer.children.map(el => ({{
+    left: parseFloat(el.style.left), top: parseFloat(el.style.top),
+    right: parseFloat(el.style.left) + parseFloat(el.style.width),
+    bottom: parseFloat(el.style.top) + parseFloat(el.style.height),
+  }}));
+}}
+
+const cites = new Map([[1, {{ documentId: "adam_2014", page: 2, name: "adam_2014.pdf", quote: "q" }}]]);
+const renderedMd = renderMarkdown({json.dumps(legacy_md, ensure_ascii=False)}, cites, {{ singleDoc: true }});
+const alignedNorm = normalizeUnicodeMathForKatex("\\\\begin{{aligned}} t \\\\leftarrow t + 1 \\\\\\\\ g_t \\\\leftarrow \\\\nabla_\\\\theta f_t(\\\\theta_{{t-1}}) \\\\end{{aligned}}");
+console.log(JSON.stringify({{ hlOut, renderedMd, alignedNorm }}));
+"""
+    res = subprocess.run([node_bin], input=harness, capture_output=True, text=True, encoding="utf-8", check=True)
+    parsed = json.loads(res.stdout)
+    hl = parsed["hlOut"]
+
+    # 7-step aligned block highlights ALL 7 update lines (y ~ 260..338), NEVER Require (y ~ 186..196)!
+    assert len(hl["aligned7"]) == 7
+    assert hl["aligned7"][0]["top"] > 255 and hl["aligned7"][-1]["bottom"] < 342
+    # Individual equations hit their exact single lines
+    assert len(hl["t_step"]) == 1 and 258 <= hl["t_step"][0]["top"] <= 265
+    assert len(hl["m_hat"]) == 1 and 300 <= hl["m_hat"][0]["top"] <= 308
+    assert len(hl["v_hat"]) == 1 and 311 <= hl["v_hat"][0]["top"] <= 319
+    # Default settings trims off `square gt ⊙gt.` (left > 140) and `All operations...` (right < 290)
+    assert len(hl["defaults"]) == 2
+    assert hl["defaults"][0]["left"] > 145
+    assert hl["defaults"][1]["right"] < 295
+
+    # Auto-aligned KaTeX inserts `&` before `\leftarrow`
+    assert r"t &\leftarrow t + 1" in parsed["alignedNorm"]
+    assert r"g_t &\leftarrow \nabla_\theta f_t(\theta_{t-1})" in parsed["alignedNorm"]
+
+    # Legacy broken LaTeX is 100% healed into <KATEX> tags with zero leaked raw commands outside <KATEX>
+    outside_katex = re.sub(r"<KATEX[^>]*>[\s\S]*?</KATEX>", "", parsed["renderedMd"])
+    for raw_cmd in (r"\leftarrow", r"\cdot", r"\widehat", r"\sqrt", r"\beta", r"^{-8}"):
+        assert raw_cmd not in outside_katex, f"Leaked raw LaTeX {raw_cmd!r} outside KaTeX: {outside_katex}"
+    assert r"\epsilon = 10^{-8}" in parsed["renderedMd"]
+
+
+
+
 
 
 

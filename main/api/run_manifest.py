@@ -238,3 +238,62 @@ def get_run_manifest(record: dict[str, Any]) -> dict[str, Any] | None:
             "verifier_revision": _reported_revision(inferences, "verifier"),
         },
     }
+
+
+_TRACE_MODE_PREFIXES: tuple[tuple[str, str], ...] = (
+    ("hybrid_", "hybrid"),
+    ("gpu_finetune_", "gpu_finetune"),
+    ("gpu_ft_", "gpu_finetune"),
+    ("kaggle_fn_", "gpu_finetune"),
+    ("gpu_max_", "gpu_max"),
+    ("kaggle_max_", "gpu_max"),
+    ("gemini_", "gemini"),
+    ("cpu_max_", "cpu_max"),
+    ("cpu_min_", "cpu_min"),
+)
+
+
+def _safe_normalize_mode(raw: Any) -> str | None:
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    cleaned = raw.strip().lower()
+    if cleaned == "custom":
+        return "custom"
+    try:
+        return normalize_mode(cleaned)
+    except ValueError:
+        return cleaned
+
+
+def resolve_run_execution_mode(
+    record: dict[str, Any],
+    manifest: dict[str, Any] | None = None,
+) -> str | None:
+    """Resolve the persisted execution mode of a run so history reloads never drift when GPU goes offline."""
+    resolved_manifest = manifest if isinstance(manifest, dict) else get_run_manifest(record)
+    config = resolved_manifest.get("configuration") if isinstance(resolved_manifest, dict) else None
+    if isinstance(config, dict):
+        mode_override = _safe_normalize_mode(config.get("mode_override"))
+        if mode_override:
+            return mode_override
+        agent_modes = config.get("agent_modes")
+        if isinstance(agent_modes, dict) and agent_modes:
+            normalized_vals = [
+                m for m in (_safe_normalize_mode(v) for v in agent_modes.values()) if m
+            ]
+            if normalized_vals:
+                unique_vals = set(normalized_vals)
+                return next(iter(unique_vals)) if len(unique_vals) == 1 else "custom"
+        exec_mode = _safe_normalize_mode(config.get("execution_mode"))
+        if exec_mode:
+            return exec_mode
+
+    for event in reversed(record.get("reasoning_trace") or []):
+        if not isinstance(event, dict):
+            continue
+        action = str(event.get("action") or "").strip().lower()
+        agent = str(event.get("agent") or event.get("node") or "").strip().lower()
+        for prefix, mode_name in _TRACE_MODE_PREFIXES:
+            if action.startswith(prefix) or agent.startswith(prefix):
+                return mode_name
+    return None
