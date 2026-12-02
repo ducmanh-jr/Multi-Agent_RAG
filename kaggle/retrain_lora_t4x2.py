@@ -148,6 +148,8 @@ def run_gpu_training(plan: Dict[str, Any]) -> None:
     import os
 
     os.environ.setdefault("CUDA_VISIBLE_DEVICES", "0")
+    os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")
+    import gc
     import torch
     from datasets import load_dataset
     from peft import LoraConfig, PeftModel, get_peft_model, prepare_model_for_kbit_training
@@ -248,7 +250,11 @@ def run_gpu_training(plan: Dict[str, Any]) -> None:
                     "tokenizer": tokenizer,
                 },
             )
-            SFTTrainer(**sft_trainer_kwargs).train()
+            sft_trainer = SFTTrainer(**sft_trainer_kwargs)
+            sft_trainer.train()
+            del sft_trainer
+            gc.collect()
+            torch.cuda.empty_cache()
 
         if stage in ("dpo", "both") and job["dpo_count"] > 0:
             raw_dpo = load_dataset("json", data_files=job["dpo_path"], split="train")
@@ -272,7 +278,7 @@ def run_gpu_training(plan: Dict[str, Any]) -> None:
                     "rpo_alpha": spec["rpo_alpha"],
                     "logging_steps": 5,
                     "save_strategy": "no",
-                    "eval_strategy": "epoch" if dpo_eval is not None else "no",
+                    "eval_strategy": "no",
                     "gradient_checkpointing": True,
                     "gradient_checkpointing_kwargs": {"use_reentrant": False},
                     "max_length": spec["max_seq_len"],
@@ -293,7 +299,11 @@ def run_gpu_training(plan: Dict[str, Any]) -> None:
                     "tokenizer": tokenizer,
                 },
             )
-            DPOTrainer(**dpo_trainer_kwargs).train()
+            dpo_trainer = DPOTrainer(**dpo_trainer_kwargs)
+            dpo_trainer.train()
+            del dpo_trainer
+            gc.collect()
+            torch.cuda.empty_cache()
 
         model.save_pretrained(str(out_dir))
         tokenizer.save_pretrained(str(out_dir))
