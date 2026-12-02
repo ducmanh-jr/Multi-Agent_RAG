@@ -20,6 +20,14 @@ from agents.agent3_summarizer.components.generator import (
     generate_summary_and_claims,
     pack_context_with_coverage,
 )
+from agents.agent3_summarizer.components.prose_style import (
+    build_adaptive_generation_prompt,
+    has_prompt_leak as _has_prompt_leak,
+    has_repetition_loop as _has_repetition_loop,
+    needs_completeness_enrichment as _needs_completeness_enrichment,
+    remove_orphaned_headings as _remove_orphaned_headings,
+    sanitize_answer_prose as _sanitize_answer_prose,
+)
 from agents.agent3_summarizer.core import (
     finalize_summarizer_answer,
     run_cpu_extractive_fallback,
@@ -99,117 +107,7 @@ def _format_clean_context(units: list[Any], max_chars: int = 4800) -> str:
     return "\n\n".join(parts)
 
 
-def _needs_completeness_enrichment(query: str, answer: str, source_units: list[Any]) -> bool:
-    """Only fall back to extractive synthesis if Qwen2.5-7B returned an empty/broken/non-Vietnamese answer."""
-    ans = (answer or "").strip()
-    q_low = (query or "").lower()
-    is_short_q = any(
-        k in q_low
-        for k in ("chỉ nêu đáp án", "chỉ đáp án", "only the answer", "just the answer", "trả lời ngắn", "một câu", "1 câu")
-    )
-    if len(ans) < (15 if is_short_q else 100) and len(source_units) >= 3:
-        return True
-    if re.search(r"[à-ỹÀ-Ỹ]", query or "") and len(re.findall(r"[à-ỹÀ-Ỹ]", ans)) < (3 if is_short_q else 8):
-        return True
-    return False
-
-
-_PROMPT_LEAK_REGEXES = (
-    re.compile(r"[^\n]*(?:đọc hiểu ngữ cảnh\s*\(Context\)|trả lời câu hỏi\s*\(Question\)|chính xác,\s*khách quan\s*và\s*có căn cứ)[^\n]*\.?", re.IGNORECASE),
-    re.compile(r"[^\n]*Nhiệm vụ của\s+[^\n]{1,60}\s+là\s+đọc hiểu[^\n]*\.?", re.IGNORECASE),
-    re.compile(r"[^\n]*Nội dung phương pháp và kết quả chính tại trang\s*\d+[^\n]*", re.IGNORECASE),
-    re.compile(r"[^\n]*(?:QUY TẮC BẮT BUỘC|GIỮ NGUYÊN tiếng Anh|GIỮ NGUYÊN toàn bộ công thức|CHỈ sử dụng định dạng JSON|Bản dịch tiếng Việt học thuật:|Academic RAG Summarizer|Các lập trình viên chuyên nghiệp|Yêu cầu trình bày:)[^\n]*", re.IGNORECASE),
-)
-
-
-def _has_prompt_leak(text: str) -> bool:
-    """Detect whether generated prose contains leaked LoRA training prompt instructions."""
-    if not text:
-        return False
-    return any(rx.search(text) for rx in _PROMPT_LEAK_REGEXES)
-
-
-def _remove_orphaned_headings(text: str) -> str:
-    """Drop trailing or empty markdown/numbered headings whose body was completely stripped."""
-    lines = text.splitlines()
-    heading_rx = re.compile(r"^\s*(?:#{1,4}\s+\S|\d+\.\s+\S|\*\*\d+\.\s+[^*]+\*\*\s*$)")
-    kept: list[str] = []
-    i = 0
-    while i < len(lines):
-        ln = lines[i]
-        if heading_rx.match(ln):
-            j = i + 1
-            has_body = False
-            while j < len(lines):
-                nxt = lines[j].strip()
-                if not nxt:
-                    j += 1
-                    continue
-                if heading_rx.match(lines[j]):
-                    break
-                has_body = True
-                break
-            if not has_body:
-                i += 1
-                continue
-        kept.append(ln)
-        i += 1
-    return "\n".join(kept).strip()
-
-
-def _sanitize_answer_prose(text: str) -> str:
-    """Clean raw chunk/doc IDs and any leaked prompt instructions from generated prose."""
-    if not text:
-        return text
-
-    def _clean_doc_id(m: re.Match) -> str:
-        body = m.group(1)
-        body = re.sub(r"_p\d+_c\d+$", "", body)
-        return body.replace("_", " ").strip()
-
-    cleaned = re.sub(r"\b(?:doc|gemini)_[a-f0-9]{6,12}_([A-Za-z0-9À-ỹ_.-]+)", _clean_doc_id, text)
-    cleaned = re.sub(r"\b([A-Za-z0-9À-ỹ _.-]+?)_p\d+_c\d+\b", r"\1", cleaned)
-    # Repair accidental newline splits inside decimal numbers (e.g. "43.\n\n5") or before years ("WMT\n\n2014")
-    cleaned = re.sub(r"(\d+)\.\s*\n+\s*(\d+)\b", r"\1.\2", cleaned)
-    cleaned = re.sub(r"\b(WMT|BLEU|EM|F1|ROUGE|GPT|BERT|T5|LLaMA)\s*\n+\s*(\d{4}|\d+(?:\.\d+)?)\b", r"\1 \2", cleaned)
-    for rx in _PROMPT_LEAK_REGEXES:
-        cleaned = rx.sub("", cleaned)
-
-    leak_lines = (
-        "Câu hỏi: Nội dung phương pháp và kết quả chính",
-        "保留",
-    )
-    filtered_lines = [
-        ln for ln in cleaned.splitlines()
-        if not any(tok in ln for tok in leak_lines)
-        and not re.match(r"^\s*\[?Unit ID\s*:", ln, re.I)
-    ]
-    res = "\n".join(filtered_lines).strip()
-    res = re.sub(r"\[Unit ID:[^\]]*\]\s*:?", "", res, flags=re.I)
-    # Strip any residual Chinese/CJK/Hangul characters or parenthesized pinyin
-    res = re.sub(r"（[a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ\s\-]+）", "", res)
-    res = re.sub(r"[\u4e00-\u9fff\u3002\u3000-\u303f\uac00-\ud7af]+", "", res)
-    # Truncate any n-gram repetition loop (e.g. "BẮT BUỘC BẮT BUỘC BẮT BUỘC...")
-    loop_m = re.search(r"(\b[\wÀ-ỹ]{2,}(?:\s+[\wÀ-ỹ]{2,}){0,3}\b)(?:\s+\1){3,}", res, re.IGNORECASE)
-    if loop_m:
-        cut_pos = loop_m.start()
-        prefix = res[:cut_pos].rstrip()
-        # Trim back to last complete line or sentence
-        last_nl = prefix.rfind("\n")
-        if last_nl > 80:
-            prefix = prefix[:last_nl].rstrip()
-        res = prefix
-    res = re.sub(r"[ \t]{2,}", " ", res)
-    res = re.sub(r"\n{3,}", "\n\n", res)
-    res = _remove_orphaned_headings(res)
-    return res.strip()
-
-
-def _has_repetition_loop(text: str) -> bool:
-    """Detect token/phrase repetition loops from LLM decoding."""
-    if not text:
-        return False
-    return bool(re.search(r"(\b[\wÀ-ỹ]{2,}(?:\s+[\wÀ-ỹ]{2,}){0,3}\b)(?:\s+\1){3,}", text, re.IGNORECASE))
+# Shared prose helpers imported from agents.agent3_summarizer.components.prose_style
 
 
 def _unwrap_pdf_lines(raw_txt: str) -> list[str]:
@@ -432,101 +330,21 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
         while internal_attempts <= self.max_internal_retry:
             internal_attempts += 1
 
-            # 1. Generator Pass: Gemini-grade synthesis via Kaggle Qwen2.5-7B (100% Kaggle, 0% Gemini API)
-            from utils.language import detect_explicit_answer_language, detect_language
-
-            q_low = clean_q.lower()
-            target_lang = detect_explicit_answer_language(clean_q) or detect_language(clean_q, default="vi")
-            is_vi_target = target_lang == "vi"
-
-            is_config_q = any(k in q_low for k in ("nginx", "proxy", "upstream", "server_name", "cấu hình", "docker"))
-            is_math_q = any(k in q_low for k in ("công thức", "attention", "transformer", "encoder", "decoder", "phương trình", "toán", "formula", "equation"))
-            is_answer_only = any(
-                k in q_low
-                for k in ("chỉ đáp án", "chỉ nêu", "only the answer", "just the answer", "trả lời ngắn", "một câu", "1 câu")
-            )
-            is_comparison_q = any(k in q_low for k in ("so sánh", "khác nhau", "giống nhau", "compare", "difference", " vs ", "versus"))
-            is_procedure_q = any(k in q_low for k in ("các bước", "quy trình", "liệt kê", "hướng dẫn", "steps", "how to", "list "))
-            is_broad_q = any(
-                k in q_low
-                for k in ("tóm tắt", "tổng quan", "kết luận", "đóng góp", "nội dung chính", "báo cáo", "summarize", "overview", "/tom-tat")
-            )
-
-            lang_rule = (
-                "- Trả lời tự nhiên, mạch lạc bằng TIẾNG VIỆT học thuật chuẩn xác dựa hoàn toàn trên Tài liệu nguồn (tuyệt đối không dùng tiếng Trung, không lặp lại chỉ dẫn hệ thống)."
-                if is_vi_target
-                else "- Answer naturally and accurately in fluent ACADEMIC ENGLISH grounded strictly in the source text (do not repeat system instructions)."
-            )
-            format_rules = [
-                lang_rule,
-                "- Giữ nguyên thuật ngữ chuyên ngành tiếng Anh, tên chỉ thị và ký hiệu toán học."
-                if is_vi_target
-                else "- Preserve technical terms, directives, and mathematical notation accurately.",
-                "- Gắn trích dẫn [1], [2] ở cuối câu/đoạn theo đúng số đoạn nguồn."
-                if is_vi_target
-                else "- Attach inline citations [1], [2] matching the numbered source passages.",
-            ]
-
-            if is_answer_only:
-                format_rules.append(
-                    "- CHỈ ĐƯA ĐÁP ÁN TRỰC TIẾP trong 1–2 câu ngắn gọn, súc tích, không mở bài dài dòng, không chia mục."
-                    if is_vi_target
-                    else "- Provide ONLY the direct answer in 1–2 concise sentences with no preamble or section headings."
+            # 1. Generator Pass: Gemini-grade synthesis via Kaggle Qwen2.5-7B-Instruct-AWQ
+            has_pdf_input = bool(
+                state.get("pdf_path")
+                or state.get("pdf_paths")
+                or any(
+                    isinstance(u, dict) and (".pdf" in str(u.get("filename") or u.get("doc_id") or "").lower())
+                    for u in source_units
                 )
-                gen_max_tokens = 160
-            elif is_comparison_q:
-                format_rules.append(
-                    "- Trình bày bảng đối chiếu Markdown rõ ràng theo từng tiêu chí, kèm 1–2 câu kết luận ngắn."
-                    if is_vi_target
-                    else "- Present a clear Markdown comparison table across criteria, followed by a brief 1–2 sentence conclusion."
-                )
-                gen_max_tokens = 420
-            elif is_procedure_q:
-                format_rules.append(
-                    "- Trình bày theo các bước/mục đánh số (1., 2., 3., ...) rõ ràng."
-                    if is_vi_target
-                    else "- Present as a clear numbered list (1., 2., 3., ...)."
-                )
-                gen_max_tokens = 360
-            elif is_broad_q:
-                format_rules.append(
-                    "- Tổng hợp có cấu trúc rõ ràng (Mục tiêu → Phương pháp/Kiến trúc → Kết quả chính → Hạn chế) nhưng cô đọng, không chép nguyên văn đoạn dài."
-                    if is_vi_target
-                    else "- Synthesize cleanly (Objective → Method/Architecture → Key Results → Limitations) concisely without verbatim copying."
-                )
-                gen_max_tokens = 420
-            else:
-                format_rules.append(
-                    "- Trả lời trực diện, tự nhiên như đang trao đổi chuyên môn (viết đoạn văn mạch lạc hoặc gạch ý ngắn nếu cần, không gò bó vào khuôn mẫu đánh số cứng nhắc)."
-                    if is_vi_target
-                    else "- Answer directly and naturally in clear prose (use short bullets only if helpful, avoid rigid boilerplate headings)."
-                )
-                gen_max_tokens = 360 if (is_config_q or is_math_q) else 280
-
-            if is_config_q:
-                format_rules.append("- Đặt các khối cấu hình kỹ thuật trong code block chuẩn (```nginx ... ```) và giữ nguyên tên tham số (weight, max_fails, fail_timeout, server, listen, server_name, proxy_pass, proxy_set_header).")
-            if is_math_q:
-                format_rules.append("- Viết đầy đủ công thức toán học bằng LaTeX chuẩn (`$$...$$` cho công thức khối, `$...$` cho ký hiệu) và giải thích rõ ý nghĩa từng thành phần.")
-
-            gen_system = (
-                "Bạn là Trợ lý AI Nghiên cứu Khoa học Cấp cao. "
-                "Hãy trả lời chính xác, tự nhiên và đúng trọng tâm câu hỏi dựa hoàn toàn trên Tài liệu nguồn."
-                if is_vi_target
-                else "You are a Senior Academic Research AI Assistant. Answer accurately, naturally, and directly based strictly on the provided source text."
             )
-            start_cue = (
-                "Bắt đầu câu trả lời bằng tiếng Việt ngay dưới đây (không lặp lại đề bài):"
-                if is_vi_target
-                else "Begin your English answer directly below (do not repeat the prompt):"
+            gen_system, gen_prompt, gen_max_tokens, is_vi_target = build_adaptive_generation_prompt(
+                clean_q,
+                context_str,
+                feedback=last_critic_feedback,
+                force_vietnamese=has_pdf_input,
             )
-            gen_prompt = (
-                f"Tài liệu nguồn:\n{context_str}\n\n"
-                f"Câu hỏi: {clean_q}\n\n"
-                "Yêu cầu trình bày:\n" + "\n".join(format_rules)
-                + f"\n\n{start_cue}"
-            )
-            if last_critic_feedback:
-                gen_prompt += f"\n\nGóp ý cần sửa: {last_critic_feedback}"
 
             generator_failed = False
             try:
