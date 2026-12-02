@@ -224,7 +224,7 @@ def run_gpu_training(plan: Dict[str, Any]) -> None:
                     "gradient_checkpointing": True,
                     "gradient_checkpointing_kwargs": {"use_reentrant": False},
                     "neftune_noise_alpha": spec["neftune_noise_alpha"],
-                    "assistant_only_loss": True,
+                    "assistant_only_loss": "{% generation %}" in (getattr(tokenizer, "chat_template", None) or ""),
                     "max_length": spec["max_seq_len"],
                     "max_seq_length": spec["max_seq_len"],
                     "report_to": "none",
@@ -269,7 +269,7 @@ def run_gpu_training(plan: Dict[str, Any]) -> None:
                     "gradient_checkpointing": True,
                     "gradient_checkpointing_kwargs": {"use_reentrant": False},
                     "max_length": spec["max_seq_len"],
-                    "max_prompt_length": min(1024, spec["max_seq_len"] // 2),
+                    "max_prompt_length": min(1536, max(512, spec["max_seq_len"] - 512)),
                     "report_to": "none",
                 },
             )
@@ -297,6 +297,12 @@ def run_gpu_training(plan: Dict[str, Any]) -> None:
                 encoding="utf-8",
             )
             print(f"[POST-EVAL {spec['name']}] {json.dumps(report, ensure_ascii=False)}")
+
+        import gc
+
+        del model, base_model
+        gc.collect()
+        torch.cuda.empty_cache()
 
 
 POST_EVAL_PROBES = [
@@ -382,6 +388,8 @@ def _run_post_eval_on_model(model: Any, tokenizer: Any, target_name: str) -> Dic
     from agents.agent3_summarizer.components.prose_style import build_adaptive_generation_prompt
 
     model.eval()
+    if hasattr(model, "config"):
+        model.config.use_cache = True
     probe_outputs: List[Dict[str, Any]] = []
     for probe in POST_EVAL_PROBES:
         sys_p, user_p, max_tok, _ = build_adaptive_generation_prompt(
