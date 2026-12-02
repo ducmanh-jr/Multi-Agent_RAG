@@ -328,7 +328,7 @@ def run():
         working_dir = "/kaggle/working" if os.path.exists("/kaggle/working") else os.path.abspath(".")
         download_dir = os.path.join(working_dir, "drive_download")
         os.makedirs(download_dir, exist_ok=True)
-        drive_folder_id = "1UPF13BNjxFFhd8YFv5PpuyfOR4G-VNte"
+        drive_folder_id = os.environ.get("DRIVE_WEIGHTS_FOLDER_ID", "1MpIlStTUDOTe_r4FuLUUe0hfrcnDEAmh")
 
         missing_names = [m[0] for m in missing_mandatory]
         print(f"    🌐 Phát hiện {len(missing_mandatory)} checkpoint bắt buộc chưa hoàn chỉnh ({', '.join(missing_names)}).")
