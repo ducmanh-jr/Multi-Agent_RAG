@@ -199,6 +199,11 @@ def run_gpu_training(plan: Dict[str, Any]) -> None:
             model = get_peft_model(base_model, lora_cfg)
 
         model.enable_input_require_grads()
+        for _pname, _param in model.named_parameters():
+            if _param.requires_grad and _param.dtype != torch.float32:
+                _param.data = _param.data.to(torch.float32)
+            elif not _param.requires_grad and _param.dtype == torch.bfloat16:
+                _param.data = _param.data.to(torch.float16)
 
         stage = job["stage"]
         if stage in ("sft", "both") and job["sft_count"] > 0:
