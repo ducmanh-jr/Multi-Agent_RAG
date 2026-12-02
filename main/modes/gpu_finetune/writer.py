@@ -133,16 +133,22 @@ class GPUFinetuneWriterAgent(BaseAgent):
 
         if has_grounded_answer and not is_full_report_q:
             # Natural, direct response without forcing a rigid 4-section "# Báo cáo Nghiên cứu" wrapper
+            # Build references directly in 0ms without triggering compile_academic_report_payload's extra LLM calls
             final_report = str(answer).strip()
-            _, report_data = compile_academic_report_payload(
-                {
-                    **state,
-                    "verified_claims": verified_claims,
-                    "rejected_claims": rejected_claims,
-                    "retrieved_docs": retrieved_docs,
-                    "evidence_spans": evidence_spans,
-                }
-            )  # type: ignore[arg-type]
+            quick_refs = []
+            seen_ref_keys: set[tuple[str, int]] = set()
+            for sp in evidence_spans:
+                if not isinstance(sp, dict):
+                    continue
+                d_id = str(sp.get("filename") or sp.get("title") or sp.get("doc_id") or sp.get("document_id") or "Tài liệu")
+                d_id = re.sub(r"^(?:doc|gemini|openalex)_[a-f0-9]{6,12}_", "", d_id).replace("_", " ").strip()
+                p_no = int(sp.get("page_no") or sp.get("page") or 1)
+                if (d_id, p_no) in seen_ref_keys:
+                    continue
+                seen_ref_keys.add((d_id, p_no))
+                preview = " ".join(str(sp.get("quote") or sp.get("text") or "").split())[:180]
+                quick_refs.append({"ref_id": len(quick_refs) + 1, "title": d_id, "page_no": p_no, "preview": preview})
+            report_data = {"references": quick_refs}
         elif self.settings.REMOTE_INFERENCE_URL and not has_grounded_answer:
             try:
                 v_claims_text = "\n".join([f"- {c.get('claim_text') or c.get('text') or str(c)}" for c in verified_claims])
@@ -215,8 +221,19 @@ class GPUFinetuneWriterAgent(BaseAgent):
             for h in ("Nguồn trích dẫn:", "Danh mục Tài liệu Trích dẫn", "Evidence References", "References:")
         )
         if report_data.get("references") and not has_refs_section:
+            cited_in_text = {int(m) for m in re.findall(r"\[(\d+)\]", final_report) if m.isdigit()}
+            all_refs = report_data["references"]
+            if cited_in_text and (has_grounded_answer and not is_full_report_q):
+                filtered_refs = [
+                    r for i, r in enumerate(all_refs, 1)
+                    if (int(r.get("ref_id", i)) if isinstance(r, dict) else i) in cited_in_text
+                ]
+                refs_to_render = filtered_refs or all_refs[:3]
+            else:
+                refs_to_render = all_refs
+
             ref_lines = []
-            for i, r in enumerate(report_data["references"], 1):
+            for i, r in enumerate(refs_to_render, 1):
                 if isinstance(r, dict):
                     ref_id = r.get("ref_id", i)
                     title = r.get("title", "Tài liệu")

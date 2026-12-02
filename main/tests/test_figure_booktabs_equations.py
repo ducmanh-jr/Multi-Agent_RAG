@@ -176,3 +176,71 @@ def test_gpu_finetune_writer_adapts_format_naturally():
     # Summary question -> structured academic report
     out_summary = writer.run({**base_state, "query": "Hãy tóm tắt bài báo Attention Is All You Need"})
     assert "Báo cáo Nghiên cứu:" in out_summary["final_report"]
+
+
+def test_gpu_finetune_sanitize_decimal_year_and_filtered_footer():
+    from modes.gpu_finetune.summarizer import _sanitize_answer_prose
+    from modes.gpu_finetune.writer import GPUFinetuneWriterAgent
+
+    cleaned = _sanitize_answer_prose("EM đạt 43.\n\n5 trên WMT\n\n2014.")
+    assert "43.5" in cleaned
+    assert "WMT 2014" in cleaned
+
+    writer = GPUFinetuneWriterAgent()
+    out = writer.run(
+        {
+            "query": "Chỉ nêu đáp án: số heads?",
+            "answer": "Mô hình base sử dụng 8 attention heads [2].",
+            "verified_claims": [{"claim_text": "8 attention heads", "status": "SUPPORT"}],
+            "rejected_claims": [],
+            "evidence_spans": [
+                {"id": "ev_1", "doc_id": "doc1", "page_no": 1, "quote": "Unused intro"},
+                {"id": "ev_2", "doc_id": "doc1", "page_no": 9, "quote": "Table 3 rows (A) h=8"},
+            ],
+            "retrieved_docs": [],
+        }
+    )
+    rep = out["final_report"]
+    assert "[2]" in rep
+    assert "Table 3 rows (A) h=8" in rep
+    assert "Unused intro" not in rep
+
+
+def test_figure_geometry_bar_chart_tallest_and_shortest():
+    import fitz
+    from core.figure_geometry import read_bar_comparison
+
+    doc = fitz.open()
+    page = doc.new_page(width=400, height=300)
+    # Draw crisp dark X-axis and Y-axis
+    page.draw_line((40, 40), (40, 250), color=(0, 0, 0), width=2)
+    page.draw_line((40, 250), (350, 250), color=(0, 0, 0), width=2)
+    # Draw 3 uniformly spaced upright bars (bar 2 is tallest, bar 3 is shortest)
+    page.draw_rect(fitz.Rect(70, 150, 110, 249), color=(0.2, 0.4, 0.8), fill=(0.2, 0.4, 0.8))
+    page.draw_rect(fitz.Rect(160, 70, 200, 249), color=(0.2, 0.4, 0.8), fill=(0.2, 0.4, 0.8))
+    page.draw_rect(fitz.Rect(250, 195, 290, 249), color=(0.2, 0.4, 0.8), fill=(0.2, 0.4, 0.8))
+    png = page.get_pixmap(dpi=150).tobytes("png")
+    doc.close()
+
+    tallest = read_bar_comparison(png, "Which bar is tallest?")
+    shortest = read_bar_comparison(png, "Cột nào thấp nhất?")
+    assert "bar 2" in tallest.lower()
+    assert "cột thứ 3" in shortest.lower()
+
+
+def test_scanned_equation_page_ocr_and_gemini_blocked():
+    import fitz
+    from core.figure_reader import read_figure, read_page_equations_latex
+
+    doc = fitz.open()
+    page = doc.new_page(width=500, height=200)
+    page.insert_text((40, 90), "Attention(Q, K, V) = softmax(QK^T / sqrt(d_k)) V", fontsize=16)
+    png = page.get_pixmap(dpi=150).tobytes("png")
+    doc.close()
+
+    # In gpu_finetune mode, Gemini Vision equation extraction must remain blocked
+    assert read_page_equations_latex(png, "Write the equation", mode="gpu_finetune") == []
+    # Local OCR fallback on the rendered PNG must still work cleanly without crashing
+    ocr_res = read_figure(png, "What equation is shown?", mode="gpu_finetune")
+    assert isinstance(ocr_res, dict)
+    assert ocr_res.get("method") in ("ocr", "unavailable")
