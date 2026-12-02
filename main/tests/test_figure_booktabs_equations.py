@@ -154,3 +154,25 @@ def test_citation_audit_runs_on_writer_output():
     audit = get_citation_audit(out.get("reasoning_trace", []))
     assert isinstance(audit, dict)
     assert "final_report" in out
+
+
+def test_gpu_finetune_writer_adapts_format_naturally():
+    from modes.gpu_finetune.writer import GPUFinetuneWriterAgent
+
+    writer = GPUFinetuneWriterAgent()
+    base_state = {
+        "answer": "Cơ chế Scaled Dot-Product Attention tính trọng số bằng softmax(QK^T / sqrt(d_k))V [1].",
+        "verified_claims": [{"claim_text": "Scaled Dot-Product Attention computes softmax(QK^T / sqrt(d_k))V.", "status": "SUPPORT"}],
+        "rejected_claims": [],
+        "evidence_spans": [{"id": "ev_1", "doc_id": "Vaswani_2017_Attention.pdf", "page_no": 4, "quote": "Scaled Dot-Product Attention"}],
+        "retrieved_docs": [{"doc_id": "Vaswani_2017_Attention.pdf", "page_no": 4, "text": "Scaled Dot-Product Attention"}],
+    }
+
+    # Normal direct question -> natural prose, NOT wrapped in "# Báo cáo Nghiên cứu"
+    out_direct = writer.run({**base_state, "query": "Scaled Dot-Product Attention tính như thế nào?"})
+    assert "Báo cáo Nghiên cứu:" not in out_direct["final_report"]
+    assert "softmax(QK^T / sqrt(d_k))V" in out_direct["final_report"]
+
+    # Summary question -> structured academic report
+    out_summary = writer.run({**base_state, "query": "Hãy tóm tắt bài báo Attention Is All You Need"})
+    assert "Báo cáo Nghiên cứu:" in out_summary["final_report"]

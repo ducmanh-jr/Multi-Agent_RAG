@@ -165,7 +165,10 @@ def canonical_adapter_name(name: Optional[str]) -> str:
     """Normalizes any adapter alias ('generator_qlora', 'agent1_router', etc.) to canonical worker adapter name."""
     if not name:
         return "generator"
-    clean = name.strip().lower()
+    raw = name.strip()
+    if "/" in raw:
+        return raw
+    clean = raw.lower()
     return ADAPTER_ALIASES.get(clean, clean)
 
 

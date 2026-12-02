@@ -119,13 +119,33 @@ class GPUFinetuneWriterAgent(BaseAgent):
         report_data: dict[str, Any] = {}
         writer_usage: dict[str, Any] = {}
 
-        # 1. Fast-path local Academic Report Builder when Summarizer already produced a complete grounded answer
-        # (Avoids 90-120s remote /api/writer latency & 500 timeouts while preserving clean Vietnamese + Verification Ledger)
-        has_grounded_answer = len(str(answer or "").strip()) >= 80 and not re.search(r"[\u4e00-\u9fff]", str(answer or ""))
-        if self.settings.REMOTE_INFERENCE_URL and not has_grounded_answer:
+        # 1. Natural adaptive formatting vs full Academic Report Builder
+        from utils.language import detect_explicit_answer_language, detect_language
+
+        q_low = (query or "").lower()
+        target_lang = detect_explicit_answer_language(query) or detect_language(query, default="vi")
+        is_vi_query = target_lang == "vi"
+        is_full_report_q = any(
+            k in q_low
+            for k in ("tóm tắt", "tổng quan", "báo cáo", "toàn diện", "/tom-tat", "summarize", "overview", "comprehensive report")
+        )
+        has_grounded_answer = len(str(answer or "").strip()) >= 40 and not re.search(r"[\u4e00-\u9fff]", str(answer or ""))
+
+        if has_grounded_answer and not is_full_report_q:
+            # Natural, direct response without forcing a rigid 4-section "# Báo cáo Nghiên cứu" wrapper
+            final_report = str(answer).strip()
+            _, report_data = compile_academic_report_payload(
+                {
+                    **state,
+                    "verified_claims": verified_claims,
+                    "rejected_claims": rejected_claims,
+                    "retrieved_docs": retrieved_docs,
+                    "evidence_spans": evidence_spans,
+                }
+            )  # type: ignore[arg-type]
+        elif self.settings.REMOTE_INFERENCE_URL and not has_grounded_answer:
             try:
                 v_claims_text = "\n".join([f"- {c.get('claim_text') or c.get('text') or str(c)}" for c in verified_claims])
-                is_vi_query = bool(re.search(r"[à-ỹÀ-Ỹ]", query))
                 prompt = f"Query: {query}\n\nAnswer:\n{answer}\n\nClaims:\n{v_claims_text}"
 
                 res = llm_client.call_kaggle_specialist(
@@ -189,8 +209,12 @@ class GPUFinetuneWriterAgent(BaseAgent):
             if fallback_data.get("references"):
                 report_data["references"] = fallback_data["references"]
 
-        # 4. If final_report lacks citation markers, append Evidence References section
-        if report_data.get("references") and not re.search(r"\[\d+\]", final_report):
+        # 4. Append a concise references footer whenever references exist and no references section is already present
+        has_refs_section = any(
+            h in final_report
+            for h in ("Nguồn trích dẫn:", "Danh mục Tài liệu Trích dẫn", "Evidence References", "References:")
+        )
+        if report_data.get("references") and not has_refs_section:
             ref_lines = []
             for i, r in enumerate(report_data["references"], 1):
                 if isinstance(r, dict):
@@ -201,7 +225,12 @@ class GPUFinetuneWriterAgent(BaseAgent):
                     ref_lines.append(f"[{ref_id}] **{title}** (Trang {page_no}). *\"{preview}...\"*")
                 else:
                     ref_lines.append(f"[{i}] **Tài liệu** (Trang 1). *\"{str(r)}...\"*")
-            final_report += "\n\n## 4. Danh mục Tài liệu Trích dẫn (Evidence References)\n" + "\n".join(ref_lines)
+            ref_heading = (
+                "\n\n---\n**Nguồn trích dẫn:**\n"
+                if (has_grounded_answer and not is_full_report_q)
+                else "\n\n## 4. Danh mục Tài liệu Trích dẫn (Evidence References)\n"
+            )
+            final_report += ref_heading + "\n".join(ref_lines)
 
         trace = self.log_action("gpu_finetune_report_written", {"length": len(final_report), "model": "lora_rslora", "usage": writer_usage})
 
