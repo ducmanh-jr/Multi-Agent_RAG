@@ -102,9 +102,14 @@ def _format_clean_context(units: list[Any], max_chars: int = 4800) -> str:
 def _needs_completeness_enrichment(query: str, answer: str, source_units: list[Any]) -> bool:
     """Only fall back to extractive synthesis if Qwen2.5-7B returned an empty/broken/non-Vietnamese answer."""
     ans = (answer or "").strip()
-    if len(ans) < 100 and len(source_units) >= 3:
+    q_low = (query or "").lower()
+    is_short_q = any(
+        k in q_low
+        for k in ("chỉ nêu đáp án", "chỉ đáp án", "only the answer", "just the answer", "trả lời ngắn", "một câu", "1 câu")
+    )
+    if len(ans) < (15 if is_short_q else 100) and len(source_units) >= 3:
         return True
-    if re.search(r"[à-ỹÀ-Ỹ]", query or "") and len(re.findall(r"[à-ỹÀ-Ỹ]", ans)) < 8:
+    if re.search(r"[à-ỹÀ-Ỹ]", query or "") and len(re.findall(r"[à-ỹÀ-Ỹ]", ans)) < (3 if is_short_q else 8):
         return True
     return False
 
@@ -425,38 +430,97 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
             internal_attempts += 1
 
             # 1. Generator Pass: Gemini-grade synthesis via Kaggle Qwen2.5-7B (100% Kaggle, 0% Gemini API)
-            is_config_q = any(k in clean_q.lower() for k in ("nginx", "proxy", "upstream", "server_name", "cấu hình", "docker"))
-            is_math_q = any(k in clean_q.lower() for k in ("công thức", "attention", "transformer", "encoder", "decoder", "phương trình", "toán"))
+            from utils.language import detect_explicit_answer_language, detect_language
 
+            q_low = clean_q.lower()
+            target_lang = detect_explicit_answer_language(clean_q) or detect_language(clean_q, default="vi")
+            is_vi_target = target_lang == "vi"
+
+            is_config_q = any(k in q_low for k in ("nginx", "proxy", "upstream", "server_name", "cấu hình", "docker"))
+            is_math_q = any(k in q_low for k in ("công thức", "attention", "transformer", "encoder", "decoder", "phương trình", "toán", "formula", "equation"))
+            is_answer_only = any(
+                k in q_low
+                for k in ("chỉ đáp án", "chỉ nêu", "only the answer", "just the answer", "trả lời ngắn", "một câu", "1 câu")
+            )
+            is_comparison_q = any(k in q_low for k in ("so sánh", "khác nhau", "giống nhau", "compare", "difference", " vs ", "versus"))
+            is_procedure_q = any(k in q_low for k in ("các bước", "quy trình", "liệt kê", "hướng dẫn", "steps", "how to", "list "))
+            is_broad_q = any(
+                k in q_low
+                for k in ("tóm tắt", "tổng quan", "kết luận", "đóng góp", "nội dung chính", "báo cáo", "summarize", "overview", "/tom-tat")
+            )
+
+            lang_rule = (
+                "- Trả lời tự nhiên, mạch lạc bằng TIẾNG VIỆT học thuật chuẩn xác dựa hoàn toàn trên Tài liệu nguồn (tuyệt đối không dùng tiếng Trung, không lặp lại chỉ dẫn hệ thống)."
+                if is_vi_target
+                else "- Answer naturally and accurately in fluent ACADEMIC ENGLISH grounded strictly in the source text (do not repeat system instructions)."
+            )
             format_rules = [
-                "- Trả lời hoàn toàn bằng TIẾNG VIỆT học thuật chuẩn xác, mạch lạc, ĐÚNG VÀ ĐỦ trên tất cả các trang của Tài liệu nguồn (tuyệt đối không dùng tiếng Trung, không lặp lại chỉ dẫn hệ thống).",
-                "- Giữ nguyên thuật ngữ chuyên ngành tiếng Anh, tên chỉ thị và ký hiệu toán học.",
-                "- Giữ đúng cấu trúc phân cấp của tài liệu (không gộp các khái niệm ngang hàng như Reverse Proxy, IP, Domain, Port vào làm mục con của Web Server).",
-                "- Trình bày theo các mục đánh số rõ ràng (1., 2., 3., ...) và gạch đầu dòng trên từng dòng riêng; tổng hợp ngắn gọn, súc tích, không chép nguyên văn cả đoạn dài.",
-                "- Gắn trích dẫn [1], [2] ở cuối mỗi đoạn hoặc cuối mỗi mục theo đúng số đoạn nguồn; không lặp lại cùng một số [1] ở mọi gạch đầu dòng liên tiếp.",
+                lang_rule,
+                "- Giữ nguyên thuật ngữ chuyên ngành tiếng Anh, tên chỉ thị và ký hiệu toán học."
+                if is_vi_target
+                else "- Preserve technical terms, directives, and mathematical notation accurately.",
+                "- Gắn trích dẫn [1], [2] ở cuối câu/đoạn theo đúng số đoạn nguồn."
+                if is_vi_target
+                else "- Attach inline citations [1], [2] matching the numbered source passages.",
             ]
+
+            if is_answer_only:
+                format_rules.append(
+                    "- CHỈ ĐƯA ĐÁP ÁN TRỰC TIẾP trong 1–2 câu ngắn gọn, súc tích, không mở bài dài dòng, không chia mục."
+                    if is_vi_target
+                    else "- Provide ONLY the direct answer in 1–2 concise sentences with no preamble or section headings."
+                )
+                gen_max_tokens = 160
+            elif is_comparison_q:
+                format_rules.append(
+                    "- Trình bày bảng đối chiếu Markdown rõ ràng theo từng tiêu chí, kèm 1–2 câu kết luận ngắn."
+                    if is_vi_target
+                    else "- Present a clear Markdown comparison table across criteria, followed by a brief 1–2 sentence conclusion."
+                )
+                gen_max_tokens = 420
+            elif is_procedure_q:
+                format_rules.append(
+                    "- Trình bày theo các bước/mục đánh số (1., 2., 3., ...) rõ ràng."
+                    if is_vi_target
+                    else "- Present as a clear numbered list (1., 2., 3., ...)."
+                )
+                gen_max_tokens = 360
+            elif is_broad_q:
+                format_rules.append(
+                    "- Tổng hợp có cấu trúc rõ ràng (Mục tiêu → Phương pháp/Kiến trúc → Kết quả chính → Hạn chế) nhưng cô đọng, không chép nguyên văn đoạn dài."
+                    if is_vi_target
+                    else "- Synthesize cleanly (Objective → Method/Architecture → Key Results → Limitations) concisely without verbatim copying."
+                )
+                gen_max_tokens = 420
+            else:
+                format_rules.append(
+                    "- Trả lời trực diện, tự nhiên như đang trao đổi chuyên môn (viết đoạn văn mạch lạc hoặc gạch ý ngắn nếu cần, không gò bó vào khuôn mẫu đánh số cứng nhắc)."
+                    if is_vi_target
+                    else "- Answer directly and naturally in clear prose (use short bullets only if helpful, avoid rigid boilerplate headings)."
+                )
+                gen_max_tokens = 360 if (is_config_q or is_math_q) else 280
+
             if is_config_q:
-                format_rules.append("- Trình bày đầy đủ các bước cấu hình và đặt các khối cấu hình kỹ thuật trong code block chuẩn (```nginx ... ```). Tuyệt đối KHÔNG dịch tên tham số cấu hình (weight, max_fails, fail_timeout, server, listen, server_name, proxy_pass, proxy_set_header).")
+                format_rules.append("- Đặt các khối cấu hình kỹ thuật trong code block chuẩn (```nginx ... ```) và giữ nguyên tên tham số (weight, max_fails, fail_timeout, server, listen, server_name, proxy_pass, proxy_set_header).")
             if is_math_q:
                 format_rules.append("- Viết đầy đủ công thức toán học bằng LaTeX chuẩn (`$$...$$` cho công thức khối, `$...$` cho ký hiệu) và giải thích rõ ý nghĩa từng thành phần.")
 
-            is_broad_q = any(
-                k in clean_q.lower()
-                for k in ("tóm tắt", "tổng quan", "so sánh", "kết luận", "đóng góp", "nội dung chính")
-            )
-            gen_max_tokens = 420 if (is_broad_q or is_config_q or is_math_q) else 280
-            if not is_broad_q and not is_config_q:
-                format_rules.append("- Trả lời trực diện, súc tích đúng trọng tâm câu hỏi (không lan man).")
-
             gen_system = (
                 "Bạn là Trợ lý AI Nghiên cứu Khoa học Cấp cao. "
-                "Hãy tổng hợp câu trả lời chính xác, trình bày đẹp như một chuyên gia dựa hoàn toàn trên Tài liệu nguồn."
+                "Hãy trả lời chính xác, tự nhiên và đúng trọng tâm câu hỏi dựa hoàn toàn trên Tài liệu nguồn."
+                if is_vi_target
+                else "You are a Senior Academic Research AI Assistant. Answer accurately, naturally, and directly based strictly on the provided source text."
+            )
+            start_cue = (
+                "Bắt đầu câu trả lời bằng tiếng Việt ngay dưới đây (không lặp lại đề bài):"
+                if is_vi_target
+                else "Begin your English answer directly below (do not repeat the prompt):"
             )
             gen_prompt = (
                 f"Tài liệu nguồn:\n{context_str}\n\n"
                 f"Câu hỏi: {clean_q}\n\n"
                 "Yêu cầu trình bày:\n" + "\n".join(format_rules)
-                + "\n\nBắt đầu câu trả lời bằng tiếng Việt ngay dưới đây (không lặp lại đề bài):"
+                + f"\n\n{start_cue}"
             )
             if last_critic_feedback:
                 gen_prompt += f"\n\nGóp ý cần sửa: {last_critic_feedback}"
@@ -472,7 +536,7 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                         "repetition_penalty": 1.15,
                         "max_tokens": gen_max_tokens,
                         "json_mode": False,
-                        "adapter": "generator",
+                        "adapter": "Qwen/Qwen2.5-7B-Instruct-AWQ",
                     },
                 )
                 gen_dict = {"answer": str(raw_gen or "").strip(), "claims": [], "evidence_spans": []}
@@ -494,8 +558,8 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                     current_claims = gen_out.claims
                     current_spans_raw = gen_out.evidence_spans
 
-                # Fallback to extractive synthesis only if fine-tuned generator returned almost no Vietnamese and no LaTeX
-                if re.search(r"[à-ỹÀ-Ỹ]", clean_q) and len(re.findall(r"[à-ỹÀ-Ỹ]", current_answer)) < 6 and "$$" not in current_answer:
+                # Fallback to extractive synthesis only if fine-tuned generator returned almost no Vietnamese when Vietnamese was requested
+                if is_vi_target and len(re.findall(r"[à-ỹÀ-Ỹ]", current_answer)) < 6 and "$$" not in current_answer:
                     self.logger.warning("[GPU Finetune Summarizer] Generator returned non-Vietnamese answer; using extractive fallback.")
                     fb_ans, fb_spans, fb_cl = generate_summary_and_claims(clean_q, prioritized_units, force_extractive=True)
                     if len(re.findall(r"[à-ỹÀ-Ỹ]", fb_ans)) >= 15:
@@ -653,7 +717,7 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                         "document_id": u.get("document_id") or d_id,
                         "filename": u.get("filename") or u.get("title") or "",
                         "page_no": p_no,
-                        "quote": str(u.get("text") or "")[:320].strip(),
+                        "quote": str(u.get("text") or "")[:1500].strip(),
                         "context_hash": u.get("context_hash") or "",
                     }
                 )

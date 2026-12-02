@@ -184,9 +184,19 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
     ]
     words_in_q = clean_q.split()
     first_word = words_in_q[0] if words_in_q else ""
+    sentence_initial_words = {
+        re.sub(r"^[^A-Za-z0-9]+|[^A-Za-z0-9]+$", "", m.group(1))
+        for m in re.finditer(r"(?:^|[.!?]\s+)([A-Za-z0-9_-]+)", clean_q)
+    }
+    instruction_words = {
+        "answer", "english", "vietnamese", "explain", "summarize", "compare",
+        "describe", "write", "list", "only", "short", "briefly", "please",
+    }
     tech_named = []
     for t in foreign_terms:
-        if t == first_word:
+        if t.lower() in instruction_words:
+            continue
+        if t == first_word or t in sentence_initial_words:
             # Sentence-initial capitalization: only count as named tech if acronym, camelCase or identifier
             if t.isupper() or '_' in t or '-' in t or any(c.isupper() for c in t[1:]):
                 tech_named.append(t)

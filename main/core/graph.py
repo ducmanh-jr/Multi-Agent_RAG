@@ -135,6 +135,7 @@ def direct_assistant_node(state: AgentState) -> dict[str, Any]:
     )
     try:
         active_mode = state.get("mode") or state.get("execution_mode") or getattr(settings, "EXECUTION_MODE", "gpu_finetune")
+        direct_agent = "Qwen/Qwen2.5-7B-Instruct-AWQ" if active_mode == "gpu_finetune" else "direct_assistant"
         answer = llm_client.generate(
             prompt=query,
             system_instruction=system_prompt,
@@ -142,7 +143,7 @@ def direct_assistant_node(state: AgentState) -> dict[str, Any]:
             max_tokens=512,
             json_mode=False,
             mode=active_mode,
-            agent="direct_assistant",
+            agent=direct_agent,
         )
         answer = (answer or "").strip()
         if answer.startswith("{") and answer.endswith("}"):

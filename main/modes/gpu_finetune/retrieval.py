@@ -202,11 +202,16 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                 return sum(1 for m in target_markers if m.lower() in text)
             fused_docs = sorted(fused_docs, key=_marker_score, reverse=True)
 
-        # 4.3 General Document Summary / Overview Query Boost:
-        # If user asks to summarize or overview the whole document (/tom-tat, tóm tắt, tổng quan),
-        # ensure introductory context (page 1, page 2) is present in the fused pool.
-        is_summary_query = any(k in query.lower() for k in ["tóm tắt", "tổng quan", "summary", "overview", "/tom-tat"])
-        if is_summary_query and pdf_chunks:
+        # 4.3 General Document Summary / Overview / Metadata Query Boost:
+        # Ensure introductory context (page 1, page 2) is present for summary or author/year/title queries.
+        is_head_query = any(
+            k in query.lower()
+            for k in (
+                "tóm tắt", "tổng quan", "summary", "overview", "/tom-tat",
+                "tác giả", "năm xuất bản", "xuất bản", "author", "published", "year", "tổ chức", "affiliation", "tiêu đề", "title",
+            )
+        )
+        if is_head_query and pdf_chunks:
             head_chunks = [c for c in pdf_chunks if int(c.get("page_no") or 1) in (1, 2)][:2]
             existing_ids = {d.get("id") for d in fused_docs}
             for hc in reversed(head_chunks):

@@ -116,29 +116,64 @@ class GPUFinetuneFactCheckerAgent(BaseAgent):
                     prob = float(ev.get("confidence", 0.95))
                     reason = ev.get("reason", "")
 
+                    # Resolve provenance link (unit_id + evidence_ids) for cross-lingual/table claims
+                    ev_ids_for_claim: list[str] = []
+                    unit_id_for_claim: str | None = None
+                    import re as _re_prov
+                    cited_nums = [int(m) for m in _re_prov.findall(r"\[(\d+)\]", txt) if m.isdigit()]
+                    for cnum in cited_nums:
+                        if 1 <= cnum <= len(evidence_spans):
+                            sp = evidence_spans[cnum - 1]
+                            if isinstance(sp, dict):
+                                if sp.get("id"):
+                                    ev_ids_for_claim.append(str(sp["id"]))
+                                if not unit_id_for_claim and (sp.get("unit_id") or sp.get("source_unit_id")):
+                                    unit_id_for_claim = str(sp.get("unit_id") or sp.get("source_unit_id"))
+                    if not unit_id_for_claim and combined_units:
+                        bu_match = find_best_supporting_unit(txt, combined_units)
+                        if bu_match and bu_match.get("id"):
+                            unit_id_for_claim = str(bu_match["id"])
+                            for sp in evidence_spans:
+                                if isinstance(sp, dict) and str(sp.get("unit_id") or sp.get("source_unit_id") or "") == unit_id_for_claim and sp.get("id"):
+                                    ev_ids_for_claim.append(str(sp["id"]))
+                    if not ev_ids_for_claim and evidence_spans:
+                        first_sp = evidence_spans[0]
+                        if isinstance(first_sp, dict) and first_sp.get("id"):
+                            ev_ids_for_claim.append(str(first_sp["id"]))
+
                     status = raw_status
                     calibrated_reason = reason or f"BGE NLI Head: {status} (p={prob:.2f})"
 
                     if status in ("SUPPORT", "SUPPORTED", "TRUE", "PASS"):
-                        verified.append(ClaimCheckResult(claim_text=txt, status="SUPPORT", reason=calibrated_reason).to_dict())
+                        c_obj = ClaimCheckResult(claim_text=txt, status="SUPPORT", reason=calibrated_reason).to_dict()
+                        if unit_id_for_claim:
+                            c_obj["unit_id"] = unit_id_for_claim
+                        if ev_ids_for_claim:
+                            c_obj["evidence_ids"] = list(dict.fromkeys(ev_ids_for_claim))
+                        verified.append(c_obj)
                     elif status in ("CONTRADICT", "REFUTED", "FALSE", "FAIL"):
                         rejected.append(ClaimCheckResult(claim_text=txt, status="CONTRADICT", reason=calibrated_reason).to_dict())
                     else:
                         # Cross-check with deterministic lexical/numeric verifier when BGE NLI returns NOT_ENOUGH_INFO
-                        # (common for Vietnamese summaries over English/Markdown table contexts)
+                        # (common for Vietnamese summaries/explanations over English/Markdown table contexts)
                         det_v, _, _ = deterministic_verify_claims([{"text": txt}], combined_units, query=query)
-                        is_summary_approved = (
-                            str(state.get("critic_action") or "").lower() == "approve"
-                            and any(kw in query.lower() for kw in ["tóm tắt", "tổng quan", "summary", "overview", "/tom-tat"])
+                        ctx_sample = claim_ctx if "claim_ctx" in locals() and claim_ctx else full_context[:2000]
+                        is_cross_lingual_vi_over_en = bool(
+                            _re_prov.search(r"[à-ỹÀ-Ỹ]", txt)
+                            and len(_re_prov.findall(r"[à-ỹÀ-Ỹ]", ctx_sample)) < 10
                         )
-                        if det_v or is_summary_approved:
-                            verified.append(
-                                ClaimCheckResult(
-                                    claim_text=txt,
-                                    status="SUPPORT",
-                                    reason=f"BGE NLI ({status}, p={prob:.2f}) + Lexical/Critic Grounding",
-                                ).to_dict()
-                            )
+                        is_critic_approved = str(state.get("critic_action") or "").lower() == "approve"
+                        if det_v or (is_critic_approved and is_cross_lingual_vi_over_en):
+                            c_obj = ClaimCheckResult(
+                                claim_text=txt,
+                                status="SUPPORT",
+                                reason=f"BGE NLI ({status}, p={prob:.2f}) + {'Lexical' if det_v else 'Cross-Lingual Critic'} Grounding",
+                            ).to_dict()
+                            if unit_id_for_claim:
+                                c_obj["unit_id"] = unit_id_for_claim
+                            if ev_ids_for_claim:
+                                c_obj["evidence_ids"] = list(dict.fromkeys(ev_ids_for_claim))
+                            verified.append(c_obj)
                         else:
                             rejected.append(ClaimCheckResult(claim_text=txt, status="NOT_ENOUGH_INFO", reason=calibrated_reason).to_dict())
             except Exception as exc:
