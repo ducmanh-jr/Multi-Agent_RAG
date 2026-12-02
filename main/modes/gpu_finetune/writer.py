@@ -123,7 +123,12 @@ class GPUFinetuneWriterAgent(BaseAgent):
         from utils.language import detect_explicit_answer_language, detect_language
 
         q_low = (query or "").lower()
-        target_lang = detect_explicit_answer_language(query) or detect_language(query, default="vi")
+        has_pdf_input = bool(
+            state.get("document_id") or state.get("document_ids") or retrieved_docs or evidence_spans
+        )
+        target_lang = "vi" if has_pdf_input else (
+            detect_explicit_answer_language(query) or detect_language(query, default="vi")
+        )
         is_vi_query = target_lang == "vi"
         is_full_report_q = any(
             k in q_low
@@ -181,8 +186,8 @@ class GPUFinetuneWriterAgent(BaseAgent):
                     rep = str(res["report"])
                     has_chinese = bool(re.search(r"[\u4e00-\u9fff]", rep))
                     has_prompt_leak = any(k in rep for k in ("保留", "Tóm tắt Executives", "Danh mục Biên tập", "QUY TẮC BẮT BUỘC"))
-                    # If query is in Vietnamese, ensure output report contains substantial Vietnamese and no Chinese/prompt leak
-                    if not has_chinese and not has_prompt_leak and (len(re.findall(r"[à-ỹÀ-Ỹ]", rep)) >= 25 or not re.search(r"[à-ỹÀ-Ỹ]", query)):
+                    # Ensure output report contains substantial Vietnamese when is_vi_query and no Chinese/prompt leak
+                    if not has_chinese and not has_prompt_leak and (not is_vi_query or len(re.findall(r"[à-ỹÀ-Ỹ]", rep)) >= 25):
                         final_report = rep
                         report_data = res.get("metadata", {})
                         self.logger.info(f"[GPU Finetune Writer] DoRA Writer produced {len(final_report)} chars report in Vietnamese.")

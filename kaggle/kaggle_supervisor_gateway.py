@@ -153,19 +153,10 @@ def verify_inference_auth(request: Request):
     )
 
 
-app = FastAPI(title="Kaggle Master Process Supervisor Gateway", version="2.2.0")
+from contextlib import asynccontextmanager as _asynccontextmanager
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-@app.on_event("startup")
-async def startup_event():
+@_asynccontextmanager
+async def _gateway_lifespan(_app: FastAPI):
     init_mode = os.environ.get("INITIAL_MODE", "gpu_finetune").lower().strip()
     auto_spawn = os.environ.get("AUTO_SPAWN_WORKER", "true").lower() in ("true", "1")
     print("=" * 70)
@@ -175,10 +166,7 @@ async def startup_event():
     # In test environments or when auto_spawn is disabled, do not launch background GPU process
     if auto_spawn and "pytest" not in sys.modules:
         asyncio.create_task(worker_manager.request_switch_mode(init_mode))
-
-
-@app.on_event("shutdown")
-async def shutdown_event():
+    yield
     print("[Supervisor] Gateway đang tắt, dọn dẹp GPU worker hiện tại...")
     try:
         await asyncio.wait_for(worker_manager._terminate_current_worker(), timeout=35.0)
@@ -188,6 +176,17 @@ async def shutdown_event():
         await _http_client.aclose()
     except Exception:
         pass
+
+
+app = FastAPI(title="Kaggle Master Process Supervisor Gateway", version="2.2.0", lifespan=_gateway_lifespan)
+
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 
 class SwitchModeRequest(BaseModel):

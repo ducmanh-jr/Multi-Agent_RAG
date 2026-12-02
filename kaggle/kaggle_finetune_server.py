@@ -29,7 +29,10 @@ from pathlib import Path
 from typing import Any, Optional
 
 import httpx
-import torch
+try:
+    import torch  # type: ignore[import-not-found]
+except ImportError:
+    torch = None  # Allows contract/fail-closed tests to run without GPU/PyTorch installed
 from fastapi import FastAPI, HTTPException
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
@@ -581,7 +584,15 @@ class GenerateRequest(BaseModel):
     json_mode: bool = False
 
 
-@app.on_event("startup")
+from contextlib import asynccontextmanager as _asynccontextmanager
+
+@_asynccontextmanager
+async def _finetune_lifespan(_app: FastAPI):
+    warmup_all_gpus()
+    yield
+    await shutdown_worker()
+
+
 def warmup_all_gpus():
     global _adapter_paths
     print("\n" + "=" * 65)
@@ -600,7 +611,7 @@ def warmup_all_gpus():
 
     load_factcheck_model()
 
-    if torch.cuda.is_available():
+    if torch is not None and torch.cuda.is_available():
         for i in range(torch.cuda.device_count()):
             vram = torch.cuda.memory_allocated(i) / (1024 ** 3)
             print(f"[GPU {i}] Active engine={_active_engine}, torch_allocated={vram:.2f} GB")
@@ -608,13 +619,15 @@ def warmup_all_gpus():
     print("=" * 65 + "\n")
 
 
-@app.on_event("shutdown")
 async def shutdown_worker():
     global _async_http
     if _async_http is not None:
         await _async_http.aclose()
         _async_http = None
     _stop_vllm_subprocess()
+
+
+app.router.lifespan_context = _finetune_lifespan
 
 
 # =====================================================================
@@ -656,7 +669,7 @@ def _parse_json_object(raw: str) -> Optional[dict[str, Any]]:
 @app.get("/health")
 def healthcheck():
     gpu_info = {}
-    if torch.cuda.is_available():
+    if torch is not None and torch.cuda.is_available():
         for i in range(torch.cuda.device_count()):
             gpu_info[f"gpu_{i}"] = {
                 "name": torch.cuda.get_device_name(i),
@@ -688,7 +701,7 @@ def healthcheck():
         "mandatory_ready": is_ready,
         "pipeline": "gpu_finetune_7_models",
         "engine": _active_engine,
-        "gpus_available": torch.cuda.device_count() if torch.cuda.is_available() else 0,
+        "gpus_available": torch.cuda.device_count() if (torch is not None and torch.cuda.is_available()) else 0,
         "loaded_adapters": _loaded_adapters,
         "missing_adapters": missing_adapters,
         "active_models": list(_models.keys()),

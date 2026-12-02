@@ -124,7 +124,9 @@ YÊU CẦU TRẢ VỀ ĐÚNG ĐỊNH DẠNG JSON:
                     self.logger.error(f"[GPU Max Summarizer] {failed_state.get('error_message')}")
                     return failed_state
 
-                answer = ans_candidate
+                from agents.agent3_summarizer.components.prose_style import sanitize_answer_prose
+
+                answer = sanitize_answer_prose(ans_candidate)
                 raw_spans = parsed.get("evidence_spans", []) or []
                 raw_claims = parsed.get("claims", []) or []
                 critic_out = SummarizerCriticOutput.from_dict(critic_res["critic_feedback"])
