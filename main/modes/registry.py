@@ -6,9 +6,10 @@ to their independent 5-agent implementations.
 
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, Callable, Optional
 from core.base_agent import BaseAgent
-from core.config import settings
+from core.config import RunConfig, Settings, agent_inference_mode, get_run_settings, settings
+from core.state import AgentState
 from utils.logger import logger
 
 MODE_MAP = {
@@ -125,7 +126,8 @@ def get_agent_class(agent_name: str, mode: str):
 
 def get_agent(agent_name: str, mode: Optional[str] = None) -> BaseAgent:
     """Instantiate a single agent for a specific mode."""
-    target_mode = mode or settings.get_agent_mode(agent_name) or settings.EXECUTION_MODE
+    cfg = get_run_settings()
+    target_mode = mode or cfg.get_agent_mode(agent_name) or cfg.EXECUTION_MODE
     cls = get_agent_class(agent_name, target_mode)
     return cls()
 
@@ -148,11 +150,29 @@ def get_active_agents() -> dict[str, BaseAgent]:
     Instantiate agents according to current settings:
     Allows per-agent custom configuration or unified configuration under settings.EXECUTION_MODE.
     """
-    global_mode = normalize_mode(settings.EXECUTION_MODE)
+    cfg = get_run_settings()
+    global_mode = normalize_mode(cfg.EXECUTION_MODE)
     agents = {}
     for agent_key in ["retrieval", "reader", "summarizer", "fact_checker", "writer"]:
         clean_key = agent_key.replace("_", "")
-        agent_mode = settings.get_agent_mode(agent_key)
+        agent_mode = cfg.get_agent_mode(agent_key)
         mode_to_use = normalize_mode(agent_mode) if agent_mode else global_mode
         agents[agent_key] = get_agent_class(clean_key, mode_to_use)()
     return agents
+
+
+def resolve_agent_modes(config: RunConfig | Settings, mode: str | None = None) -> dict[str, str]:
+    return {
+        role: normalize_mode(mode or configured_mode or config.EXECUTION_MODE)
+        for role, configured_mode in config.get_all_agent_modes().items()
+    }
+
+
+def get_agent_runners(mode: Optional[str] = None) -> dict[str, Callable[[AgentState], dict[str, Any]]]:
+    """Capture both agent implementations and their inference routes for one compiled graph."""
+    runners = {}
+    for role, agent_mode in resolve_agent_modes(get_run_settings(), mode).items():
+        agent = get_agent(role, agent_mode)
+        node_role = "fact_checker" if role == "factchecker" else role
+        runners[node_role] = agent_inference_mode(agent_mode)(agent.run)
+    return runners

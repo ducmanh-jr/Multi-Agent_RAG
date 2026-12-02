@@ -31,8 +31,9 @@ class ScoutAgent(BaseAgent):
     downloads the primary paper, and registers it in the system workspace.
     """
 
-    def __init__(self):
+    def __init__(self, *, auto_scout: bool = True):
         super().__init__(name="LiteratureScout")
+        self.auto_scout = auto_scout
 
     def run(self, state: AgentState) -> dict[str, Any]:
         """

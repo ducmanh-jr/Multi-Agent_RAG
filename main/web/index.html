@@ -8,13 +8,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="assets/vendor/pdf_viewer.min.css">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
-  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js" crossorigin="anonymous"></script>
-  <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js" crossorigin="anonymous"></script>
-  <link rel="stylesheet" href="assets/css/style.css?v=20261110_fix3">
+  <link rel="stylesheet" href="assets/vendor/pdf_viewer.min.css">
+  <link rel="stylesheet" href="assets/css/style.css?v=20261201_wave19">
 </head>
 <body>
   <!-- Antigravity Interactive Background Canvas -->
@@ -25,8 +21,8 @@
     <!-- 1. LEFT SIDEBAR (ANTIGRAVITY 2.0 MINIMALIST) -->
     <aside class="sidebar-panel" id="sidebar">
       <div class="sidebar-header">
-        <div class="brand-badge">
-          <div class="brand-icon" title="ResearchDesk Medical AI">
+        <div class="brand-badge" id="brandHomeBtn" role="button" tabindex="0" title="Về giao diện chính ResearchDesk" aria-label="Về giao diện chính ResearchDesk">
+          <div class="brand-icon" title="Về giao diện chính ResearchDesk">
             <img src="assets/icons/medicine-icon-svgrepo-com.svg?v=20261106_flat_sticker_v3" alt="ResearchDesk Logo" class="brand-logo-img">
           </div>
           <span class="brand-title">ResearchDesk</span>
@@ -151,6 +147,9 @@
       </div>
     </aside>
 
+    <!-- Draggable Left Pane Resizer -->
+    <div class="pane-resizer" id="sidebarResizer" role="separator" aria-orientation="vertical" aria-label="Chỉnh độ rộng thanh bên trái" title="Kéo để chỉnh độ rộng thanh trái (nhấp đúp để đặt lại)"></div>
+
     <!-- 2. CENTER CANVAS -->
     <main class="chat-canvas" id="mainCanvas">
       
@@ -177,6 +176,7 @@
           </svg>
         </button>
         <div id="activeScopeChip" style="display: none;"><span id="activeDocName"></span></div>
+        <button type="button" class="action-pill-btn" id="workspaceLogout" hidden>Đăng xuất</button>
       </div>
 
       <!-- Message History Container (Canvas Free Flow) -->
@@ -194,44 +194,44 @@
           <h1 class="hero-title">Bạn muốn nghiên cứu điều gì hôm nay?</h1>
           <p class="hero-desc">Hệ thống trợ lý học thuật 5 tác tử. Mọi dữ liệu đều được đối soát chéo và trích dẫn chuẩn xác từ trang PDF gốc.</p>
           
-          <div class="suggestion-grid">
-            <button class="suggestion-card" data-query="Báo Thủ đô ra số đầu tiên vào ngày nào ?">
+          <div class="suggestion-grid" id="welcomeSuggestionGrid">
+            <button class="suggestion-card" data-query="Tóm tắt mục tiêu, phương pháp chính và kết quả nổi bật của tài liệu đang chọn.">
               <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
               </div>
               <div class="suggestion-card-content">
-                <span class="suggestion-title">Báo Thủ đô ra số đầu tiên vào ngày nào ?</span>
-                <span class="suggestion-sub">Đối soát ngày thành lập báo trong tư liệu</span>
+                <span class="suggestion-title">Tóm tắt cốt lõi bài báo đang chọn</span>
+                <span class="suggestion-sub">Đúc kết mục tiêu, phương pháp &amp; số liệu kèm trang PDF gốc</span>
               </div>
             </button>
 
-            <button class="suggestion-card" data-query="Bảo tàng Dân tộc học Việt Nam được thành lập khi nào ?">
+            <button class="suggestion-card" data-query="Hãy lập bảng so sánh cách tiếp cận, kiến trúc và kết quả thực nghiệm giữa các tài liệu đã chọn.">
               <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="3" y1="9" x2="21" y2="9"></line><line x1="9" y1="21" x2="9" y2="9"></line></svg>
               </div>
               <div class="suggestion-card-content">
-                <span class="suggestion-title">Bảo tàng Dân tộc học Việt Nam được thành lập khi nào ?</span>
-                <span class="suggestion-sub">Trích lục quyết định thành lập và năm mở cửa</span>
+                <span class="suggestion-title">So sánh đa bài báo thành bảng đối chiếu</span>
+                <span class="suggestion-sub">Chọn 2+ PDF ở thanh trái để lập ma trận đối soát chéo</span>
               </div>
             </button>
 
-            <button class="suggestion-card" data-query="Vì sao Báo Hà Nội mới ra số đầu tiên năm 1968 ?">
+            <button class="suggestion-card" data-query="Trích xuất và giải thích đầy đủ các công thức toán học hoặc thuật toán cốt lõi trong bài báo.">
               <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19h16"></path><path d="M5 15l4-10 4 10"></path><path d="M6.5 11.5h5"></path><path d="M16 9l3 6"></path><path d="M19 9l-3 6"></path></svg>
               </div>
               <div class="suggestion-card-content">
-                <span class="suggestion-title">Vì sao Báo Hà Nội mới ra số đầu tiên năm 1968 ?</span>
-                <span class="suggestion-sub">Xác thực sự kiện hợp nhất báo Thủ đô &amp; Thời mới</span>
+                <span class="suggestion-title">Trích xuất công thức toán &amp; thuật toán</span>
+                <span class="suggestion-sub">Hiển thị chuẩn LaTeX/KaTeX và bôi vàng vị trí trên PDF</span>
               </div>
             </button>
 
-            <button class="suggestion-card" data-query="Bảo tàng Dân tộc học có bao nhiêu hiện vật ?">
+            <button class="suggestion-card" data-query="Phân tích hình minh họa chính (Figure 1) hoặc bảng kết quả quan trọng nhất trong bài báo.">
               <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg>
+                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
               </div>
               <div class="suggestion-card-content">
-                <span class="suggestion-title">Bảo tàng Dân tộc học có bao nhiêu hiện vật ?</span>
-                <span class="suggestion-sub">Kiểm chứng số liệu thống kê hiện vật và phim ảnh</span>
+                <span class="suggestion-title">Phân tích hình ảnh (Figure) &amp; bảng biểu</span>
+                <span class="suggestion-sub">Trích xuất ảnh gốc và đóng khung đối chiếu trực tiếp trên trang</span>
               </div>
             </button>
           </div>
@@ -242,6 +242,7 @@
       <!-- 3. MINIMALIST CAPSULE INPUT DOCK (Tiêu chí 1, 2, 3, 4, 5) -->
       <div class="input-dock-wrapper">
         <div class="input-dock-mono">
+          <div class="active-scope-bar" id="activeScopeBar" aria-label="Phạm vi tài liệu đang chọn"></div>
           <textarea 
             id="promptInput" 
             class="omni-textarea-mono" 
@@ -282,7 +283,9 @@
                         <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
                         <span>Tự động chọn tối ưu</span>
                       </button>
-                      <button class="popover-close-btn" id="closePopoverBtn" title="Đóng">x</button>
+                      <button class="popover-close-btn" id="closePopoverBtn" title="Đóng" aria-label="Đóng bảng cấu hình">
+                        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>
+                      </button>
                     </div>
                   </div>
 
@@ -329,14 +332,14 @@
                     </div>
                   </div>
 
-                  <!-- Ô Điền Link Kaggle Ngrok (Tiêu chí 8) -->
+                  <!-- Ô Điền Link Kaggle Tunnel (Cloudflare / Ngrok) -->
                   <div class="kaggle-config-box">
                     <div class="kaggle-label-row">
-                      <label class="config-label">GPU Kaggle Tunnel (Ngrok):</label>
+                      <label class="config-label" for="kaggleUrlInput">GPU Kaggle Tunnel (Cloudflare / Ngrok):</label>
                       <span class="kaggle-status-badge" id="kaggleStatusBadge">Offline</span>
                     </div>
                     <div class="kaggle-input-row">
-                      <input type="text" id="kaggleUrlInput" class="config-input" placeholder="https://xxxx.ngrok-free.app">
+                      <input type="text" id="kaggleUrlInput" class="config-input" placeholder="https://xxxx.trycloudflare.com hoặc https://xxxx.ngrok-free.app">
                       <button class="config-save-btn" id="saveKaggleBtn">Lưu</button>
                     </div>
                     <div class="config-help">Kết nối cụm GPU Dual T4 trên Kaggle để tăng tốc độ suy luận.</div>
@@ -459,7 +462,7 @@
             </div>
 
             <div class="input-actions-right">
-              <button type="button" class="send-btn-circle" id="sendBtn" title="Chưa có nội dung" disabled>
+              <button class="send-btn-circle" id="sendBtn" title="Chưa có nội dung" disabled>
                 <svg class="btn-icon-arrow" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round">
                   <line x1="12" y1="19" x2="12" y2="5"></line>
                   <polyline points="5 12 12 5 19 12"></polyline>
@@ -472,6 +475,9 @@
       </div>
 
     </main>
+
+    <!-- Draggable Right Sidecar Resizer -->
+    <div class="pane-resizer hidden-resizer" id="sidecarResizer" role="separator" aria-orientation="vertical" aria-label="Chỉnh độ rộng khung tài liệu phải" title="Kéo để chỉnh độ rộng khung tài liệu phải (nhấp đúp để đặt lại)"></div>
 
     <!-- 4. RIGHT SIDECAR: EVIDENCE LEDGER & PDF VIEWER -->
     <aside class="sidecar-panel collapsed" id="sidecar">
@@ -513,16 +519,17 @@
       </div>
 
       <div class="tab-pane active" id="pdfViewerTab" style="flex-direction: column; height: 100%; overflow: hidden; position: relative;">
-        <!-- Top Toolbar with Zoom & Page Navigation -->
+        <!-- Top Toolbar with Zoom, Fit Width & Page Navigation -->
         <div class="pdfjs-toolbar" id="pdfjsToolbar" style="display: none;">
-          <div style="display: flex; align-items: center; gap: 8px;">
+          <div class="pdfjs-toolbar-group">
             <button id="pdfPrevPageBtn" class="pdf-tool-btn" title="Trang trước (◀)">◀</button>
-            <span id="pdfPageIndicator" style="font-weight: 600; color: #334155;">Trang 1 / 1</span>
+            <span id="pdfPageIndicator" class="pdf-toolbar-indicator">Trang 1 / 1</span>
             <button id="pdfNextPageBtn" class="pdf-tool-btn" title="Trang sau (▶)">▶</button>
           </div>
-          <div style="display: flex; align-items: center; gap: 8px;">
+          <div class="pdfjs-toolbar-group">
+            <button id="pdfFitWidthBtn" class="pdf-tool-btn pdf-fit-btn active" title="Tự động vừa chiều rộng khung xem">Vừa khung</button>
             <button id="pdfZoomOutBtn" class="pdf-tool-btn" title="Thu nhỏ (−)">−</button>
-            <span id="pdfZoomIndicator" style="font-weight: 600; color: #475569;">125%</span>
+            <span id="pdfZoomIndicator" class="pdf-toolbar-zoom">100%</span>
             <button id="pdfZoomInBtn" class="pdf-tool-btn" title="Phóng to (+)">+</button>
           </div>
         </div>
@@ -531,12 +538,13 @@
         <div id="pdfjsContainer" style="display: none;">
           <div id="pdfPageWrapper">
             <canvas id="pdfCanvas"></canvas>
+            <div id="pdfHighlightLayer" class="pdf-highlight-layer"></div>
             <div id="pdfTextLayer" class="textLayer"></div>
           </div>
         </div>
 
-        <!-- Fallback native iframe -->
-        <div class="pdf-viewer-frame" id="pdfFrameWrapper" style="flex:1; height:100%;">
+        <!-- Fallback native iframe (kept hidden unless PDF.js is unavailable) -->
+        <div class="pdf-viewer-frame" id="pdfFrameWrapper" style="display: none; flex:1; height:100%;">
           <iframe id="pdfFrame" src="about:blank" frameborder="0"></iframe>
         </div>
         <div class="doc-markdown-viewer" id="docMdViewer" style="display: none; flex:1; height: 100%; overflow-y: auto; padding: 24px 28px; background: #ffffff;">
@@ -569,8 +577,23 @@
 
   </div>
 
-  <script src="assets/js/antigravity-bg.js?v=20261107_v1"></script>
+  <dialog id="workspaceAuthDialog" aria-labelledby="workspaceAuthTitle">
+    <h2 id="workspaceAuthTitle">Đăng nhập ResearchDesk</h2>
+    <p id="workspaceAuthMessage" role="status"></p>
+    <form id="workspaceAuthForm" method="post">
+      <label for="workspacePassword">Mật khẩu workspace</label>
+      <input id="workspacePassword" type="password" autocomplete="current-password" required autofocus>
+      <button type="submit">Đăng nhập</button>
+    </form>
+  </dialog>
+
+  <div class="toast-container" id="toastContainer" aria-live="polite" aria-atomic="true"></div>
+
+  <script src="assets/js/antigravity-bg.js?v=20261201_wave19"></script>
   <script src="assets/vendor/pdf.min.js"></script>
-  <script src="assets/js/app.js?v=20261123_v7"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js" crossorigin="anonymous"></script>
+  <script src="assets/js/app.js?v=20261201_wave19"></script>
 </body>
 </html>

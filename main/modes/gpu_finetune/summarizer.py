@@ -27,6 +27,7 @@ from agents.agent3_summarizer.core import (
     run_out_of_domain_guard,
 )
 from core.base_agent import BaseAgent
+from core.config import get_role_max_tokens
 from core.schemas import SummarizerCriticOutput, SummarizerGeneratorOutput
 from core.state import AgentState, EvidenceSpan
 from core.verifier import (
@@ -444,7 +445,8 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                 k in clean_q.lower()
                 for k in ("tóm tắt", "tổng quan", "so sánh", "kết luận", "đóng góp", "nội dung chính")
             )
-            gen_max_tokens = 420 if (is_broad_q or is_config_q or is_math_q) else 280
+            role_gen_max = get_role_max_tokens("generator")
+            gen_max_tokens = max(role_gen_max, 420) if (is_broad_q or is_config_q or is_math_q) else min(role_gen_max, 420)
             if not is_broad_q and not is_config_q:
                 format_rules.append("- Trả lời trực diện, súc tích đúng trọng tâm câu hỏi (không lan man).")
 
@@ -528,7 +530,7 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                             "context": context_str,
                             "claims": critic_claims,
                             "adapter": "critic",
-                            "max_tokens": 256,
+                            "max_tokens": min(get_role_max_tokens("critic"), 256),
                         },
                         fallback_prompt=f"Context:\n{context_str}\n\nQuestion: {clean_q}\nAnswer:\n{current_answer}\nClaims: {critic_claims}",
                         fallback_system="",

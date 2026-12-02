@@ -22,6 +22,14 @@ from agents.agent1_retrieval.core import (
 )
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
+from agents.agent1_retrieval.tools.semantic_pipeline import (
+    _SHARED_DENSE_RETRIEVER,
+    boost_entities_tables_and_equations,
+    build_cross_lingual_subqueries,
+    enhance_with_dense_and_rerank,
+    find_referenced_table_chunks,
+    find_referenced_theorem_chunks,
+)
 from core.base_agent import BaseAgent
 from core.schemas import RouterPlanOutput
 from core.state import AgentState
@@ -166,16 +174,18 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                     }
 
         active_pool = pdf_chunks if pdf_chunks else self.corpus_docs
+        bridged = build_cross_lingual_subqueries(query, active_pool)
+        search_queries = list(dict.fromkeys([*sub_queries, *bridged]))[:6]
 
         # 3-4. Multi-query hybrid search over FTS5 + BM25 + RRF
         fused_docs = execute_lexical_rrf_search(
             active_fts,
             active_bm25,
-            sub_queries,
-            top_k=top_k,
+            search_queries,
+            top_k=max(top_k, 6),
             rrf_top_n=None,
             rrf_k=60,
-            max_queries=4,
+            max_queries=6,
             empty_fallback_pool=active_pool,
             empty_fallback_limit=top_k,
         )
@@ -192,9 +202,16 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                 fused_docs = target_page_chunks + other_fused
                 top_k = max(top_k, len(target_page_chunks) + 3)
 
-        # 4.2 Explicit Table/Section Marker Boost:
-        # If the query specifically targets a table or section (e.g. Table 1, Table 2, Table 3, Bảng 1, Bảng 2, Bảng 3),
-        # prioritize chunks containing that exact marker to the front.
+        # 4.2 Explicit Table/Section/Theorem Marker Boost:
+        if active_pool:
+            anchor_queries = [query, *search_queries]
+            targeted_anchors = [
+                *find_referenced_table_chunks(active_pool, anchor_queries),
+                *find_referenced_theorem_chunks(active_pool, anchor_queries),
+            ]
+            if targeted_anchors:
+                target_ids = {t.get("id") for t in targeted_anchors}
+                fused_docs = [*targeted_anchors, *(d for d in fused_docs if d.get("id") not in target_ids)]
         target_markers = re.findall(r"\b(?:table|bảng)\s*\d+\b", query, re.IGNORECASE)
         if target_markers and fused_docs:
             def _marker_score(doc: dict[str, Any]) -> int:
@@ -203,8 +220,6 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
             fused_docs = sorted(fused_docs, key=_marker_score, reverse=True)
 
         # 4.3 General Document Summary / Overview Query Boost:
-        # If user asks to summarize or overview the whole document (/tom-tat, tóm tắt, tổng quan),
-        # ensure introductory context (page 1, page 2) is present in the fused pool.
         is_summary_query = any(k in query.lower() for k in ["tóm tắt", "tổng quan", "summary", "overview", "/tom-tat"])
         if is_summary_query and pdf_chunks:
             head_chunks = [c for c in pdf_chunks if int(c.get("page_no") or 1) in (1, 2)][:2]
@@ -214,23 +229,25 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                     fused_docs.insert(0, hc)
                     existing_ids.add(hc.get("id"))
 
-        # 5. Remote Reranker enhancement via 07_reranker_bge_large LoRA if available
+        # 5. Remote Dense (BGE-M3) + Reranker (BGE-Reranker-Large) enhancement when Kaggle online
         if self.settings.REMOTE_INFERENCE_URL and fused_docs:
-            try:
-                candidate_texts = [d.get("text", "")[:500] for d in fused_docs[:15]]
-                rerank_resp = llm_client.http_client.post(
-                    f"{self.settings.REMOTE_INFERENCE_URL.rstrip('/')}/api/rerank",
-                    json={"query": query, "candidates": candidate_texts},
-                    timeout=float(self.settings.REMOTE_TIMEOUT_SECONDS) * 2,
-                )
-                if rerank_resp.status_code == 200:
-                    reranked_data = rerank_resp.json()
-                    ranked_indices = reranked_data.get("ranked_indices", [])
-                    if ranked_indices:
-                        fused_docs = [fused_docs[i] for i in ranked_indices if i < len(fused_docs)]
-                        self.logger.info(f"[GPU Finetune Retrieval] Re-ordered top-{len(fused_docs)} with Fine-Tuned BGE-Reranker-Large")
-            except Exception as e:
-                self.logger.debug(f"[GPU Finetune Retrieval] Remote reranker skipped ({e}), maintaining RRF order.")
+            fused_docs, _, _ = enhance_with_dense_and_rerank(
+                query,
+                fused_docs,
+                active_pool,
+                top_k=max(top_k + 2, 6),
+                http_client=llm_client.http_client,
+                dense_retriever=_SHARED_DENSE_RETRIEVER,
+                enable_kaggle_dense=bool(self.settings.HYBRID_DENSE_ENABLED),
+                enable_gemini_dense=False,
+                enable_rerank=bool(self.settings.HYBRID_RERANK_ENABLED),
+                keep_prefix=self.settings.HYBRID_RERANK_KEEP_PREFIX,
+                page_diverse=True,
+            )
+
+        fused_docs = boost_entities_tables_and_equations(
+            query, fused_docs, required_entities, max(top_k, len(fused_docs))
+        )
 
         # 5.1 Final Target Page Scoping: If the query is specifically targeting a single page, scope strictly to that page
         if page_match and pdf_chunks:

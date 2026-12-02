@@ -447,15 +447,19 @@ Không được tuyên bố *"Đã sửa hoàn toàn"*, *"Đã test thành công
 
 > ⚠️ **Descriptive, Not Prescriptive:** Phần này ghi nhận trạng thái baseline của repository để AI bắt đầu khảo sát; **không bao giờ ghi đè `Architecture Evolution Policy`**. Trước khi tin hoặc sử dụng bất kỳ thành phần nào, phải kiểm tra code & test thực tế và gán một trong 5 trạng thái: `IMPLEMENTED` | `PARTIAL` | `BROKEN` | `PLANNED` | `UNKNOWN`.
 
-## 28. Architecture Map (Baseline)
-Cấu trúc thư mục ghi nhận tại nhánh `develop`:
+## 28. Architecture Map (Baseline — Unified Core)
+Cấu trúc thư mục hợp nhất trên nhánh `feat/unified-assistant-core` (kết hợp kiến trúc & guardrails từ `refactor/assistant-core-reconstruction`, khả năng Semantic/DAG/FigureQA/Web UI từ `develop`, và bản vá Web UI PDF/LaTeX từ `tatmanh`):
 - **Thư mục gốc:** `main/`, `training_lab/`, `kaggle/`, `.env` *(gitignored)*, `.env.example`, `.gitignore`, `AGENT.md`, `requirements.txt`, `start.cmd`.
-- **`main/core/`:** `state.py` (`AgentState`), `graph.py`, `supervisor.py`, `verifier.py`, `db.py` (`main/data/workspace.db`), `config.py`, `tools.py`, `schemas.py`, `base_agent.py`, `local_cpu_server.py`.
-- **`main/agents/`:** `agent0_scout` → `agent5_writer`.
-- **`main/modes/`:** `registry.py` và 6 thư mục mode (`gemini`, `cpu_min`, `cpu_max`, `gpu_finetune`, `gpu_max`, `hybrid`).
-- **`main/api/`, `main/web/`:** `api/app.py` (FastAPI), giao diện web (`web/`).
-- **`main/tools/` & `main/utils/`:** `python_sandbox.py`, `bilingual.py`, `domain_guard.py`, `llm_client.py`, `local_vulkan_setup.py`, `logger.py`.
-- **`main/eval/`:** Bộ script & dữ liệu đánh giá (`benchmark_120.jsonl`, `run_benchmark.py`, `metrics.py`, `strict_metrics.py`, `evaluate_30_deep_questions.py`, `evaluate_multidomain.py`, `ablation_study.py`).
+- **`main/core/`:**
+  - Hợp đồng & Cấu hình: `config.py` (`RunConfig` + `ContextVar`, `HYBRID_PROVIDER_PROFILE`, `REQUIRE_WEB_AUTH`, `SUPERVISOR_ADMIN_TOKEN`), `schemas.py`, `state.py` (`AgentState`, `SourceUnit`, `AtomicClaim`, `ClaimCheckResult`, `ATTEMPT_STATE_RESET_FIELDS`), `db.py` (`workspace.db` + `run_checkpoints`/`run_documents`), `token_usage.py`.
+  - Chính sách & Điều phối 2 tầng: `model_gateway.py` + `provider_router.py` (Zero-Gemini mặc định cho `hybrid`; chỉ cho phép `HYBRID_PROVIDER_PROFILE=gemini_first` ở vai trò `planner` khi cấu hình tường minh), `supervisor.py` (9-Intent + `ComparisonPlan`), `graph.py` (9-Intent Front-Door + Fast-Path đơn giản / `ResearchDAG` + `SupervisorHub` + Parallel Fan-out cho `HIGH` complexity & so sánh đa tài liệu), `research_tasks.py`, `task_scheduler.py`, `coordination.py`.
+  - Bằng chứng, PDF & Kiểm chứng: `pdf_ingest.py`, `pdf_figures.py`, `pdf_booktabs.py`, `figure_geometry.py`, `figure_reader.py`, `figure_qa.py`, `evidence_store.py`, `claim_semantics.py`, `citation_audit.py`, `verifier.py`, `tools.py` (đa định dạng `.pdf`/`.txt`/`.md`/`.docx`/`.log`).
+- **`main/agents/`:** `agent0_scout` → `agent5_writer` (gồm `agent1_retrieval/tools/{remote_dense,remote_rerank,semantic_pipeline}.py`, `agent2_reader/tools/reader_pipeline.py`, `agent3_summarizer/components/{generator,critic}.py`, `agent5_writer/components/report_builder.py`).
+- **`main/modes/`:** `registry.py` (`resolve_agent_modes`, `get_agent_runners`, chặn legacy modes) và 6 thư mục mode (`gemini`, `cpu_min`, `cpu_max`, `gpu_finetune`, `gpu_max`, `hybrid`).
+- **`main/api/` & `main/web/`:** FastAPI modular (`app.py`, `auth.py`, `citations.py`, `figures.py`, `research_runs.py`, `run_manifest.py`, `schemas.py`, `sessions.py`) phục vụ thống nhất tại `/web/` (chuyển hướng `/`, `/web`, `/demo2` → `/web/`, kèm `/web/log/` viewer).
+- **`kaggle/`:** `kaggle_finetune_server.py` (vLLM/PEFT T4x2 + `/api/embed` `BAAI/bge-m3` + `/api/rerank` `BAAI/bge-reranker-v2-m3` + token/provenance headers).
+- **`main/tools/` & `main/utils/`:** `python_sandbox.py`, `bilingual.py`, `domain_guard.py`, `language.py`, `llm_client.py`, `local_vulkan_setup.py`, `logger.py`.
+- **`main/tests/` & `main/eval/`:** Bộ kiểm thử tự động (`pytest main/tests/`) và benchmark/ablation scripts.
 
 ## 29. Current Agents & Reference Responsibilities
 | Thành phần | Trong RAG / QA | Trong Tác vụ Kỹ thuật / Tái thiết |
@@ -470,21 +474,15 @@ Cấu trúc thư mục ghi nhận tại nhánh `develop`:
 ## 30. Execution Modes (Baseline)
 `gemini`, `cpu_min`, `cpu_max`, `gpu_finetune`, `gpu_max`, `hybrid` — 6 execution mode chính thức của hệ thống (mode cũ `gpu_ft` đã bị loại bỏ hoàn toàn và thay thế bằng `gpu_finetune`).
 
-## 31. Test & Evaluation References *(Phải xác minh tồn tại trước khi chạy)*
-- **Automated Tests (`main/tests/`):** Tại thời điểm khảo sát trên nhánh `develop`, thư mục `main/tests/` **chưa tồn tại** (không có file `test_*.py`). Các lệnh sau chỉ mang tính tham chiếu nếu khôi phục hoặc làm việc trên nhánh khác:
-  - `python -m pytest main/tests/root_suite/unit -o "pythonpath=main"`
-  - `python -m pytest main/tests/root_suite/integration -o "pythonpath=main"`
-  - `python -m pytest main/tests/test_modes_architecture.py -o "pythonpath=main"`
-  - `python main/tests/system_sanity_check.py`
-- **Evaluation Scripts (`main/eval/`):** Đã tồn tại `run_benchmark.py`, `evaluate_30_deep_questions.py`, `evaluate_multidomain.py`, `ablation_study.py` — cần kiểm tra dependency, dữ liệu đầu vào và trạng thái thực thi trước khi tin kết quả báo cáo cũ.
+## 31. Test & Evaluation References *(Chạy từ root với `PYTHONPATH=main;.`; riêng `test_worker_manager.py` yêu cầu CWD là repo root)*
+- **Automated Tests (`main/tests/`):**
+  - Toàn bộ suite chính: `python -m pytest main/tests/ --ignore=main/tests/test_worker_manager.py -q`
+  - Worker manager suite (yêu cầu `kaggle/weights_manifest.json` tại CWD): `python -m pytest main/tests/test_worker_manager.py -q`
+- **Evaluation Scripts (`main/eval/`):** `run_benchmark.py`, `evaluate_30_deep_questions.py`, `evaluate_multidomain.py`, `ablation_study.py` — cần kiểm tra dependency và cấu hình runtime trước khi chạy.
 
-## 32. Repository Branches (Baseline)
-Tại thời điểm ghi nhận, repository có các nhánh: `main` (ổn định), `develop` (tích hợp), `experiment/model-training` (thử nghiệm huấn luyện mô hình). Phải kiểm tra lại bằng `git branch --all` trước khi thao tác.
-
-## 33. Baseline Assessment & Known Policy Gaps
-Mỗi thành phần trong Mục 28–32 mặc định là `UNKNOWN` cho đến khi AI Coding Agent thực hiện bước **Audit & Verify**. Ghi nhận sớm một số điểm lệch chính sách đã thấy trong mã nguồn baseline (cần xử lý khi tái thiết):
-- **Vi phạm chính sách Gemini (Mục 16):** `main/modes/hybrid/` đang gọi Gemini API làm Tier 1, và `main/agents/agent0_scout/node.py` gọi trực tiếp `search_gemini_academic_papers` bất kể mode.
-- **Thiếu Automated Verification (Mục 5 & 23):** Chưa có bộ unit/integration/architecture test trong `main/tests/` trên nhánh `develop` để kiểm chứng tự động guardrails (chặn Gemini ngoài mode `gemini`, chặn secret hardcode, kiểm tra contract `AgentState`).
+## 32. Repository Branches & Policy Notes
+- Luôn kiểm tra lại bằng `git branch --all` trước khi thao tác; các thao tác `L4` (`git commit`, `push`, `merge`, `rebase`) chỉ được thực hiện khi người dùng phê duyệt từng lần.
+- Chính sách `hybrid`: Zero-Gemini mặc định; khi đặt `HYBRID_PROVIDER_PROFILE=gemini_first`, chỉ vai trò `planner` được phép dùng Gemini — toàn bộ các vai trò chuyên môn (`retrieval`/`embedding`/`reranker`/`reader`/`generator`/`critic`/`writer`/`fact_checker`) giữ Zero-Gemini.
 
 ## 34. Quick Compliance Checklist (6 KHÔNG — 6 PHẢI)
 - ❌ **KHÔNG** bảo vệ thiết kế cũ chỉ vì nó đã tồn tại, hoặc mặc định `Architecture Map` đang chạy đúng khi chưa kiểm tra code & test.

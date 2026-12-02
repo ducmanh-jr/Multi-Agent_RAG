@@ -1,5 +1,5 @@
 /**
- * Antigravity Interactive Background for ResearchDesk (web)
+ * Antigravity Interactive Background for ResearchDesk (web_demo2)
  * Ported directly from antigravity-basic.html
  * - Upward floating geometric particles (Circle, Square, Triangle)
  * - Mouse repulsion / physics interaction
@@ -128,8 +128,19 @@
       ctx.rotate(this.rotation);
       ctx.fillStyle = this.color;
 
-      // Soft opacity for pleasant background contrast
-      ctx.globalAlpha = (this.color === '#E8F0FE' || this.color === '#DADCE0') ? 0.9 : 0.7;
+      // Pleasant contrast on welcome screen with light central softening so hero text stays crisp
+      let baseAlpha = (this.color === '#E8F0FE' || this.color === '#DADCE0') ? 0.85 : 0.68;
+      if (!document.body.classList.contains('reading-mode')) {
+        const cx = width * 0.5;
+        const cy = height * 0.4;
+        const nx = (this.x - cx) / Math.max(240, width * 0.22);
+        const ny = (this.y - cy) / Math.max(130, height * 0.19);
+        const centerDist = Math.sqrt(nx * nx + ny * ny);
+        if (centerDist < 1.0) {
+          baseAlpha *= Math.max(0.32, (centerDist / 1.0) * 0.85);
+        }
+      }
+      ctx.globalAlpha = baseAlpha;
 
       // Subtle shadow for depth
       ctx.shadowColor = 'rgba(0, 0, 0, 0.05)';

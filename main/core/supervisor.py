@@ -12,15 +12,19 @@ Provides:
 from __future__ import annotations
 
 import re
+from pathlib import Path
 from typing import Any, Optional
 
-from core.config import settings
+from core.comparison_plan import ComparisonPlan, MAX_COMPARISON_DOCUMENTS
+from core.config import get_run_settings, settings
 from core.schemas import (
     InputStatus,
     PrimaryIntentType,
     QueryResolutionStatus,
     RouterPlanOutput,
 )
+from core.state import AgentState
+from utils.json_repair import extract_and_parse_json
 from utils.logger import logger
 
 
@@ -97,12 +101,214 @@ _GENERAL_QA_PATTERNS = [
     r"^(?:xin\s+chào|chào\s+bạn|hello|hi|hey)\b",
 ]
 
+_FOLLOWUP_TRIGGER_RE = re.compile(
+    r"(?:^\s*(?:còn|thế\s+còn|vậy\s+còn|và\s+còn|còn\s+trên|còn\s+ở|còn\s+với|với\s+nó|"
+    r"what\s+about|how\s+about|and\s+on|and\s+for|and\s+in|on\s+the\s+test|on\s+test|"
+    r"in\s+the\s+test|in\s+validation|trên\s+tập\s+test|trên\s+tập\s+kiểm\s+tra)\b"
+    r"|\b(?:hai\s+phương\s+pháp\s+(?:đó|này|trên)|phương\s+pháp\s+(?:đó|trên)|mô\s+hình\s+(?:đó|trên)|"
+    r"chúng|của\s+nó|those\s+methods|these\s+methods|that\s+model|the\s+same\s+(?:methods?|models?|pair)|"
+    r"compare\s+them|between\s+them)\b)",
+    re.IGNORECASE,
+)
+_HISTORY_METHOD_PAIR_RE = re.compile(
+    r"\b(?:(?:Method|Model|System|Group|Baseline|Approach|Variant|Phương\s+pháp|Mô\s+hình|Nhóm)\s+[A-Z0-9][A-Za-z0-9._-]{0,16}"
+    r"|[A-Z][A-Za-z0-9]+-[A-Za-z0-9.]+|[A-Z]{2,}[0-9]*)\b",
+)
+_HISTORY_SINGLE_LETTER_PAIR_RE = re.compile(
+    r"\b(?:phương\s+pháp|mô\s+hình|method|model|group|system)\s+([A-Z])\s+(?:hơn|và|so\s+với|vs\.?|versus|and|or|exceeds|outperforms|than)\s+(?:(?:phương\s+pháp|mô\s+hình|method|model|group|system)\s+)?([A-Z])\b",
+    re.IGNORECASE,
+)
+_HISTORY_METRIC_RE = re.compile(
+    r"\b(?:điểm\s+phần\s+trăm|percentage\s+points?|accuracy|độ\s+chính\s+xác|f1|bleu|rouge|"
+    r"ndcg(?:@\d+)?|mrr(?:@\d+)?|recall(?:@\d+)?|precision|latency|độ\s+trễ|throughput|loss|"
+    r"yield|năng\s+suất|liters?|lít|days?|ngày|nitrate|nitrat)\b",
+    re.IGNORECASE,
+)
+
 
 class AgenticSupervisorPlanner:
     """
     Unified Supervisor, General-Purpose Intent Router & Query Planner used by all 6 official modes.
-    Runs deterministically in < 2ms with zero external API calls.
+    Runs deterministically in < 2ms with zero external API calls, with optional LLM DAG refinement.
     """
+
+    def resolve_conversational_query(
+        self,
+        query: str,
+        chat_history: Optional[list[dict[str, Any]]] = None,
+        *,
+        existing_resolved: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Deterministically resolves follow-up / elliptical queries against prior conversation turns."""
+        clean_q = (query or "").strip()
+        if existing_resolved and existing_resolved.strip() and existing_resolved.strip() != clean_q:
+            return {
+                "resolved_query": existing_resolved.strip(),
+                "query_with_context": existing_resolved.strip(),
+                "inherited_entities": [],
+                "is_followup": True,
+            }
+        if not clean_q or not chat_history:
+            return {
+                "resolved_query": clean_q,
+                "query_with_context": clean_q,
+                "inherited_entities": [],
+                "is_followup": False,
+            }
+
+        word_count = len(clean_q.split())
+        is_followup = bool(_FOLLOWUP_TRIGGER_RE.search(clean_q)) or (
+            word_count <= 7 and not re.search(r"\b(?:Table|Bảng|Figure|Hình|Equation|Eq\.?)\s*\d+\b", clean_q, re.I)
+            and len(re.findall(r"\b[A-ZĐ][A-Za-zÀ-ỹ0-9_-]{2,}\b", clean_q)) <= 1
+        )
+        if not is_followup:
+            return {
+                "resolved_query": clean_q,
+                "query_with_context": clean_q,
+                "inherited_entities": [],
+                "is_followup": False,
+            }
+
+        recent_texts = [
+            str(turn.get("content") or "").strip()
+            for turn in (chat_history or [])[-4:]
+            if isinstance(turn, dict) and str(turn.get("content") or "").strip()
+        ]
+        if not recent_texts:
+            return {
+                "resolved_query": clean_q,
+                "query_with_context": clean_q,
+                "inherited_entities": [],
+                "is_followup": False,
+            }
+
+        history_blob = " \n ".join(recent_texts)
+        q_low = clean_q.lower()
+        inherited: list[str] = []
+
+        for m in _HISTORY_SINGLE_LETTER_PAIR_RE.finditer(history_blob):
+            g1, g2 = m.group(1).upper(), m.group(2).upper()
+            for tok in (f"Method {g1}", f"Method {g2}", g1, g2):
+                if tok not in inherited and tok.lower() not in q_low:
+                    inherited.append(tok)
+
+        for m in _HISTORY_METHOD_PAIR_RE.finditer(history_blob):
+            tok = " ".join(m.group(0).split()).strip(".,;:()")
+            if tok and tok.lower() not in _STOP_WORDS_VI_EN and tok.lower() not in q_low and tok not in inherited:
+                inherited.append(tok)
+
+        metrics: list[str] = []
+        for m in _HISTORY_METRIC_RE.finditer(history_blob):
+            mt = " ".join(m.group(0).split())
+            if mt and mt.lower() not in q_low and mt not in metrics:
+                metrics.append(mt)
+
+        context_anchors = list(dict.fromkeys([*inherited[:6], *metrics[:3]]))
+        if not context_anchors:
+            return {
+                "resolved_query": clean_q,
+                "query_with_context": clean_q,
+                "inherited_entities": [],
+                "is_followup": False,
+            }
+
+        resolved = f"{clean_q} ({', '.join(context_anchors)})"
+        return {
+            "resolved_query": resolved,
+            "query_with_context": resolved,
+            "inherited_entities": inherited[:6],
+            "is_followup": True,
+        }
+
+    def plan_document_comparison(self, state: AgentState) -> ComparisonPlan | None:
+        paths = tuple(dict.fromkeys(state.get("pdf_paths") or []))
+        if (
+            state.get("is_comparative_query")
+            and 2 <= len(paths) <= MAX_COMPARISON_DOCUMENTS
+            and all(Path(path).suffix.lower() == ".pdf" for path in paths)
+        ):
+            return ComparisonPlan(paths)
+        return None
+
+    def plan_query_with_llm(
+        self,
+        query: str,
+        *,
+        evidence_gaps: Optional[list[dict[str, Any]]] = None,
+        retry_count: int = 0,
+        pdf_path: Optional[str] = None,
+        pdf_paths: Optional[list[str]] = None,
+        auto_scout: bool = False,
+        requested_tool: Optional[str] = None,
+        llm_fn: Any | None = None,
+    ) -> RouterPlanOutput:
+        """Refines the deterministic Supervisor plan with an optional LLM DAG decomposition, preserving 9-intent fields."""
+        base = self.plan_query(
+            query,
+            evidence_gaps=evidence_gaps,
+            retry_count=retry_count,
+            pdf_path=pdf_path,
+            pdf_paths=pdf_paths,
+            auto_scout=auto_scout,
+            requested_tool=requested_tool,
+        )
+        if llm_fn is None or not (query or "").strip() or not base.needs_retrieval:
+            return base
+        prompt = (
+            "Decompose this academic research query into a structured search plan. "
+            "Return ONLY a JSON object with keys: intent (compare|results|methodology|limitation|summarize|academic_research), "
+            "complexity (LOW|MEDIUM|HIGH), sub_queries (1 to 4 concise focused search strings preserving exact entities/numbers), "
+            "required_entities (array of up to 8 key terms/models/datasets), is_comparative_query (boolean), "
+            "is_numeric_query (boolean), requires_figure_inspection (boolean), alpha (float 0.0..1.0), top_k (int 4..10).\n"
+            f"Query: {query[:600]}"
+        )
+        try:
+            raw = llm_fn(prompt)
+            parsed = raw if isinstance(raw, dict) else extract_and_parse_json(str(raw or ""))
+            if not isinstance(parsed, dict):
+                return base
+            subs = [str(s).strip() for s in (parsed.get("sub_queries") or []) if str(s).strip()]
+            merged_subs = list(dict.fromkeys([*subs, *base.sub_queries]))[:4] or base.sub_queries
+            ents = [str(e).strip() for e in (parsed.get("required_entities") or []) if str(e).strip()]
+            merged_ents = list(dict.fromkeys([*base.required_entities, *ents]))[:8]
+            intent_val = str(parsed.get("intent") or base.intent).strip().lower()
+            valid_intents = {"compare", "results", "methodology", "limitation", "summarize", "academic_research"}
+            intent = intent_val if intent_val in valid_intents else base.intent
+            comp_val = str(parsed.get("complexity") or base.complexity).strip().upper()
+            complexity = comp_val if comp_val in {"LOW", "MEDIUM", "HIGH"} else base.complexity
+            is_comp = bool(parsed.get("is_comparative_query")) or base.is_comparative_query or intent == "compare"
+            is_num = bool(parsed.get("is_numeric_query")) or base.is_numeric_query or intent == "results"
+            try:
+                alpha = max(0.0, min(1.0, float(parsed.get("alpha", base.alpha))))
+            except (TypeError, ValueError):
+                alpha = base.alpha
+            try:
+                top_k = max(4, min(10, int(parsed.get("top_k", base.top_k))))
+            except (TypeError, ValueError):
+                top_k = base.top_k
+            raw_req_fig = parsed.get("requires_figure_inspection")
+            req_fig = raw_req_fig if isinstance(raw_req_fig, bool) else base.requires_figure_inspection
+            return RouterPlanOutput(
+                intent=intent,
+                complexity=complexity,  # type: ignore[arg-type]
+                sub_queries=merged_subs,
+                required_entities=merged_ents,
+                is_numeric_query=is_num,
+                is_comparative_query=is_comp,
+                requires_figure_inspection=req_fig,
+                alpha=alpha,
+                top_k=top_k,
+                reasoning=f"LLM-Refined Supervisor: Intent={intent}, Complexity={complexity}, SubQueries={len(merged_subs)}",
+                primary_intent=base.primary_intent,
+                sub_intent=base.sub_intent,
+                query_resolution=base.query_resolution,
+                input_status=base.input_status,
+                needs_scout=base.needs_scout,
+                needs_retrieval=base.needs_retrieval,
+            )
+        except Exception as exc:
+            logger.debug("[SupervisorPlanner] LLM refinement fallback to deterministic plan: %s", exc)
+            return base
 
     def classify_primary_intent(
         self,

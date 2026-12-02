@@ -12,6 +12,7 @@ from __future__ import annotations
 import re
 from typing import Any
 from core.base_agent import BaseAgent
+from core.config import get_role_max_tokens
 from core.state import AgentState
 from agents.agent5_writer.node import compile_academic_report_payload
 from utils.llm_client import llm_client
@@ -136,7 +137,7 @@ class GPUFinetuneWriterAgent(BaseAgent):
                         "claims": verified_claims,
                         "adapter": "writer",
                         "language": "vi" if is_vi_query else "en",
-                        "max_tokens": 550,
+                        "max_tokens": get_role_max_tokens("writer"),
                     },
                     fallback_prompt=prompt,
                     fallback_system="",

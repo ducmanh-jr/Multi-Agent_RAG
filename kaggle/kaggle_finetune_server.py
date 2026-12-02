@@ -16,8 +16,10 @@ Hosts all fine-tuned models across 2x GPU T4 (32GB VRAM) with Dual-Engine suppor
 from __future__ import annotations
 
 import atexit
+import hashlib
 import importlib.util
 import json
+import math
 import os
 import re
 import signal
@@ -30,7 +32,7 @@ from typing import Any, Optional
 
 import httpx
 import torch
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.concurrency import run_in_threadpool
 from pydantic import BaseModel
 
@@ -43,6 +45,62 @@ _loaded_adapters: list[str] = []
 _adapter_paths: dict[str, str] = {}
 _adapter_gpu_map: dict[str, int] = {}
 _gpu_locks: dict[int, threading.Lock] = {0: threading.Lock(), 1: threading.Lock()}
+_retrieval_model_lock = threading.Lock()
+_embedding_revision: Optional[str] = None
+_reranker_revision: Optional[str] = None
+_adapter_revisions: dict[str, Optional[str]] = {}
+
+def _cuda_available() -> bool:
+    return bool(torch is not None and getattr(torch, "cuda", None) and torch.cuda.is_available())
+
+
+def _cuda_device_count() -> int:
+    return int(torch.cuda.device_count()) if _cuda_available() else 0
+
+
+EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
+EMBEDDING_REVISION = "89f985cb2fe1bfbb76fd16333196e4593a048dbd"
+EMBEDDING_DIMENSION = 1024
+EMBEDDING_MAX_TOKENS = 512
+DEFAULT_RERANKER_MODEL = "BAAI/bge-reranker-v2-m3"
+RERANKER_MODEL = os.getenv("RERANKER_MODEL", DEFAULT_RERANKER_MODEL)
+RERANKER_REVISIONS = {
+    DEFAULT_RERANKER_MODEL: "953dc6f6f85a1b2dbfca4c34a2796e7dde08d41e",
+    "cross-encoder/mmarco-mMiniLMv2-L12-H384-v1": "1427fd652930e4ba29e8149678df786c240d8825",
+}
+RERANKER_BATCH_SIZE = 4
+RERANKER_MAX_TOKENS = 512
+DEFAULT_HF_FACTCHECK_MODEL = "MoritzLaurer/mDeBERTa-v3-base-xnli-multilingual-nli-2mil7"
+QWEN_RETRIEVAL_INSTRUCT = "Given a scientific research query, retrieve relevant passages that answer the query"
+
+
+def _active_embedding_model() -> str:
+    return (os.getenv("KAGGLE_EMBEDDING_MODEL") or os.getenv("EMBEDDING_MODEL") or EMBEDDING_MODEL).strip()
+
+
+def _active_reranker_model() -> str:
+    return (os.getenv("KAGGLE_RERANKER_MODEL") or os.getenv("RERANKER_MODEL") or RERANKER_MODEL).strip()
+
+
+def _is_qwen3_embedding(model_id: str) -> bool:
+    return "qwen3-embedding" in (model_id or "").lower()
+
+
+def _is_causal_llm_reranker(model_id: str) -> bool:
+    return "qwen3-reranker" in (model_id or "").lower()
+
+
+def _should_quantize_4bit(model_id: str, env_flag: str) -> bool:
+    raw = os.getenv(env_flag, "").strip().lower()
+    if raw in ("true", "1", "yes"):
+        return True
+    if raw in ("false", "0", "no"):
+        return False
+    low = (model_id or "").lower()
+    return any(sz in low for sz in ("-4b", "-8b", "-14b"))
+
+
+
 
 _active_engine: str = "hf"  # "vllm" or "hf"
 _vllm_proc: Optional[subprocess.Popen] = None
@@ -82,6 +140,10 @@ CRITIC_JSON_SCHEMA: dict[str, Any] = {
     },
     "required": ["critique", "action", "severity", "issues_found"],
 }
+
+
+def get_bnb_config():
+    return _get_bnb_config() if '_get_bnb_config' in globals() else None
 
 
 def find_weight_path(sub_path: str) -> Optional[str]:
@@ -648,6 +710,86 @@ def _parse_json_object(raw: str) -> Optional[dict[str, Any]]:
     return None
 
 
+def _hub_revision(model_id: str, *, revision: str | None = None) -> str | None:
+    from huggingface_hub import hf_hub_download
+
+    try:
+        dl_kwargs: dict[str, Any] = {"etag_timeout": 5}
+        if revision:
+            dl_kwargs["revision"] = revision
+        config = Path(hf_hub_download(model_id, "config.json", **dl_kwargs))
+        commit = config.parent.name
+        if config.parent.parent.name == "snapshots" and re.fullmatch(r"[a-f0-9]{40}", commit):
+            return commit
+    except Exception as exc:
+        print(f"[Worker WARNING] Base model revision unavailable ({type(exc).__name__})")
+    return revision
+
+
+def _model_headers(
+    response: Response, model: str, revision: str | None, adapter: str | None = None,
+) -> None:
+    response.headers["X-Research-Model"] = model
+    if revision:
+        response.headers["X-Research-Revision"] = revision
+    if adapter is not None:
+        response.headers["X-Research-Adapter"] = adapter
+        if digest := _adapter_revisions.get(adapter):
+            response.headers["X-Research-Adapter-SHA256"] = digest
+
+
+def _token_headers(response: Response | None, input_tokens: int, output_tokens: int = 0) -> None:
+    if response is not None:
+        response.headers["X-Research-Input-Tokens"] = str(input_tokens)
+        response.headers["X-Research-Output-Tokens"] = str(output_tokens)
+
+
+# =====================================================================
+# 1. GPU 0: Qwen2.5-7B with Multi-LoRA (Router, Generator, Critic, Writer)
+# =====================================================================
+
+
+def _prepare_t4_quantized_load_kwargs(
+    model_id: str,
+    *,
+    target_gpu: int | str,
+    bnb_config: Any,
+    revision_arg: dict[str, Any],
+    auto_config_cls: Any = None,
+) -> dict[str, Any]:
+    """
+    Builds `from_pretrained` kwargs safe for Tesla T4 (Turing sm_75, native float16 only):
+    - If `model_id` is already pre-quantized in bitsandbytes 4-bit (e.g. `unsloth/Qwen3-14B-bnb-4bit`),
+      mutates its `config.quantization_config['bnb_4bit_compute_dtype'] = 'float16'` and passes `config=cfg`
+      (without a conflicting `quantization_config` kwarg) so T4 uses native FP16 tensor cores.
+    - Otherwise passes `quantization_config=bnb_config` when requested.
+    """
+    load_kwargs: dict[str, Any] = {
+        "device_map": {"": target_gpu} if isinstance(target_gpu, int) else target_gpu,
+        "torch_dtype": torch.float16 if torch is not None else "float16",
+        "trust_remote_code": True,
+        **revision_arg,
+    }
+    cfg_cls = auto_config_cls
+    try:
+        if cfg_cls is None:
+            from transformers import AutoConfig as cfg_cls
+        cfg = cfg_cls.from_pretrained(model_id, trust_remote_code=True, **revision_arg)
+    except Exception:
+        cfg = None
+
+    prequant_qcfg = getattr(cfg, "quantization_config", None) if cfg is not None else None
+    if isinstance(prequant_qcfg, dict) and prequant_qcfg.get("quant_method") == "bitsandbytes":
+        updated_qcfg = dict(prequant_qcfg)
+        updated_qcfg["bnb_4bit_compute_dtype"] = "float16"
+        cfg.quantization_config = updated_qcfg
+        load_kwargs["config"] = cfg
+    elif bnb_config is not None:
+        load_kwargs["quantization_config"] = bnb_config
+    return load_kwargs
+
+
+
 # =====================================================================
 # Endpoints
 # =====================================================================
@@ -699,7 +841,7 @@ def healthcheck():
 
 
 @app.post("/api/router")
-async def router_endpoint(req: RouterRequest):
+async def router_endpoint(req: RouterRequest, response: Response = None):
     prompt = (
         "You are an intelligent routing agent for an Academic RAG system. "
         "Analyze the user query and output a JSON object with: intent, sub_queries, alpha (0.0 to 1.0), top_k (1 to 15), and reasoning.\n\n"
@@ -712,6 +854,7 @@ async def router_endpoint(req: RouterRequest):
         temperature=0.1,
         json_schema=ROUTER_JSON_SCHEMA,
     )
+    _token_headers(response, int((usage or {}).get("prompt_tokens", 0)), int((usage or {}).get("completion_tokens", 0)))
     parsed = _parse_json_object(raw)
     if parsed:
         parsed["usage"] = usage
@@ -720,7 +863,7 @@ async def router_endpoint(req: RouterRequest):
 
 
 @app.post("/api/summarize/generator")
-async def summarize_generator(req: SummarizeRequest):
+async def summarize_generator(req: SummarizeRequest, response: Response = None):
     lang_hint = (
         "Hãy viết trường 'answer' và 'claims' bằng TIẾNG VIỆT học thuật chuẩn xác, mạch lạc, giữ nguyên thuật ngữ kỹ thuật nếu cần và gắn trích dẫn [1], [2]."
         if req.language == "vi"
@@ -744,6 +887,7 @@ async def summarize_generator(req: SummarizeRequest):
         temperature=0.15,
         json_schema=GENERATOR_JSON_SCHEMA,
     )
+    _token_headers(response, int((usage or {}).get("prompt_tokens", 0)), int((usage or {}).get("completion_tokens", 0)))
     parsed = _parse_json_object(raw)
     if parsed and "answer" in parsed:
         parsed.setdefault("claims", [])
@@ -754,7 +898,7 @@ async def summarize_generator(req: SummarizeRequest):
 
 
 @app.post("/api/summarize/critic")
-async def summarize_critic(req: CriticRequest):
+async def summarize_critic(req: CriticRequest, response: Response = None):
     # Context first so vLLM reuses KV cache from the generator call
     prompt = (
         f"Context:\n{req.context}\n\n"
@@ -774,6 +918,7 @@ async def summarize_critic(req: CriticRequest):
         temperature=0.1,
         json_schema=CRITIC_JSON_SCHEMA,
     )
+    _token_headers(response, int((usage or {}).get("prompt_tokens", 0)), int((usage or {}).get("completion_tokens", 0)))
     parsed = _parse_json_object(raw)
     if parsed and "action" in parsed:
         parsed.setdefault("severity", "none" if parsed.get("action") == "accept" else "major")
@@ -831,7 +976,7 @@ def factcheck_endpoint(req: FactCheckRequest):
 
 
 @app.post("/api/writer")
-async def writer_endpoint(req: WriterRequest):
+async def writer_endpoint(req: WriterRequest, response: Response = None):
     v_text = "\n".join([f"- {c.get('claim_text') or c.get('text') or str(c)}" for c in req.claims])
     lang_directive = (
         "Hãy trình bày toàn bộ báo cáo (tiêu đề, đề mục, phân tích, kết luận) bằng TIẾNG VIỆT học thuật chuẩn mực, súc tích, có trích dẫn [1], [2]."
@@ -852,6 +997,7 @@ async def writer_endpoint(req: WriterRequest):
         max_tokens=max_tok,
         temperature=0.2,
     )
+    _token_headers(response, int((usage or {}).get("prompt_tokens", 0)), int((usage or {}).get("completion_tokens", 0)))
     return {
         "report": report,
         "metadata": {"model": "qwen2.5-7b-lora-rslora", "engine": _active_engine},
@@ -863,24 +1009,297 @@ class EmbedRequest(BaseModel):
     texts: list[str]
 
 
-@app.post("/api/rerank")
-def rerank_endpoint(req: RerankRequest):
-    if "reranker" not in _models:
-        raise HTTPException(
-            status_code=501,
-            detail="Capability 'reranker' (07_reranker_bge_large) chưa được nạp trên worker này.",
+def load_reranker_model():
+    """Lazily load Cross-Encoder or Causal-LLM Reranker (`Qwen3-Reranker-8B/4B/0.6B` or `BAAI/bge-reranker-v2-m3`) on GPU 1."""
+    global _reranker_revision
+    if "reranker" in _models:
+        return _models["reranker"], _tokenizers["reranker"], _reranker_revision
+
+    if torch is None:
+        raise RuntimeError("PyTorch is required to load the reranker model.")
+    active_model = _active_reranker_model()
+    gpu_count = _cuda_device_count()
+    target_gpu = int(os.getenv("RERANKER_GPU_INDEX", str(1 if gpu_count >= 2 else 0))) if gpu_count else 0
+    device = f"cuda:{target_gpu}" if gpu_count else "cpu"
+    dtype = torch.float16 if gpu_count else torch.float32
+
+    if _is_causal_llm_reranker(active_model):
+        from transformers import AutoModelForCausalLM, AutoTokenizer
+
+        revision = os.getenv("RERANKER_REVISION") or _hub_revision(active_model) or hashlib.sha256(active_model.encode("utf-8")).hexdigest()[:40]
+        if not re.fullmatch(r"[a-f0-9]{40}", revision):
+            raise ValueError("Reranker revision must be a full commit SHA")
+        rev_kw = {"revision": revision} if os.getenv("RERANKER_REVISION") or _hub_revision(active_model) else {}
+        use_4bit = bool(gpu_count and _should_quantize_4bit(active_model, "RERANKER_4BIT"))
+        bnb_cfg = get_bnb_config() if use_4bit else None
+        print(f"[Worker] Loading Qwen3 Causal Reranker '{active_model}' on {device} (4bit={use_4bit})...")
+        tokenizer = AutoTokenizer.from_pretrained(active_model, padding_side="left", trust_remote_code=True, **rev_kw)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        if bnb_cfg is not None:
+            rerank_kwargs = _prepare_t4_quantized_load_kwargs(
+                active_model,
+                target_gpu=target_gpu,
+                bnb_config=bnb_cfg,
+                revision_arg=rev_kw,
+            )
+            model = AutoModelForCausalLM.from_pretrained(active_model, **rerank_kwargs)
+        else:
+            model = AutoModelForCausalLM.from_pretrained(
+                active_model, torch_dtype=dtype, trust_remote_code=True, **rev_kw
+            ).to(device)
+        if gpu_count and hasattr(torch.cuda, "empty_cache"):
+            torch.cuda.empty_cache()
+
+        skip_lora = os.getenv("SKIP_DRIVE_LORA_BUNDLE", "false").strip().lower() in ("true", "1", "yes")
+        lora_dir = None if skip_lora else (find_weight_path("07_reranker_qwen3") or find_weight_path("07_reranker_lora"))
+        if lora_dir and os.path.isdir(lora_dir):
+            try:
+                from peft import PeftModel
+                model = PeftModel.from_pretrained(model, lora_dir)
+                print(f"[Worker] Attached fine-tuned Reranker LoRA from {lora_dir}")
+            except Exception as exc:
+                print(f"[Worker WARNING] Skipping Reranker LoRA ({exc})")
+
+        model.eval()
+        model._qwen_yes_id = tokenizer.convert_tokens_to_ids("yes")
+        model._qwen_no_id = tokenizer.convert_tokens_to_ids("no")
+        _models["reranker"] = model
+        _tokenizers["reranker"] = tokenizer
+        _reranker_revision = revision
+        return model, tokenizer, revision
+
+    from transformers import AutoModelForSequenceClassification, AutoTokenizer
+
+    if active_model not in RERANKER_REVISIONS:
+        raise ValueError("Unsupported reranker model")
+    revision = os.getenv("RERANKER_REVISION") or (
+        os.getenv("BGE_RERANKER_REVISION") if active_model == DEFAULT_RERANKER_MODEL else None
+    ) or RERANKER_REVISIONS[active_model]
+    if not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("Reranker revision must be a full commit SHA")
+    tokenizer = AutoTokenizer.from_pretrained(active_model, revision=revision)
+    model = AutoModelForSequenceClassification.from_pretrained(
+        active_model, revision=revision, torch_dtype=dtype, use_safetensors=True,
+    ).to(device)
+    if model.config.num_labels != 1:
+        raise ValueError("Reranker checkpoint must emit one relevance logit per pair")
+    model.eval()
+    _models["reranker"] = model
+    _tokenizers["reranker"] = tokenizer
+    _reranker_revision = revision
+    return model, tokenizer, revision
+
+
+def score_candidate_pairs(model, tokenizer, query: str, candidates: list[str]) -> tuple[list[float], int]:
+    scores: list[float] = []
+    prompt_tokens = 0
+    yes_id = getattr(model, "_qwen_yes_id", None)
+    no_id = getattr(model, "_qwen_no_id", None)
+
+    if yes_id is not None and no_id is not None:
+        prefix = (
+            '<|im_start|>system\nJudge whether the Document meets the requirements based on the Query and the '
+            'Instruct provided. Note that the answer can only be "yes" or "no".<|im_end|>\n<|im_start|>user\n'
         )
-    return {"ranked_indices": list(range(len(req.candidates)))}
+        suffix = "<|im_end|>\n<|im_start|>assistant\n<think>\n\n</think>\n\n"
+        prefix_ids = tokenizer.encode(prefix, add_special_tokens=False)
+        suffix_ids = tokenizer.encode(suffix, add_special_tokens=False)
+        rerank_max_tok = max(128, int(os.getenv("RERANKER_MAX_TOKENS", str(RERANKER_MAX_TOKENS))))
+        max_body = max(128, rerank_max_tok - len(prefix_ids) - len(suffix_ids))
+        qwen_bs = max(1, int(os.getenv("QWEN_RERANK_BATCH_SIZE", "2")))
+
+        with torch.inference_mode():
+            for start in range(0, len(candidates), qwen_bs):
+                batch = candidates[start : start + qwen_bs]
+                pair_ids = []
+                for doc in batch:
+                    body = f"<Instruct>: {QWEN_RETRIEVAL_INSTRUCT}\n<Query>: {query}\n<Document>: {doc}"
+                    body_ids = tokenizer.encode(body, add_special_tokens=False)[:max_body]
+                    pair_ids.append(prefix_ids + body_ids + suffix_ids)
+                padded = tokenizer.pad(
+                    {"input_ids": pair_ids},
+                    padding=True,
+                    return_tensors="pt",
+                ).to(model.device)
+                prompt_tokens += int(padded["attention_mask"].sum().item())
+                logits = model(**padded).logits[:, -1, :]
+                true_vec = logits[:, yes_id].float()
+                false_vec = logits[:, no_id].float()
+                stacked = torch.stack([false_vec, true_vec], dim=1)
+                probs = torch.nn.functional.log_softmax(stacked, dim=1)[:, 1].exp()
+                scores.extend(probs.cpu().tolist())
+        return scores, prompt_tokens
+
+    with torch.inference_mode():
+        for start in range(0, len(candidates), RERANKER_BATCH_SIZE):
+            batch = candidates[start:start + RERANKER_BATCH_SIZE]
+            inputs = tokenizer(
+                [query] * len(batch), batch, padding=True, truncation=True,
+                max_length=RERANKER_MAX_TOKENS, return_tensors="pt",
+            ).to(model.device)
+            prompt_tokens += int(inputs["attention_mask"].sum().item())
+            logits = model(**inputs).logits
+            if logits.shape != (len(batch), 1):
+                raise ValueError("Invalid cross-encoder logits shape")
+            scores.extend(logits.float().squeeze(-1).cpu().tolist())
+    return scores, prompt_tokens
+
+
+@app.post("/api/rerank")
+def rerank_endpoint(req: RerankRequest, response: Response = None):
+    active_model = _active_reranker_model()
+    try:
+        with _retrieval_model_lock:
+            model, tokenizer, revision = load_reranker_model()
+            scores, prompt_tokens = score_candidate_pairs(model, tokenizer, req.query, req.candidates)
+        if len(scores) != len(req.candidates) or any(not math.isfinite(score) for score in scores):
+            raise ValueError("Invalid cross-encoder relevance scores")
+    except Exception as exc:
+        print(f"[Worker ERROR] Cross-encoder unavailable: {type(exc).__name__}: {exc}")
+        raise HTTPException(503, detail="Cross-encoder reranker unavailable") from exc
+    ranked = sorted(range(len(scores)), key=scores.__getitem__, reverse=True)
+    _token_headers(response, prompt_tokens)
+    return {"model": active_model, "revision": revision, "scores": scores, "ranked_indices": ranked}
+
+
+def _last_token_pool(last_hidden_states: Any, attention_mask: Any) -> Any:
+    left_padding = bool((attention_mask[:, -1].sum() == attention_mask.shape[0]).item())
+    if left_padding:
+        return last_hidden_states[:, -1]
+    seq_lens = attention_mask.sum(dim=1) - 1
+    batch_idx = torch.arange(last_hidden_states.shape[0], device=last_hidden_states.device)
+    return last_hidden_states[batch_idx, seq_lens]
+
+
+def load_embedding_model():
+    """Load Dense Encoder (`Qwen3-Embedding-8B/4B/0.6B` with MRL-1024 or `BAAI/bge-m3`) on GPU 1."""
+    global _embedding_revision
+    if "embedding" in _models:
+        return _models["embedding"], _tokenizers["embedding"], _embedding_revision
+
+    if torch is None:
+        raise RuntimeError("PyTorch is required to load the embedding model.")
+    from transformers import AutoModel, AutoTokenizer
+
+    active_model = _active_embedding_model()
+    gpu_count = _cuda_device_count()
+    target_gpu = int(os.getenv("EMBEDDING_GPU_INDEX", str(1 if gpu_count >= 2 else 0))) if gpu_count else 0
+    device = f"cuda:{target_gpu}" if gpu_count else "cpu"
+    dtype = torch.float16 if gpu_count else torch.float32
+
+    if _is_qwen3_embedding(active_model):
+        revision = os.getenv("EMBEDDING_REVISION") or _hub_revision(active_model) or hashlib.sha256(active_model.encode("utf-8")).hexdigest()[:40]
+        if not re.fullmatch(r"[a-f0-9]{40}", revision):
+            raise ValueError("EMBEDDING_REVISION must be a full commit SHA")
+        rev_kw = {"revision": revision} if os.getenv("EMBEDDING_REVISION") or _hub_revision(active_model) else {}
+        use_4bit = bool(gpu_count and _should_quantize_4bit(active_model, "EMBEDDING_4BIT"))
+        bnb_cfg = get_bnb_config() if use_4bit else None
+        print(f"[Worker] Loading Qwen3 Dense Embedding '{active_model}' on {device} (4bit={use_4bit}, MRL={EMBEDDING_DIMENSION}d)...")
+        tokenizer = AutoTokenizer.from_pretrained(active_model, padding_side="left", trust_remote_code=True, **rev_kw)
+        if tokenizer.pad_token is None:
+            tokenizer.pad_token = tokenizer.eos_token
+        if bnb_cfg is not None:
+            emb_kwargs = _prepare_t4_quantized_load_kwargs(
+                active_model,
+                target_gpu=target_gpu,
+                bnb_config=bnb_cfg,
+                revision_arg=rev_kw,
+            )
+            model = AutoModel.from_pretrained(active_model, **emb_kwargs)
+        else:
+            model = AutoModel.from_pretrained(
+                active_model, torch_dtype=dtype, trust_remote_code=True, **rev_kw
+            ).to(device)
+        if gpu_count and hasattr(torch.cuda, "empty_cache"):
+            torch.cuda.empty_cache()
+
+        if int(getattr(model.config, "hidden_size", 0)) < EMBEDDING_DIMENSION:
+            raise ValueError("Embedding hidden_size smaller than required Matryoshka dimension")
+
+        skip_lora = os.getenv("SKIP_DRIVE_LORA_BUNDLE", "false").strip().lower() in ("true", "1", "yes")
+        lora_dir = None if skip_lora else (find_weight_path("06_embedding_qwen3") or find_weight_path("06_embedding_lora"))
+        if lora_dir and os.path.isdir(lora_dir):
+            try:
+                from peft import PeftModel
+                model = PeftModel.from_pretrained(model, lora_dir)
+                print(f"[Worker] Attached fine-tuned Embedding LoRA from {lora_dir}")
+            except Exception as exc:
+                print(f"[Worker WARNING] Skipping Embedding LoRA ({exc})")
+
+        model.eval()
+        model._is_qwen3_embedding = True
+        _models["embedding"] = model
+        _tokenizers["embedding"] = tokenizer
+        _embedding_revision = revision
+        return model, tokenizer, revision
+
+    revision = os.getenv("BGE_M3_REVISION", EMBEDDING_REVISION)
+    if not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise ValueError("BGE_M3_REVISION must be a full commit SHA")
+    tokenizer = AutoTokenizer.from_pretrained(active_model, revision=revision)
+    model = AutoModel.from_pretrained(
+        active_model, revision=revision, torch_dtype=dtype, use_safetensors=True,
+    ).to(device)
+    if model.config.hidden_size != EMBEDDING_DIMENSION:
+        raise ValueError("Unexpected BGE-M3 embedding dimension")
+    model.eval()
+    _models["embedding"] = model
+    _tokenizers["embedding"] = tokenizer
+    _embedding_revision = revision
+    return model, tokenizer, revision
+
+
+def encode_dense_embeddings(model, tokenizer, texts: list[str]) -> tuple[list[list[float]], int]:
+    if getattr(model, "_is_qwen3_embedding", False):
+        # Single short input corresponds to a query in RemoteDenseRetriever.rank(); passages arrive in batches or full chunks
+        if len(texts) == 1 and len(texts[0]) <= 360 and "\n|" not in texts[0]:
+            prepared = [f"Instruct: {QWEN_RETRIEVAL_INSTRUCT}\nQuery:{texts[0]}"]
+        else:
+            prepared = list(texts)
+
+        emb_bs = max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "4")))
+        emb_max_tok = max(128, int(os.getenv("EMBEDDING_MAX_TOKENS", str(EMBEDDING_MAX_TOKENS))))
+        all_vecs: list[list[float]] = []
+        total_tokens = 0
+        with torch.inference_mode():
+            for start in range(0, len(prepared), emb_bs):
+                sub = prepared[start : start + emb_bs]
+                inputs = tokenizer(
+                    sub, padding=True, truncation=True, max_length=emb_max_tok, return_tensors="pt",
+                ).to(model.device)
+                total_tokens += int(inputs["attention_mask"].sum().item())
+                hidden = model(**inputs).last_hidden_state
+                pooled = _last_token_pool(hidden, inputs["attention_mask"])[:, :EMBEDDING_DIMENSION].float()
+                normed = torch.nn.functional.normalize(pooled, p=2, dim=1)
+                if not torch.isfinite(normed).all() or (normed.norm(dim=1) == 0).any():
+                    raise ValueError("Invalid Qwen3-Embedding output")
+                all_vecs.extend(normed.cpu().tolist())
+        return all_vecs, total_tokens
+
+    inputs = tokenizer(
+        texts, padding=True, truncation=True, max_length=EMBEDDING_MAX_TOKENS, return_tensors="pt",
+    ).to(model.device)
+    with torch.inference_mode():
+        cls_vectors = model(**inputs).last_hidden_state[:, 0].float()
+        vectors = torch.nn.functional.normalize(cls_vectors, p=2, dim=1)
+        if not torch.isfinite(vectors).all() or (vectors.norm(dim=1) == 0).any():
+            raise ValueError("Invalid BGE-M3 output")
+    return vectors.cpu().tolist(), int(inputs["attention_mask"].sum().item())
 
 
 @app.post("/api/embed")
-def embed_endpoint(req: EmbedRequest):
-    if "embedding" not in _models:
-        raise HTTPException(
-            status_code=501,
-            detail="Capability 'embedding' (06_embedding_bge_m3) chưa được nạp trên worker này.",
-        )
-    return {"embeddings": []}
+def embed_endpoint(req: EmbedRequest, response: Response = None):
+    active_model = _active_embedding_model()
+    try:
+        with _retrieval_model_lock:
+            model, tokenizer, revision = load_embedding_model()
+            embeddings, prompt_tokens = encode_dense_embeddings(model, tokenizer, req.texts)
+    except Exception as exc:
+        print(f"[Worker ERROR] Dense embedding unavailable ({active_model}): {type(exc).__name__}: {exc}")
+        raise HTTPException(503, detail="Dense embedding unavailable") from exc
+    _token_headers(response, prompt_tokens)
+    return {"model": active_model, "revision": revision, "embeddings": embeddings}
 
 
 @app.post("/api/reader/layout")
@@ -895,7 +1314,7 @@ def reader_layout_endpoint(req: ReaderLayoutRequest):
 
 @app.post("/generate")
 @app.post("/api/generate")
-async def generic_generate(req: GenerateRequest):
+async def generic_generate(req: GenerateRequest, response: Response = None):
     out, usage = await run_llm(
         prompt=req.prompt,
         adapter=req.adapter,
@@ -903,4 +1322,5 @@ async def generic_generate(req: GenerateRequest):
         temperature=req.temperature,
         system_prompt=req.system_instruction,
     )
+    _token_headers(response, int((usage or {}).get("prompt_tokens", 0)), int((usage or {}).get("completion_tokens", 0)))
     return {"text": out, "adapter": req.adapter, "usage": usage}

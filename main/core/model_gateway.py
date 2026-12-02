@@ -1,13 +1,14 @@
 """
 Centralized Model Gateway & Provider Policy Registry.
 
-Enforces strict provider isolation across execution modes per AGENT.md (Section 16):
+Enforces provider isolation across execution modes:
   - Official execution modes: cpu_min, cpu_max, gpu_finetune, gpu_max, hybrid, gemini.
-  - Gemini API is permitted ONLY when execution mode is strictly "gemini".
-  - Modes cpu_min, cpu_max, gpu_finetune, gpu_max, and hybrid are
-    strictly forbidden from instantiating Gemini clients/agents, calling Gemini API,
-    or falling back to Gemini on error.
-  - Hybrid mode backend selection is centralized here:
+  - Gemini API is permitted ONLY when execution mode is strictly "gemini", OR when
+    execution mode is "hybrid" with explicit `HYBRID_PROVIDER_PROFILE=gemini_first`
+    specifically for the `planner` role.
+  - Modes cpu_min, cpu_max, gpu_finetune, gpu_max (and default hybrid) are
+    strictly forbidden from calling Gemini API or falling back to Gemini on error.
+  - Hybrid specialist backend selection is centralized here:
       GPU Finetune (gpu_finetune) -> GPU Max (gpu_max) -> Local CPU (zero Gemini).
 """
 
@@ -15,6 +16,7 @@ from __future__ import annotations
 
 from typing import Any, Optional
 
+from core.config import get_run_settings
 from utils.logger import logger
 
 OFFICIAL_EXECUTION_MODES: frozenset[str] = frozenset(
@@ -66,24 +68,35 @@ def validate_execution_mode(mode: Optional[str]) -> str:
     return clean
 
 
-def is_gemini_allowed(mode: Optional[str]) -> bool:
-    """Returns True ONLY if execution mode is strictly 'gemini'."""
-    return _clean_mode(mode) in GEMINI_ALLOWED_MODES
+def is_gemini_allowed(mode: Optional[str], *, role: str = "") -> bool:
+    """
+    Returns True if execution mode is strictly 'gemini', OR if mode is 'hybrid'
+    with explicit `HYBRID_PROVIDER_PROFILE=gemini_first` for role='planner'.
+    """
+    clean = _clean_mode(mode)
+    if clean in GEMINI_ALLOWED_MODES:
+        return True
+    if clean in {"hybrid", "auto", "optimal"} and (role or "").strip().lower() == "planner":
+        profile = str(getattr(get_run_settings(), "HYBRID_PROVIDER_PROFILE", "auto") or "auto").strip().lower()
+        return profile == "gemini_first"
+    return False
 
 
 def assert_provider_allowed(
     provider: str,
     mode: Optional[str],
     caller: str = "",
+    *,
+    role: str = "",
 ) -> None:
     """
-    Validates that `provider` is permitted under `mode`.
+    Validates that `provider` is permitted under `mode` (and optional `role`).
     Raises ProviderPolicyError on any violation.
     """
     clean_provider = (provider or "").strip().lower()
     clean_mode = _clean_mode(mode)
 
-    if clean_provider == "gemini" and clean_mode not in GEMINI_ALLOWED_MODES:
+    if clean_provider == "gemini" and not is_gemini_allowed(clean_mode, role=role):
         ctx = f" (caller={caller})" if caller else ""
         msg = (
             f"Provider policy violation: 'gemini' is strictly forbidden in execution mode "
@@ -97,17 +110,19 @@ def assert_gemini_ready(
     mode: Optional[str],
     api_key: Optional[str],
     caller: str = "",
+    *,
+    role: str = "",
 ) -> None:
     """
     Enforces both policy and configuration checks before any Gemini API call:
-      1. Mode must be strictly 'gemini'.
+      1. Mode (and optional planner role) must be permitted.
       2. GEMINI_API_KEY must be present and non-empty (no silent provider switch).
     """
-    assert_provider_allowed("gemini", mode, caller=caller)
+    assert_provider_allowed("gemini", mode, caller=caller, role=role)
     if not (api_key or "").strip():
         ctx = f" (caller={caller})" if caller else ""
         msg = (
-            f"Gemini configuration error: execution mode is 'gemini' but GEMINI_API_KEY is missing{ctx}. "
+            f"Gemini configuration error: execution mode '{_clean_mode(mode)}' requires GEMINI_API_KEY{ctx}. "
             f"Set GEMINI_API_KEY in environment or settings."
         )
         logger.error(f"[ModelGateway] {msg}")
@@ -139,7 +154,7 @@ def get_hybrid_backend_chain(
     """
     Returns ordered backend candidates for Hybrid mode:
       GPU Finetune -> GPU Max (where supported) -> Local CPU.
-    Gemini is NEVER included in any Hybrid chain.
+    Gemini is NEVER included in specialist Hybrid chains.
     """
     safe_caps = caps or {}
     clean_stage = (stage or "general").strip().lower()
@@ -152,7 +167,6 @@ def get_hybrid_backend_chain(
         if _is_gpu_max_online(safe_caps):
             chain.append("gpu_max")
 
-    # Local CPU is always available as deterministic/local fallback in Hybrid mode.
     chain.append("cpu_max")
     return chain
 
@@ -175,24 +189,28 @@ class ModelGateway:
     def validate_execution_mode(self, mode: Optional[str]) -> str:
         return validate_execution_mode(mode)
 
-    def is_gemini_allowed(self, mode: Optional[str]) -> bool:
-        return is_gemini_allowed(mode)
+    def is_gemini_allowed(self, mode: Optional[str], *, role: str = "") -> bool:
+        return is_gemini_allowed(mode, role=role)
 
     def assert_provider_allowed(
         self,
         provider: str,
         mode: Optional[str],
         caller: str = "",
+        *,
+        role: str = "",
     ) -> None:
-        assert_provider_allowed(provider, mode, caller=caller)
+        assert_provider_allowed(provider, mode, caller=caller, role=role)
 
     def assert_gemini_ready(
         self,
         mode: Optional[str],
         api_key: Optional[str],
         caller: str = "",
+        *,
+        role: str = "",
     ) -> None:
-        assert_gemini_ready(mode, api_key, caller=caller)
+        assert_gemini_ready(mode, api_key, caller=caller, role=role)
 
     def guard_agent_instantiation(
         self,
