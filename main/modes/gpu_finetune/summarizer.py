@@ -169,6 +169,9 @@ def _sanitize_answer_prose(text: str) -> str:
 
     cleaned = re.sub(r"\b(?:doc|gemini)_[a-f0-9]{6,12}_([A-Za-z0-9À-ỹ_.-]+)", _clean_doc_id, text)
     cleaned = re.sub(r"\b([A-Za-z0-9À-ỹ _.-]+?)_p\d+_c\d+\b", r"\1", cleaned)
+    # Repair accidental newline splits inside decimal numbers (e.g. "43.\n\n5") or before years ("WMT\n\n2014")
+    cleaned = re.sub(r"(\d+)\.\s*\n+\s*(\d+)\b", r"\1.\2", cleaned)
+    cleaned = re.sub(r"\b(WMT|BLEU|EM|F1|ROUGE|GPT|BERT|T5|LLaMA)\s*\n+\s*(\d{4}|\d+(?:\.\d+)?)\b", r"\1 \2", cleaned)
     for rx in _PROMPT_LEAK_REGEXES:
         cleaned = rx.sub("", cleaned)
 
@@ -592,7 +595,7 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                             "context": context_str,
                             "claims": critic_claims,
                             "adapter": "critic",
-                            "max_tokens": 256,
+                            "max_tokens": 96,
                         },
                         fallback_prompt=f"Context:\n{context_str}\n\nQuestion: {clean_q}\nAnswer:\n{current_answer}\nClaims: {critic_claims}",
                         fallback_system="",
