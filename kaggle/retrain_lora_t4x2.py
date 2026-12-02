@@ -387,6 +387,8 @@ def _run_post_eval_on_model(model: Any, tokenizer: Any, target_name: str) -> Dic
     import torch
     from agents.agent3_summarizer.components.prose_style import build_adaptive_generation_prompt
 
+    if hasattr(model, "gradient_checkpointing_disable"):
+        model.gradient_checkpointing_disable()
     model.eval()
     if hasattr(model, "config"):
         model.config.use_cache = True
