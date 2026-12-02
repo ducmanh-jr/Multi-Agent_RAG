@@ -244,3 +244,43 @@ def test_scanned_equation_page_ocr_and_gemini_blocked():
     ocr_res = read_figure(png, "What equation is shown?", mode="gpu_finetune")
     assert isinstance(ocr_res, dict)
     assert ocr_res.get("method") in ("ocr", "unavailable")
+
+
+def test_prose_style_forces_vietnamese_for_pdf_input():
+    from agents.agent3_summarizer.components.prose_style import build_adaptive_generation_prompt
+
+    sys_p, user_p, _max_tok, is_vi = build_adaptive_generation_prompt(
+        "What are the main advantages of Multi-Head Attention?",
+        "[1] Multi-head attention allows the model to jointly attend...",
+        force_vietnamese=True,
+    )
+    assert is_vi is True
+    assert "TIẾNG VIỆT" in user_p
+    assert "Bắt đầu câu trả lời bằng tiếng Việt" in user_p
+    assert "Trợ lý AI" in sys_p
+
+
+def test_run_status_exposes_partial_answer_while_processing(monkeypatch):
+    from api import app as api_app
+
+    sample_processing = {
+        "run_id": "run_stream_1",
+        "session_id": "sess_1",
+        "question": "Test streaming",
+        "status": "processing",
+        "final_report": "Đoạn trả lời tạm thời...",
+        "reasoning_trace": [],
+        "steps_completed": ["retriever", "summarizer"],
+        "sources_used": [],
+    }
+    monkeypatch.setattr(api_app.db, "get_run", lambda _rid: dict(sample_processing))
+    res_proc = api_app.get_run_status("run_stream_1")
+    assert res_proc["status"] == "processing"
+    assert res_proc["partial_answer"] == "Đoạn trả lời tạm thời..."
+
+    sample_done = {**sample_processing, "status": "completed", "final_report": "Báo cáo hoàn chỉnh"}
+    monkeypatch.setattr(api_app.db, "get_run", lambda _rid: dict(sample_done))
+    res_done = api_app.get_run_status("run_stream_1")
+    assert res_done["status"] == "completed"
+    assert res_done["partial_answer"] is None
+    assert res_done["final_report"] == "Báo cáo hoàn chỉnh"
