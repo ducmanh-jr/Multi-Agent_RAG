@@ -1984,9 +1984,33 @@ document.addEventListener("DOMContentLoaded", () => {
                 const pageNo = (ev && (ev.page || ev.page_no)) || btn.dataset.page || 1;
                 const targetDocId = btn.dataset.doc || (ev && (ev.doc_id || ev.document_id)) || state.selectedDocId;
                 const quote = (ev && (ev.quote || ev.text)) || btn.title || "";
-                jumpToPdfPage(pageNo, targetDocId, quote);
+                const regs = (ev && Array.isArray(ev.regions) && ev.regions.length) ? ev.regions : (ev && Array.isArray(ev.bbox) && ev.bbox.length >= 4 ? [{ page: pageNo, bbox: ev.bbox }] : null);
+                jumpToPdfPage(pageNo, targetDocId, quote, regs);
               });
             });
+            const respFigures = (data && data.result && Array.isArray(data.result.figures) ? data.result.figures : (data && Array.isArray(data.figures) ? data.figures : []));
+            if (respFigures.length > 0) {
+              const figGallery = document.createElement("div");
+              figGallery.className = "figures-gallery-box";
+              figGallery.innerHTML = `<div class="figures-gallery-title">Hình ảnh & Sơ đồ trích xuất (${respFigures.length})</div><div class="figures-gallery-grid">${respFigures.map((f, idx) => `
+                <div class="figure-card-item" data-fidx="${idx}" title="Nhấn để xem trên PDF">
+                  ${(f.image_url || f.url) ? `<img src="${escapeHtml(f.image_url || f.url)}" alt="${escapeHtml(f.label || "Figure")}" loading="lazy" />` : ""}
+                  <div class="figure-card-meta"><strong>${escapeHtml(f.label || "Hình")}</strong> · Trang ${f.page || f.page_no || 1}</div>
+                  ${f.caption ? `<div class="figure-card-caption">${escapeHtml(f.caption)}</div>` : ""}
+                </div>
+              `).join("")}</div>`;
+              figGallery.querySelectorAll(".figure-card-item").forEach(card => {
+                card.addEventListener("click", () => {
+                  const fig = respFigures[parseInt(card.dataset.fidx, 10)];
+                  if (!fig) return;
+                  const pNo = fig.page || fig.page_no || 1;
+                  const dId = fig.document_id || state.selectedDocId;
+                  const regs = Array.isArray(fig.bbox) && fig.bbox.length >= 4 ? [{ page: pNo, bbox: fig.bbox }] : null;
+                  jumpToPdfPage(pNo, dId, fig.caption || fig.label || "", regs);
+                });
+              });
+              reportPane.appendChild(figGallery);
+            }
           } catch (e) { console.warn("sidecarReportPane render:", e); }
         }
       }
@@ -2374,7 +2398,8 @@ document.addEventListener("DOMContentLoaded", () => {
         const pageNum = ev ? (ev.page || ev.page_no || 1) : 1;
         const docId = ev ? (ev.doc_id || ev.document_id || state.selectedDocId) : state.selectedDocId;
         const quote = ev ? (ev.quote || ev.text || "") : "";
-        jumpToPdfPage(pageNum, docId, quote);
+        const regs = (ev && Array.isArray(ev.regions) && ev.regions.length) ? ev.regions : (ev && Array.isArray(ev.bbox) && ev.bbox.length >= 4 ? [{ page: pageNum, bbox: ev.bbox }] : null);
+        jumpToPdfPage(pageNum, docId, quote, regs);
       });
     });
   }
@@ -2442,7 +2467,9 @@ document.addEventListener("DOMContentLoaded", () => {
     return docs[0] || null;
   }
 
-  async function renderPdfWithHighlight(docFileUrl, pageNo, highlightText = null) {
+  let currentHighlightRegions = null;
+
+  async function renderPdfWithHighlight(docFileUrl, pageNo, highlightText = null, regions = null) {
     const pdfjsContainer = document.getElementById("pdfjsContainer");
     const pdfjsToolbar = document.getElementById("pdfjsToolbar");
     const pdfWrapper = document.getElementById("pdfFrameWrapper");
@@ -2536,6 +2563,32 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // 3. Apply soft transparent blue highlight overlay on matching spans
       applyBlueHighlightOnTextLayer(textLayerDiv, highlightText);
+
+      // 4. Apply coordinate-backed BBox highlight overlay (figures, tables, equations)
+      if (pageWrapper) {
+        pageWrapper.querySelectorAll(".pdf-bbox-highlight").forEach(el => el.remove());
+        if (regions !== null) currentHighlightRegions = Array.isArray(regions) ? regions : null;
+        if (Array.isArray(currentHighlightRegions) && currentHighlightRegions.length > 0) {
+          let firstBoxEl = null;
+          for (const reg of currentHighlightRegions) {
+            const regPage = parseInt(reg.page || reg.page_no || currentPdfPage, 10);
+            if (regPage !== currentPdfPage || !Array.isArray(reg.bbox) || reg.bbox.length < 4) continue;
+            const [x0, y0, x1, y1] = reg.bbox.map(Number);
+            if ([x0, y0, x1, y1].some(Number.isNaN) || x1 <= x0 || y1 <= y0) continue;
+            const box = document.createElement("div");
+            box.className = "pdf-bbox-highlight";
+            box.style.left = `${x0 * viewport.scale}px`;
+            box.style.top = `${y0 * viewport.scale}px`;
+            box.style.width = `${(x1 - x0) * viewport.scale}px`;
+            box.style.height = `${(y1 - y0) * viewport.scale}px`;
+            pageWrapper.appendChild(box);
+            if (!firstBoxEl) firstBoxEl = box;
+          }
+          if (firstBoxEl) {
+            setTimeout(() => { firstBoxEl.scrollIntoView({ behavior: "smooth", block: "center" }); }, 100);
+          }
+        }
+      }
 
       // Show PDF.js view and ensure native iframe stays hidden
       if (pdfWrapper) pdfWrapper.style.display = "none";
@@ -2665,7 +2718,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // ==================== JUMP TO EXACT PDF PAGE ====================
-  async function jumpToPdfPage(pageNo = 1, docId = null, highlightText = null) {
+  async function jumpToPdfPage(pageNo = 1, docId = null, highlightText = null, regions = null) {
     openSidecar();
     switchSidecarTab("pdfViewerTab");
 
@@ -2701,8 +2754,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const mdViewer = document.getElementById("docMdViewer");
     if (mdViewer) mdViewer.style.display = "none";
 
-    // Attempt interactive PDF.js rendering with Blue Highlight
-    const renderedPdfjs = await renderPdfWithHighlight(docFileUrl, p, highlightText);
+    // Attempt interactive PDF.js rendering with Blue Highlight & BBox Overlay
+    const renderedPdfjs = await renderPdfWithHighlight(docFileUrl, p, highlightText, regions);
     if (renderedPdfjs) {
       const pdfWrapper = document.getElementById("pdfFrameWrapper");
       if (pdfWrapper) pdfWrapper.style.display = "none";

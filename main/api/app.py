@@ -1260,6 +1260,22 @@ def get_document_file(doc_id: str):
     return FileResponse(file_path, filename=name or "document", media_type=media_type, content_disposition_type="inline")
 
 
+@app.get("/api/documents/{doc_id}/figures/{figure_id}")
+def get_document_figure(doc_id: str, figure_id: str):
+    from fastapi.responses import Response
+    from core.pdf_figures import render_pdf_figure
+
+    doc = db.get_document(doc_id)
+    path = (doc or {}).get("path", "")
+    if not doc or not path or not os.path.exists(path):
+        raise HTTPException(status_code=404, detail="Document file not found")
+    try:
+        png = render_pdf_figure(path, figure_id)
+    except (KeyError, OSError, ValueError, RuntimeError):
+        raise HTTPException(status_code=404, detail="Figure not found in the current PDF")
+    return Response(png, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+
+
 
 
 
@@ -1801,13 +1817,39 @@ def get_run_status(run_id: str):
 
                 "chunk_id": f"ch_{i}",
 
-                "regions": [],
+                "bbox": s.get("bbox") if isinstance(s, dict) else None,
+
+                "regions": (
+                    s.get("regions")
+                    if isinstance(s, dict) and isinstance(s.get("regions"), list) and s.get("regions")
+                    else (
+                        [{"page": page_no, "bbox": s["bbox"]}]
+                        if isinstance(s, dict) and isinstance(s.get("bbox"), (list, tuple)) and len(s["bbox"]) >= 4
+                        else []
+                    )
+                ),
 
             })
 
             retrieved_list.append({"id": f"ch_{i}", "text": quote})
 
+        all_docs = db.list_documents()
+        doc_id_val_res = run_record.get("document_id")
+        selected_paths = [
+            d.get("path") for d in all_docs
+            if d.get("path") and (not doc_id_val_res or d.get("id") == doc_id_val_res)
+        ]
+        try:
+            from api.figures import answer_figures, pin_answer_figures
+            from api.citations import citation_references
+            from core.citation_audit import get_citation_audit
 
+            pin_answer_figures(traces, all_docs, selected_paths)
+            run_figures = answer_figures(traces)
+            run_cit_refs = citation_references(traces, spans, all_docs)
+            run_cit_audit = get_citation_audit(traces)
+        except Exception:
+            run_figures, run_cit_refs, run_cit_audit = [], [], {}
 
         result = {
 
@@ -1848,6 +1890,12 @@ def get_run_status(run_id: str):
             "events": events,
 
             "coverage": [],
+
+            "figures": run_figures,
+
+            "citation_references": run_cit_refs,
+
+            "citation_audit": run_cit_audit,
 
             "stop_reason": "completed" if run_record.get("status") == "completed" else "budget_exhausted",
 
@@ -2462,6 +2510,22 @@ async def execute_direct_research(req: DirectResearchRequest):
 
     )
 
+    trace_out = final_state.get("reasoning_trace", []) or []
+    spans_out = final_state.get("evidence_spans", []) or []
+    all_docs = db.list_documents()
+    selected_paths = [req.pdf_path] if req.pdf_path else [d.get("path") for d in all_docs if d.get("path")]
+    try:
+        from api.figures import answer_figures, pin_answer_figures
+        from api.citations import citation_references
+        from core.citation_audit import get_citation_audit
+
+        pin_answer_figures(trace_out, all_docs, selected_paths)
+        figs_out = answer_figures(trace_out)
+        cit_refs_out = citation_references(trace_out, spans_out, all_docs)
+        cit_audit_out = get_citation_audit(trace_out)
+    except Exception:
+        figs_out, cit_refs_out, cit_audit_out = [], [], {}
+
     return {
 
         "query": req.query,
@@ -2476,11 +2540,17 @@ async def execute_direct_research(req: DirectResearchRequest):
 
         "rejected_claims": final_state.get("rejected_claims", []),
 
-        "evidence_spans": final_state.get("evidence_spans", []),
+        "evidence_spans": spans_out,
 
         "retrieved_docs": final_state.get("retrieved_docs", []),
 
-        "reasoning_trace": final_state.get("reasoning_trace", []),
+        "reasoning_trace": trace_out,
+
+        "figures": figs_out,
+
+        "citation_references": cit_refs_out,
+
+        "citation_audit": cit_audit_out,
 
     }
 
