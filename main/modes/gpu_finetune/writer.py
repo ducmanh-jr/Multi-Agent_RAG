@@ -167,7 +167,7 @@ class GPUFinetuneWriterAgent(BaseAgent):
                         "claims": verified_claims,
                         "adapter": "writer",
                         "language": "vi" if is_vi_query else "en",
-                        "max_tokens": 550,
+                        "max_tokens": 1150,
                     },
                     fallback_prompt=prompt,
                     fallback_system="",
@@ -206,6 +206,12 @@ class GPUFinetuneWriterAgent(BaseAgent):
         }
         if not final_report:
             final_report, report_data = compile_academic_report_payload(norm_state)  # type: ignore[arg-type]
+
+        try:
+            from agents.agent3_summarizer.components.prose_style import sanitize_summarizer_answer
+            final_report = sanitize_summarizer_answer(final_report)
+        except Exception:
+            pass
 
         # Strip raw doc_<hex>_..._pN_cM identifiers from final_report prose & references
         final_report = re.sub(

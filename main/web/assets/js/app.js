@@ -487,7 +487,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  function resetToWelcomeScreen() {
+  function resetToWelcomeScreen(preserveDocs = false) {
     clearActivePolling();
     clearActiveTimer();
     messageFeed.innerHTML = "";
@@ -498,20 +498,22 @@ document.addEventListener("DOMContentLoaded", () => {
     state.activeRunId = null;
     state.activeSessionId = null;
     state.currentEvidence = [];
-    state.selectedDocId = null;
+    if (!preserveDocs) {
+      state.selectedDocId = null;
+    }
     localStorage.removeItem("researchdesk_active_run");
     localStorage.removeItem("researchdesk_active_session");
     updateSidecarEvidence([]);
     
-    // Uncheck all document checkboxes
-    if (docList) {
+    // Uncheck all document checkboxes only when not preserving current document selection
+    if (!preserveDocs && docList) {
       docList.querySelectorAll(".doc-item").forEach(d => {
         d.classList.remove("selected");
         const chk = d.querySelector("input[type='checkbox']");
         if (chk) chk.checked = false;
       });
     }
-    if (activeDocName) {
+    if (activeDocName && !preserveDocs) {
       activeDocName.innerHTML = state.autoScout ? '<span style="color:#1d4ed8; font-weight:600">Auto-Scout (ArXiv Toàn Cầu)</span>' : 'Chưa chọn tài liệu';
     }
     if (chatHistoryList) {
@@ -2074,6 +2076,7 @@ document.addEventListener("DOMContentLoaded", () => {
           .replace(/(?:^|\n)\s*---\s*\n+\s*(?:\*\*|#{1,4}\s*)?(?:Nguồn trích dẫn(?:\s*PDF)?|Trích dẫn từ tài liệu nguồn|Danh mục Tài liệu Trích dẫn|Evidence References|References)[\s\S]*$/i, "")
           .replace(/(?:^|\n)\s*(?:\*\*|#{1,4}\s*)?(?:Nguồn trích dẫn(?:\s*PDF)?|Trích dẫn từ tài liệu nguồn|Danh mục Tài liệu Trích dẫn|Evidence References|References)(?:\*\*)?[\s:]*[\s\S]*$/i, "")
           .replace(/(?:^|\n)\s*Trích dẫn\s+\[\d+\][\s\S]*$/i, "")
+          .replace(/(?:^|\n)\s*Trích dẫn\s*:[\s\S]*$/i, "")
           .replace(/(?:^|\n)\s*(?:>\s*)?(?:\*\*|#{1,4}\s*)?Hình ảnh trích xuất:(?:\*\*)?[^\n]*\n*/gi, "\n")
           .replace(/,?\s*(?:như|theo)\s+mô tả trong[^.\n]*?\bcủa\s+\[\d+\](?:\s*(?:,|và)\s*\[\d+\])*\s*/gi, "")
           .replace(/\s*\bcủa\s+\[\d+\](?:\s*(?:,|và)\s*\[\d+\])*/gi, "")
@@ -3279,7 +3282,7 @@ document.addEventListener("DOMContentLoaded", () => {
       localStorage.removeItem("researchdesk_active_run");
       localStorage.removeItem("researchdesk_active_session");
       renderDocuments();
-      resetToWelcomeScreen();
+      resetToWelcomeScreen(true);
     });
   }
 

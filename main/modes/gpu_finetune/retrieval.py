@@ -244,6 +244,27 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
             if target_page_chunks:
                 fused_docs = target_page_chunks
                 self.logger.info(f"[GPU Finetune Retrieval] Strictly scoped to {len(fused_docs)} chunks from target page {req_page}")
+        elif target_markers and pdf_chunks:
+            # 5.2 Final Explicit Table Marker Pin (e.g. "Table 1" / "Bảng 1"): ensure exact table & caption chunks survive reranking
+            marker_hits = []
+            for c in pdf_chunks:
+                txt_l = str(c.get("text") or "").lower()
+                hits = sum(1 for m in target_markers if m.lower() in txt_l)
+                if hits > 0:
+                    has_md_tbl = 1 if ("|" in txt_l and "---" in txt_l) else 0
+                    marker_hits.append((hits, has_md_tbl, c))
+            if marker_hits:
+                marker_hits.sort(key=lambda x: (x[0], x[1]), reverse=True)
+                pinned = [c for _, _, c in marker_hits[:3]]
+                # Also include any extracted Markdown table on the same page(s) as the matching caption
+                pinned_pages = {int(c.get("page_no") or 0) for c in pinned if c.get("page_no")}
+                for c in pdf_chunks:
+                    txt_l = str(c.get("text") or "").lower()
+                    if int(c.get("page_no") or 0) in pinned_pages and ("|" in txt_l and "---" in txt_l) and c not in pinned:
+                        pinned.append(c)
+                existing_ids = {d.get("id") for d in pinned}
+                fused_docs = pinned + [d for d in fused_docs if d.get("id") not in existing_ids]
+                self.logger.info(f"[GPU Finetune Retrieval] Pinned {len(pinned)} table chunks from pages {sorted(pinned_pages)}")
 
         # Deduplicate seen chunks via shared seen_chunks engine
         dedup_res = apply_seen_chunks_dedup(
