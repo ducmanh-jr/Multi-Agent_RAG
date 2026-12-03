@@ -17,9 +17,16 @@ _STOPWORDS = {
 }
 
 
+_LABEL_NUM_RE = re.compile(
+    r"\b(?:thí dụ|thi du|ví dụ|vi du|bài|bai|câu|cau|mục|muc|phần|phan|hình|hinh|trang|bảng|bang|figure|fig\.?|example|section|page)\s*\d+(?:[.,]\d+)?\b",
+    re.IGNORECASE,
+)
+
+
 def _extract_numbers(text: str) -> list[str]:
+    cleaned = _LABEL_NUM_RE.sub(" ", text or "")
     seen: list[str] = []
-    for m in _NUM_RE.findall(text or ""):
+    for m in _NUM_RE.findall(cleaned):
         norm = m.replace(",", ".")
         if norm not in seen:
             seen.append(norm)
@@ -75,6 +82,16 @@ def detect_number_drift(query: str, source_units: list[Any]) -> dict[str, Any]:
     q_unit = _extract_unit_numbers(query)
     s_unit = _extract_unit_numbers(best_unit_text)
     q_set, s_set = set(q_nums), set(s_nums)
+    # If every unit-bearing number in the query already exists in the source text, it is not a drift
+    if q_unit and all(n in s_set for n, _ in q_unit):
+        return {
+            "has_drift": False,
+            "query_numbers": q_nums,
+            "source_numbers": s_nums,
+            "added_in_query": [],
+            "replaced_from_source": [],
+            "overlap_terms": best_overlap,
+        }
     added_unit = [f"{n} {u}" for n, u in q_unit if n not in s_set]
     replaced_unit = [f"{n} {u}" for n, u in s_unit if n not in q_set and any(u == qu for _, qu in q_unit)]
 

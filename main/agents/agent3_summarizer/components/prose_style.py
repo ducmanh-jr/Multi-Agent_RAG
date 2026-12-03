@@ -122,6 +122,24 @@ def sanitize_answer_prose(text: str) -> str:
             prefix = prefix[:last_nl].rstrip()
         res = prefix
     res = re.sub(r"[ \t]{2,}", " ", res)
+    # Prevent inline subtraction wrapped across a newline (e.g. "ED = 492\n- x") from becoming a Markdown bullet
+    res = re.sub(r"(\d+|[A-Za-z)])[ \t]*\n[ \t]*-[ \t]*([A-Za-z0-9(])", r"\1 - \2", res)
+    # Rejoin alphanumeric identifiers split before a trailing digit+period (e.g. "minimap\n\n2." -> "minimap2.", "B\n\n1." -> "B1.")
+    res = re.sub(r"\b([A-Za-zÀ-ỹ]+)[ \t]*\n{1,2}[ \t]*(\d+)\.[ \t]*", r"\1\2. ", res)
+    # Fix common mixed-language typos from 7B decoding
+    for bad_phrase, good_phrase in (
+        ("Diagramm", "Sơ đồ"),
+        ("đạo hàm parital", "đạo hàm riêng"),
+        ("giá trị extremum", "giá trị cực trị"),
+        ("cao-dimensional", "nhiều chiều"),
+    ):
+        res = re.sub(re.escape(bad_phrase), good_phrase, res, flags=re.IGNORECASE)
+    # If truncated mid-clause at max_tokens (ending in ',' or ';'), trim back to last complete sentence
+    if len(res) > 220 and re.search(r"[,;]\s*$", res):
+        last_end = max(res.rfind(". "), res.rfind(".\n"), res.rfind("$$"), res.rfind("\\]"))
+        if last_end > len(res) * 0.55:
+            end_offset = 1 if res[last_end] == "." else 2
+            res = res[: last_end + end_offset].strip()
     res = re.sub(r"\n{3,}", "\n\n", res)
     res = remove_orphaned_headings(res)
     return res.strip()
@@ -171,9 +189,9 @@ def build_adaptive_generation_prompt(
     )
     format_rules = [
         lang_rule,
-        "- Giữ nguyên thuật ngữ chuyên ngành tiếng Anh, tên chỉ thị và ký hiệu toán học."
+        "- Giữ nguyên thuật ngữ chuyên ngành tiếng Anh, tên chỉ thị và ký hiệu toán học; không ghép từ nửa Anh-Việt (như 'cao-dimensional', 'giá trị extremum') và không tự mâu thuẫn giữa phần đầu với phần kết luận."
         if is_vi_target
-        else "- Preserve technical terms, directives, and mathematical notation accurately.",
+        else "- Preserve technical terms, directives, and mathematical notation accurately without self-contradiction.",
         "- Gắn trích dẫn [1], [2] ở cuối câu/đoạn theo đúng số đoạn nguồn."
         if is_vi_target
         else "- Attach inline citations [1], [2] matching the numbered source passages.",
@@ -198,28 +216,28 @@ def build_adaptive_generation_prompt(
             if is_vi_target
             else "- Present a clear Markdown comparison table across criteria, followed by a brief 1–2 sentence conclusion."
         )
-        gen_max_tokens = 420
+        gen_max_tokens = 680
     elif is_procedure_q:
         format_rules.append(
             "- Trình bày theo các bước/mục đánh số (1., 2., 3., ...) rõ ràng."
             if is_vi_target
             else "- Present as a clear numbered list (1., 2., 3., ...)."
         )
-        gen_max_tokens = 360
+        gen_max_tokens = 620
     elif is_broad_q:
         format_rules.append(
             "- Tổng hợp có cấu trúc rõ ràng (Mục tiêu → Phương pháp/Kiến trúc → Kết quả chính → Hạn chế) nhưng cô đọng, không chép nguyên văn đoạn dài."
             if is_vi_target
             else "- Synthesize cleanly (Objective → Method/Architecture → Key Results → Limitations) concisely without verbatim copying."
         )
-        gen_max_tokens = 420
+        gen_max_tokens = 680
     else:
         format_rules.append(
             "- Trả lời trực diện, tự nhiên như đang trao đổi chuyên môn (viết đoạn văn mạch lạc hoặc gạch ý ngắn nếu cần, không gò bó vào khuôn mẫu đánh số cứng nhắc)."
             if is_vi_target
             else "- Answer directly and naturally in clear prose (use short bullets only if helpful, avoid rigid boilerplate headings)."
         )
-        gen_max_tokens = 360 if (is_config_q or is_math_q) else 280
+        gen_max_tokens = 680 if (is_config_q or is_math_q) else 420
 
     if is_config_q:
         format_rules.append("- Đặt các khối cấu hình kỹ thuật trong code block chuẩn (```nginx ... ```) và giữ nguyên tên tham số (weight, max_fails, fail_timeout, server, listen, server_name, proxy_pass, proxy_set_header).")
@@ -234,7 +252,7 @@ def build_adaptive_generation_prompt(
         src_nums = ", ".join(number_drift.get("replaced_from_source") or []) or "số liệu gốc"
         qry_nums = ", ".join(number_drift.get("added_in_query") or []) or "số liệu mới"
         format_rules.append(
-            f"- LƯU Ý LỆCH SỐ LIỆU: Mở đầu bằng đúng 1 câu: 'Tôi tìm thấy bài toán tương đương trong tài liệu nhưng khác số liệu (tài liệu gốc dùng {src_nums}, câu hỏi của bạn dùng {qry_nums}).' Không chép lại toàn bộ đề bài dài dòng; giữ đầy đủ mọi giai đoạn/bước (Giai đoạn 1, Giai đoạn 2, Giai đoạn 3 nếu có), thiết lập phương trình theo đúng phương pháp trong tài liệu bằng LaTeX chuẩn, giải trọn vẹn tới kết quả cuối cùng và kiểm tra điều kiện ràng buộc. Nếu cần tính toán/giải phương trình/tìm cực trị chính xác, bạn có thể viết 1 khối `[SYMPY] ... [/SYMPY]` (dùng `sp, Symbol, solve, diff, sqrt, Rational, simplify, N`) để hệ thống thực thi và trả về giá trị kiểm chứng."
+            f"- LƯU Ý LỆCH SỐ LIỆU: Mở đầu bằng đúng 1 câu: 'Tôi tìm thấy bài toán tương đương trong tài liệu nhưng khác số liệu (tài liệu gốc dùng {src_nums}, câu hỏi của bạn dùng {qry_nums}).' Không chép lại toàn bộ đề bài dài dòng; giữ đầy đủ mọi giai đoạn/bước (Giai đoạn 1, Giai đoạn 2, Giai đoạn 3 nếu có), thiết lập phương trình theo đúng phương pháp trong tài liệu bằng LaTeX chuẩn, giải trọn vẹn tới kết quả cuối cùng và kiểm tra điều kiện ràng buộc. Để tính toán/giải phương trình chính xác, đặt phép tính trong 1 khối `[SYMPY]...[/SYMPY]` (ví dụ: `[SYMPY] x = Symbol('x', positive=True); result = solve(x**2 - 4, x) [/SYMPY]`)."
         )
         gen_max_tokens = max(gen_max_tokens, 1200)
     elif is_word_problem:

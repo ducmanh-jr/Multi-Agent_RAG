@@ -1916,11 +1916,12 @@ document.addEventListener("DOMContentLoaded", () => {
     await submitQuery(`Phân tích chuyên sâu và thẩm định học thuật bài báo: ${paperTitle}`);
   }
 
-  // ==================== 5B. STREAMING PREVIEW ====================
-  function updateStreamingPreview(messageCard, rawText) {
-    if (!messageCard || !rawText) return;
-    const container = messageCard.querySelector(".agent-response-container");
-    if (!container) return;
+  // ==================== 5B. STREAMING PREVIEW (disabled per user preference) ====================
+  function updateStreamingPreview(messageCard, _rawText) {
+    if (!messageCard) return;
+    const existing = messageCard.querySelector(".streaming-answer-preview");
+    if (existing) existing.remove();
+    return;
 
     let preview = container.querySelector(".streaming-answer-preview");
     if (!preview) {
@@ -2214,7 +2215,7 @@ document.addEventListener("DOMContentLoaded", () => {
               </div>
             </div>
             <div class="chat-action-right">
-              <button type="button" class="toggle-cited-view-btn" id="toggleCitedViewBtn" style="font-size:11.5px; font-weight:500; color:#18181b; background:#ffffff; border:1px solid #d4d4d8; padding:4px 10px; border-radius:14px; cursor:pointer; transition:all 0.15s;">Xem câu trả lời cùng nguồn</button>
+              <button type="button" class="toggle-cited-view-btn" id="toggleCitedViewBtn" style="font-size:11.5px; font-weight:500; color:#18181b; background:#ffffff; border:1px solid #d4d4d8; padding:4px 10px; border-radius:14px; cursor:pointer; transition:all 0.15s; white-space:nowrap; flex-shrink:0;">Xem câu trả lời cùng nguồn</button>
             </div>
           </div>
 
@@ -2777,11 +2778,13 @@ document.addEventListener("DOMContentLoaded", () => {
       if (pageWrapper) {
         pageWrapper.style.width = `${viewport.width}px`;
         pageWrapper.style.height = `${viewport.height}px`;
+        pageWrapper.style.setProperty("--scale-factor", String(viewport.scale));
       }
 
       textLayerDiv.innerHTML = "";
       textLayerDiv.style.width = `${viewport.width}px`;
       textLayerDiv.style.height = `${viewport.height}px`;
+      textLayerDiv.style.setProperty("--scale-factor", String(viewport.scale));
 
       // 1. Render canvas with cancellation guard
       activePdfCanvasTask = page.render({ canvasContext: ctx, viewport });
@@ -3268,13 +3271,11 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  // Click "Mới" Button -> Reset session & clear active run
+  // Click "Mới" Button -> Reset session & clear active run (preserve selected document checkboxes)
   if (newChatBtn) {
     newChatBtn.addEventListener("click", () => {
       state.activeSessionId = null;
       state.activeRunId = null;
-      state.checkedDocIds.clear();
-      state.selectedDocId = null;
       localStorage.removeItem("researchdesk_active_run");
       localStorage.removeItem("researchdesk_active_session");
       renderDocuments();
@@ -4276,7 +4277,7 @@ document.addEventListener("DOMContentLoaded", () => {
       textNodes.forEach(tn => {
         const val = tn.nodeValue;
         let changed = false;
-        const replaced = val.replace(/\[(\d+)\](?:\s*\(\s*Trang\s*\d+\s*\))?/gi, (match, num, offset, fullStr) => {
+        const replaced = val.replace(/\[(\d+)\](?:\s*\(\s*Trang\s*\d+\s*\))?([ \t]+)([.,;:!?])/g, "[$1]$3").replace(/\[(\d+)\](?:\s*\(\s*Trang\s*\d+\s*\))?/gi, (match, num, offset, fullStr) => {
           const prevCh = offset > 0 ? fullStr[offset - 1] : "";
           const nextCh = fullStr[offset + match.length] || "";
           if (prevCh === "]" || nextCh === "[") return match;
