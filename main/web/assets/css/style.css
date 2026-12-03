@@ -549,6 +549,9 @@ body {
   border-radius: 8px;
   box-shadow: 0 1px 3px rgba(0, 0, 0, 0.04);
 }
+.chat-messages, .chat-thread {
+  padding-top: 56px !important;
+}
 
 .layout-toggle-btn {
   display: inline-flex;

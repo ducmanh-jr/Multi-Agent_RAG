@@ -631,7 +631,7 @@ def draft_visual_answer(state: AgentState, mode: str | None = None) -> dict:
             unverified = ", ".join(str(n) for n in cross_check["unverified_numbers"][:8])
             note_msg = (
                 f"Lưu ý đối chiếu ảnh–chữ: các giá trị ({_plain(unverified)}) chỉ đọc/ước lượng từ pixel ảnh, "
-                "chưa có trong phần chữ gốc/chú thích PDF — vui lòng kiểm tra trực tiếp trên hình bên dưới."
+                "chưa có trong phần chữ gốc/chú thích PDF — vui lòng kiểm tra trực tiếp trên hình minh họa."
             )
             cross_check_notes.append(note_msg)
             lines.append(note_msg)
@@ -705,7 +705,7 @@ def draft_visual_answer(state: AgentState, mode: str | None = None) -> dict:
                 if still_missing:
                     refined_notes.append(
                         f"Lưu ý đối chiếu ảnh–chữ: các giá trị ({_plain(', '.join(still_missing))}) chỉ đọc/ước lượng từ pixel ảnh, "
-                        "chưa có trong phần chữ gốc/chú thích PDF — vui lòng kiểm tra trực tiếp trên hình bên dưới."
+                        "chưa có trong phần chữ gốc/chú thích PDF — vui lòng kiểm tra trực tiếp trên hình minh họa."
                     )
         cross_check_notes = refined_notes
 
@@ -973,7 +973,41 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
             if scan_figs:
                 if page_rank:
                     scan_figs.sort(key=lambda f: page_rank.get(f.get("page_no"), 9999))
-                matched = scan_figs[:1]
+                top_page = scan_figs[0].get("page_no")
+                same_page = [f for f in scan_figs if f.get("page_no") == top_page]
+                # On 2-column pages with figures in both columns, match the column whose OCR half overlaps the query
+                left_figs = [f for f in same_page if (f.get("bbox") or [0, 0, 999, 0])[2] <= 315]
+                right_figs = [f for f in same_page if (f.get("bbox") or [0, 0, 0, 0])[0] >= 285 and f not in left_figs]
+                if left_figs and right_figs and pdf_candidates:
+                    try:
+                        import json as _json
+                        cp = Path(f"{pdf_candidates[0]}.ocr_cache.json")
+                        if cp.is_file():
+                            pg_txt = (_json.loads(cp.read_text(encoding="utf-8")).get("pages") or {}).get(str(top_page), "")
+                            if pg_txt:
+                                mid_c = len(pg_txt) // 2
+                                l_ov = len(terms & _tokens(pg_txt[:mid_c]))
+                                r_ov = len(terms & _tokens(pg_txt[mid_c:]))
+                                if l_ov > r_ov:
+                                    same_page = left_figs
+                                elif r_ov > l_ov:
+                                    same_page = right_figs
+                    except Exception:
+                        pass
+                matched = same_page[:3]
+            if not matched and pdf_candidates:
+                # Digital PDFs (image/vector figures like Fig. 1, Fig. 2) when user explicitly asks for illustration
+                all_figs: list[dict] = []
+                for p in pdf_candidates:
+                    try:
+                        all_figs.extend(extract_pdf_figures(p))
+                    except Exception:
+                        continue
+                captioned = [f for f in all_figs if f.get("label") and (not span_pages or f.get("page_no") in span_pages)]
+                if not captioned:
+                    captioned = [f for f in all_figs if f.get("label")]
+                if captioned:
+                    matched = captioned[:1]
         figures = matched
     if not figures:
         return result

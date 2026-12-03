@@ -412,6 +412,14 @@ def test_number_drift_detector_and_scanned_diagram_crop():
     no_drift = detect_number_drift(q_same, [{"text": src}])
     assert no_drift["has_drift"] is False
 
+    # Ordinal labels like "Thí dụ 2" on a multi-problem page must NOT false-trigger number drift
+    multi_src = (
+        "Thí dụ 1. Hai vị trí A và B cách nhau 615m... đáp án 780m, x ≈ 96m. "
+        "Thí dụ 2. Có hai chiếc cọc cao 10 m và 30 m đặt tại A và B, khoảng cách giữa hai cọc bằng 24 m."
+    )
+    q_ex2 = "Thí dụ 2. Có hai chiếc cọc cao 10 m và 30 m đặt tại A và B, khoảng cách 24 m."
+    assert detect_number_drift(q_ex2, [{"text": multi_src}])["has_drift"] is False
+
     drift = detect_number_drift(q_diff, [{"text": src}])
     assert drift["has_drift"] is True
     assert any("90" in x for x in drift["added_in_query"])

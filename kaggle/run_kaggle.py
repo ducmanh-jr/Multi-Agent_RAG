@@ -16,8 +16,41 @@ import urllib.request
 import zipfile
 
 
-def _open_cloudflare_tunnel(port: int = 8000, max_attempts: int = 3):
-    """Opens a Cloudflare quick tunnel with retry and direct cloudflared CLI fallback."""
+def _open_ssh_fallback_tunnel(port: int = 8000):
+    """Fallback HTTPS tunnel via Pinggy / localhost.run over SSH when Cloudflare returns 429."""
+    ssh_bin = shutil.which("ssh")
+    if not ssh_bin:
+        return None, None
+    candidates = [
+        ("pinggy.io", [ssh_bin, "-p", "443", "-o", "StrictHostKeyChecking=no", "-o", "ServerAliveInterval=30", "-R0:127.0.0.1:" + str(port), "a.pinggy.io"], re.compile(r"(https://[a-zA-Z0-9.-]+\.(?:pinggy\.link|pinggy\.io|free\.pinggy\.link))")),
+        ("localhost.run", [ssh_bin, "-o", "StrictHostKeyChecking=no", "-o", "ServerAliveInterval=30", "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"], re.compile(r"(https://[a-zA-Z0-9.-]+\.lhr\.life)")),
+    ]
+    for name, cmd, pat in candidates:
+        print(f"    🔄 Thử mở tunnel dự phòng qua {name}...")
+        try:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=True, bufsize=1)
+        except OSError:
+            continue
+        deadline = time.time() + 25
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            line = proc.stdout.readline() if proc.stdout else ""
+            if not line:
+                time.sleep(0.2)
+                continue
+            m = pat.search(line)
+            if m:
+                return m.group(1).rstrip("/"), proc
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    return None, None
+
+
+def _open_cloudflare_tunnel(port: int = 8000, max_attempts: int = 2):
+    """Opens a public HTTPS tunnel (Cloudflare -> ngrok -> SSH Pinggy/localhost.run fallback)."""
     last_err = None
     for attempt in range(1, max_attempts + 1):
         try:
@@ -32,7 +65,7 @@ def _open_cloudflare_tunnel(port: int = 8000, max_attempts: int = 3):
             if attempt < max_attempts:
                 time.sleep(3)
 
-    # Fallback: launch cloudflared binary directly and parse trycloudflare.com URL from stderr/stdout
+    # Fallback 1: launch cloudflared binary directly and parse trycloudflare.com URL from stderr/stdout
     print("    🔄 Chuyển sang khởi chạy trực tiếp cloudflared CLI...")
     cf_bin = shutil.which("cloudflared")
     if not cf_bin:
@@ -50,7 +83,7 @@ def _open_cloudflare_tunnel(port: int = 8000, max_attempts: int = 3):
         bufsize=1,
     )
     url_pattern = re.compile(r"(https://[a-zA-Z0-9-]+\.trycloudflare\.com)")
-    deadline = time.time() + 45
+    deadline = time.time() + 30
     collected_logs: list[str] = []
     try:
         while time.time() < deadline:
@@ -61,6 +94,8 @@ def _open_cloudflare_tunnel(port: int = 8000, max_attempts: int = 3):
                 time.sleep(0.2)
                 continue
             collected_logs.append(line.strip())
+            if "429" in line and "Tunnelstore" in line:
+                break
             m = url_pattern.search(line)
             if m:
                 return m.group(1).rstrip("/"), proc
@@ -71,8 +106,27 @@ def _open_cloudflare_tunnel(port: int = 8000, max_attempts: int = 3):
         proc.terminate()
     except Exception:
         pass
+
+    # Fallback 2: ngrok if NGROK_AUTHTOKEN is set
+    ngrok_token = os.environ.get("NGROK_AUTHTOKEN", "").strip()
+    if ngrok_token:
+        try:
+            from pyngrok import ngrok
+            ngrok.set_auth_token(ngrok_token)
+            tun = ngrok.connect(port, "http")
+            url = str(getattr(tun, "public_url", tun) or "").rstrip("/")
+            if url.startswith("https://"):
+                return url, None
+        except Exception as exc:
+            last_err = exc
+
+    # Fallback 3: zero-token SSH tunnels (Pinggy / localhost.run)
+    ssh_url, ssh_proc = _open_ssh_fallback_tunnel(port=port)
+    if ssh_url:
+        return ssh_url, ssh_proc
+
     tail = "\n".join(collected_logs[-10:])
-    raise RuntimeError(f"Cloudflared failed to start after {max_attempts} attempts ({last_err}). Logs:\n{tail}")
+    raise RuntimeError(f"All tunnel providers failed ({last_err}). Logs:\n{tail}")
 
 def format_bytes(size):
     for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
