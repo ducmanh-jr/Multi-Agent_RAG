@@ -134,7 +134,12 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
     query_has_accents = bool(re.search(r"[à-ỹÀ-Ỹ]", clean_q))
 
     # 1. Check quoted entities FIRST: if user explicitly probes quoted entities absent from document
-    quotes = re.findall(r"[\"\'\`“](.*?)[\"\'\`”]", clean_q)
+    # Match paired double/smart/backtick quotes or whitespace-delimited single quotes (never math primes like O', IHO' or apostrophes)
+    quotes = []
+    quotes.extend(re.findall(r'"([^"\n]{3,80})"', clean_q))
+    quotes.extend(re.findall(r'“([^”\n]{3,80})”', clean_q))
+    quotes.extend(re.findall(r'`([^`\n]{3,80})`', clean_q))
+    quotes.extend(re.findall(r"(?:^|\s)'([^'\n]{3,60})'(?=$|[\s.,;:!?])", clean_q))
     substantive_quotes = [q.strip() for q in quotes if len(q.strip()) >= 3]
     if substantive_quotes:
         matched_quotes = [q for q in substantive_quotes if _has_phrase(q, doc_l, doc_unaccent, query_has_accents)]

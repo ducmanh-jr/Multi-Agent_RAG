@@ -84,20 +84,25 @@ def _prioritize_units_for_query(query: str, source_units: list[Any]) -> list[Any
     return sorted(source_units, key=_score, reverse=True)
 
 
-def _format_clean_context(units: list[Any], max_chars: int = 4800) -> str:
-    """Format prioritized units cleanly as [1] (Trang X): ... with fair per-unit budget so all pages fit."""
+def _format_clean_context(units: list[Any], max_chars: int = 3800) -> str:
+    """Format prioritized units cleanly as [1] (Trang X): ... preserving full top-2 chunks within 4096-token budget."""
     valid_units = [u for u in units if ((u.get("text") if isinstance(u, dict) else getattr(u, "text", "")) or "").strip()]
     if not valid_units:
         return ""
-    per_unit_cap = max(700, (max_chars - 120 * len(valid_units)) // len(valid_units))
     parts = []
     total = 0
     for idx, u in enumerate(valid_units, 1):
         txt = (u.get("text") if isinstance(u, dict) else getattr(u, "text", "")) or ""
         txt = re.sub(r"[ \t]+\n", "\n", txt)
         txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
-        if len(txt) > per_unit_cap:
-            txt = txt[:per_unit_cap].rsplit(" ", 1)[0].strip() + "..."
+        # Give top-2 units (e.g. primary matched page chunks) up to 1600 chars so full solutions aren't cut off
+        unit_cap = 1600 if idx <= 2 else 700
+        remaining = max_chars - total - 40
+        if remaining <= 200 and parts:
+            break
+        cap = min(unit_cap, max(200, remaining))
+        if len(txt) > cap:
+            txt = txt[:cap].rsplit(" ", 1)[0].strip() + "..."
         page = (u.get("page_no") or u.get("page") or 1) if isinstance(u, dict) else 1
         block = f"[{idx}] (Trang {page}):\n{txt}"
         if total + len(block) > max_chars and parts:
@@ -313,14 +318,20 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                 return ood_res
 
         prioritized_units = _prioritize_units_for_query(clean_q, source_units)
-        _, _, context_coverage = pack_context_with_coverage(prioritized_units, max_tokens=2600)
-        context_str = _format_clean_context(prioritized_units, max_chars=4800)
+        if prioritized_units:
+            top_pg = (prioritized_units[0].get("page_no") or prioritized_units[0].get("page")) if isinstance(prioritized_units[0], dict) else getattr(prioritized_units[0], "page_no", None)
+            if top_pg is not None:
+                same_pg_units = [u for u in source_units if ((u.get("page_no") or u.get("page")) if isinstance(u, dict) else getattr(u, "page_no", None)) == top_pg]
+                other_units = [u for u in prioritized_units if ((u.get("page_no") or u.get("page")) if isinstance(u, dict) else getattr(u, "page_no", None)) != top_pg]
+                prioritized_units = same_pg_units + other_units
+        _, _, context_coverage = pack_context_with_coverage(prioritized_units, max_tokens=2200)
+        context_str = _format_clean_context(prioritized_units, max_chars=3800)
 
         # On-demand LaTeX OCR for scanned math PDF pages when answering math/word problems
         pdf_candidate = state.get("pdf_path") or (state.get("pdf_paths") or [None])[0]
         if pdf_candidate and any(
             k in clean_q.lower()
-            for k in ("thí dụ", "bài toán", "vận tốc", "ngắn nhất", "lớn nhất", "sớm nhất", "nhỏ nhất", "tìm x", "chứng minh", "công thức")
+            for k in ("thí dụ", "bài toán", "vận tốc", "ngắn nhất", "lớn nhất", "sớm nhất", "nhỏ nhất", "tìm x", "chứng minh", "công thức", "chu vi", "diện tích", "đường tròn", "tam giác")
         ):
             top_pages: list[int] = []
             for u in prioritized_units[:3]:

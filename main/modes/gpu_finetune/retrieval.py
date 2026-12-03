@@ -265,6 +265,20 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                 existing_ids = {d.get("id") for d in pinned}
                 fused_docs = pinned + [d for d in fused_docs if d.get("id") not in existing_ids]
                 self.logger.info(f"[GPU Finetune Retrieval] Pinned {len(pinned)} table chunks from pages {sorted(pinned_pages)}")
+        elif pdf_chunks and fused_docs:
+            # 5.3 Same-Page Continuation Expansion:
+            # If the top matched chunk is on a multi-chunk page (e.g. two-column PDF where the problem is in c1
+            # and its full solution continues in c2 on the same page), include all chunks from that top page in order.
+            top_page = int(fused_docs[0].get("page_no") or 0)
+            if top_page > 0:
+                same_page_chunks = [c for c in pdf_chunks if int(c.get("page_no") or 0) == top_page]
+                if len(same_page_chunks) > 1:
+                    same_ids = {c.get("id") for c in same_page_chunks}
+                    fused_docs = same_page_chunks + [d for d in fused_docs if d.get("id") not in same_ids]
+                    top_k = max(top_k, len(same_page_chunks) + 3)
+                    self.logger.info(
+                        f"[GPU Finetune Retrieval] Expanded {len(same_page_chunks)} same-page chunks from top page {top_page}"
+                    )
 
         # Deduplicate seen chunks via shared seen_chunks engine
         dedup_res = apply_seen_chunks_dedup(

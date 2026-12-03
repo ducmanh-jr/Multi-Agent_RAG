@@ -253,24 +253,24 @@ def build_adaptive_generation_prompt(
     if is_config_q:
         format_rules.append("- Đặt các khối cấu hình kỹ thuật trong code block chuẩn (```nginx ... ```) và giữ nguyên tên tham số (weight, max_fails, fail_timeout, server, listen, server_name, proxy_pass, proxy_set_header).")
     if is_math_q:
-        format_rules.append("- Viết đầy đủ công thức toán học bằng LaTeX chuẩn (`$$...$$` cho công thức khối, `$...$` cho ký hiệu) và giải thích rõ ý nghĩa từng thành phần.")
+        format_rules.append("- Viết đầy đủ công thức toán học bằng LaTeX chuẩn (`$$...$$` cho công thức khối, `$...$` cho ký hiệu), giữ chữ tiếng Việt nằm ngoài khối `$...$` (hoặc bọc trong `\\text{...}` nếu nằm trong công thức) để không bị lỗi font chữ.")
 
     is_word_problem = any(
         k in q_low
-        for k in ("thí dụ", "bài toán", "vận tốc", "ngắn nhất", "lớn nhất", "sớm nhất", "nhỏ nhất", "tìm x", "chứng minh")
+        for k in ("thí dụ", "bài toán", "vận tốc", "ngắn nhất", "lớn nhất", "sớm nhất", "nhỏ nhất", "tìm x", "chứng minh", "chu vi", "diện tích", "đường tròn", "tam giác")
     )
     if number_drift and number_drift.get("has_drift"):
         src_nums = ", ".join(number_drift.get("replaced_from_source") or []) or "số liệu gốc"
         qry_nums = ", ".join(number_drift.get("added_in_query") or []) or "số liệu mới"
         format_rules.append(
-            f"- LƯU Ý LỆCH SỐ LIỆU: Mở đầu bằng đúng 1 câu: 'Tôi tìm thấy bài toán tương đương trong tài liệu nhưng khác số liệu (tài liệu gốc dùng {src_nums}, câu hỏi của bạn dùng {qry_nums}).' Không chép lại toàn bộ đề bài dài dòng; giữ đầy đủ mọi giai đoạn/bước (Giai đoạn 1, Giai đoạn 2, Giai đoạn 3 nếu có), thiết lập phương trình theo đúng phương pháp trong tài liệu bằng LaTeX chuẩn, giải trọn vẹn tới kết quả cuối cùng và kiểm tra điều kiện ràng buộc. Để tính toán/giải phương trình chính xác, đặt phép tính trong 1 khối `[SYMPY]...[/SYMPY]` (ví dụ: `[SYMPY] x = Symbol('x', positive=True); result = solve(x**2 - 4, x) [/SYMPY]`)."
+            f"- LƯU Ý LỆCH SỐ LIỆU: Mở đầu bằng đúng 1 câu: 'Tôi tìm thấy bài toán tương đương trong tài liệu nhưng khác số liệu (tài liệu gốc dùng {src_nums}, câu hỏi của bạn dùng {qry_nums}).' Không chép lại toàn bộ đề bài dài dòng; giữ đúng các bước/giai đoạn thực tế của lời giải, thiết lập phương trình theo đúng phương pháp trong tài liệu bằng LaTeX chuẩn, giải trọn vẹn tới kết quả cuối cùng và kiểm tra điều kiện ràng buộc. Để tính toán/giải phương trình chính xác, đặt phép tính trong 1 khối `[SYMPY]...[/SYMPY]` (ví dụ: `[SYMPY] x = Symbol('x', positive=True); result = solve(x**2 - 4, x) [/SYMPY]`)."
         )
         gen_max_tokens = max(gen_max_tokens, 1200)
     elif is_word_problem:
         format_rules.append(
-            "- Với bài toán/thí dụ: Hình vẽ thật từ tài liệu sẽ được hệ thống đính kèm tự động, TUYỆT ĐỐI KHÔNG tự vẽ hình bằng ASCII (`+---`, `---`) hay TikZ (`\\begin{tikzpicture}`); trình bày ngắn gọn **Đề bài** rồi đến **Lời giải & Đáp án** đầy đủ mọi giai đoạn/bước (Giai đoạn 1, Giai đoạn 2, Giai đoạn 3 nếu có) bám sát phương pháp trong tài liệu bằng LaTeX chuẩn, không bỏ sót bước hay nhảy cóc. Nếu cần giải thích ký hiệu trên hình vẽ, đặt ngay đầu phần **Lời giải** (không đẩy xuống cuối bài). Nếu cần tính toán/kiểm tra nghiệm, có thể kèm 1 khối `[SYMPY] ... [/SYMPY]` ngắn."
+            "- Với bài toán/thí dụ: Hình vẽ thật từ tài liệu sẽ được hệ thống đính kèm tự động, TUYỆT ĐỐI KHÔNG tự vẽ hình bằng ASCII (`+---`, `---`) hay TikZ (`\\begin{tikzpicture}`); KHÔNG chép lại đề bài dài dòng, đi thẳng vào **Lời giải chi tiết** trích xuất ĐẦY ĐỦ từ bước chứng minh đầu tiên đến kết luận cuối cùng của đúng bài toán được hỏi trong tài liệu (TUYỆT ĐỐI KHÔNG lấy nhầm lời giải của Thí dụ/Bài khác nằm phía trên hay phía dưới trên cùng trang; KHÔNG tự bịa tiêu đề 'Giai đoạn 1 / Giai đoạn 2 / Giai đoạn 3' nếu tài liệu không chia giai đoạn; KHÔNG lặp lại câu văn hay đánh số '0.'). Viết lại bằng tiếng Việt có dấu chuẩn và công thức LaTeX chuẩn (`$...$`, `$$...$$`)."
         )
-        gen_max_tokens = max(gen_max_tokens, 1100)
+        gen_max_tokens = max(gen_max_tokens, 1200)
 
     gen_system = (
         "Bạn là Trợ lý AI Nghiên cứu Khoa học Cấp cao. "
