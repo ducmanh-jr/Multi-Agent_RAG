@@ -118,6 +118,82 @@ def _closest_caption(box, captions):
     return best[1] if best is not None else None
 
 
+def _detect_scanned_diagram_box(page, bounds: fitz.Rect) -> fitz.Rect | None:
+    """Locate a diagram/figure sub-region on a scanned page using ink/color density."""
+    try:
+        import numpy as np
+
+        pix = page.get_pixmap(dpi=72, alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        if pix.n >= 3:
+            rgb = arr[:, :, :3].astype(np.int16)
+            colored = (np.max(rgb, axis=2) - np.min(rgb, axis=2)) > 25
+            dark = np.min(rgb, axis=2) < 200
+            mask = colored if int(colored.sum()) > 150 else dark
+        else:
+            mask = arr[:, :, 0] < 200
+
+        mx, my = max(4, int(pix.width * 0.04)), max(4, int(pix.height * 0.04))
+        mask[:my, :] = False
+        mask[-my:, :] = False
+        mask[:, :mx] = False
+        mask[:, -mx:] = False
+
+        row_has_ink = mask.sum(axis=1) >= 2
+        bridged = row_has_ink.copy()
+        last_true = -1
+        for y in range(len(row_has_ink)):
+            if row_has_ink[y]:
+                if last_true != -1 and 0 < (y - last_true) <= 10:
+                    bridged[last_true : y + 1] = True
+                last_true = y
+
+        best_band = None
+        best_score = (-1, -1, 0)
+        y = 0
+        while y < len(bridged):
+            if bridged[y]:
+                y0 = y
+                while y < len(bridged) and bridged[y]:
+                    y += 1
+                y1 = y
+                h = y1 - y0
+                if 36 <= h <= int(pix.height * 0.72):
+                    band_cols = np.where(mask[y0:y1, :].any(axis=0))[0]
+                    if len(band_cols) > 0:
+                        x0, x1 = int(band_cols[0]), int(band_cols[-1]) + 1
+                        w = x1 - x0
+                        area = w * h
+                        if w >= 60 and area < 0.72 * pix.width * pix.height:
+                            # Prefer genuine geometric diagrams (solid horizontal/vertical lines >= 70% span) over colored text
+                            row_counts = mask[y0:y1, x0:x1].sum(axis=1)
+                            col_counts = mask[y0:y1, x0:x1].sum(axis=0)
+                            long_lines = int((row_counts >= int(0.72 * w)).sum())
+                            tall_lines = int((col_counts >= int(0.70 * h)).sum())
+                            score = (1 if (long_lines >= 1 or tall_lines >= 1) else 0, long_lines + tall_lines, area)
+                            if score > best_score:
+                                best_score = score
+                                best_band = (x0, y0, x1, y1)
+            else:
+                y += 1
+
+        if best_band is None:
+            return None
+        sx = bounds.width / float(pix.width)
+        sy = bounds.height / float(pix.height)
+        x0, y0, x1, y1 = best_band
+        pad = 8.0
+        rect = fitz.Rect(
+            bounds.x0 + max(0.0, x0 * sx - pad),
+            bounds.y0 + max(0.0, y0 * sy - pad),
+            bounds.x0 + min(bounds.width, x1 * sx + pad),
+            bounds.y0 + min(bounds.height, y1 * sy + pad),
+        )
+        return rect if rect.get_area() > 0 else None
+    except Exception:
+        return None
+
+
 def _page_figures(page):
     bounds = page.rect * page.derotation_matrix
     blocks = _text_blocks(page)
@@ -197,8 +273,9 @@ def _page_figures(page):
                     changed = True
 
     if not groups and full_images:
-        # A full-page scan has no reliable intra-page figure boundary.
-        groups[("scan", 0)] = [max(full_images, key=lambda box: box.get_area()), "scan"]
+        # Try cropping an intra-page diagram on scanned pages before falling back to full page
+        cropped = _detect_scanned_diagram_box(page, bounds)
+        groups[("scan", 0)] = [cropped or max(full_images, key=lambda box: box.get_area()), "scan"]
 
     figures = []
     for (group_type, index), (box, kind) in groups.items():

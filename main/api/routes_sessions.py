@@ -25,6 +25,27 @@ def get_chat_session(session_id: str):
     if not sess:
         raise HTTPException(status_code=404, detail="Session not found.")
     runs = db.get_session_runs(session_id)
+    try:
+        from api.figures import answer_figures, pin_answer_figures
+
+        all_docs = db.list_documents()
+        for r in runs:
+            traces = r.get("reasoning_trace") or []
+            if traces and not r.get("figures"):
+                figs = answer_figures(traces)
+                if not figs:
+                    doc_id = r.get("document_id")
+                    selected_paths = [
+                        d["path"]
+                        for d in all_docs
+                        if d.get("path") and (not doc_id or d.get("id") == doc_id)
+                    ]
+                    pin_answer_figures(traces, all_docs, selected_paths)
+                    figs = answer_figures(traces)
+                if figs:
+                    r["figures"] = figs
+    except Exception:
+        pass
     return {"session": sess, "runs": runs}
 
 

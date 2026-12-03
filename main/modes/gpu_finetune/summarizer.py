@@ -316,6 +316,37 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
         _, _, context_coverage = pack_context_with_coverage(prioritized_units, max_tokens=2600)
         context_str = _format_clean_context(prioritized_units, max_chars=4800)
 
+        # On-demand LaTeX OCR for scanned math PDF pages when answering math/word problems
+        pdf_candidate = state.get("pdf_path") or (state.get("pdf_paths") or [None])[0]
+        if pdf_candidate and any(
+            k in clean_q.lower()
+            for k in ("thí dụ", "bài toán", "vận tốc", "ngắn nhất", "lớn nhất", "sớm nhất", "nhỏ nhất", "tìm x", "chứng minh", "công thức")
+        ):
+            top_pages: list[int] = []
+            for u in prioritized_units[:3]:
+                raw_p = (u.get("page_no") or u.get("page")) if isinstance(u, dict) else (getattr(u, "page_no", None) or getattr(u, "page", None))
+                try:
+                    pno = int(raw_p) if raw_p is not None else 0
+                except (TypeError, ValueError):
+                    pno = 0
+                if pno >= 1 and pno not in top_pages:
+                    top_pages.append(pno)
+            if top_pages:
+                try:
+                    from core.figure_reader import extract_page_latex_equations
+                    eq_blocks: list[str] = []
+                    for pno in top_pages[:1]:
+                        eqs = extract_page_latex_equations(str(pdf_candidate), pno, max_formulas=8)
+                        if eqs:
+                            eq_blocks.append(f"[Công thức LaTeX trích xuất từ Trang {pno}]:\n" + "\n".join(f"- $${e}$$" for e in eqs))
+                    if eq_blocks:
+                        context_str = context_str + "\n\n" + "\n".join(eq_blocks)
+                except Exception:
+                    pass
+        from utils.number_drift import detect_number_drift
+
+        drift_info = detect_number_drift(clean_q, prioritized_units)
+
         current_answer = ""
         current_claims: list[Any] = []
         current_spans_raw: list[dict[str, Any]] = []
@@ -344,6 +375,7 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                 context_str,
                 feedback=last_critic_feedback,
                 force_vietnamese=has_pdf_input,
+                number_drift=drift_info,
             )
 
             generator_failed = False
@@ -365,6 +397,11 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                 had_leak = _has_prompt_leak(gen_out.answer)
                 had_loop = _has_repetition_loop(gen_out.answer)
                 current_answer = _sanitize_answer_prose(gen_out.answer)
+                try:
+                    from utils.sympy_solver import resolve_sympy_blocks
+                    current_answer, _ = resolve_sympy_blocks(current_answer)
+                except Exception:
+                    pass
                 if had_leak or had_loop:
                     self.logger.warning(
                         f"[GPU Finetune Summarizer] Detected generator defect (leak={had_leak}, loop={had_loop}); "

@@ -51,7 +51,226 @@ foreach ($line in $result.Lines) { [Console]::WriteLine($line.Text) }
 """
 
 
+_RAPIDOCR_ENGINE = None
+_RAPIDOCR_FAILED = False
+_RAPIDOCR_LOCK = None
+
+
+def _get_rapidocr():
+    global _RAPIDOCR_ENGINE, _RAPIDOCR_FAILED, _RAPIDOCR_LOCK
+    if _RAPIDOCR_FAILED:
+        return None
+    if _RAPIDOCR_ENGINE is not None:
+        return _RAPIDOCR_ENGINE
+    import threading
+    if _RAPIDOCR_LOCK is None:
+        _RAPIDOCR_LOCK = threading.Lock()
+    with _RAPIDOCR_LOCK:
+        if _RAPIDOCR_ENGINE is not None:
+            return _RAPIDOCR_ENGINE
+        if _RAPIDOCR_FAILED:
+            return None
+        try:
+            from rapidocr_onnxruntime import RapidOCR
+            _RAPIDOCR_ENGINE = RapidOCR()
+        except Exception:
+            _RAPIDOCR_FAILED = True
+            return None
+        return _RAPIDOCR_ENGINE
+
+
+def _recognize_rapidocr(png: bytes) -> str:
+    engine = _get_rapidocr()
+    if engine is None:
+        return ''
+    try:
+        import io
+        import numpy as np
+        from PIL import Image
+
+        with Image.open(io.BytesIO(png)) as img:
+            rgb = img.convert('RGB')
+            w = rgb.width
+            arr = np.array(rgb)
+        result, _ = engine(arr)
+    except Exception:
+        return ''
+    if not result:
+        return ''
+
+    items = []
+    for entry in result:
+        if not entry or len(entry) < 2:
+            continue
+        box, txt = entry[0], str(entry[1] or '').strip()
+        if not txt or not box:
+            continue
+        xs = [float(pt[0]) for pt in box]
+        ys = [float(pt[1]) for pt in box]
+        items.append((min(xs), max(xs), min(ys), txt))
+    if not items:
+        return ''
+
+    left = [it for it in items if it[1] <= w * 0.54]
+    right = [it for it in items if it[0] >= w * 0.44 and it not in left]
+    if len(left) >= 5 and len(right) >= 5:
+        other = [it for it in items if it not in left and it not in right]
+        left.sort(key=lambda it: (round(it[2] / 12), it[0]))
+        right.sort(key=lambda it: (round(it[2] / 12), it[0]))
+        other.sort(key=lambda it: (round(it[2] / 12), it[0]))
+        ordered = left + right + other
+    else:
+        items.sort(key=lambda it: (round(it[2] / 12), it[0]))
+        ordered = items
+    return '\n'.join(it[3] for it in ordered).strip()
+
+
+_LATEXOCR_ENGINE = None
+_LATEXOCR_FAILED = False
+_LATEXOCR_LOCK = None
+
+
+def _get_latexocr():
+    global _LATEXOCR_ENGINE, _LATEXOCR_FAILED, _LATEXOCR_LOCK
+    if _LATEXOCR_FAILED:
+        return None
+    if _LATEXOCR_ENGINE is not None:
+        return _LATEXOCR_ENGINE
+    import threading
+    if _LATEXOCR_LOCK is None:
+        _LATEXOCR_LOCK = threading.Lock()
+    with _LATEXOCR_LOCK:
+        if _LATEXOCR_ENGINE is not None:
+            return _LATEXOCR_ENGINE
+        if _LATEXOCR_FAILED:
+            return None
+        try:
+            from rapid_latex_ocr import LaTeXOCR
+            _LATEXOCR_ENGINE = LaTeXOCR()
+        except Exception:
+            _LATEXOCR_FAILED = True
+            return None
+        return _LATEXOCR_ENGINE
+
+
+def _is_clean_latex(tex: str) -> bool:
+    import re
+    if not tex or len(tex) > 220:
+        return False
+    bad_tokens = ('[object Object]', '\\mathbf{D}_', '\\mathrm{DA}', '+{+{', '^{^{', '}{+{')
+    if any(tok in tex for tok in bad_tokens):
+        return False
+    # Reject Vietnamese prose misread as math
+    if re.search(r'(?:dau|xay|ap dung|tuong tu|quang duong|thoi gian|giai doan)', tex, re.I):
+        return False
+    return any(tok in tex for tok in ('\\frac', '\\sqrt', '=', '\\geq', '\\leq', '^', '_'))
+
+
+def extract_page_latex_equations(pdf_path: str, page_no: int, max_formulas: int = 8) -> list[str]:
+    import json, re
+    """On-demand single-line LaTeX OCR for scanned math pages, cached per PDF."""
+    path = Path(pdf_path)
+    if not path.is_file() or page_no < 1:
+        return []
+    cache_path = Path(f'{path}.latex_cache.json')
+    cache_data: dict = {}
+    key = str(page_no)
+    try:
+        if cache_path.is_file():
+            cache_data = json.loads(cache_path.read_text(encoding='utf-8'))
+            if isinstance(cache_data.get('pages', {}).get(key), list):
+                return list(cache_data['pages'][key])[:max_formulas]
+    except Exception:
+        cache_data = {}
+
+    ocr = _get_rapidocr()
+    ltx = _get_latexocr()
+    if ocr is None or ltx is None:
+        return []
+
+    try:
+        import io
+        import fitz
+        import numpy as np
+        from PIL import Image
+
+        with fitz.open(path) as doc:
+            if page_no > len(doc):
+                return []
+            pix = doc[page_no - 1].get_pixmap(matrix=fitz.Matrix(2.2, 2.2), alpha=False)
+            img = Image.open(io.BytesIO(pix.tobytes('png'))).convert('RGB')
+        w, h = img.size
+        res, _ = ocr(np.array(img))
+    except Exception:
+        return []
+
+    math_boxes = []
+    for entry in (res or []):
+        if not entry or len(entry) < 2:
+            continue
+        box, txt = entry[0], str(entry[1] or '').strip()
+        if not txt or len(txt) > 55:
+            continue
+        if not any(ch in txt for ch in ('=', '≥', '≤', '√', '²', '+')):
+            continue
+        if re.search(r'(?:giờ|giai|giai doan|quang|thoi gian|xay ra|ap dung|tuong tu|nha dia|cay sao)', txt.lower()):
+            continue
+        xs = [float(pt[0]) for pt in box]
+        ys = [float(pt[1]) for pt in box]
+        math_boxes.append((min(xs), min(ys), max(xs), max(ys)))
+
+    groups = []
+    used = [False] * len(math_boxes)
+    for i, b in enumerate(math_boxes):
+        if used[i]:
+            continue
+        col_left = b[2] <= w * 0.54
+        x0, y0, x1, y1 = b
+        used[i] = True
+        changed = True
+        while changed:
+            changed = False
+            for j, b2 in enumerate(math_boxes):
+                if used[j] or (b2[2] <= w * 0.54) != col_left:
+                    continue
+                # Tight vertical merge (<= 14px) to group fraction num/den without merging paragraphs
+                if (b2[1] <= y1 + 14 and b2[3] >= y0 - 14) and (max(y1, b2[3]) - min(y0, b2[1])) <= 82:
+                    x0, y0 = min(x0, b2[0]), min(y0, b2[1])
+                    x1, y1 = max(x1, b2[2]), max(y1, b2[3])
+                    used[j] = True
+                    changed = True
+        if 18 <= (y1 - y0) <= 85 and (x1 - x0) >= 35:
+            groups.append((0 if col_left else 1, y0, x0, x1, y1))
+
+    groups.sort(key=lambda g: (g[0], g[1]))
+    formulas: list[str] = []
+    for _, y0, x0, x1, y1 in groups[: max_formulas * 2]:
+        try:
+            crop = img.crop((max(0, int(x0 - 8)), max(0, int(y0 - 6)), min(w, int(x1 + 8)), min(h, int(y1 + 6))))
+            buf = io.BytesIO()
+            crop.save(buf, format='PNG')
+            tex, _ = ltx(buf.getvalue())
+            tex = (tex or '').strip()
+            if _is_clean_latex(tex) and tex not in formulas:
+                formulas.append(tex)
+                if len(formulas) >= max_formulas:
+                    break
+        except Exception:
+            continue
+
+    try:
+        pages = cache_data.get('pages') if isinstance(cache_data.get('pages'), dict) else {}
+        pages[key] = formulas
+        cache_path.write_text(json.dumps({'pages': pages}, ensure_ascii=False), encoding='utf-8')
+    except Exception:
+        pass
+    return formulas
+
+
 def _recognize(png: bytes) -> tuple[str, str]:
+    rapid_text = _recognize_rapidocr(png)
+    if rapid_text:
+        return 'rapidocr', rapid_text[:4500]
     commands = []
     if os.name == "nt":
         powershell = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32/WindowsPowerShell/v1.0/powershell.exe"

@@ -1994,8 +1994,7 @@ document.addEventListener("DOMContentLoaded", () => {
             </span>
             <span class="thinking-label-completed">Thought for</span>
             ${timeStr ? `<span class="thinking-timer">${timeStr}</span>` : ""}
-            <span class="thinking-task-sep">•</span>
-            <span class="thinking-task-text">5 bước suy luận & đối soát hoàn tất${modeSuffix}</span>
+            ${modeSuffix ? `<span class="thinking-task-sep">•</span><span class="thinking-task-text">${modeSuffix.replace(/^\s*•\s*/, "")}</span>` : ""}
           `;
         }
       }
@@ -2034,29 +2033,54 @@ document.addEventListener("DOMContentLoaded", () => {
             });
             const respFigures = (data && data.result && Array.isArray(data.result.figures) ? data.result.figures : (data && Array.isArray(data.figures) ? data.figures : []));
             if (respFigures.length > 0) {
-              const figGallery = document.createElement("div");
-              figGallery.className = "figures-gallery-box";
-              figGallery.innerHTML = `<div class="figures-gallery-title">Hình ảnh & Sơ đồ trích xuất (${respFigures.length})</div><div class="figures-gallery-grid">${respFigures.map((f, idx) => `
-                <div class="figure-card-item" data-fidx="${idx}" title="Nhấn để xem trên PDF">
-                  ${(f.image_url || f.url) ? `<img src="${escapeHtml(f.image_url || f.url)}" alt="${escapeHtml(f.label || "Figure")}" loading="lazy" />` : ""}
-                  <div class="figure-card-meta"><strong>${escapeHtml(f.label || "Hình")}</strong> · Trang ${f.page || f.page_no || 1}</div>
-                  ${f.caption ? `<div class="figure-card-caption">${escapeHtml(f.caption)}</div>` : ""}
-                </div>
-              `).join("")}</div>`;
-              figGallery.querySelectorAll(".figure-card-item").forEach(card => {
-                card.addEventListener("click", () => {
-                  const fig = respFigures[parseInt(card.dataset.fidx, 10)];
-                  if (!fig) return;
-                  const pNo = fig.page || fig.page_no || 1;
-                  const dId = fig.document_id || state.selectedDocId;
-                  const regs = Array.isArray(fig.bbox) && fig.bbox.length >= 4 ? [{ page: pNo, bbox: fig.bbox }] : null;
-                  jumpToPdfPage(pNo, dId, fig.caption || fig.label || "", regs);
-                });
-              });
-              reportPane.appendChild(figGallery);
+              const figGallery = buildFiguresGalleryElement(respFigures);
+              if (figGallery) reportPane.appendChild(figGallery);
             }
           } catch (e) { console.warn("sidecarReportPane render:", e); }
         }
+      }
+
+      function buildFiguresGalleryElement(figuresList) {
+        if (!Array.isArray(figuresList) || figuresList.length === 0) return null;
+        const wrap = document.createElement("div");
+        wrap.className = "clean-figures-wrap";
+        wrap.style.cssText = "display:flex; flex-direction:column; align-items:center; gap:14px; margin:8px 0 16px 0; width:100%;";
+        wrap.innerHTML = figuresList.map((f, idx) => {
+          const cap = f.caption || f.label || "";
+          return `
+            <div class="clean-figure-item" data-fidx="${idx}" title="Nhấn để xem trên PDF" style="display:flex; flex-direction:column; align-items:center; width:100%; cursor:pointer;">
+              ${(f.image_url || f.url) ? `<img src="${escapeHtml(f.image_url || f.url)}" alt="${escapeHtml(f.label || "Figure")}" loading="lazy" style="max-width:min(100%, 480px); max-height:360px; object-fit:contain; display:block; margin:0 auto; border-radius:6px;" />` : ""}
+              ${cap ? `<div style="margin-top:6px; font-style:italic; font-size:13px; color:#52525b; text-align:center; max-width:90%;">${escapeHtml(cap)}</div>` : ""}
+            </div>
+          `;
+        }).join("");
+        wrap.querySelectorAll(".clean-figure-item").forEach(itemCard => {
+          itemCard.addEventListener("click", () => {
+            const fig = figuresList[parseInt(itemCard.dataset.fidx, 10)];
+            if (!fig) return;
+            const pNo = fig.page || fig.page_no || 1;
+            const dId = fig.document_id || state.selectedDocId;
+            const regs = Array.isArray(fig.bbox) && fig.bbox.length >= 4 ? [{ page: pNo, bbox: fig.bbox }] : null;
+            jumpToPdfPage(pNo, dId, fig.caption || fig.label || "", regs);
+          });
+        });
+        return wrap;
+      }
+
+      function stripCitationsForCleanView(text) {
+        let s = String(text || "");
+        s = s
+          .replace(/(?:^|\n)\s*---\s*\n+\s*(?:\*\*|#{1,4}\s*)?(?:Nguồn trích dẫn(?:\s*PDF)?|Trích dẫn từ tài liệu nguồn|Danh mục Tài liệu Trích dẫn|Evidence References|References)[\s\S]*$/i, "")
+          .replace(/(?:^|\n)\s*(?:\*\*|#{1,4}\s*)?(?:Nguồn trích dẫn(?:\s*PDF)?|Trích dẫn từ tài liệu nguồn|Danh mục Tài liệu Trích dẫn|Evidence References|References)(?:\*\*)?[\s:]*[\s\S]*$/i, "")
+          .replace(/(?:^|\n)\s*Trích dẫn\s+\[\d+\][\s\S]*$/i, "")
+          .replace(/(?:^|\n)\s*(?:>\s*)?(?:\*\*|#{1,4}\s*)?Hình ảnh trích xuất:(?:\*\*)?[^\n]*\n*/gi, "\n")
+          .replace(/,?\s*(?:như|theo)\s+mô tả trong[^.\n]*?\bcủa\s+\[\d+\](?:\s*(?:,|và)\s*\[\d+\])*\s*/gi, "")
+          .replace(/\s*\bcủa\s+\[\d+\](?:\s*(?:,|và)\s*\[\d+\])*/gi, "")
+          .replace(/\s*\[(?:\d+(?:\s*,\s*\d+)*)\]/g, "")
+          .replace(/[ \t]+([.,;:!?])/g, "$1")
+          .replace(/\n{3,}/g, "\n\n")
+          .trim();
+        return s;
       }
 
       // 1. Extract the direct conversational AI answer
@@ -2150,13 +2174,18 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
+      // Clean ChatGPT-style answer (no inline [n] pills or citation footer) by default
+      const cleanMainAnswer = stripCitationsForCleanView(mainAnswer);
+      const chatFigures = (data && data.result && Array.isArray(data.result.figures) ? data.result.figures : (data && Array.isArray(data.figures) ? data.figures : []));
+
       const card = document.createElement("div");
       card.className = "agent-output-block";
       card.innerHTML = `
         <!-- Chatbot AI Primary Answer -->
         <div class="chatbot-answer-container" style="display:flex; flex-direction:column; width:100%;">
+          <div class="chat-figures-slot"></div>
           <div class="chatbot-answer-body" style="font-size:14.5px; line-height:1.7; color:#18181b;">
-            ${renderMarkdown(mainAnswer, evidence)}
+            ${renderMarkdown(cleanMainAnswer, [])}
           </div>
 
           <!-- Chatbot Action Toolbar -->
@@ -2185,7 +2214,7 @@ document.addEventListener("DOMContentLoaded", () => {
               </div>
             </div>
             <div class="chat-action-right">
-              <span class="model-footprint-badge" style="font-size:11px; color:#a1a1aa; background:#f4f4f5; padding:3px 8px; border-radius:12px;">5 Agents Verified</span>
+              <button type="button" class="toggle-cited-view-btn" id="toggleCitedViewBtn" style="font-size:11.5px; font-weight:500; color:#18181b; background:#ffffff; border:1px solid #d4d4d8; padding:4px 10px; border-radius:14px; cursor:pointer; transition:all 0.15s;">Xem câu trả lời cùng nguồn</button>
             </div>
           </div>
 
@@ -2245,10 +2274,10 @@ document.addEventListener("DOMContentLoaded", () => {
         </div>
       `;
 
-      // Render LaTeX math with KaTeX if loaded
-      if (typeof renderMathInElement === "function") {
+      function renderKatexOn(el) {
+        if (!el || typeof renderMathInElement !== "function") return;
         try {
-          renderMathInElement(card, {
+          renderMathInElement(el, {
             delimiters: [
               { left: "$$", right: "$$", display: true },
               { left: "$", right: "$", display: false },
@@ -2260,6 +2289,118 @@ document.addEventListener("DOMContentLoaded", () => {
         } catch (e) {
           console.warn("KaTeX render error:", e);
         }
+      }
+
+      // Render extracted figures/diagrams directly inside the chat bubble
+      function placeFiguresInline(bodyEl, fallbackSlot, figuresList) {
+        if (!Array.isArray(figuresList) || figuresList.length === 0) return;
+        const gallery = buildFiguresGalleryElement(figuresList);
+        if (!gallery) return;
+        if (fallbackSlot) fallbackSlot.innerHTML = "";
+        if (!bodyEl) {
+          if (fallbackSlot) fallbackSlot.appendChild(gallery);
+          return;
+        }
+        const blocks = Array.from(bodyEl.children).filter(el => !el.classList.contains("clean-figures-wrap"));
+        if (blocks.length === 0) {
+          if (fallbackSlot) fallbackSlot.appendChild(gallery);
+          return;
+        }
+        // 1. Place right after "Lời giải" heading, or right before "Giai đoạn 1"
+        let anchor = null;
+        let insertBeforeAnchor = false;
+        for (const el of blocks) {
+          const txt = (el.textContent || "").trim();
+          if (/^(?:lời giải(?:\s*&\s*đáp án)?|đáp án|phương pháp giải)\s*:?$/i.test(txt)) {
+            anchor = el;
+            insertBeforeAnchor = false;
+            break;
+          }
+          if (/^(?:giai đoạn\s*1|bước\s*1)\b/i.test(txt)) {
+            anchor = el;
+            insertBeforeAnchor = true;
+            break;
+          }
+        }
+        // 2. Otherwise place right after the first block referencing a figure/diagram
+        if (!anchor) {
+          for (const el of blocks) {
+            const txt = (el.textContent || "").trim();
+            if (/\b(?:hình\s*\d+|figure\s*\d+|fig\.?\s*\d+|hình vẽ|như hình|sơ đồ|biểu đồ|minh họa)\b/i.test(txt)) {
+              anchor = el;
+              insertBeforeAnchor = false;
+              break;
+            }
+          }
+        }
+        // 3. Fallback: after the first paragraph/block (never blindly at the very top)
+        if (!anchor) {
+          anchor = blocks[0];
+          insertBeforeAnchor = false;
+        }
+        if (insertBeforeAnchor) {
+          anchor.parentNode.insertBefore(gallery, anchor);
+        } else {
+          anchor.parentNode.insertBefore(gallery, anchor.nextSibling);
+        }
+
+        // 4. Relocate any trailing "Hình vẽ minh họa / Giải thích hình vẽ" section directly below the figure
+        const updatedBlocks = Array.from(bodyEl.children);
+        const figHeadingRe = /^(?:hình vẽ minh họa|giải thích hình vẽ|mô tả hình vẽ|chú thích hình vẽ|hình vẽ)\s*:?$/i;
+        for (let i = 0; i < updatedBlocks.length; i++) {
+          const el = updatedBlocks[i];
+          if (el === gallery || el.classList.contains("clean-figures-wrap")) continue;
+          const txt = (el.textContent || "").trim();
+          if (figHeadingRe.test(txt) || /^(?:hình vẽ minh họa|giải thích hình vẽ|mô tả hình vẽ)\s+(?:sẽ\s+)?(?:bao gồm|như sau|cho thấy)\s*:?/i.test(txt)) {
+            const toMove = [el];
+            for (let j = i + 1; j < updatedBlocks.length; j++) {
+              const nxt = updatedBlocks[j];
+              if (nxt === gallery || /^H[1-6]$/.test(nxt.tagName)) break;
+              const nTxt = (nxt.textContent || "").trim();
+              if (/^(?:kết luận|tóm lại|trích dẫn|giai đoạn\s*\d+|lời giải|đáp án)\b/i.test(nTxt)) break;
+              toMove.push(nxt);
+              if (nxt.tagName === "UL" || nxt.tagName === "OL" || toMove.length >= 3) break;
+            }
+            let cursor = gallery;
+            for (const node of toMove) {
+              if (node !== cursor.nextSibling) {
+                gallery.parentNode.insertBefore(node, cursor.nextSibling);
+              }
+              cursor = node;
+            }
+            break;
+          }
+        }
+      }
+
+      const chatFiguresSlot = card.querySelector(".chat-figures-slot");
+      const answerBodyEl = card.querySelector(".chatbot-answer-body");
+      placeFiguresInline(answerBodyEl, chatFiguresSlot, chatFigures);
+
+      // Render LaTeX math with KaTeX if loaded
+      renderKatexOn(card);
+
+      // Toggle between clean ChatGPT answer and cited answer with clickable PDF page pills
+      const toggleCitedBtn = card.querySelector("#toggleCitedViewBtn");
+      let showingCitedView = false;
+      if (toggleCitedBtn && answerBodyEl) {
+        toggleCitedBtn.addEventListener("click", () => {
+          showingCitedView = !showingCitedView;
+          answerBodyEl.innerHTML = showingCitedView
+            ? renderMarkdown(mainAnswer, evidence)
+            : renderMarkdown(cleanMainAnswer, []);
+          placeFiguresInline(answerBodyEl, chatFiguresSlot, chatFigures);
+          renderKatexOn(answerBodyEl);
+          if (sourcesSection) {
+            sourcesSection.style.display = (showingCitedView && citationBadgesHtml) ? "block" : "none";
+          }
+          toggleCitedBtn.textContent = showingCitedView
+            ? "Ẩn nguồn trích dẫn"
+            : "Xem câu trả lời cùng nguồn";
+          toggleCitedBtn.style.background = showingCitedView ? "#18181b" : "#ffffff";
+          toggleCitedBtn.style.color = showingCitedView ? "#ffffff" : "#18181b";
+          toggleCitedBtn.style.borderColor = showingCitedView ? "#18181b" : "#d4d4d8";
+        });
       }
 
       // Collapsible toggle handler & 3-dots menu handler
@@ -4067,18 +4208,19 @@ document.addEventListener("DOMContentLoaded", () => {
     text = text.replace(/\[u(\d+)\]/g, '[$1]');
     text = text.replace(/\[(\d+(?:\s*,\s*\d+)+)\]/g, (m, nums) => nums.split(',').map(n => `[${n.trim()}]`).join(' '));
 
-    // 2. Protect LaTeX math blocks from Markdown emphasis/underscore mangling
+    // 2. Protect LaTeX math blocks (\[...\], \(...\), $$...$$, $...$) from Markdown mangling
     const mathBlocks = [];
-    text = text.replace(/\$\$([\s\S]*?)\$\$/g, (match) => {
+    const pushMath = (match) => {
       const idx = mathBlocks.length;
-      mathBlocks.push(escapeHtml(match));
+      // Collapse accidental newline before minus sign inside formulas so KaTeX renders cleanly
+      const normalizedMath = match.replace(/\n\s*-\s*/g, " - ");
+      mathBlocks.push(escapeHtml(normalizedMath));
       return `@@MATH_BLOCK_${idx}@@`;
-    });
-    text = text.replace(/(?<!\$)\$(?!\$)([^\n$]+?)(?<!\$)\$(?!\$)/g, (match) => {
-      const idx = mathBlocks.length;
-      mathBlocks.push(escapeHtml(match));
-      return `@@MATH_BLOCK_${idx}@@`;
-    });
+    };
+    text = text.replace(/\\\[([\s\S]*?)\\\]/g, pushMath);
+    text = text.replace(/\\\(([\s\S]{1,300}?)\\\)/g, pushMath);
+    text = text.replace(/\$\$([\s\S]*?)\$\$/g, pushMath);
+    text = text.replace(/(?<!\$)\$(?!\$)([^$]{1,250}?)(?<!\$)\$(?!\$)/g, pushMath);
 
     // 3. Parse standard Markdown with marked.js + DOMPurify
     let html = "";

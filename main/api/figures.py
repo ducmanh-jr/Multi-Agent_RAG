@@ -104,7 +104,7 @@ def answer_figures(trace: list) -> list[dict]:
                     continue
                 item = {
                     **ref,
-                    "image_url": f"/api/documents/{quote(ref['document_id'], safe='')}/figures/{ref['figure_id']}",
+                    "image_url": f"/api/documents/{quote(ref['document_id'], safe='')}/figures/{ref['figure_id']}?v=20261203_v11",
                 }
                 if not item.get("bbox") or not item.get("pdfjs_region"):
                     try:

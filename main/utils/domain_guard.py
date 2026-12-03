@@ -215,9 +215,18 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
             sub_parts = [p for p in re.split(r"[._-]+", t) if len(p) >= 3 and not p.isdigit()]
             if sub_parts and all(_has_phrase(p, doc_l, doc_unaccent, query_has_accents) for p in sub_parts):
                 continue
+            _LANG_PAIR_ALIASES = {
+                "en-de": ("english-to-german", "english to german", "anh-duc"),
+                "en-fr": ("english-to-french", "english to french", "anh-phap"),
+            }
+            aliases = _LANG_PAIR_ALIASES.get(t.lower(), ())
+            if aliases and any(_has_phrase(al, doc_l, doc_unaccent, query_has_accents) for al in aliases):
+                continue
             missing_tech.append(t)
-        if len(missing_tech) >= max(1, int(len(tech_named) * 0.5)):
-            # All named technical identifiers asked in query are absent from document
+        if len(missing_tech) == len(tech_named) or (
+            len(tech_named) >= 3 and len(missing_tech) >= max(2, int(len(tech_named) * 0.75))
+        ):
+            # All or >=75% of named technical identifiers asked in query are absent from document
             return True, f"foreign_term_absent: {missing_tech}"
 
     # 4. Check core subject phrases & compound n-grams
