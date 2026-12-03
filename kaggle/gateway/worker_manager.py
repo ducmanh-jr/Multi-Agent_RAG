@@ -312,7 +312,7 @@ class WorkerManager:
         self.validated_capabilities = self.validate_manifest_checkpoints(verify_sha256=True)
 
     def _load_manifest(self) -> Dict[str, Any]:
-        manifest_path = Path(self.project_dir) / "kaggle" / "weights_manifest.json"
+        manifest_path = Path(self.project_dir) / "kaggle" / "config" / "weights_manifest.json"
         if not manifest_path.exists():
             raise FileNotFoundError(f"[WorkerManager CRITICAL] weights_manifest.json không tồn tại tại: {manifest_path}")
         try:
@@ -856,10 +856,10 @@ class WorkerManager:
             else:
                 cmd = [
                     sys.executable, "-m", "uvicorn",
-                    "kaggle_finetune_server:app",
+                    "kaggle.workers.finetune_server:app",
                     "--host", "127.0.0.1",
                     "--port", "8001",
-                    "--app-dir", str(Path(self.project_dir) / "kaggle"),
+                    "--app-dir", str(Path(self.project_dir)),
                     "--no-access-log",
                 ]
                 self._proc = self._spawn_process(cmd, "worker_finetune.log")
@@ -949,10 +949,10 @@ class WorkerManager:
                         else:
                             p_cmd = [
                                 sys.executable, "-m", "uvicorn",
-                                "kaggle_finetune_server:app",
+                                "kaggle.workers.finetune_server:app",
                                 "--host", "127.0.0.1",
                                 "--port", "8001",
-                                "--app-dir", str(Path(self.project_dir) / "kaggle"),
+                                "--app-dir", str(Path(self.project_dir)),
                             ]
                             self._proc = self._spawn_process(p_cmd, "worker_finetune.log")
                             p_online = await self._poll_worker_ready("gpu_finetune", "http://127.0.0.1:8001", timeout_seconds=75)

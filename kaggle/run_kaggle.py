@@ -175,7 +175,7 @@ def cleanup_cluster(server_process, repo_dir):
             if raw_pid.isdigit():
                 worker_pgid = int(raw_pid)
                 if worker_pgid > 1 and worker_pgid <= 4194304:
-                    from kaggle.worker_manager import is_process_group_alive, kill_process_group, SIGKILL, SIGTERM
+                    from kaggle.gateway.worker_manager import is_process_group_alive, kill_process_group, SIGKILL, SIGTERM
                     if is_process_group_alive(worker_pgid):
                         print(f"    ⚠️ Phát hiện Worker Process Group {worker_pgid} còn sống! Gửi SIGTERM...")
                         kill_process_group(worker_pgid, SIGTERM)
@@ -356,7 +356,7 @@ def run():
     weights_dir = os.path.join(repo_dir, "training_lab", "final_weights")
     os.makedirs(weights_dir, exist_ok=True)
 
-    manifest_path = os.path.join(repo_dir, "kaggle", "weights_manifest.json")
+    manifest_path = os.path.join(repo_dir, "kaggle", "config", "weights_manifest.json")
     if not os.path.exists(manifest_path):
         print(f"    ❌ LỖI NGHIÊM TRỌNG: Không tìm thấy weights_manifest.json tại {manifest_path}")
         sys.exit(1)
@@ -472,10 +472,10 @@ def run():
     gateway_env["PYTHONUNBUFFERED"] = "1"
     server_process = subprocess.Popen([
         sys.executable, "-m", "uvicorn",
-        "kaggle_supervisor_gateway:app",
+        "kaggle.gateway.supervisor_gateway:app",
         "--host", "0.0.0.0",
         "--port", "8000",
-        "--app-dir", os.path.join(repo_dir, "kaggle"),
+        "--app-dir", repo_dir,
         "--no-access-log",
     ], stdout=supervisor_log, stderr=subprocess.STDOUT, env=gateway_env)
 

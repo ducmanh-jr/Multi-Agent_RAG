@@ -37,14 +37,14 @@ from pydantic import BaseModel
 import httpx
 
 try:
-    from kaggle.worker_manager import WorkerManager, WorkerSwitchingError
+    from kaggle.gateway.worker_manager import WorkerManager, WorkerSwitchingError
 except ImportError:
     from worker_manager import WorkerManager, WorkerSwitchingError
 
 
 PROJECT_DIR = os.environ.get("PROJECT_DIR", "/kaggle/working/Multi-Agent_RAG")
 if not os.path.exists(PROJECT_DIR):
-    PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+    PROJECT_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 worker_manager = WorkerManager(project_dir=PROJECT_DIR)
 _http_client = httpx.AsyncClient(timeout=180.0)
