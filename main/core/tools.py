@@ -395,18 +395,7 @@ def extract_table_or_equations_tool(pdf_path: Optional[str], page_number: int = 
             page = doc[page_number - 1]
             markdown_tables: list[str] = []
             seen_sigs: set[str] = set()
-            if hasattr(page, "find_tables"):
-                tabs = page.find_tables()
-                for idx, tab in enumerate(tabs.tables):
-                    try:
-                        md = tab.to_markdown()
-                        if md and md.strip():
-                            sig = re.sub(r"\s+", "", md)[:120]
-                            seen_sigs.add(sig)
-                            markdown_tables.append(f"### Bảng trích xuất (Trang {page_number})\n{md.strip()}")
-                    except Exception:
-                        pass
-            # Also extract LaTeX booktabs tables (zero vertical grid lines, common in arXiv/NeurIPS/ICML)
+            # 1. Extract LaTeX booktabs tables FIRST (clean multi-column alignment without <br>/ColN artifacts)
             try:
                 from core.pdf_booktabs import extract_booktabs_tables_from_page
 
@@ -414,9 +403,32 @@ def extract_table_or_equations_tool(pdf_path: Optional[str], page_number: int = 
                 for _bbox, rows in bt_tables:
                     if not rows or len(rows) < 2:
                         continue
-                    header = " | ".join(str(c or "").strip() for c in rows[0])
-                    sep = " | ".join("---" for _ in rows[0])
-                    body = "\n".join("| " + " | ".join(str(c or "").strip() for c in r) + " |" for r in rows[1:])
+                    # Flatten 2-row grouped headers (e.g. | Country | | Tributaries | | Mainstream | | TOTAL | + | | N | AS | ...)
+                    norm_rows = [list(r) for r in rows]
+                    if (
+                        len(norm_rows) >= 3
+                        and len(norm_rows[0]) == len(norm_rows[1])
+                        and any(str(c or "").strip() == "" for c in norm_rows[0])
+                        and sum(1 for c in norm_rows[1] if str(c or "").strip() and not re.match(r"^\d[\d\s.,]*$", str(c).strip())) >= max(2, len(norm_rows[1]) - 2)
+                    ):
+                        r0 = [str(c or "").strip() for c in norm_rows[0]]
+                        r1 = [str(c or "").strip() for c in norm_rows[1]]
+                        merged_hdr = []
+                        for i in range(len(r0)):
+                            grp = r0[i]
+                            if not grp and i + 1 < len(r0) and r0[i + 1] and r1[i]:
+                                grp = r0[i + 1]
+                            elif not grp and i > 0 and r0[i - 1] and r1[i]:
+                                grp = r0[i - 1]
+                            sub = r1[i]
+                            if grp and sub and grp != sub:
+                                merged_hdr.append(f"{grp} ({sub})")
+                            else:
+                                merged_hdr.append(grp or sub)
+                        norm_rows = [merged_hdr] + norm_rows[2:]
+                    header = " | ".join(str(c or "").strip() for c in norm_rows[0])
+                    sep = " | ".join("---" for _ in norm_rows[0])
+                    body = "\n".join("| " + " | ".join(str(c or "").strip() for c in r) + " |" for r in norm_rows[1:])
                     md_bt = f"| {header} |\n| {sep} |\n{body}"
                     sig = re.sub(r"\s+", "", md_bt)[:120]
                     if sig not in seen_sigs:
@@ -424,6 +436,21 @@ def extract_table_or_equations_tool(pdf_path: Optional[str], page_number: int = 
                         markdown_tables.append(f"### Bảng trích xuất (Trang {page_number})\n{md_bt}")
             except Exception:
                 pass
+            # 2. Fallback/supplement with PyMuPDF find_tables(), skipping <br>/ColN-mangled duplicates when booktabs already succeeded
+            if hasattr(page, "find_tables"):
+                tabs = page.find_tables()
+                for idx, tab in enumerate(tabs.tables):
+                    try:
+                        md = tab.to_markdown()
+                        if md and md.strip():
+                            if markdown_tables and ("<br>" in md or re.search(r"\|Col\d+\|", md)):
+                                continue
+                            sig = re.sub(r"\s+", "", md)[:120]
+                            if sig not in seen_sigs:
+                                seen_sigs.add(sig)
+                                markdown_tables.append(f"### Bảng trích xuất (Trang {page_number})\n{md.strip()}")
+                    except Exception:
+                        pass
             if not markdown_tables:
                 return f"Không phát hiện bảng biểu trên trang {page_number}."
             return "\n\n".join(markdown_tables)

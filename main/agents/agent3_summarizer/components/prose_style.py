@@ -128,6 +128,16 @@ def sanitize_answer_prose(text: str) -> str:
         if last_nl > 80:
             prefix = prefix[:last_nl].rstrip()
         res = prefix
+    num_loop_m = re.search(r"(\s*[+,;]\s*\d+(?:[.,]\d+)?)\1{4,}", res)
+    if num_loop_m:
+        cut_pos = num_loop_m.start()
+        prefix = res[:cut_pos].rstrip()
+        # Trim any dangling opening parenthesis left from e.g. "(1586 = 492 + 268 + 90 + 40"
+        if prefix.count("(") > prefix.count(")"):
+            last_open = prefix.rfind("(")
+            if last_open > 40:
+                prefix = prefix[:last_open].rstrip()
+        res = prefix
     res = re.sub(r"[ \t]{2,}", " ", res)
     # Prevent inline subtraction wrapped across a newline (e.g. "ED = 492\n- x") from becoming a Markdown bullet
     res = re.sub(r"(\d+|[A-Za-z)])[ \t]*\n{1,2}[ \t]*-[ \t]*([A-Za-z0-9(])", r"\1 - \2", res)
@@ -258,6 +268,8 @@ def build_adaptive_generation_prompt(
         format_rules.append("- Đặt các khối cấu hình kỹ thuật trong code block chuẩn (```nginx ... ```) và giữ nguyên tên tham số (weight, max_fails, fail_timeout, server, listen, server_name, proxy_pass, proxy_set_header).")
     if is_math_q:
         format_rules.append("- Viết đầy đủ công thức toán học bằng LaTeX chuẩn (`$$...$$` cho công thức khối, `$...$` cho ký hiệu), giữ chữ tiếng Việt nằm ngoài khối `$...$` (hoặc bọc trong `\\text{...}` nếu nằm trong công thức) để không bị lỗi font chữ.")
+    if any(k in q_low for k in ("bảng", "table")):
+        format_rules.append("- Khi trích xuất bảng biểu: GIỮ NGUYÊN 100% TẤT CẢ CÁC CỘT VÀ HÀNG (kể cả cột TOTAL/Tổng ở bên phải và các ô giá trị `0`), KHÔNG gộp cột, KHÔNG bỏ bớt cột, KHÔNG làm lệch cột giữa các quốc gia/hàng.")
 
     is_word_problem = any(
         k in q_low

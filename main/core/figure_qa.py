@@ -724,6 +724,11 @@ def draft_visual_answer(state: AgentState, mode: str | None = None) -> dict:
             claims = [c for c in claims if not set(c.get("evidence_ids") or []).issubset(extra_span_ids)]
 
     final_answer = synthesized or "\n\n".join(blocks)
+    try:
+        from agents.agent3_summarizer.components.prose_style import sanitize_answer_prose
+        final_answer = sanitize_answer_prose(final_answer)
+    except Exception:
+        pass
     return {
         "answer": final_answer, "claims": claims, "evidence_spans": spans,
         "critic_action": "approve", "answer_status": "CLARIFICATION_NEEDED" if context["status"] == "ambiguous" else "FIGURE_RESPONSE",
