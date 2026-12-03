@@ -101,6 +101,13 @@ def sanitize_answer_prose(text: str) -> str:
     res = "\n".join(filtered_lines).strip()
     # Drop incomplete trailing citation line truncated at max_tokens (e.g. 'Trích dẫn [1]: (Trang 8')
     res = re.sub(r"\n+Trích dẫn\s*\[\d+\][^:\n]*:\s*\(Trang\s*\d+\s*$", "", res, flags=re.I)
+    # Unwrap Markdown tables mistakenly fenced inside ```markdown ... ``` so marked.js renders <table>
+    res = re.sub(
+        r"```(?:markdown|md)?\s*\n(\s*\|[^\n]+\|\s*\n\s*\|[\s:\-|]+\|\s*\n[\s\S]*?)\n?```",
+        r"\1",
+        res,
+        flags=re.I,
+    )
     # Strip hallucinated ASCII / TikZ diagrams (real PDF figure is attached separately)
     res = re.sub(
         r"(?:^|\n)(?:\*{0,2}(?:Hình vẽ minh họa|Biểu diễn hình học|Hình vẽ)\*{0,2}\s*:?\s*\n+)?"
@@ -123,19 +130,23 @@ def sanitize_answer_prose(text: str) -> str:
         res = prefix
     res = re.sub(r"[ \t]{2,}", " ", res)
     # Prevent inline subtraction wrapped across a newline (e.g. "ED = 492\n- x") from becoming a Markdown bullet
-    res = re.sub(r"(\d+|[A-Za-z)])[ \t]*\n[ \t]*-[ \t]*([A-Za-z0-9(])", r"\1 - \2", res)
+    res = re.sub(r"(\d+|[A-Za-z)])[ \t]*\n{1,2}[ \t]*-[ \t]*([A-Za-z0-9(])", r"\1 - \2", res)
     # Rejoin alphanumeric identifiers split before a trailing digit+period (e.g. "minimap\n\n2." -> "minimap2.", "B\n\n1." -> "B1.")
     res = re.sub(r"\b([A-Za-zÀ-ỹ]+)[ \t]*\n{1,2}[ \t]*(\d+)\.[ \t]*", r"\1\2. ", res)
-    # Fix common mixed-language typos from 7B decoding
+    # Rejoin split multi-digit numbers across newlines (e.g. "7\n\n80." -> "780.")
+    res = re.sub(r"(\d)[ \t]*\n{1,2}[ \t]*(\d+\.)", r"\1\2", res)
+    # Fix common mixed-language / mistranslated terms from 7B decoding
     for bad_phrase, good_phrase in (
         ("Diagramm", "Sơ đồ"),
         ("đạo hàm parital", "đạo hàm riêng"),
         ("giá trị extremum", "giá trị cực trị"),
         ("cao-dimensional", "nhiều chiều"),
+        ("toán tử tích phân hữu ích", "toán tử dương"),
+        ("phân biệt hai lần", "khả vi cấp hai"),
     ):
         res = re.sub(re.escape(bad_phrase), good_phrase, res, flags=re.IGNORECASE)
-    # If truncated mid-clause at max_tokens (ending in ',' or ';'), trim back to last complete sentence
-    if len(res) > 220 and re.search(r"[,;]\s*$", res):
+    # If truncated mid-clause/mid-word at max_tokens, trim back to last complete sentence
+    if len(res) > 220 and not re.search(r"[.!?\)\]\*`\$]\s*$", res):
         last_end = max(res.rfind(". "), res.rfind(".\n"), res.rfind("$$"), res.rfind("\\]"))
         if last_end > len(res) * 0.55:
             end_offset = 1 if res[last_end] == "." else 2

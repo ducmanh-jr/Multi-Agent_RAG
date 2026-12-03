@@ -57,7 +57,8 @@ def _extract_unit_numbers(text: str) -> list[tuple[str, str]]:
 def detect_number_drift(query: str, source_units: list[Any]) -> dict[str, Any]:
     """Detect when a query matches a source problem structurally but changes numeric values."""
     q_nums = _extract_numbers(query)
-    if not q_nums or not source_units:
+    q_unit = _extract_unit_numbers(query)
+    if not q_nums or not source_units or not q_unit:
         return {"has_drift": False, "query_numbers": q_nums, "source_numbers": [], "added_in_query": [], "replaced_from_source": []}
 
     q_words = _content_words(query)

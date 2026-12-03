@@ -211,7 +211,7 @@ def _detect_scanned_diagram_boxes(page, bounds: fitz.Rect) -> list[fitz.Rect]:
                                             bounds.x0 + max(0.0, x0 * sx - pad),
                                             bounds.y0 + max(0.0, gy0 * sy - pad),
                                             bounds.x0 + min(bounds.width, x1 * sx + pad),
-                                            bounds.y0 + min(bounds.height, gy1 * sy + pad),
+                                            bounds.y0 + min(bounds.height, gy1 * sy + 14.0),
                                         )
                                         if rect.get_area() > 0:
                                             rects.append(rect)
