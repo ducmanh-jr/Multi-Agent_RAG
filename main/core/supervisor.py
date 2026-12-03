@@ -149,8 +149,8 @@ class AgenticSupervisorPlanner:
         if has_web_ref and not has_doc_ref:
             return ("WEB_RESEARCH", "Literature_Discovery", "CLEAR", "OK", bool(auto_scout), bool(auto_scout))
 
-        # 5. TASK_ASSISTED_RESPONSE: Coding / config guidance / translation / drafting (no PDF required)
-        if is_task_assisted and not has_doc_ref:
+        # 5. TASK_ASSISTED_RESPONSE: Coding / config guidance / translation / drafting (only when no PDF is selected)
+        if is_task_assisted and not has_doc_ref and not has_pdf:
             sub = "Translation" if re.search(r"\b(dịch|translate)\b", q_lower) else "Coding_Or_Guidance"
             return ("TASK_ASSISTED_RESPONSE", sub, "CLEAR", "OK", False, False)
 

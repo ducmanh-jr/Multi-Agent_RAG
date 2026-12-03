@@ -157,10 +157,14 @@ def sanitize_answer_prose(text: str) -> str:
 
 
 def has_repetition_loop(text: str) -> bool:
-    """Detect token/phrase repetition loops from LLM decoding."""
+    """Detect token/phrase or numeric-expression repetition loops from LLM decoding."""
     if not text:
         return False
-    return bool(re.search(r"(\b[\wÀ-ỹ]{2,}(?:\s+[\wÀ-ỹ]{2,}){0,3}\b)(?:\s+\1){3,}", text, re.IGNORECASE))
+    if re.search(r"(\b[\wÀ-ỹ]{2,}(?:\s+[\wÀ-ỹ]{2,}){0,3}\b)(?:\s+\1){3,}", text, re.IGNORECASE):
+        return True
+    if re.search(r"(\s*[+,;]\s*\d+(?:[.,]\d+)?)\1{4,}", text):
+        return True
+    return False
 
 
 def build_adaptive_generation_prompt(

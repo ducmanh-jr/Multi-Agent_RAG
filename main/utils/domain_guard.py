@@ -148,7 +148,11 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
     # 2. Summary / Overview / Comparison commands are always in-domain (meta-document queries)
     is_slash_cmd = clean_q.startswith("/")
     is_doc_structural_query = bool(
-        re.search(r"\b(?:trang|page|bảng|table|hình|figure|mục|phần|section)\s*\d*\b", clean_q, re.IGNORECASE)
+        re.search(
+            r"\b(?:trang|page|bảng|table|hình|figure|mục|phần|section)\s*\d*\b|\btrong\s+(?:tài\s+liệu|bài\s+báo|file|pdf)\b",
+            clean_q,
+            re.IGNORECASE,
+        )
     )
     is_general_summary = (
         is_slash_cmd
