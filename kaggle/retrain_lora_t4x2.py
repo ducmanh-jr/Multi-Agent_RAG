@@ -402,7 +402,7 @@ def evaluate_adapter_outputs(probe_outputs: List[Dict[str, Any]]) -> Dict[str, A
 def _run_post_eval_on_model(model: Any, tokenizer: Any, target_name: str) -> Dict[str, Any]:
     """Run POST_EVAL_PROBES on the freshly trained PEFT model on GPU."""
     import torch
-    from agents.agent3_summarizer.components.prose_style import build_adaptive_generation_prompt
+    from shared.prose_style import build_adaptive_generation_prompt
 
     if hasattr(model, "gradient_checkpointing_disable"):
         model.gradient_checkpointing_disable()

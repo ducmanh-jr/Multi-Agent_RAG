@@ -25,12 +25,11 @@ import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-_REPO_ROOT = Path(__file__).resolve().parents[1]
-_MAIN_DIR = _REPO_ROOT / "main"
-if str(_MAIN_DIR) not in sys.path:
-    sys.path.insert(0, str(_MAIN_DIR))
+_KAGGLE_DIR = Path(__file__).resolve().parent
+if str(_KAGGLE_DIR) not in sys.path:
+    sys.path.insert(0, str(_KAGGLE_DIR))
 
-from agents.agent3_summarizer.components.prose_style import (  # noqa: E402
+from shared.prose_style import (  # noqa: E402
     build_adaptive_generation_prompt,
     has_prompt_leak,
     has_repetition_loop,
