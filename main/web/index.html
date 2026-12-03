@@ -14,7 +14,7 @@
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js" crossorigin="anonymous"></script>
-  <link rel="stylesheet" href="assets/css/style.css?v=20261110_fix3">
+  <link rel="stylesheet" href="assets/css/style.css?v=20261203_v18">
 </head>
 <body>
   <!-- Antigravity Interactive Background Canvas -->
@@ -527,11 +527,13 @@
           </div>
         </div>
 
-        <!-- PDF.js Canvas & Interactive TextLayer Container -->
+        <!-- PDF.js Continuous Multi-Page Canvas & Interactive TextLayer Container -->
         <div id="pdfjsContainer" style="display: none;">
-          <div id="pdfPageWrapper">
-            <canvas id="pdfCanvas"></canvas>
-            <div id="pdfTextLayer" class="textLayer"></div>
+          <div id="pdfPagesStack" class="pdf-pages-stack">
+            <div id="pdfPageWrapper" class="pdf-page-wrapper" data-page="1">
+              <canvas id="pdfCanvas" class="pdf-page-canvas"></canvas>
+              <div id="pdfTextLayer" class="textLayer pdf-text-layer"></div>
+            </div>
           </div>
         </div>
 
@@ -571,6 +573,6 @@
 
   <script src="assets/js/antigravity-bg.js?v=20261107_v1"></script>
   <script src="assets/vendor/pdf.min.js"></script>
-  <script src="assets/js/app.js?v=20261203_v17"></script>
+  <script src="assets/js/app.js?v=20261203_v18"></script>
 </body>
 </html>
