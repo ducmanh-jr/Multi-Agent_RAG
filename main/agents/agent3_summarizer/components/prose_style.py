@@ -96,8 +96,19 @@ def sanitize_answer_prose(text: str) -> str:
         ln for ln in cleaned.splitlines()
         if not any(tok in ln for tok in leak_lines)
         and not re.match(r"^\s*\[?Unit ID\s*:", ln, re.I)
+        and not re.match(r"^\s*(?:Góp ý cần sửa:|Critique:|Issues:)\s*", ln, re.I)
     ]
     res = "\n".join(filtered_lines).strip()
+    # Drop incomplete trailing citation line truncated at max_tokens (e.g. 'Trích dẫn [1]: (Trang 8')
+    res = re.sub(r"\n+Trích dẫn\s*\[\d+\][^:\n]*:\s*\(Trang\s*\d+\s*$", "", res, flags=re.I)
+    # Strip hallucinated ASCII / TikZ diagrams (real PDF figure is attached separately)
+    res = re.sub(
+        r"(?:^|\n)(?:\*{0,2}(?:Hình vẽ minh họa|Biểu diễn hình học|Hình vẽ)\*{0,2}\s*:?\s*\n+)?"
+        r"```(?:latex|tex|ascii|text)?\n[\s\S]*?(?:\+---|\|[\s|]*\||\\begin\{(?:tikzpicture|figure)\}|---[A-Za-z0-9]+---)[\s\S]*?(?:```|$)",
+        "\n",
+        res,
+        flags=re.I,
+    )
     res = re.sub(r"\[Unit ID:[^\]]*\]\s*:?", "", res, flags=re.I)
     res = re.sub(r"（[a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ\s\-]+）", "", res)
     res = re.sub(r"[\u4e00-\u9fff\u3002\u3000-\u303f\uac00-\ud7af]+", "", res)
@@ -129,6 +140,7 @@ def build_adaptive_generation_prompt(
     feedback: str = "",
     *,
     force_vietnamese: bool = False,
+    number_drift: dict[str, Any] | None = None,
 ) -> tuple[str, str, int, bool]:
     """Build language- and style-adaptive system/user prompts and token budget."""
     q_low = (query or "").lower()
@@ -213,6 +225,23 @@ def build_adaptive_generation_prompt(
         format_rules.append("- Đặt các khối cấu hình kỹ thuật trong code block chuẩn (```nginx ... ```) và giữ nguyên tên tham số (weight, max_fails, fail_timeout, server, listen, server_name, proxy_pass, proxy_set_header).")
     if is_math_q:
         format_rules.append("- Viết đầy đủ công thức toán học bằng LaTeX chuẩn (`$$...$$` cho công thức khối, `$...$` cho ký hiệu) và giải thích rõ ý nghĩa từng thành phần.")
+
+    is_word_problem = any(
+        k in q_low
+        for k in ("thí dụ", "bài toán", "vận tốc", "ngắn nhất", "lớn nhất", "sớm nhất", "nhỏ nhất", "tìm x", "chứng minh")
+    )
+    if number_drift and number_drift.get("has_drift"):
+        src_nums = ", ".join(number_drift.get("replaced_from_source") or []) or "số liệu gốc"
+        qry_nums = ", ".join(number_drift.get("added_in_query") or []) or "số liệu mới"
+        format_rules.append(
+            f"- LƯU Ý LỆCH SỐ LIỆU: Mở đầu bằng đúng 1 câu: 'Tôi tìm thấy bài toán tương đương trong tài liệu nhưng khác số liệu (tài liệu gốc dùng {src_nums}, câu hỏi của bạn dùng {qry_nums}).' Không chép lại toàn bộ đề bài dài dòng; giữ đầy đủ mọi giai đoạn/bước (Giai đoạn 1, Giai đoạn 2, Giai đoạn 3 nếu có), thiết lập phương trình theo đúng phương pháp trong tài liệu bằng LaTeX chuẩn, giải trọn vẹn tới kết quả cuối cùng và kiểm tra điều kiện ràng buộc. Nếu cần tính toán/giải phương trình/tìm cực trị chính xác, bạn có thể viết 1 khối `[SYMPY] ... [/SYMPY]` (dùng `sp, Symbol, solve, diff, sqrt, Rational, simplify, N`) để hệ thống thực thi và trả về giá trị kiểm chứng."
+        )
+        gen_max_tokens = max(gen_max_tokens, 1200)
+    elif is_word_problem:
+        format_rules.append(
+            "- Với bài toán/thí dụ: Hình vẽ thật từ tài liệu sẽ được hệ thống đính kèm tự động, TUYỆT ĐỐI KHÔNG tự vẽ hình bằng ASCII (`+---`, `---`) hay TikZ (`\\begin{tikzpicture}`); trình bày ngắn gọn **Đề bài** rồi đến **Lời giải & Đáp án** đầy đủ mọi giai đoạn/bước (Giai đoạn 1, Giai đoạn 2, Giai đoạn 3 nếu có) bám sát phương pháp trong tài liệu bằng LaTeX chuẩn, không bỏ sót bước hay nhảy cóc. Nếu cần giải thích ký hiệu trên hình vẽ, đặt ngay đầu phần **Lời giải** (không đẩy xuống cuối bài). Nếu cần tính toán/kiểm tra nghiệm, có thể kèm 1 khối `[SYMPY] ... [/SYMPY]` ngắn."
+        )
+        gen_max_tokens = max(gen_max_tokens, 1100)
 
     gen_system = (
         "Bạn là Trợ lý AI Nghiên cứu Khoa học Cấp cao. "

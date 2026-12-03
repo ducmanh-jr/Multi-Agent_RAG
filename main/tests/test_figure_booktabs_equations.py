@@ -284,3 +284,150 @@ def test_run_status_exposes_partial_answer_while_processing(monkeypatch):
     assert res_done["status"] == "completed"
     assert res_done["partial_answer"] is None
     assert res_done["final_report"] == "Báo cáo hoàn chỉnh"
+
+
+def test_prose_style_strips_critic_feedback_leak_and_truncated_citation():
+    from agents.agent3_summarizer.components.prose_style import sanitize_answer_prose
+
+    raw = (
+        "Góp ý cần sửa: Critique: The proposed answer contains unsupported claims.\n\n"
+        "Mô hình big Transformer đạt 28.4 BLEU trên WMT 2014 EN-DE [1].\n\n"
+        "Trích dẫn [1]: (Trang 8"
+    )
+    cleaned = sanitize_answer_prose(raw)
+    assert "Góp ý cần sửa" not in cleaned
+    assert "Critique:" not in cleaned
+    assert "28.4 BLEU" in cleaned
+    assert not cleaned.endswith("(Trang 8")
+
+
+def test_domain_guard_accepts_english_to_german_for_en_de_query():
+    from utils.domain_guard import check_out_of_domain
+
+    is_ood, _reason = check_out_of_domain(
+        "What BLEU score does the big Transformer achieve on WMT 2014 EN-DE?",
+        [
+            {
+                "doc_id": "doc_vaswani",
+                "text": "On the WMT 2014 English-to-German translation task, the big Transformer achieves 28.4 BLEU.",
+            }
+        ],
+    )
+    assert is_ood is False
+
+
+def test_session_reload_preserves_answer_figures(monkeypatch):
+    from api import routes_sessions
+
+    sample_run = {
+        "id": "run_fig_1",
+        "document_id": "doc_vaswani",
+        "reasoning_trace": [
+            {
+                "node": "writer_node",
+                "action": "answer_figures",
+                "figures": [
+                    {
+                        "document_id": "doc_vaswani",
+                        "figure_id": "fig-bdfaa68d8984f0dc02beaca5-p3-f1",
+                        "page": 3,
+                        "label": "Figure 1",
+                        "caption": "Transformer architecture",
+                    }
+                ],
+            }
+        ],
+    }
+    monkeypatch.setattr(routes_sessions.db, "get_session", lambda sid: {"id": sid, "title": "Test"})
+    monkeypatch.setattr(routes_sessions.db, "get_session_runs", lambda _sid: [dict(sample_run)])
+    monkeypatch.setattr(
+        routes_sessions.db,
+        "list_documents",
+        lambda: [{"id": "doc_vaswani", "path": str(VASWANI_PDF)}],
+    )
+    res = routes_sessions.get_chat_session("sess_1")
+    assert len(res["runs"]) == 1
+    assert len(res["runs"][0]["figures"]) == 1
+    assert res["runs"][0]["figures"][0]["label"] == "Figure 1"
+
+
+def test_scanned_pdf_ocr_cache_and_figure_attachment(tmp_path: Path):
+    import fitz
+    from core.tools import load_or_parse_selected_pdf
+    from core.figure_qa import attach_answer_figures
+
+    pdf_path = tmp_path / "scanned_math.pdf"
+    # Create a pure-image scanned PDF page (0 digital text, 1 rendered image)
+    tmp_doc = fitz.open()
+    p0 = tmp_doc.new_page(width=600, height=300)
+    p0.insert_text((40, 80), "Thi du 3. Cay sao cham hai bo AB, AC va coc K cach 1m va 8m.", fontsize=16)
+    p0.draw_rect(fitz.Rect(60, 120, 260, 240), color=(0, 0, 0), width=2)
+    pix = p0.get_pixmap(dpi=150)
+    tmp_doc.close()
+
+    scan_doc = fitz.open()
+    sp = scan_doc.new_page(width=600, height=300)
+    sp.insert_image(sp.rect, pixmap=pix)
+    scan_doc.save(str(pdf_path))
+    scan_doc.close()
+
+    chunks = load_or_parse_selected_pdf(str(pdf_path))
+    assert isinstance(chunks, list)
+    if chunks:
+        assert chunks[0]["page_no"] == 1
+        assert (tmp_path / "scanned_math.pdf.ocr_cache.json").exists()
+
+    # Verify attach_answer_figures attaches the scanned page when user asks for "hinh ve"
+    from core.figure_qa import add_figure_evidence
+
+    st = {
+        "query": "Giải Thí dụ 3 và đưa ảnh hình vẽ ra",
+        "pdf_path": str(pdf_path),
+        "retrieved_docs": [{"source_path": str(pdf_path), "doc_id": "scanned_math", "page_no": 1}],
+        "evidence_spans": [{"doc_id": "scanned_math", "page_no": 1, "quote": "Thi du 3"}],
+    }
+    st.update(add_figure_evidence(st, {"source_units": [], "document_schema": {}}, "gpu_finetune"))
+    attached = attach_answer_figures(
+        st,
+        {"answer": "Chiều dài ngắn nhất là 5 sqrt(5) m.", "reasoning_trace": []},
+    )
+    events = [e for e in attached.get("reasoning_trace", []) if e.get("action") == "answer_figures"]
+    assert len(events) == 1
+    assert events[0]["figures"][0]["page_no"] == 1
+
+
+def test_number_drift_detector_and_scanned_diagram_crop():
+    import fitz
+    from utils.number_drift import detect_number_drift
+    from agents.agent3_summarizer.components.prose_style import build_adaptive_generation_prompt
+    from core.pdf_figures import _detect_scanned_diagram_box
+
+    src = (
+        "Một nhà địa chất học ở tại điểm A trên sa mạc muốn đến điểm B cách A một khoảng 70km. "
+        "Vận tốc trên sa mạc 30km/h, đường nhựa song song cách 10km có vận tốc 50km/h, thời gian tối đa 2h."
+    )
+    q_same = "Nhà địa chất ở điểm A trên sa mạc muốn đến điểm B cách A 70km, sa mạc 30km/h, đường nhựa cách 10km vận tốc 50km/h trong 2h."
+    q_diff = "Nhà địa chất ở điểm A trên sa mạc muốn đến điểm B cách A 90km, sa mạc 30km/h, đường nhựa cách 10km vận tốc 50km/h trong 2h."
+
+    no_drift = detect_number_drift(q_same, [{"text": src}])
+    assert no_drift["has_drift"] is False
+
+    drift = detect_number_drift(q_diff, [{"text": src}])
+    assert drift["has_drift"] is True
+    assert any("90" in x for x in drift["added_in_query"])
+    assert any("70" in x for x in drift["replaced_from_source"])
+
+    _sys, user_p, max_tok, _vi = build_adaptive_generation_prompt(q_diff, f"[1] {src}", force_vietnamese=True, number_drift=drift)
+    assert "LƯU Ý LỆCH SỐ LIỆU" in user_p
+    assert "70" in user_p and "90" in user_p
+    assert max_tok >= 560
+
+    # Verify _detect_scanned_diagram_box crops a blue geometry diagram rather than the whole page
+    doc = fitz.open()
+    p = doc.new_page(width=600, height=800)
+    p.draw_rect(fitz.Rect(150, 220, 450, 360), color=(0.0, 0.3, 0.8), width=2)
+    p.draw_line((150, 360), (220, 220), color=(0.0, 0.3, 0.8), width=2)
+    cropped = _detect_scanned_diagram_box(p, p.rect)
+    doc.close()
+    assert cropped is not None
+    assert cropped.get_area() < 0.5 * (600 * 800)

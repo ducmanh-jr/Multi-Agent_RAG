@@ -40,6 +40,70 @@ def clear_pdf_cache() -> None:
         _PDF_CHUNK_CACHE.clear()
 
 
+def _ocr_scanned_pages_cached(
+    resolved_path: str,
+    pdf_doc: Any,
+    scanned_indices: list[int],
+    mtime: float,
+    max_uncached_pages: int = 60,
+) -> dict[int, str]:
+    """Run parallel OCR on scanned PDF pages with disk JSON cache keyed by mtime."""
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+
+    cache_path = Path(f"{resolved_path}.ocr_cache.json")
+    cached_pages: dict[str, str] = {}
+    if cache_path.exists():
+        try:
+            payload = json.loads(cache_path.read_text(encoding="utf-8"))
+            if abs(float(payload.get("mtime", -1)) - float(mtime)) < 1e-3:
+                cached_pages = {str(k): str(v) for k, v in (payload.get("pages") or {}).items()}
+        except Exception:
+            cached_pages = {}
+
+    results: dict[int, str] = {}
+    to_ocr: list[tuple[int, bytes]] = []
+    for idx in scanned_indices:
+        pno = idx + 1
+        if str(pno) in cached_pages:
+            txt = cached_pages[str(pno)].strip()
+            if txt:
+                results[pno] = txt
+        elif len(to_ocr) < max_uncached_pages:
+            try:
+                png = pdf_doc[idx].get_pixmap(dpi=150).tobytes("png")
+                to_ocr.append((pno, png))
+            except Exception:
+                continue
+
+    if to_ocr:
+        try:
+            from core.figure_reader import _recognize
+
+            def _ocr_one(item: tuple[int, bytes]) -> tuple[int, str]:
+                pno, png = item
+                _eng, txt = _recognize(png)
+                return pno, re.sub(r"[ \t]+", " ", txt or "").strip()
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for pno, txt in pool.map(_ocr_one, to_ocr):
+                    cached_pages[str(pno)] = txt
+                    if txt:
+                        results[pno] = txt
+
+            try:
+                cache_path.write_text(
+                    json.dumps({"mtime": mtime, "pages": cached_pages}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
+            except Exception:
+                pass
+        except Exception as exc:
+            logger.debug(f"[OCR] Scanned PDF OCR skipped: {exc}")
+
+    return results
+
+
 def load_or_parse_selected_pdf(
     pdf_path: Optional[str],
     chunk_size_words: Any = 240,
@@ -95,10 +159,22 @@ def load_or_parse_selected_pdf(
 
             pdf_doc = fitz.open(resolved)
             try:
+                page_texts: dict[int, str] = {}
+                scanned_indices: list[int] = []
                 for page_idx, page in enumerate(pdf_doc):
-                    page_no = page_idx + 1
                     raw_text = page.get_text("text") or ""
                     clean_text = re.sub(r"[ \t]+", " ", raw_text).strip()
+                    if clean_text:
+                        page_texts[page_idx + 1] = clean_text
+                    else:
+                        scanned_indices.append(page_idx)
+
+                if scanned_indices:
+                    ocr_map = _ocr_scanned_pages_cached(resolved, pdf_doc, scanned_indices, mtime)
+                    page_texts.update(ocr_map)
+
+                for page_no in sorted(page_texts.keys()):
+                    clean_text = page_texts[page_no]
                     if not clean_text:
                         continue
 

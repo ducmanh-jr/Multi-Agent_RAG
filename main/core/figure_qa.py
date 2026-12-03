@@ -146,8 +146,18 @@ def _select(query: str, catalog: list[dict], *, planner_requires_figure: bool | 
     # - Explicit figure number (`Figure 2`, `Hình 1`) always takes precedence.
     # - `planner_requires_figure=True` catches implicit visual requests in any domain/phrasing.
     # - `planner_requires_figure=False` suppresses ambiguous noun triggers unless a numbered figure or visual verb is explicit.
+    is_word_problem_with_visual = bool(
+        not numbers
+        and (
+            len(q_cf) > 100
+            or re.search(r"\b(?:bài toán|thí dụ|vận tốc|khoảng cách|thời gian|chiều dài|làm thế nào)\b", q_cf)
+        )
+    )
     if numbers:
         explicit = True
+    elif is_word_problem_with_visual:
+        # Let normal RAG + Number-Drift Solver answer the word problem; attach_answer_figures will still attach the diagram.
+        explicit = False
     elif planner_requires_figure is True:
         explicit = True
     elif planner_requires_figure is False:
@@ -907,11 +917,9 @@ def _illustrates_answer(figure: dict, spans: list, query_terms: set[str]) -> boo
 
 
 def attach_answer_figures(state: AgentState, result: dict) -> dict:
-    context = figure_context(state)
-    if not context:
-        return result
-    figures = context["figures"]
-    if not context["explicit"]:
+    context = figure_context(state) or {"explicit": False, "figures": []}
+    figures = context.get("figures") or []
+    if not context.get("explicit"):
         blocked_statuses = {"NOT_FOUND_IN_DOCUMENT", "CLARIFICATION_NEEDED", "INSUFFICIENT_EVIDENCE"}
         if state.get("answer_status") in blocked_statuses or result.get("answer_status") in blocked_statuses:
             return result
@@ -927,13 +935,64 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
         for translation in expand_bilingual_tokens(query, set()):
             terms.update(_tokens(translation))
         spans = state.get("evidence_spans") or []
-        figures = [f for f in figures if _illustrates_answer(f, spans, terms)][:1]
+        matched = [f for f in figures if _illustrates_answer(f, spans, terms)][:1]
+        if not matched and any(
+            k in folded_vis_q
+            for k in ("hinh ve", "nhu hinh", "anh hinh", "so do", "bieu do", "hinh minh hoa", "figure", "diagram")
+        ):
+            span_pages_list: list[int] = []
+            for s in spans:
+                if isinstance(s, dict):
+                    pno = s.get("page_no") or s.get("page")
+                    if isinstance(pno, int) and pno not in span_pages_list:
+                        span_pages_list.append(pno)
+            if not span_pages_list:
+                for d in (state.get("retrieved_docs") or []):
+                    if isinstance(d, dict):
+                        pno = d.get("page_no") or d.get("page")
+                        if isinstance(pno, int) and pno not in span_pages_list:
+                            span_pages_list.append(pno)
+            span_pages = set(span_pages_list)
+            page_rank = {pno: idx for idx, pno in enumerate(span_pages_list)}
+            scan_figs = [
+                f for f in figures
+                if f.get("kind") == "scan" and (not span_pages or f.get("page_no") in span_pages)
+            ]
+            pdf_candidates = state.get("pdf_paths") or [state.get("pdf_path")]
+            pdf_candidates = [str(p) for p in pdf_candidates if p and Path(str(p)).is_file()]
+            if not scan_figs and span_pages and pdf_candidates:
+                for p in pdf_candidates:
+                    try:
+                        all_pdf_figs = extract_pdf_figures(p)
+                        scan_figs.extend(
+                            f for f in all_pdf_figs
+                            if f.get("kind") == "scan" and f.get("page_no") in span_pages
+                        )
+                    except Exception:
+                        continue
+            if scan_figs:
+                if page_rank:
+                    scan_figs.sort(key=lambda f: page_rank.get(f.get("page_no"), 9999))
+                matched = scan_figs[:1]
+        figures = matched
     if not figures:
         return result
-    attachments = [
-        {key: f[key] for key in ("figure_id", "source_path", "page_no", "caption", "label", "bbox", "caption_bbox") if key in f}
-        for f in figures
-    ]
+    from utils.number_drift import detect_number_drift
+
+    drift = detect_number_drift(state.get("query", ""), state.get("evidence_spans") or [])
+    drift_note = ""
+    if drift.get("has_drift"):
+        src_n = ", ".join(drift.get("replaced_from_source") or [])
+        qry_n = ", ".join(drift.get("added_in_query") or [])
+        drift_note = f" (Lưu ý: số liệu trên hình gốc là {src_n}; lời giải bên dưới tính theo {qry_n}.)"
+
+    attachments = []
+    for f in figures:
+        item = {key: f[key] for key in ("figure_id", "source_path", "page_no", "caption", "label", "bbox", "caption_bbox") if key in f}
+        if drift_note:
+            base_cap = item.get("caption") or item.get("label") or "Hình minh họa từ tài liệu gốc"
+            item["caption"] = f"{base_cap}{drift_note}".strip()
+        attachments.append(item)
     return {**result, "reasoning_trace": [*(result.get("reasoning_trace") or []),
                                           {"node": "writer_node", "action": "answer_figures", "figures": attachments}]}
 

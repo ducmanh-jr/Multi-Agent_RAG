@@ -74,13 +74,22 @@ def orchestrator_router_node(state: AgentState) -> dict[str, Any]:
         f"Scout={plan.needs_scout} | Retrieval={plan.needs_retrieval}"
     )
 
+    _intent_labels = {
+        "DOCUMENT QA": "Đang phân tích câu hỏi và đối chiếu tài liệu nguồn",
+        "DOCUMENT_QA": "Đang phân tích câu hỏi và đối chiếu tài liệu nguồn",
+        "MIXED_QA": "Đang tổng hợp thông tin từ tài liệu và kiến thức liên quan",
+        "SUMMARIZATION": "Đang phân tích cấu trúc và tóm tắt tài liệu",
+        "GENERAL_CHAT": "Đang chuẩn bị phản hồi",
+        "CHITCHAT": "Đang chuẩn bị phản hồi",
+    }
+    _action_text = _intent_labels.get(
+        str(plan.primary_intent or "").upper().strip(),
+        "Đang lập kế hoạch xử lý yêu cầu",
+    )
     trace = {
         "node": "SupervisorPlanner",
         "stage": "Thought",
-        "action": (
-            f"Phân loại ý định: '{plan.primary_intent}' ({plan.sub_intent or plan.intent}) • "
-            f"Trạng thái đầu vào: {plan.input_status} • Độ phức tạp: {plan.complexity}"
-        ),
+        "action": _action_text,
         "primary_intent": plan.primary_intent,
         "sub_intent": plan.sub_intent,
         "intent": plan.intent,

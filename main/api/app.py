@@ -1277,7 +1277,7 @@ def get_document_figure(doc_id: str, figure_id: str):
         png = render_pdf_figure(path, figure_id)
     except (KeyError, OSError, ValueError, RuntimeError):
         raise HTTPException(status_code=404, detail="Figure not found in the current PDF")
-    return Response(png, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+    return Response(png, media_type="image/png", headers={"Cache-Control": "no-cache"})
 
 
 
