@@ -1502,8 +1502,8 @@ body {
 /* ================== 6. RIGHT SIDECAR ================== */
 .sidecar-panel {
   width: var(--sidecar-w);
-  min-width: 360px;
-  max-width: 65vw;
+  min-width: 280px;
+  max-width: min(75vw, 1000px);
   height: 100%;
   background-color: #ffffff;
   border-left: 1px solid var(--border);
@@ -1563,6 +1563,81 @@ body {
 .split-tab-toggle-btn:hover {
   background: #f4f4f5;
   color: #09090b;
+}
+
+/* ================== PANEL RESIZER DIVIDERS ================== */
+.panel-resizer {
+  width: 8px;
+  margin: 0 -4px;
+  height: 100%;
+  cursor: col-resize;
+  position: relative;
+  z-index: 35;
+  flex-shrink: 0;
+  user-select: none;
+  touch-action: none;
+  background: transparent;
+}
+
+.panel-resizer::after {
+  content: "";
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 50%;
+  width: 2px;
+  transform: translateX(-50%);
+  background: transparent;
+  transition: background-color 0.15s ease, width 0.15s ease, box-shadow 0.15s ease;
+}
+
+.panel-resizer::before {
+  content: "";
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 4px;
+  height: 38px;
+  transform: translate(-50%, -50%) scaleY(0.6);
+  border-radius: 999px;
+  background: #2563eb;
+  opacity: 0;
+  transition: opacity 0.15s ease, transform 0.15s ease;
+  pointer-events: none;
+}
+
+.panel-resizer:hover::after,
+.panel-resizer.resizing::after {
+  width: 3px;
+  background: #2563eb;
+  box-shadow: 0 0 8px rgba(37, 99, 235, 0.35);
+}
+
+.panel-resizer:hover::before,
+.panel-resizer.resizing::before {
+  opacity: 1;
+  transform: translate(-50%, -50%) scaleY(1);
+}
+
+.sidebar-panel.collapsed + .panel-resizer-left,
+.workspace-layout:has(.sidecar-panel.collapsed) .panel-resizer-right {
+  display: none;
+}
+
+body.is-resizing-panels {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+body.is-resizing-panels .sidebar-panel,
+body.is-resizing-panels .sidecar-panel {
+  transition: none !important;
+}
+
+body.is-resizing-panels iframe,
+body.is-resizing-panels .chat-canvas {
+  pointer-events: none !important;
+}
   border-color: #d4d4d8;
 }
 

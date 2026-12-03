@@ -3829,6 +3829,69 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // ==================== DRAGGABLE PANEL RESIZERS ====================
+  (function initPanelResizers() {
+    const rootStyle = document.documentElement.style;
+    const sidebarResizer = document.getElementById("sidebarResizer");
+    const sidecarResizer = document.getElementById("sidecarResizer");
+
+    const savedSidebarW = parseFloat(localStorage.getItem("researchdesk_sidebar_w") || "");
+    if (Number.isFinite(savedSidebarW) && savedSidebarW >= 200 && savedSidebarW <= 480) {
+      rootStyle.setProperty("--sidebar-w", `${Math.round(savedSidebarW)}px`);
+    }
+    const savedSidecarW = parseFloat(localStorage.getItem("researchdesk_sidecar_w") || "");
+    if (Number.isFinite(savedSidecarW) && savedSidecarW >= 280 && savedSidecarW <= 1000) {
+      rootStyle.setProperty("--sidecar-w", `${Math.round(savedSidecarW)}px`);
+    }
+
+    function attachResizer(resizerEl, { computeWidth, cssVar, storageKey }) {
+      if (!resizerEl) return;
+      resizerEl.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        resizerEl.classList.add("resizing");
+        document.body.classList.add("is-resizing-panels");
+        let lastW = null;
+
+        const onMouseMove = (moveEvent) => {
+          const w = Math.round(computeWidth(moveEvent));
+          lastW = w;
+          rootStyle.setProperty(cssVar, `${w}px`);
+        };
+
+        const onMouseUp = () => {
+          window.removeEventListener("mousemove", onMouseMove);
+          window.removeEventListener("mouseup", onMouseUp);
+          resizerEl.classList.remove("resizing");
+          document.body.classList.remove("is-resizing-panels");
+          if (lastW !== null) {
+            try { localStorage.setItem(storageKey, String(lastW)); } catch (_) {}
+          }
+        };
+
+        window.addEventListener("mousemove", onMouseMove);
+        window.addEventListener("mouseup", onMouseUp);
+      });
+
+      resizerEl.addEventListener("dblclick", () => {
+        rootStyle.removeProperty(cssVar);
+        try { localStorage.removeItem(storageKey); } catch (_) {}
+      });
+    }
+
+    attachResizer(sidebarResizer, {
+      cssVar: "--sidebar-w",
+      storageKey: "researchdesk_sidebar_w",
+      computeWidth: (ev) => Math.min(Math.max(200, ev.clientX), Math.min(480, window.innerWidth * 0.42)),
+    });
+
+    attachResizer(sidecarResizer, {
+      cssVar: "--sidecar-w",
+      storageKey: "researchdesk_sidecar_w",
+      computeWidth: (ev) => Math.min(Math.max(280, window.innerWidth - ev.clientX), Math.min(980, window.innerWidth * 0.72)),
+    });
+  })();
+
   // Click "Mới" Button -> Reset session & clear active run (preserve selected document checkboxes)
   if (newChatBtn) {
     newChatBtn.addEventListener("click", () => {
