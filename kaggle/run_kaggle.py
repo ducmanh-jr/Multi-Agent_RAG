@@ -337,22 +337,24 @@ def run():
         try:
             gdown.download_folder(id=drive_folder_id, output=download_dir, quiet=False)
             
-            zip_dest = None
+            zip_paths = []
             for root, _, files in os.walk(download_dir):
-                for f in files:
+                for f in sorted(files):
                     if f.endswith(".zip"):
-                        zip_dest = os.path.join(root, f)
-                        break
+                        zip_paths.append(os.path.join(root, f))
+            zip_paths.sort()
 
-            if zip_dest and os.path.exists(zip_dest):
-                zip_size = os.path.getsize(zip_dest)
-                print(f"\n    📦 Đã tải xong tệp nén: {format_bytes(zip_size)}")
+            if zip_paths:
+                total_zip_bytes = sum(os.path.getsize(zp) for zp in zip_paths if os.path.exists(zp))
+                print(f"\n    📦 Đã tải xong {len(zip_paths)} tệp nén ({format_bytes(total_zip_bytes)}).")
                 print(f"    📂 Đang giải nén vào {weights_dir} (hiển thị % từng tệp)...")
-                
-                with zipfile.ZipFile(zip_dest, "r") as zf:
-                    members = zf.infolist()
-                    for member in tqdm(members, desc="    ⏳ Giải nén mô hình", unit="file"):
-                        zf.extract(member, weights_dir)
+
+                for zp in zip_paths:
+                    print(f"    -> Giải nén {os.path.basename(zp)}...")
+                    with zipfile.ZipFile(zp, "r") as zf:
+                        members = zf.infolist()
+                        for member in tqdm(members, desc=f"    ⏳ {os.path.basename(zp)}", unit="file"):
+                            zf.extract(member, weights_dir)
                 print("    ✔ Giải nén trọn bộ mô hình hoàn tất thành công!")
             else:
                 print("    ⚠️ Không tìm thấy tệp zip trong thư mục Drive đã tải.")
