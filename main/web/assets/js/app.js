@@ -3377,13 +3377,20 @@ document.addEventListener("DOMContentLoaded", () => {
       const zoomInd = document.getElementById("pdfZoomIndicator");
       if (zoomInd) zoomInd.textContent = `${Math.round(currentPdfScale * 100)}%`;
 
-      // Scroll to highlight box/span or page top
+      // Scroll ONLY #pdfjsContainer to highlight box/span (never shift outer page scroll)
       const scrollTarget = firstBoxEl || firstMatchedSpan;
       if (scrollTarget) {
         setTimeout(() => {
           if (myJobId !== pdfRenderJobCounter) return;
           try {
-            scrollTarget.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+            if (pdfjsContainer) {
+              const cRect = pdfjsContainer.getBoundingClientRect();
+              const tRect = scrollTarget.getBoundingClientRect();
+              const targetTop = pdfjsContainer.scrollTop + (tRect.top - cRect.top) - (pdfjsContainer.clientHeight / 2) + (tRect.height / 2);
+              pdfjsContainer.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+            } else {
+              scrollTarget.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+            }
           } catch (_) {}
         }, 60);
       } else {
