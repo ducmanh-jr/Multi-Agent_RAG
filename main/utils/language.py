@@ -280,6 +280,14 @@ def localized_status_message(
             return "Please specify which document, section, or evaluation condition you would like clarified."
         if key == "WAITING_FOR_DOCUMENT":
             return "Please select a document from the library or enable Auto-Scout to begin research."
+        if key == "CONTRADICTED_BANNER":
+            return "> **Contradicted** (`CONTRADICTED · Mâu thuẫn với nguồn`). One or more draft claims conflicted with the source documents and were withheld from verified findings."
+        if key == "PARTIAL_EVIDENCE_BANNER":
+            return "> **Partial Evidence** (`PARTIAL_EVIDENCE · Bằng chứng một phần`). Some claims are verified with source citations, while remaining aspects lack sufficient verified evidence."
+        if key == "INSUFFICIENT_EVIDENCE_BANNER":
+            return "> **Insufficient Evidence** (`INSUFFICIENT_EVIDENCE · Chưa đủ bằng chứng`). Available evidence in the selected documents is insufficient to verify an answer."
+        if key == "VERIFICATION_FAILED_BANNER":
+            return "> **Verification Failed** (`VERIFICATION_FAILED · Kiểm chứng thất bại`). Verification or citation auditing could not be completed; this output cannot be treated as verified."
         if key == "LOW_CONFIDENCE_BANNER":
             return "> **Low confidence** (`LOW_CONFIDENCE · Độ tin cậy thấp`). Available evidence is insufficient to confirm every part of the answer."
         return "Insufficient evidence in the selected documents to verify the answer."
@@ -293,6 +301,14 @@ def localized_status_message(
         return "Vui lòng cho biết tài liệu hoặc khía cạnh cần làm rõ."
     if key == "WAITING_FOR_DOCUMENT":
         return "Vui lòng chọn một tài liệu trong kho hoặc bật Auto-Scout để bắt đầu nghiên cứu."
+    if key == "CONTRADICTED_BANNER":
+        return "> **Mâu thuẫn với nguồn (`CONTRADICTED`).** Một hoặc nhiều nhận định trong bản nháp mâu thuẫn với tài liệu gốc và đã bị loại khỏi kết quả xác minh."
+    if key == "PARTIAL_EVIDENCE_BANNER":
+        return "> **Bằng chứng một phần (`PARTIAL_EVIDENCE`).** Một phần nội dung đã được xác minh kèm trích dẫn nguồn, nhưng vẫn còn khía cạnh chưa đủ bằng chứng xác thực."
+    if key == "INSUFFICIENT_EVIDENCE_BANNER":
+        return "> **Chưa đủ bằng chứng (`INSUFFICIENT_EVIDENCE`).** Bằng chứng trong các tài liệu đã chọn chưa đủ để xác nhận câu trả lời."
+    if key == "VERIFICATION_FAILED_BANNER":
+        return "> **Kiểm chứng thất bại (`VERIFICATION_FAILED`).** Hệ thống không thể hoàn tất quá trình kiểm chứng hoặc đối chiếu trích dẫn; kết quả này chưa được xác minh."
     if key == "LOW_CONFIDENCE_BANNER":
         return "> **Độ tin cậy thấp.** Bằng chứng hiện có chưa đủ để xác nhận toàn bộ câu trả lời."
     return "Chưa đủ bằng chứng trong tài liệu đã chọn để xác nhận câu trả lời."

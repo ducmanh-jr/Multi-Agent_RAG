@@ -216,6 +216,22 @@ def get_run_manifest(record: dict[str, Any]) -> dict[str, Any] | None:
         }
         and event.get("status") != "skipped"
     ]
+    run_outcome_event = next(
+        (event for event in reversed(trace) if event.get("action") == "run_outcome"),
+        None,
+    )
+    observed_verification_status = (
+        run_outcome_event.get("verification_status")
+        if isinstance(run_outcome_event, dict)
+        else None
+    )
+    if not observed_verification_status:
+        audit_ev = next(
+            (event.get("citation_audit") for event in reversed(trace) if event.get("action") == "citation_audit" and isinstance(event.get("citation_audit"), dict)),
+            None,
+        )
+        if isinstance(audit_ev, dict):
+            observed_verification_status = audit_ev.get("verification_status")
     return {
         "schema_version": admission["schema_version"],
         "run_id": record["id"],
@@ -226,6 +242,7 @@ def get_run_manifest(record: dict[str, Any]) -> dict[str, Any] | None:
             {key: document[key] for key in ("id", "name", "sha256")} for document in record.get("documents") or []
         ],
         "observed": {
+            "verification_status": observed_verification_status,
             "token_usage": usage,
             "retrieval_attempts": _retrieval_attempts(trace),
             "retrieval_schedules": retrieval_schedules,

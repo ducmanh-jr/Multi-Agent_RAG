@@ -17,6 +17,14 @@ from agents.agent5_writer.components.gap_analyzer import (
 from core.citation_audit import citation_location, evidence_quote
 from core.citation_audit import claim_text as get_claim_text
 from core.claim_semantics import detect_cross_document_metric_conflicts
+from core.schemas import (
+    VerificationStatus,
+    is_pre_research_control_status,
+    legacy_confidence_from_status,
+    normalize_verification_status,
+    resolve_verification_status,
+    verification_status_label,
+)
 from utils.language import detect_language, localized_status_message, normalize_language_code
 
 
@@ -151,6 +159,10 @@ def build_academic_report(
     code_verification: Optional[dict[str, Any]] = None,
     answer_language: Optional[str] = None,
     verified_table_md: Optional[str] = None,
+    verification_status: Optional[str] = None,
+    verification_summary: Optional[dict[str, Any]] = None,
+    evidence_gaps: Optional[list[dict[str, Any]]] = None,
+    unverified_claims: Optional[list[dict[str, Any]]] = None,
 ) -> tuple[str, dict[str, Any]]:
     """
     Returns:
@@ -312,7 +324,85 @@ def build_academic_report(
         findings_lines.append(f"- **{finding_prefix} {len(findings_lines)+1}:** {line}")
 
     verified_claims = supported
-    if summary_lines:
+    incoming_summary = dict(verification_summary) if isinstance(verification_summary, dict) else {}
+    contradicted_claims = [
+        rc for rc in rejected_claims
+        if str(rc.get("status") or rc.get("verification_status") or "").strip().lower()
+        in {"contradict", "contradicted", "refuted"}
+    ]
+    insufficient_claims = [rc for rc in rejected_claims if rc not in contradicted_claims]
+
+    seen_claim_texts = {
+        get_claim_text(c).strip().casefold()
+        for c in (*verified_claims, *rejected_claims, *unlinked)
+        if get_claim_text(c).strip()
+    }
+    truly_unverified: list[dict[str, Any]] = []
+    for uv in (unverified_claims or []):
+        uv_dict = (
+            uv if isinstance(uv, dict)
+            else (uv.to_dict() if hasattr(uv, "to_dict") else {"text": str(uv)})
+        )
+        uv_txt = get_claim_text(uv_dict).strip()
+        if uv_txt and uv_txt.casefold() not in seen_claim_texts:
+            seen_claim_texts.add(uv_txt.casefold())
+            truly_unverified.append(uv_dict)
+
+    effective_audit_dropped = max(
+        len(unlinked),
+        int(incoming_summary.get("audit_dropped_count", 0) or 0),
+    )
+    effective_gap_count = max(
+        len(evidence_gaps or []),
+        int(incoming_summary.get("evidence_gap_count", 0) or 0),
+    )
+    incoming_norm = normalize_verification_status(verification_status or incoming_summary.get("status"))
+    auto_v_status, resolved_v_summary = resolve_verification_status(
+        supported_count=len(verified_claims),
+        contradicted_count=max(len(contradicted_claims), int(incoming_summary.get("contradicted_count", 0) or 0)),
+        insufficient_count=max(len(insufficient_claims), int(incoming_summary.get("insufficient_count", 0) or 0)),
+        unverified_count=max(len(truly_unverified), int(incoming_summary.get("unverified_count", 0) or 0)),
+        audit_dropped_count=effective_audit_dropped,
+        evidence_gap_count=effective_gap_count,
+        answer_status=answer_status or terminal,
+        verification_complete=bool(incoming_summary.get("verification_complete", True)),
+        budget_exhausted=bool(incoming_summary.get("budget_exhausted", False)),
+        is_escalation=("escalated_report" in (incoming_summary.get("reasons") or [])),
+        audit_failed=bool(incoming_summary.get("audit_failed", False)),
+        verification_error=incoming_summary.get("error"),
+        abstention_justified=bool(incoming_summary.get("abstention_justified", False)),
+        extraction_caveats=incoming_summary.get("extraction_caveats") or [],
+        nli_degraded_to_deterministic=bool(incoming_summary.get("nli_degraded_to_deterministic", False)),
+        post_writer_fallback_triggered=bool(incoming_summary.get("post_writer_fallback_triggered", False)),
+    )
+    # Honor higher-severity explicit upstream status (e.g. fail-closed VERIFICATION_FAILED or escalated PARTIAL_EVIDENCE)
+    _severity_rank = {
+        VerificationStatus.SUPPORTED: 0,
+        VerificationStatus.PARTIAL_EVIDENCE: 1,
+        VerificationStatus.INSUFFICIENT_EVIDENCE: 2,
+        VerificationStatus.CONTRADICTED: 3,
+        VerificationStatus.VERIFICATION_FAILED: 4,
+    }
+    if incoming_norm is not None and _severity_rank[incoming_norm] > _severity_rank[auto_v_status]:
+        # Never promote to INSUFFICIENT_EVIDENCE if supported claims exist unless incoming was CONTRADICTED/VERIFICATION_FAILED
+        if not (incoming_norm == VerificationStatus.INSUFFICIENT_EVIDENCE and len(verified_claims) > 0):
+            auto_v_status = incoming_norm
+            resolved_v_summary["status"] = auto_v_status.value
+            resolved_v_summary["label"] = verification_status_label(auto_v_status, lang="en")
+            resolved_v_summary["label_vi"] = verification_status_label(auto_v_status, lang="vi")
+            resolved_v_summary["legacy_confidence"] = legacy_confidence_from_status(auto_v_status)
+
+    pre_research_exit = bool(is_ambiguous or is_pre_research_control_status(answer_status))
+    resolved_v_status: Optional[str] = None if pre_research_exit else auto_v_status.value
+
+    if resolved_v_status == VerificationStatus.VERIFICATION_FAILED.value:
+        status_label = "VERIFICATION_FAILED"
+        summary_narrative = (
+            "Unable to complete verification for the candidate answer. Output cannot be published as verified."
+            if lang == "en"
+            else "Không thể hoàn tất quá trình kiểm chứng câu trả lời. Kết quả không được xuất dưới dạng đã xác minh."
+        )
+    elif summary_lines:
         dedup_summary = list(dict.fromkeys(summary_lines))
         if terminal == "INSUFFICIENT_EVIDENCE":
             status_label = "INSUFFICIENT_EVIDENCE"
@@ -355,7 +445,14 @@ def build_academic_report(
             summary_narrative = localized_status_message("CLARIFICATION_NEEDED", language=lang, query=query)
     else:
         status_label = "INSUFFICIENT_EVIDENCE"
-        summary_narrative = localized_status_message("INSUFFICIENT_EVIDENCE", language=lang, query=query)
+        if resolved_v_status == VerificationStatus.CONTRADICTED.value:
+            summary_narrative = (
+                "Draft claims contradicted the selected source documents and were withheld from verified findings."
+                if lang == "en"
+                else "Các nhận định trong bản nháp mâu thuẫn với tài liệu nguồn đã chọn và đã bị loại khỏi kết luận xác minh."
+            )
+        else:
+            summary_narrative = localized_status_message("INSUFFICIENT_EVIDENCE", language=lang, query=query)
 
     findings_str = "\n".join(findings_lines) or (
         "> *No verified findings linked to source pages.*"
@@ -363,24 +460,91 @@ def build_academic_report(
         else "> *Chưa có nhận định được xác minh và gắn với trang nguồn.*"
     )
 
+    # 3.9 Status-specific structured transparency sections (kept outside `summary_narrative`
+    # so post-Writer prose verification strictly audits verified findings only).
+    partial_missing_md = ""
+    if resolved_v_status == VerificationStatus.PARTIAL_EVIDENCE.value:
+        missing_bullets: list[str] = []
+        for u_clm in unlinked:
+            c_txt = _escape_raw_citations(get_claim_text(u_clm))
+            if c_txt:
+                missing_bullets.append(
+                    f"- {c_txt} *(Unverified citation link)*"
+                    if lang == "en"
+                    else f"- {c_txt} *(Chưa gắn kết được trích dẫn hợp lệ)*"
+                )
+        for ic in insufficient_claims:
+            c_txt = _escape_raw_citations(get_claim_text(ic))
+            rsn = str(ic.get("reason") or ic.get("reasoning") or "").strip()
+            if c_txt:
+                missing_bullets.append(
+                    f"- {c_txt}" + (f" — *{rsn}*" if rsn else "")
+                )
+        for uv in truly_unverified:
+            c_txt = _escape_raw_citations(get_claim_text(uv))
+            if c_txt:
+                missing_bullets.append(
+                    f"- {c_txt} *(Not verified within budget)*"
+                    if lang == "en"
+                    else f"- {c_txt} *(Chưa kịp kiểm chứng trong ngân sách)*"
+                )
+        if not missing_bullets:
+            for gap in (evidence_gaps or [])[:5]:
+                if isinstance(gap, dict) and str(gap.get("missing_aspect") or "").strip():
+                    missing_bullets.append(f"- {_escape_raw_citations(str(gap['missing_aspect']).strip())}")
+        if missing_bullets:
+            partial_missing_md = "\n".join(missing_bullets[:8])
+
+    contradiction_notice_md = ""
+    if resolved_v_status == VerificationStatus.CONTRADICTED.value:
+        contra_bullets: list[str] = []
+        for cc in contradicted_claims:
+            c_txt = _escape_raw_citations(get_claim_text(cc))
+            rsn = str(cc.get("reason") or cc.get("reasoning") or "").strip()
+            if c_txt:
+                contra_bullets.append(
+                    f"- **{c_txt}** — {rsn or ('Conflicts with source evidence' if lang == 'en' else 'Mâu thuẫn với bằng chứng nguồn')}"
+                )
+        if contra_bullets:
+            contradiction_notice_md = "\n".join(contra_bullets[:8])
+
     # 4. Disclaimers for ungrounded / contradicted assertions
     disclaimer_block = ""
-    if rejected_claims or unlinked:
-        disclaimer_lines = [f"- {_escape_raw_citations(get_claim_text(c))} *(Trích dẫn chưa xác minh)*" for c in unlinked]
-        for rc in rejected_claims:
+    if rejected_claims or unlinked or truly_unverified:
+        disclaimer_lines = [
+            f"- {_escape_raw_citations(get_claim_text(c))} *(Trích dẫn chưa xác minh)*"
+            for c in unlinked
+        ]
+        for rc in contradicted_claims:
             c_txt = get_claim_text(rc)
             if lang == "en":
                 disclaimer_lines.append(
-                    f"- [Note] *{c_txt}* — Reason: {rc.get('reason') or rc.get('reasoning') or 'Insufficient supporting evidence'}"
+                    f"- **[Contradicted]** *{c_txt}* — Reason: {rc.get('reason') or rc.get('reasoning') or 'Conflicts with source document'}"
                 )
             else:
                 disclaimer_lines.append(
-                    f"- [Lưu ý] *{c_txt}* — Lý do: {rc.get('reason') or rc.get('reasoning') or 'Thiếu bằng chứng xác thực'}"
+                    f"- **[Mâu thuẫn]** *{c_txt}* — Lý do: {rc.get('reason') or rc.get('reasoning') or 'Mâu thuẫn với tài liệu nguồn'}"
                 )
+        for rc in insufficient_claims:
+            c_txt = get_claim_text(rc)
+            if lang == "en":
+                disclaimer_lines.append(
+                    f"- [Insufficient Evidence] *{c_txt}* — Reason: {rc.get('reason') or rc.get('reasoning') or 'Insufficient supporting evidence'}"
+                )
+            else:
+                disclaimer_lines.append(
+                    f"- [Chưa đủ bằng chứng] *{c_txt}* — Lý do: {rc.get('reason') or rc.get('reasoning') or 'Thiếu bằng chứng xác thực'}"
+                )
+        for uv in truly_unverified:
+            c_txt = get_claim_text(uv)
+            if lang == "en":
+                disclaimer_lines.append(f"- [Unverified] *{c_txt}* — Reason: Verification did not complete for this claim.")
+            else:
+                disclaimer_lines.append(f"- [Chưa kiểm chứng] *{c_txt}* — Lý do: Nhận định chưa hoàn tất bước thẩm định.")
         disclaimer_heading = (
-            "### [Note] Unverified or Rejected Assertions:"
+            "### [Note] Unverified, Insufficient, or Contradicted Assertions:"
             if lang == "en"
-            else "### [Lưu ý] Các điểm chưa đủ căn cứ hoặc bị bác bỏ:"
+            else "### [Lưu ý] Các nhận định chưa xác minh, thiếu căn cứ hoặc mâu thuẫn:"
         )
         disclaimer_block = f"\n\n{disclaimer_heading}\n" + "\n".join(disclaimer_lines)
 
@@ -397,7 +561,13 @@ def build_academic_report(
         else "*Chưa có trích dẫn gắn với một nhận định đã xác minh.*"
     )
 
-    status_tag = f"[`{status_label}`]"
+    if is_ambiguous:
+        display_status_code = "CLARIFICATION_NEEDED"
+    elif is_ood and resolved_v_status == VerificationStatus.INSUFFICIENT_EVIDENCE.value:
+        display_status_code = "NOT_FOUND_IN_DOCUMENT"
+    else:
+        display_status_code = resolved_v_status or status_label
+    status_tag = f"[`{display_status_code}`]"
 
     # Format display math blocks `$$...$$` cleanly on their own lines for KaTeX aesthetics,
     # promote bare LaTeX equations without slicing inside `\command{...}`, and wrap bare inline LaTeX symbols.
@@ -818,6 +988,23 @@ def build_academic_report(
             )
         audit_lines.append(f"  ```text\n  {code_verification.get('output', '')}\n  ```")
 
+    ext_caveats = resolved_v_summary.get("extraction_caveats") or []
+    if ext_caveats:
+        if lang == "en":
+            audit_lines.append(
+                f"- **Document Extraction Confidence Caveats:** {len(ext_caveats)} cited unit(s) came from lower-confidence OCR/chart extraction (`confidence < 0.75`):"
+            )
+        else:
+            audit_lines.append(
+                f"- **Lưu ý Độ tin cậy Trích xuất Tài liệu:** {len(ext_caveats)} đơn vị nguồn trích dẫn đến từ OCR/biểu đồ có độ tin cậy thấp (`confidence < 0.75`):"
+            )
+        for cav in ext_caveats[:5]:
+            if isinstance(cav, dict):
+                audit_lines.append(
+                    f"  - `{cav.get('unit_id')}` ({cav.get('doc_id')}, p.{cav.get('page_no')}) — "
+                    f"`{cav.get('extraction_method')}` (confidence={cav.get('confidence')})"
+                )
+
     peer_review_body = "\n".join(audit_lines)
 
     # 3.2 Cross-Paper Benchmark Matrix & Genuine Research Gap Radar Synthesis
@@ -853,8 +1040,19 @@ def build_academic_report(
 
     if lang == "en":
         sec_idx = 1
+        header_notes = f"> **Verification Status:** {status_tag}"
+        if resolved_v_status == VerificationStatus.PARTIAL_EVIDENCE.value and partial_missing_md:
+            missing_cnt = len(unlinked) + len(insufficient_claims) + len(truly_unverified)
+            header_notes += (
+                f"\n> **Partial Coverage Notice:** {len(verified_claims)} finding(s) verified with citations; "
+                f"{max(missing_cnt, len(evidence_gaps or []))} additional aspect(s) lacked sufficient verified evidence (see Audit Ledger)."
+            )
+        elif resolved_v_status == VerificationStatus.CONTRADICTED.value and contradiction_notice_md:
+            header_notes += (
+                f"\n> **Contradiction Notice:** {len(contradicted_claims)} draft assertion(s) conflicted with the source documents and were withheld from verified findings (see Audit Ledger)."
+            )
         report_sections = [
-            f"# {_escape_raw_citations(title)}\n\n> **Verification Status:** {status_tag}\n\n---",
+            f"# {_escape_raw_citations(title)}\n\n{header_notes}\n\n---",
             f"## {sec_idx}. Verified Answer & Key Findings\n{display_summary}",
         ]
         if gaps_md:
@@ -869,14 +1067,29 @@ def build_academic_report(
             f"{matrix_section_title}\n{_escape_raw_citations(matrix_md)}",
         ]
         if peer_review_body:
-            ledger_sections.append(f"## 2. Methodology & Code Verification Audit\n{_escape_raw_citations(peer_review_body)}")
+            ledger_sections.append(f"## 2. Methodology, Extraction & Code Verification Audit\n{_escape_raw_citations(peer_review_body)}")
+        if contradiction_notice_md:
+            ledger_sections.append(f"### Contradicted Draft Assertions (Withheld)\n{contradiction_notice_md}")
+        if partial_missing_md:
+            ledger_sections.append(f"### Unverified or Missing Aspects\n{partial_missing_md}")
         if disclaimer_block.strip():
             ledger_sections.append(_escape_raw_citations(disclaimer_block.strip()))
         audit_ledger_md = "\n\n".join(ledger_sections) + "\n"
     else:
         sec_idx = 1
+        header_notes = f"> **Trạng thái Thẩm định:** {status_tag}"
+        if resolved_v_status == VerificationStatus.PARTIAL_EVIDENCE.value and partial_missing_md:
+            missing_cnt = len(unlinked) + len(insufficient_claims) + len(truly_unverified)
+            header_notes += (
+                f"\n> **Lưu ý Bằng chứng Một phần:** Đã xác minh {len(verified_claims)} nhận định kèm trích dẫn; "
+                f"còn {max(missing_cnt, len(evidence_gaps or []))} khía cạnh chưa đủ bằng chứng xác thực (xem Sổ cái Thẩm định)."
+            )
+        elif resolved_v_status == VerificationStatus.CONTRADICTED.value and contradiction_notice_md:
+            header_notes += (
+                f"\n> **Lưu ý Mâu thuẫn Nguồn:** Có {len(contradicted_claims)} nhận định bản nháp mâu thuẫn với tài liệu gốc và đã bị loại khỏi kết quả xác minh (xem Sổ cái Thẩm định)."
+            )
         report_sections = [
-            f"# {_escape_raw_citations(title)}\n\n> **Trạng thái Thẩm định:** {status_tag}\n\n---",
+            f"# {_escape_raw_citations(title)}\n\n{header_notes}\n\n---",
             f"## {sec_idx}. Nội dung Trả lời & Luận điểm Đã Xác minh\n{display_summary}",
         ]
         if gaps_md:
@@ -891,7 +1104,11 @@ def build_academic_report(
             f"{matrix_section_title}\n{_escape_raw_citations(matrix_md)}",
         ]
         if peer_review_body:
-            ledger_sections.append(f"## 2. Kiểm toán Thống kê & Thực thi Mã nguồn\n{_escape_raw_citations(peer_review_body)}")
+            ledger_sections.append(f"## 2. Kiểm toán Thống kê, Trích xuất & Thực thi Mã nguồn\n{_escape_raw_citations(peer_review_body)}")
+        if contradiction_notice_md:
+            ledger_sections.append(f"### Nhận định Mâu thuẫn với Nguồn (Đã loại trừ)\n{contradiction_notice_md}")
+        if partial_missing_md:
+            ledger_sections.append(f"### Nội dung Chưa đủ Bằng chứng / Chưa kiểm chứng\n{partial_missing_md}")
         if disclaimer_block.strip():
             ledger_sections.append(_escape_raw_citations(disclaimer_block.strip()))
         audit_ledger_md = "\n\n".join(ledger_sections) + "\n"
@@ -908,6 +1125,12 @@ def build_academic_report(
         "answer": summary_narrative,
         "short_answer": summary_narrative,
         "status": status_label,
+        "verification_status": resolved_v_status,
+        "verification_status_label": (
+            verification_status_label(resolved_v_status, lang=lang) if resolved_v_status else None
+        ),
+        "verification_summary": resolved_v_summary,
+        "confidence": legacy_confidence_from_status(resolved_v_status),
         "answer_language": lang,
         "verified_claims": verified_claims,
         "rejected_claims": rejected_claims,

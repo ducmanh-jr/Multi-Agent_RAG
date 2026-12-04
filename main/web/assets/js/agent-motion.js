@@ -325,6 +325,7 @@
     let plannerIntent = "";
     let plannerComplexity = "";
     let answerStatus = String(runData.answer_status || "").trim();
+    let verificationStatus = String(runData.verification_status || runData?.result?.verification_status || "").trim();
     const docNameMap = new Map();
     function addDocName(raw) {
       const cleaned = cleanDocDisplayName(raw);
@@ -357,8 +358,9 @@
         citationRefs.forEach(r => addDocName(r && (r.source_name || r.document_name || r.document_id || r.doc_id)));
       } else if ((act === "answer_figures" || act === "figure_reading") && Array.isArray(ev.figures) && ev.figures.length > 0) {
         if (figuresList.length === 0) figuresList = ev.figures;
-      } else if (act === "run_outcome" && ev.answer_status) {
-        answerStatus = String(ev.answer_status);
+      } else if (act === "run_outcome") {
+        if (ev.answer_status) answerStatus = String(ev.answer_status);
+        if (ev.verification_status) verificationStatus = String(ev.verification_status);
       }
       if (Array.isArray(ev.sub_queries) && ev.sub_queries.length > 0) {
         plannerSubQueries = ev.sub_queries.map(q => String(q).trim()).filter(Boolean);

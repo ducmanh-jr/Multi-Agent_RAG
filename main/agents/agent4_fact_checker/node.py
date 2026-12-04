@@ -13,6 +13,7 @@ import re
 
 from typing import Any, Optional
 from core.base_agent import BaseAgent
+from core.schemas import collect_extraction_caveats, resolve_verification_status
 from core.state import AgentState, ClaimCheckResult, EvidenceGap
 from agents.agent4_fact_checker.components.claim_extractor import ClaimExtractor
 from agents.agent4_fact_checker.components.judge import FactCheckJudge
@@ -62,13 +63,24 @@ class FactCheckerAgent(BaseAgent):
         # 1. Edge Case: Empty Answer
         if not answer or not answer.strip():
             self.logger.warning(f"[{self.name}] Câu trả lời rỗng! Gán nhãn 'not_enough_info'.")
-            trace = self.log_action("fact_check_aborted", {"reason": "Empty answer"})
+            v_status, v_summary = resolve_verification_status(
+                supported_count=0,
+                evidence_gap_count=1,
+                fact_check_label="not_enough_info",
+                answer_status=state.get("answer_status"),
+            )
+            trace = self.log_action(
+                "fact_check_aborted",
+                {"reason": "Empty answer", "verification_status": v_status.value},
+            )
             return {
                 "claims": [],
                 "verified_claims": [],
                 "rejected_claims": [],
                 "evidence_gaps": [EvidenceGap(missing_aspect="Nội dung trống", suggested_query=query).to_dict()],
                 "fact_check_label": "not_enough_info",
+                "verification_status": v_status.value,
+                "verification_summary": v_summary,
                 "reasoning_trace": [trace],
             }
 
@@ -201,6 +213,21 @@ class FactCheckerAgent(BaseAgent):
             source_units=source_units,
         )
 
+        caveats = collect_extraction_caveats(verified_claims, source_units or retrieved_docs, evidence_spans)
+        v_status, v_summary = resolve_verification_status(
+            supported_count=len(verified_claims),
+            contradicted_count=contradict_cnt,
+            insufficient_count=nei_cnt,
+            evidence_gap_count=len(evidence_gaps),
+            fact_check_label=overall_label,
+            answer_status=status_category,
+            critic_action=state.get("critic_action"),
+            extraction_caveats=caveats,
+        )
+        trace["verification_status"] = v_status.value
+        if isinstance(trace.get("details"), dict):
+            trace["details"]["verification_status"] = v_status.value
+
         return {
             "answer": answer,
             "claims": [{"id": f"claim_{i+1}", "text": c} for i, c in enumerate(claims_to_check)],
@@ -208,6 +235,8 @@ class FactCheckerAgent(BaseAgent):
             "rejected_claims": rejected_claims,
             "evidence_gaps": evidence_gaps,
             "fact_check_label": overall_label,
+            "verification_status": v_status.value,
+            "verification_summary": v_summary,
             "answer_status": status_category,
             "short_answer": short_ans,
             "statistical_audit": stat_audit,

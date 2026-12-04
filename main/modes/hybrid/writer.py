@@ -74,6 +74,10 @@ class HybridWriterAgent(BaseAgent):
                     answer_status=state.get("answer_status"),
                     evidence_spans=evidence_spans,
                     answer_language=state.get("answer_language"),
+                    verification_status=state.get("verification_status"),
+                    verification_summary=state.get("verification_summary"),
+                    evidence_gaps=state.get("evidence_gaps") or [],
+                    unverified_claims=state.get("unverified_claims") or [],
                 )
                 writer_backend = "local_report_builder"
                 break
@@ -89,8 +93,11 @@ class HybridWriterAgent(BaseAgent):
                 answer_status=state.get("answer_status"),
                 evidence_spans=evidence_spans,
                 answer_language=state.get("answer_language"),
+                verification_status=state.get("verification_status"),
+                verification_summary=state.get("verification_summary"),
+                evidence_gaps=state.get("evidence_gaps") or [],
+                unverified_claims=state.get("unverified_claims") or [],
             )
-            writer_backend = "local_report_builder"
             writer_backend = "local_academic_report_builder"
 
         # Priority 3 (Cuối cùng): Gemini Writer fallback nếu cả 2 trên không tạo được báo cáo
@@ -115,11 +122,14 @@ class HybridWriterAgent(BaseAgent):
                 "generator_model_family": gen_family,
                 "verifier_model_family": ver_family,
                 "verified_claims_count": len(verified_claims),
+                "verification_status": report_data.get("verification_status"),
             },
         )
 
         return {
             "final_report": final_report,
             "written_report_data": report_data,
+            "verification_status": report_data.get("verification_status"),
+            "verification_summary": report_data.get("verification_summary") or {},
             "reasoning_trace": [trace],
         }

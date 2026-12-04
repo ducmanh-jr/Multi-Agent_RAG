@@ -17,6 +17,13 @@ from core.claim_semantics import (
     strip_refuted_contrastive_clause,
     verify_derived_claim,
 )
+from core.schemas import (
+    VerificationStatus,
+    collect_extraction_caveats,
+    is_pre_research_control_status,
+    legacy_confidence_from_status,
+    resolve_verification_status,
+)
 from core.state import AgentState, compute_context_hash
 
 
@@ -699,17 +706,103 @@ def write_with_citation_audit(
     writer_state["source_units"] = []
     writer_state["verified_claims"] = []
     approved_claims: list[dict[str, Any]] = []
+    audit_dropped_ids: list[str] = []
+    audit_conflict_ids: list[str] = []
     for position, claim in enumerate(state.get("verified_claims") or [], start=1):
         if isinstance(claim, dict):
-            check = audit["claims"].get(published_claim_id(claim, position), {})
+            cid = published_claim_id(claim, position)
+            check = audit["claims"].get(cid, {})
             ev_ids = check.get("evidence_ids", [])
             claim = {**claim, "evidence_ids": ev_ids}
             if check.get("status") == "verified" and ev_ids:
                 approved_claims.append(claim)
+            else:
+                audit_dropped_ids.append(cid)
+                if check.get("status") == "semantic_or_math_conflict":
+                    audit_conflict_ids.append(cid)
         writer_state["verified_claims"].append(claim)
+
+    audit["audit_dropped_claim_ids"] = list(audit_dropped_ids)
+    audit["audit_conflict_claim_ids"] = list(audit_conflict_ids)
+
+    raw_rejected = list(state.get("rejected_claims") or [])
+    state_contradicted = sum(
+        1 for r in raw_rejected
+        if isinstance(r, dict) and str(r.get("status") or "").strip().lower() in {"contradict", "contradicted", "refuted"}
+    )
+    state_insufficient = len(raw_rejected) - state_contradicted
+    doc_schema = state.get("document_schema") if isinstance(state.get("document_schema"), dict) else {}
+    gate_meta = doc_schema.get("publication_gate") if isinstance(doc_schema.get("publication_gate"), dict) else {}
+    vr_meta = doc_schema.get("verification_result") if isinstance(doc_schema.get("verification_result"), dict) else {}
+    prior_summary = state.get("verification_summary") if isinstance(state.get("verification_summary"), dict) else {}
+
+    # Count truly unverified claims (excluding rejected claims to prevent double-counting)
+    if isinstance(vr_meta.get("unverified_claim_ids"), list):
+        unverified_cnt = len(vr_meta["unverified_claim_ids"])
+    else:
+        rejected_keys = {
+            str(r.get("id") or r.get("claim_id") or r.get("claim_text") or r.get("text") or "").strip()
+            for r in raw_rejected if isinstance(r, dict)
+        }
+        verified_keys = {
+            str(c.get("id") or c.get("claim_id") or c.get("claim_text") or c.get("text") or "").strip()
+            for c in (state.get("verified_claims") or []) if isinstance(c, dict)
+        }
+        unverified_cnt = sum(
+            1 for u in (state.get("unverified_claims") or [])
+            if isinstance(u, dict)
+            and str(u.get("id") or u.get("claim_id") or u.get("claim_text") or u.get("text") or "").strip()
+            not in (rejected_keys | verified_keys)
+        )
+
+    caveats = list(prior_summary.get("extraction_caveats") or [])
+    if not caveats:
+        caveats = collect_extraction_caveats(
+            approved_claims,
+            state.get("source_units") or state.get("retrieved_docs") or [],
+            state.get("evidence_spans") or [],
+        )
+
+    def _compute_post_audit_status(
+        *,
+        effective_answer_status: Any = None,
+        post_writer_fallback: bool = False,
+        is_figure_report: bool = False,
+    ) -> tuple[VerificationStatus, dict[str, Any]]:
+        return resolve_verification_status(
+            supported_count=len(approved_claims),
+            contradicted_count=state_contradicted + len(audit_conflict_ids),
+            insufficient_count=state_insufficient,
+            unverified_count=unverified_cnt,
+            audit_dropped_count=len(audit_dropped_ids),
+            evidence_gap_count=len(state.get("evidence_gaps") or []),
+            fact_check_label=state.get("fact_check_label"),
+            answer_status=effective_answer_status if effective_answer_status is not None else state.get("answer_status"),
+            processing_status=state.get("processing_status"),
+            verification_complete=not bool(state.get("verification_incomplete")),
+            budget_exhausted=bool(state.get("budget_exhausted")),
+            is_escalation=bool(gate_meta.get("is_escalation")),
+            critic_action=state.get("critic_action"),
+            audit_failed=bool(prior_summary.get("audit_failed")),
+            verification_error=state.get("verification_error") or prior_summary.get("error"),
+            abstention_justified=bool(prior_summary.get("abstention_justified")),
+            visual_pixel_interpretation=(
+                is_figure_report
+                or str(state.get("answer_status") or "").strip().upper() == "FIGURE_RESPONSE"
+            ),
+            extraction_caveats=caveats,
+            nli_degraded_to_deterministic=bool(prior_summary.get("nli_degraded_to_deterministic")),
+            post_writer_fallback_triggered=post_writer_fallback,
+        )
+
+    pre_write_status, pre_write_summary = _compute_post_audit_status()
+    writer_state["verification_status"] = pre_write_status.value
+    writer_state["verification_summary"] = pre_write_summary
 
     result = write(writer_state)
     report_data = result.get("written_report_data") or {}
+    post_writer_fallback = False
+    is_figure_renderer = isinstance(report_data, dict) and report_data.get("citation_renderer") == "figure_report"
     # Only the shared renderer owns the numbering. A raw external report has no trusted mapping.
     if isinstance(report_data, dict) and report_data.get("citation_renderer") in {"academic_report", "figure_report"}:
         approved_ids = {eid for check in audit["claims"].values() for eid in check["evidence_ids"]}
@@ -734,6 +827,8 @@ def write_with_citation_audit(
                     # Deterministic fallback: revert mutated Writer prose to approved claims
                     from agents.agent5_writer.components.report_builder import build_academic_report
 
+                    post_writer_fallback = True
+                    fallback_status, fallback_summary = _compute_post_audit_status(post_writer_fallback=True)
                     safe_md, safe_data = build_academic_report(
                         query=str(writer_state.get("query") or ""),
                         verified_claims=writer_state["verified_claims"],
@@ -745,6 +840,10 @@ def write_with_citation_audit(
                         statistical_audit=writer_state.get("statistical_audit"),
                         code_verification=writer_state.get("code_verification"),
                         answer_language=writer_state.get("answer_language"),
+                        verification_status=fallback_status.value,
+                        verification_summary=fallback_summary,
+                        evidence_gaps=writer_state.get("evidence_gaps") or [],
+                        unverified_claims=writer_state.get("unverified_claims") or [],
                     )
                     result["final_report"] = safe_md
                     result["written_report_data"] = safe_data
@@ -762,6 +861,26 @@ def write_with_citation_audit(
             if report_data["status"] == "INSUFFICIENT_EVIDENCE":
                 result["confidence"] = "low"
         audit["references"] = approved_refs
+
+    effective_ans_status = result.get("answer_status") or (
+        report_data.get("status") if isinstance(report_data, dict) else None
+    ) or state.get("answer_status")
+    final_v_status, final_v_summary = _compute_post_audit_status(
+        effective_answer_status=effective_ans_status,
+        post_writer_fallback=post_writer_fallback,
+        is_figure_report=is_figure_renderer,
+    )
+    if is_pre_research_control_status(effective_ans_status):
+        result["verification_status"] = None
+    else:
+        result["verification_status"] = final_v_status.value
+    result["verification_summary"] = final_v_summary
+    result["confidence"] = legacy_confidence_from_status(final_v_status)
+    if isinstance(report_data, dict):
+        report_data["verification_status"] = result["verification_status"]
+        report_data["verification_summary"] = final_v_summary
+    audit["verification_status"] = result["verification_status"]
+
     result["reasoning_trace"] = [
         *(result.get("reasoning_trace") or []),
         {"node": "writer_node", "action": "citation_audit", "citation_audit": audit},

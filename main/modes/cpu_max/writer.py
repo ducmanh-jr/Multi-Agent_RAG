@@ -40,6 +40,10 @@ class CPUMaxWriterAgent(BaseAgent):
             answer_status=state.get("answer_status"),
             evidence_spans=evidence_spans,
             answer_language=state.get("answer_language"),
+            verification_status=state.get("verification_status"),
+            verification_summary=state.get("verification_summary"),
+            evidence_gaps=state.get("evidence_gaps") or [],
+            unverified_claims=state.get("unverified_claims") or [],
         )
 
         trace = self.log_action(
@@ -47,11 +51,14 @@ class CPUMaxWriterAgent(BaseAgent):
             {
                 "report_length": len(final_report),
                 "verified_claims_count": len(verified_claims),
+                "verification_status": report_data.get("verification_status"),
             },
         )
 
         return {
             "final_report": final_report,
             "written_report_data": report_data,
+            "verification_status": report_data.get("verification_status"),
+            "verification_summary": report_data.get("verification_summary") or {},
             "reasoning_trace": [trace],
         }

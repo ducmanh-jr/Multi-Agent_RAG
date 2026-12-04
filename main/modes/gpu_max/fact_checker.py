@@ -25,6 +25,10 @@ class GPUMaxFactCheckerAgent(BaseAgent):
         result = review_claims(state, self._review if self.settings.REMOTE_INFERENCE_URL else None)
         result["verifier_model_family"] = "qwen3_32b_awq"
         result.setdefault("reasoning_trace", []).append(
-            self.log_action("gpu_max_fact_check_completed", {"label": result["fact_check_label"],
-                            "verified_count": len(result["verified_claims"]), "rejected_count": len(result["rejected_claims"])}))
+            self.log_action("gpu_max_fact_check_completed", {
+                "label": result["fact_check_label"],
+                "verification_status": result.get("verification_status"),
+                "verified_count": len(result["verified_claims"]),
+                "rejected_count": len(result["rejected_claims"]),
+            }))
         return result

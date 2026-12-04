@@ -16,6 +16,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from core.schemas import resolve_verification_status
 from core.state import (
     compute_content_hash,
     compute_context_hash,
@@ -409,6 +410,10 @@ class EvidenceStore:
     def summary(self) -> dict[str, Any]:
         verified_count = sum(1 for c in self.claims if c.get("status") == "SUPPORT")
         contradict_count = len(self.contradictions)
+        unverified_count = sum(1 for c in self.claims if c.get("status") == "UNVERIFIED")
+        insufficient_count = sum(
+            1 for c in self.claims if c.get("status") not in {"SUPPORT", "CONTRADICT", "UNVERIFIED"}
+        )
         unsupported_count = sum(1 for c in self.claims if c.get("status") != "SUPPORT")
         verified_spans = sum(1 for s in self.spans.values() if s.get("provenance_verified"))
         unverified_spans = sum(
@@ -424,6 +429,14 @@ class EvidenceStore:
         lineage = self.build_claim_lineage()
         lineage_complete_count = sum(1 for item in lineage if item["lineage_complete"])
         total_spans = len(self.spans)
+        v_status, _ = resolve_verification_status(
+            supported_count=verified_count,
+            contradicted_count=contradict_count,
+            insufficient_count=insufficient_count,
+            unverified_count=unverified_count,
+            evidence_gap_count=len(self.gaps),
+            verification_complete=(unverified_count == 0),
+        )
         return {
             "source_count": len(self.sources),
             "unique_documents": sorted({s["doc_id"] for s in self.sources.values() if s.get("doc_id")}),
@@ -434,8 +447,13 @@ class EvidenceStore:
             "provenance_pass_rate": round(verified_spans / total_spans, 4) if total_spans > 0 else 0.0,
             "claim_count": len(self.claims),
             "verified_claim_count": verified_count,
+            "supported_claim_count": verified_count,
             "unsupported_claim_count": unsupported_count,
             "contradiction_count": contradict_count,
+            "contradicted_claim_count": contradict_count,
+            "insufficient_claim_count": insufficient_count,
+            "unverified_claim_count": unverified_count,
+            "verification_status": v_status.value,
             "lineage_complete_claim_count": lineage_complete_count,
             "gap_count": len(self.gaps),
         }

@@ -34,7 +34,12 @@ from core.claim_semantics import (
     strip_refuted_contrastive_clause,
     verify_derived_claim,
 )
-from core.schemas import SummarizerCriticOutput
+from core.schemas import (
+    SummarizerCriticOutput,
+    VerificationStatus,
+    collect_extraction_caveats,
+    resolve_verification_status,
+)
 from core.state import AtomicClaim, ClaimCheckResult, EvidenceGap, EvidenceSpan, compute_context_hash
 from utils.bilingual import expand_bilingual_tokens
 from utils.domain_guard import check_out_of_domain
@@ -2333,11 +2338,36 @@ def review_abstention(state):
     )
     reason = ("Không tìm thấy chủ đề trong các đoạn nguồn đã truy xuất." if justified
               else "Chưa xác nhận được việc thiếu thông tin. Cần đối chiếu thêm đoạn nguồn.")
-    return {"fact_check_label": "support" if justified else "not_enough_info",
-            "verified_claims": [], "rejected_claims": [] if justified else [
-                _result({"id": "refusal", "text": state.get("answer") or query}, "NOT_ENOUGH_INFO", reason)],
-            "evidence_gaps": [] if justified else [EvidenceGap(missing_aspect=reason, suggested_query=query).to_dict()],
-            "reasoning_trace": [{"agent": "fact_checker", "action": "reviewed_abstention", "reason": reason}]}
+    rejected_list = [] if justified else [
+        _result({"id": "refusal", "text": state.get("answer") or query}, "NOT_ENOUGH_INFO", reason)
+    ]
+    gaps_list = [] if justified else [EvidenceGap(missing_aspect=reason, suggested_query=query).to_dict()]
+    v_status, v_summary = resolve_verification_status(
+        supported_count=0,
+        contradicted_count=0,
+        insufficient_count=len(rejected_list),
+        evidence_gap_count=len(gaps_list),
+        fact_check_label="support" if justified else "not_enough_info",
+        answer_status=state.get("answer_status") or "NOT_FOUND_IN_DOCUMENT",
+        abstention_justified=justified,
+    )
+    return {
+        "fact_check_label": "support" if justified else "not_enough_info",
+        "verification_status": v_status.value,
+        "verification_summary": v_summary,
+        "verified_claims": [],
+        "rejected_claims": rejected_list,
+        "evidence_gaps": gaps_list,
+        "reasoning_trace": [
+            {
+                "agent": "fact_checker",
+                "action": "reviewed_abstention",
+                "reason": reason,
+                "justified": justified,
+                "verification_status": v_status.value,
+            }
+        ],
+    }
 
 
 NLI_INSTRUCTION = (
@@ -2965,6 +2995,45 @@ def _extract_sentence_focused_premise(
 
 def review_claims(state, reviewer: Optional[Callable] = None):
     """Evaluate every claim once. A malformed provider verdict cannot certify a claim."""
+    try:
+        return _review_claims_impl(state, reviewer=reviewer)
+    except Exception as exc:
+        logger.error("[Verifier] Fail-closed verification error: %s", exc)
+        err_msg = f"{type(exc).__name__}: {exc}"
+        raw_claims = list(state.get("claims") or []) if isinstance(state, dict) else []
+        v_status, v_summary = resolve_verification_status(
+            supported_count=0,
+            contradicted_count=0,
+            insufficient_count=0,
+            unverified_count=len(raw_claims),
+            evidence_gap_count=0,
+            fact_check_label="not_enough_info",
+            answer_status="VERIFICATION_FAILED",
+            processing_status="VERIFICATION_FAILED",
+            verification_complete=False,
+            verification_error=err_msg,
+        )
+        return {
+            "fact_check_label": "not_enough_info",
+            "verification_status": v_status.value,
+            "verification_summary": v_summary,
+            "verification_error": err_msg,
+            "verified_claims": [],
+            "rejected_claims": [],
+            "unverified_claims": raw_claims,
+            "evidence_gaps": [],
+            "reasoning_trace": [
+                {
+                    "agent": "fact_checker",
+                    "action": "verification_failed_closed",
+                    "verification_status": v_status.value,
+                    "error": err_msg,
+                }
+            ],
+        }
+
+
+def _review_claims_impl(state, reviewer: Optional[Callable] = None):
     abstention = review_abstention(state)
     if abstention is not None:
         return abstention
@@ -2977,6 +3046,7 @@ def review_claims(state, reviewer: Optional[Callable] = None):
     raw_spans = [s for s in state.get("evidence_spans") or [] if isinstance(s, dict)]
     synthesized_spans: list[dict[str, Any]] = []
     synth_covered_units: set[str] = set()
+    nli_degraded = False
     valid_span_objs = {
         s.get("id"): s
         for s in raw_spans
@@ -3053,6 +3123,7 @@ def review_claims(state, reviewer: Optional[Callable] = None):
                 if not isinstance(rows, list):
                     rows = []
             except Exception as exc:
+                nli_degraded = True
                 logger.warning("NLI service unavailable (%s); using source text.", type(exc).__name__)
         for claim, unit in zip(batch, premises):
             if unit is None:
@@ -3299,17 +3370,36 @@ def review_claims(state, reviewer: Optional[Callable] = None):
             else:
                 rejected.append(checked)
                 gaps.append(EvidenceGap(missing_aspect=claim["text"], suggested_query=state.get("query") or claim["text"]).to_dict())
+    contradicted_cnt = sum(1 for r in rejected if str(r.get("status") or "").upper() == "CONTRADICT")
+    insufficient_cnt = len(rejected) - contradicted_cnt
     label = "support" if verified and not rejected else "not_enough_info"
-    if any(r["status"] == "CONTRADICT" for r in rejected):
+    if contradicted_cnt > 0:
         label = "contradict"
+    all_spans = [*raw_spans, *synthesized_spans]
+    caveats = collect_extraction_caveats(verified, units, all_spans)
+    v_status, v_summary = resolve_verification_status(
+        supported_count=len(verified),
+        contradicted_count=contradicted_cnt,
+        insufficient_count=insufficient_cnt,
+        unverified_count=0,
+        evidence_gap_count=len(gaps),
+        fact_check_label=label,
+        answer_status=state.get("answer_status"),
+        critic_action=state.get("critic_action"),
+        verification_complete=True,
+        extraction_caveats=caveats,
+        nli_degraded_to_deterministic=nli_degraded,
+    )
     out_res: dict[str, Any] = {
         "fact_check_label": label,
+        "verification_status": v_status.value,
+        "verification_summary": v_summary,
         "verified_claims": verified,
         "rejected_claims": rejected,
         "evidence_gaps": gaps,
     }
     if synthesized_spans:
-        out_res["evidence_spans"] = [*raw_spans, *synthesized_spans]
+        out_res["evidence_spans"] = all_spans
     return out_res
 
 

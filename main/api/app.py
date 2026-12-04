@@ -52,7 +52,13 @@ from pydantic import BaseModel, Field
 from api import auth
 from api.citations import citation_references, format_run_evidence
 from api.figures import answer_figures
-from api.research_runs import ResearchRequest, ResearchRunService, run_answer_status
+from api.research_runs import (
+    ResearchRequest,
+    ResearchRunService,
+    run_answer_status,
+    run_verification_status,
+    run_verification_summary,
+)
 from api.run_manifest import RUN_MANIFEST_ACTION, get_run_manifest, resolve_run_execution_mode
 from api.schemas import CreateRunRequest, DirectResearchRequest, RenameSessionRequest
 from api.sessions import (
@@ -1768,14 +1774,25 @@ def get_run_status(run_id: str):
         unresolved = any(t.get("action") == "unresolved_review" for t in traces)
         stop_reason = "failed" if run_record.get("status") == "failed" else "completed"
         answer_status = run_answer_status(run_record)
+        verif_status = run_verification_status(run_record)
+        verif_summary = run_verification_summary(run_record)
         if answer_status in {
             "WAITING_FOR_DOCUMENT", "CLARIFICATION_NEEDED", "OUT_OF_SCOPE", "NO_RELEVANT_PAPERS", "DOWNLOAD_FAILED",
-            "INSUFFICIENT_EVIDENCE", "TIMED_OUT",
+            "INSUFFICIENT_EVIDENCE", "TIMED_OUT", "VERIFICATION_FAILED",
             TOKEN_BUDGET_EXHAUSTED, TOKEN_USAGE_UNAVAILABLE,
         }:
             stop_reason = answer_status.lower()
         if unresolved:
             stop_reason = "unresolved_review"
+        warnings_list: list[str] = []
+        if verif_status == "CONTRADICTED":
+            warnings_list.append("Phát hiện nhận định mâu thuẫn với tài liệu nguồn.")
+        elif verif_status == "VERIFICATION_FAILED":
+            warnings_list.append("Không thể hoàn tất quy trình kiểm chứng hoặc đối chiếu trích dẫn.")
+        elif verif_status == "PARTIAL_EVIDENCE":
+            warnings_list.append("Chỉ một phần nhận định được xác minh; còn khía cạnh chưa đủ bằng chứng.")
+        elif unresolved:
+            warnings_list.append("Còn nhận định chưa được xác nhận.")
         result = {
 
             "title": run_record.get("question") or "Báo cáo Nghiên cứu Khoa học",
@@ -1802,6 +1819,8 @@ def get_run_status(run_id: str):
             "citation_references": references,
             "figures": answer_figures(traces),
             "citation_audit": audit,
+            "verification_status": verif_status,
+            "verification_summary": verif_summary,
 
             "reported_claim_count": len(v_claims),
 
@@ -1813,7 +1832,7 @@ def get_run_status(run_id: str):
 
             "rounds": review_round,
 
-            "warnings": ["Còn nhận định chưa được xác nhận."] if unresolved else [],
+            "warnings": warnings_list,
 
             "events": events,
 
@@ -1828,6 +1847,8 @@ def get_run_status(run_id: str):
 
     manifest = get_run_manifest(run_record)
     resolved_mode = resolve_run_execution_mode(run_record, manifest)
+    top_verif_status = run_verification_status(run_record)
+    top_verif_summary = run_verification_summary(run_record)
 
     return {
 
@@ -1851,6 +1872,8 @@ def get_run_status(run_id: str):
 
 
         "answer_status": run_answer_status(run_record),
+        "verification_status": top_verif_status,
+        "verification_summary": top_verif_summary,
 
     }
 
@@ -1949,6 +1972,8 @@ async def resume_run_endpoint(run_id: str, mode: Optional[str] = None):
     return {
         **run.record,
         "answer_status": run_answer_status(run.record),
+        "verification_status": run_verification_status(run.record),
+        "verification_summary": run_verification_summary(run.record),
         "run_manifest": manifest,
         "execution_mode": resolved_mode,
         "mode": resolved_mode,
@@ -1987,6 +2012,9 @@ def export_run_report(run_id: str, format: str = "md"):
             "run_id": run_id,
             "question": run_record.get("question"),
             "status": run_record.get("status"),
+            "answer_status": run_answer_status(run_record),
+            "verification_status": run_verification_status(run_record),
+            "verification_summary": run_verification_summary(run_record),
             "report": report_md,
             "run_manifest": get_run_manifest(run_record),
             "verified_claims": run_record.get("verified_claims") or [],
@@ -2150,6 +2178,8 @@ async def create_run(req: CreateRunRequest):
     return {
         **run.record,
         "answer_status": run_answer_status(run.record),
+        "verification_status": run_verification_status(run.record),
+        "verification_summary": run_verification_summary(run.record),
         "run_manifest": manifest,
         "execution_mode": resolved_mode,
         "mode": resolved_mode,
@@ -2376,6 +2406,8 @@ async def execute_direct_research(req: DirectResearchRequest):
         "run_status": status,
         "run_manifest": get_run_manifest(record),
         "answer_status": run_answer_status(record),
+        "verification_status": run_verification_status(record),
+        "verification_summary": run_verification_summary(record),
         "confidence": state.get("confidence", "unknown"),
         "answer": state.get("answer") or "",
         "short_answer": state.get("short_answer") or state.get("answer") or "",
@@ -2433,6 +2465,7 @@ async def execute_research_stream(req: DirectResearchRequest):
                     "action": trace.get("action", "completed"),
                     "data": {
                         "fact_check_label": output.get("fact_check_label"),
+                        "verification_status": output.get("verification_status"),
                         "retry_count": output.get("retry_count"),
                         "partial_answer": audited_partial,
                         "citation_audit": {} if wait_for_final else step_audit,
@@ -2455,12 +2488,17 @@ async def execute_research_stream(req: DirectResearchRequest):
                 yield event({
                     "event": "error", "run_id": run_id, "message": record.get("error"),
                     "answer_status": run_answer_status(record),
+                    "verification_status": run_verification_status(record),
+                    "verification_summary": run_verification_summary(record),
                     "run_manifest": get_run_manifest(record),
                 })
             else:
                 yield event({
                     "event": "finished", "run_id": run_id, "status": record["status"],
-                    "answer_status": run_answer_status(record), "document_ids": record.get("document_ids", []),
+                    "answer_status": run_answer_status(record),
+                    "verification_status": run_verification_status(record),
+                    "verification_summary": run_verification_summary(record),
+                    "document_ids": record.get("document_ids", []),
                     "final_report": record.get("final_report") or "",
                     "citation_audit": get_citation_audit(record.get("reasoning_trace") or []),
                     "run_manifest": get_run_manifest(record),

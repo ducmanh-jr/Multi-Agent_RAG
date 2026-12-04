@@ -24,6 +24,12 @@ from core.comparison_plan import (
 )
 from core.config import RunConfig
 from core.graph import build_research_rag_graph, resolve_next_node_after_checkpoint
+from core.schemas import (
+    VerificationStatus,
+    is_pre_research_control_status,
+    normalize_verification_status,
+    resolve_verification_status,
+)
 from core.supervisor import supervisor_planner
 from core.task_scheduler import ParallelPolicy, ScheduleTimeoutError, resolve_parallel_policy, should_enable_parallel_dispatch
 from core.token_usage import RunTokenLedger, capture_token_usage
@@ -88,6 +94,9 @@ CHECKPOINT_STATE_KEYS = (
     "rejected_claims",
     "evidence_gaps",
     "fact_check_label",
+    "verification_status",
+    "verification_summary",
+    "verification_error",
     "generator_model_family",
     "verifier_model_family",
     "answer_status",
@@ -159,6 +168,78 @@ def run_answer_status(record: dict[str, Any]) -> str | None:
         if event.get("action") == "waiting_for_document":
             return "WAITING_FOR_DOCUMENT"
     return None
+
+
+def run_verification_summary(record: dict[str, Any]) -> dict[str, Any]:
+    """Extracts persisted verification_summary from a run record, falling back to deterministic synthesis."""
+    if not isinstance(record, dict):
+        return {}
+    traces = [ev for ev in (record.get("reasoning_trace") or []) if isinstance(ev, dict)]
+    for event in reversed(traces):
+        if event.get("action") == "run_outcome" and isinstance(event.get("verification_summary"), dict):
+            return dict(event["verification_summary"])
+
+    ans_status = run_answer_status(record)
+    if is_pre_research_control_status(ans_status):
+        return {}
+
+    v_claims = list(record.get("verified_claims") or [])
+    r_claims = list(record.get("rejected_claims") or [])
+    contradicted_cnt = sum(
+        1 for r in r_claims
+        if isinstance(r, dict) and str(r.get("status") or "").strip().lower() in {"contradict", "contradicted", "refuted"}
+    )
+    insufficient_cnt = len(r_claims) - contradicted_cnt
+    run_status = str(record.get("status") or "").strip().lower()
+    audit_failed = any(ev.get("action") == "citation_audit_failed_closed" for ev in traces)
+    unresolved = any(ev.get("action") == "unresolved_review" for ev in traces)
+    audit_dropped = 0
+    for ev in reversed(traces):
+        if ev.get("action") == "citation_audit" and isinstance(ev.get("citation_audit"), dict):
+            audit_dropped = len(ev["citation_audit"].get("audit_dropped_claim_ids") or [])
+            break
+
+    _, summary = resolve_verification_status(
+        supported_count=len(v_claims),
+        contradicted_count=contradicted_cnt,
+        insufficient_count=insufficient_cnt,
+        audit_dropped_count=audit_dropped,
+        answer_status=ans_status,
+        processing_status="VERIFICATION_FAILED" if (audit_failed or run_status == "failed") else None,
+        verification_complete=not (audit_failed or run_status == "failed"),
+        is_escalation=unresolved,
+        audit_failed=audit_failed,
+        verification_error=record.get("error") if run_status == "failed" else None,
+    )
+    return summary
+
+
+def run_verification_status(record: dict[str, Any]) -> str | None:
+    """Returns canonical 5-state `VerificationStatus` for a persisted run record (or None for pre-research waits)."""
+    if not isinstance(record, dict):
+        return None
+    traces = [ev for ev in (record.get("reasoning_trace") or []) if isinstance(ev, dict)]
+    for event in reversed(traces):
+        if event.get("action") == "run_outcome":
+            if "verification_status" in event:
+                raw = event.get("verification_status")
+                if raw is None:
+                    return None
+                norm = normalize_verification_status(raw)
+                return norm.value if norm else str(raw)
+    ans_status = run_answer_status(record)
+    if is_pre_research_control_status(ans_status):
+        return None
+    for event in reversed(traces):
+        if event.get("action") == "citation_audit" and isinstance(event.get("citation_audit"), dict):
+            raw = event["citation_audit"].get("verification_status")
+            norm = normalize_verification_status(raw)
+            if norm is not None:
+                return norm.value
+    if str(record.get("status") or "").strip().lower() in {"queued", "processing", "pending", "cancelled"}:
+        return None
+    summary = run_verification_summary(record)
+    return summary.get("status")
 
 
 @dataclass(frozen=True)
@@ -728,8 +809,45 @@ class ResearchRunService:
                         spans = []
                         traces = [event for event in traces if event.get("action") not in {"citation_audit", "answer_figures"}]
                         traces.extend(refusal["reasoning_trace"])
-                if state.get("answer_status"):
-                    traces.append({"action": "run_outcome", "answer_status": state["answer_status"]})
+                final_ans_status = state.get("answer_status")
+                if is_pre_research_control_status(final_ans_status):
+                    final_v_status = None
+                    final_v_summary = {}
+                else:
+                    raw_vs = state.get("verification_status")
+                    raw_vsum = state.get("verification_summary") if isinstance(state.get("verification_summary"), dict) else None
+                    if raw_vs and raw_vsum:
+                        final_v_status = str(raw_vs)
+                        final_v_summary = dict(raw_vsum)
+                    else:
+                        v_claims_s = list(state.get("verified_claims") or [])
+                        r_claims_s = list(state.get("rejected_claims") or [])
+                        c_cnt = sum(
+                            1 for r in r_claims_s
+                            if isinstance(r, dict) and str(r.get("status") or "").strip().lower() in {"contradict", "contradicted", "refuted"}
+                        )
+                        v_st_enum, final_v_summary = resolve_verification_status(
+                            supported_count=len(v_claims_s),
+                            contradicted_count=c_cnt,
+                            insufficient_count=len(r_claims_s) - c_cnt,
+                            evidence_gap_count=len(state.get("evidence_gaps") or []),
+                            fact_check_label=state.get("fact_check_label"),
+                            answer_status=final_ans_status,
+                            processing_status=state.get("processing_status"),
+                            verification_complete=not bool(state.get("verification_incomplete")),
+                            budget_exhausted=bool(state.get("budget_exhausted")),
+                            critic_action=state.get("critic_action"),
+                            verification_error=state.get("verification_error"),
+                        )
+                        final_v_status = v_st_enum.value
+                outcome_event: dict[str, Any] = {
+                    "action": "run_outcome",
+                    "verification_status": final_v_status,
+                    "verification_summary": final_v_summary,
+                }
+                if final_ans_status:
+                    outcome_event["answer_status"] = final_ans_status
+                traces.append(outcome_event)
             accepted = await asyncio.to_thread(
                 db.update_run_result, run_id, status="completed", final_report=state.get("final_report") or "",
                 verified_claims=state.get("verified_claims"), rejected_claims=state.get("rejected_claims"),
@@ -749,7 +867,19 @@ class ResearchRunService:
                     event for event in traces
                     if event.get("action") not in {"citation_audit", "answer_figures", "run_outcome"}
                 ]
-                traces.append({"action": "run_outcome", "answer_status": budget_stop})
+                v_fail_st, v_fail_sum = resolve_verification_status(
+                    answer_status=budget_stop,
+                    processing_status="VERIFICATION_FAILED",
+                    verification_complete=False,
+                    budget_exhausted=True,
+                    verification_error=budget_stop,
+                )
+                traces.append({
+                    "action": "run_outcome",
+                    "answer_status": budget_stop,
+                    "verification_status": v_fail_st.value,
+                    "verification_summary": v_fail_sum,
+                })
                 error = budget_stop
             elif execution and (timeout.expired() or isinstance(exc, ScheduleTimeoutError)):
                 execution.budget.stopped.set()
@@ -757,11 +887,34 @@ class ResearchRunService:
                     event for event in traces
                     if event.get("action") not in {"citation_audit", "answer_figures", "run_outcome"}
                 ]
-                traces.append({"action": "run_outcome", "answer_status": "TIMED_OUT"})
+                v_fail_st, v_fail_sum = resolve_verification_status(
+                    answer_status="TIMED_OUT",
+                    processing_status="VERIFICATION_FAILED",
+                    verification_complete=False,
+                    verification_error="Comparison run timed out.",
+                )
+                traces.append({
+                    "action": "run_outcome",
+                    "answer_status": "TIMED_OUT",
+                    "verification_status": v_fail_st.value,
+                    "verification_summary": v_fail_sum,
+                })
                 error = "Comparison run timed out."
             else:
                 logger.exception("Research run %s failed", run_id)
                 error = str(exc) or type(exc).__name__
+                v_fail_st, v_fail_sum = resolve_verification_status(
+                    answer_status="VERIFICATION_FAILED",
+                    processing_status="VERIFICATION_FAILED",
+                    verification_complete=False,
+                    verification_error=error,
+                )
+                traces.append({
+                    "action": "run_outcome",
+                    "answer_status": "VERIFICATION_FAILED",
+                    "verification_status": v_fail_st.value,
+                    "verification_summary": v_fail_sum,
+                })
             await asyncio.to_thread(
                 db.update_run_result, run_id, status="failed", reasoning_trace=traces, error=error,
             )

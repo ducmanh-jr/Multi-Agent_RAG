@@ -731,9 +731,17 @@ def decide_writer(
     tid = _task_id(task)
     merged = {**state, **update}
     answer_status = str(merged.get("answer_status") or "").strip().upper()
-    confidence = str(merged.get("confidence") or "").strip().lower()
+    incoming_confidence = str(state.get("confidence") or "").strip().lower()
+    verif_status = str(update.get("verification_status") or state.get("verification_status") or "").strip().upper()
+    doc_schema = merged.get("document_schema") if isinstance(merged.get("document_schema"), dict) else {}
+    gate_meta = doc_schema.get("publication_gate") if isinstance(doc_schema.get("publication_gate"), dict) else {}
+    is_escalated = bool(gate_meta.get("is_escalation")) or incoming_confidence == "low"
 
-    if answer_status in _WRITER_TERMINAL_STATUSES or confidence == "low":
+    if (
+        answer_status in _WRITER_TERMINAL_STATUSES
+        or is_escalated
+        or verif_status == "VERIFICATION_FAILED"
+    ):
         return AgentDecision(
             source_agent="writer",
             action="proceed",

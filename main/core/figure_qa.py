@@ -362,14 +362,40 @@ def add_figure_evidence(state: AgentState, update: dict, mode: str) -> dict:
     units = []
     selected_fig_ids = {fig["figure_id"] for fig in context["figures"]}
     for fig in context["figures"]:
+        fig_kind = str(fig.get("kind") or "").lower()
+        fig_unit_type = "chart" if ("chart" in fig_kind or "plot" in fig_kind or "bar" in fig_kind) else "figure"
         for field in ("caption", "embedded_text"):
             text = (fig.get(field) or "").strip()[:1800]
             if text:
                 bbox = fig.get("caption_bbox") if field == "caption" else fig["bbox"]
-                unit = SourceUnit(f'{fig["figure_id"]}:{field}', text, fig["doc_id"], fig["page_no"], list(bbox or fig["bbox"]))
+                ext_method = "figure_caption" if field == "caption" else "figure_embedded_text"
+                conf = 0.95 if field == "caption" else 0.90
+                unit = SourceUnit(
+                    f'{fig["figure_id"]}:{field}',
+                    text,
+                    fig["doc_id"],
+                    fig["page_no"],
+                    list(bbox or fig["bbox"]),
+                    unit_type=fig_unit_type,
+                    source_path=fig["source_path"],
+                    extraction_method=ext_method,
+                    confidence=conf,
+                    metadata={"figure_id": fig["figure_id"], "figure_field": field},
+                )
                 units.append({**unit.to_dict(), "figure_id": fig["figure_id"], "source_path": fig["source_path"]})
         if ref := fig.get("reference"):
-            unit = SourceUnit(f'{fig["figure_id"]}:reference', ref["text"], fig["doc_id"], ref["page_no"], ref["bbox"])
+            unit = SourceUnit(
+                f'{fig["figure_id"]}:reference',
+                ref["text"],
+                fig["doc_id"],
+                ref["page_no"],
+                ref["bbox"],
+                unit_type=fig_unit_type,
+                source_path=fig["source_path"],
+                extraction_method="figure_reference",
+                confidence=0.95,
+                metadata={"figure_id": fig["figure_id"], "figure_field": "reference"},
+            )
             units.append({**unit.to_dict(), "figure_id": fig["figure_id"], "source_path": fig["source_path"]})
     canon_unit_ids = {u["id"] for u in units}
     deduped_existing = [
@@ -713,10 +739,30 @@ def check_visual_answer(state: AgentState) -> dict:
         verdict = {**claim, "status": "SUPPORT" if supported else "NOT_ENOUGH_INFO",
                    "reason": "Đã đối chiếu với văn bản trên trang nguồn của PDF." if supported else "Chưa xác nhận được đoạn chữ gốc."}
         (verified if supported else rejected).append(verdict)
+    from core.schemas import resolve_verification_status
+
+    v_status, v_summary = resolve_verification_status(
+        supported_count=len(verified),
+        contradicted_count=sum(1 for r in rejected if str(r.get("status") or "").upper() == "CONTRADICT"),
+        insufficient_count=sum(1 for r in rejected if str(r.get("status") or "").upper() != "CONTRADICT"),
+        evidence_gap_count=0,
+        fact_check_label="support" if verified and not rejected else "not_enough_info",
+        answer_status=state.get("answer_status"),
+        visual_pixel_interpretation=bool(verified),
+    )
     return {
         "fact_check_label": "support" if verified and not rejected else "not_enough_info",
+        "verification_status": v_status.value,
+        "verification_summary": v_summary,
         "verified_claims": verified, "rejected_claims": rejected, "evidence_gaps": [],
-        "reasoning_trace": [{"agent": "fact_checker", "action": "checked_figure_source_text", "verified": len(verified)}],
+        "reasoning_trace": [
+            {
+                "agent": "fact_checker",
+                "action": "checked_figure_source_text",
+                "verified": len(verified),
+                "verification_status": v_status.value,
+            }
+        ],
     }
 
 
@@ -821,12 +867,33 @@ def write_visual_answer(state: AgentState) -> dict:
         parts.append("\n".join(ref_lines))
 
     report = "\n\n".join(p for p in parts if p)
+    from core.schemas import resolve_verification_status
+
+    verified_claims_list = state.get("verified_claims") or []
+    rejected_claims_list = state.get("rejected_claims") or []
+    v_status, v_summary = resolve_verification_status(
+        supported_count=len(verified_claims_list),
+        contradicted_count=sum(
+            1 for r in rejected_claims_list
+            if isinstance(r, dict) and str(r.get("status") or "").upper() == "CONTRADICT"
+        ),
+        insufficient_count=sum(
+            1 for r in rejected_claims_list
+            if isinstance(r, dict) and str(r.get("status") or "").upper() != "CONTRADICT"
+        ),
+        evidence_gap_count=len(state.get("evidence_gaps") or []),
+        fact_check_label=state.get("fact_check_label"),
+        answer_status=state.get("answer_status"),
+        visual_pixel_interpretation=True,
+    )
     # A verified caption does not establish the accuracy of a pixel interpretation.
     return {
         "answer": answer_body,
         "short_answer": answer_body,
         "final_report": report,
         "confidence": "low",
+        "verification_status": v_status.value,
+        "verification_summary": v_summary,
         "written_report_data": {
             "answer": answer_body,
             "short_answer": answer_body,
@@ -834,6 +901,8 @@ def write_visual_answer(state: AgentState) -> dict:
             "citation_references": refs,
             "references": refs,
             "figures": figures_meta,
+            "verification_status": v_status.value,
+            "verification_summary": v_summary,
         },
     }
 
@@ -1082,11 +1151,13 @@ def add_vision_equation_evidence(state: AgentState, update: dict, mode: str) -> 
                     page_no=pno,
                     unit_type="equation",
                     source_path=spath,
+                    extraction_method="equation_latex_ocr",
+                    confidence=0.82,
                     metadata={
                         "latex": ltx,
                         "equation_number": eq_num,
                         "equation_name": name,
-                        "extraction_method": "vision_latex",
+                        "extraction_method": "equation_latex_ocr",
                         "engine": eq.get("engine", ""),
                     },
                 )
