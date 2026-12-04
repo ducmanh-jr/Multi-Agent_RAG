@@ -16,6 +16,7 @@ from agents.agent0_scout.arxiv_client import search_arxiv_papers
 from agents.agent0_scout.paper_ranker import rank_and_select_papers
 from agents.agent0_scout.downloader import download_and_register_paper
 from agents.agent0_scout.gemini_scout import search_gemini_academic_papers
+from agents.agent0_scout.openalex_scout import search_openalex_academic_papers
 
 
 class ScoutAgent(BaseAgent):
@@ -136,9 +137,12 @@ class ScoutAgent(BaseAgent):
         perspectives = intent["perspectives"]
         academic_query = intent["academic_query"]
 
-        # 3. NON-STEM ROUTE: Route directly to Gemini Academic Explorer
+        # 3. NON-STEM ROUTE: Try zero-key OpenAlex Scholarly Index first, then Gemini Academic Explorer
         if domain == "NON_STEM":
-            self.logger.info(f"[LiteratureScout] Non-STEM humanities/history topic: '{user_query}'. Routing to Gemini Academic Explorer...")
+            self.logger.info(f"[LiteratureScout] Non-STEM humanities/history topic: '{user_query}'. Routing to OpenAlex / Gemini Explorer...")
+            openalex_papers = search_openalex_academic_papers(user_query, max_results=3)
+            if openalex_papers:
+                return self._gemini_result(openalex_papers, perspectives, "OpenAlex Global Scholarly Index")
             gemini_papers = search_gemini_academic_papers(user_query, max_results=3)
             if gemini_papers:
                 return self._gemini_result(gemini_papers, perspectives, "Gemini Academic Explorer")
@@ -164,9 +168,12 @@ class ScoutAgent(BaseAgent):
                 min_threshold=2.0
             )
 
-        # If STEM ArXiv search yielded 0 relevant papers, fallback to Gemini Academic Explorer
+        # If STEM ArXiv search yielded 0 relevant papers, fallback to OpenAlex then Gemini Academic Explorer
         if not top_papers:
-            self.logger.info(f"[LiteratureScout] ArXiv yielded 0 papers for '{user_query}'. Activating Gemini Academic Explorer fallback...")
+            self.logger.info(f"[LiteratureScout] ArXiv yielded 0 papers for '{user_query}'. Activating OpenAlex / Gemini fallback...")
+            openalex_papers = search_openalex_academic_papers(user_query, max_results=3)
+            if openalex_papers:
+                return self._gemini_result(openalex_papers, perspectives, "OpenAlex Global Scholarly Index (Fallback)")
             gemini_papers = search_gemini_academic_papers(user_query, max_results=3)
             if gemini_papers:
                 return self._gemini_result(gemini_papers, perspectives, "Gemini Academic Explorer (Fallback)")

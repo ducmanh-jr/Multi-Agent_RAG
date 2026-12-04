@@ -74,7 +74,7 @@ from core.tools import clear_pdf_cache
 from core import db
 from modes.registry import normalize_mode
 
-from utils.logger import logger
+from utils.logger import attach_log_capture, logger, ring_buffer_handler
 
 
 
@@ -90,6 +90,7 @@ def _sync_existing_uploads_on_startup():
 
 @asynccontextmanager
 async def _app_lifespan(_app: FastAPI):
+    attach_log_capture(["uvicorn.error"])
     _sync_existing_uploads_on_startup()
     yield
 
@@ -599,7 +600,7 @@ async def start_local_cpu_service():
     4. Waits and verifies health.
     """
     import sys
-    from utils.logger import logger
+    from utils.logger import attach_log_capture, logger, ring_buffer_handler
     import shutil
     import subprocess
     import asyncio
@@ -2176,7 +2177,7 @@ async def execute_standalone_scout(req: ScoutRequest):
     from agents.agent0_scout.paper_ranker import rank_and_select_papers
     from agents.agent0_scout.downloader import download_and_register_paper
     from agents.agent0_scout.gemini_scout import search_gemini_academic_papers
-    from utils.logger import logger
+    from utils.logger import attach_log_capture, logger, ring_buffer_handler
 
     user_query = req.query.strip()
     
@@ -2475,12 +2476,151 @@ async def execute_research_stream(req: DirectResearchRequest):
     )
 
 
+# ==================== SYSTEM LOGS & AI DIAGNOSTIC ENDPOINTS ====================
+
+@app.get("/api/logs/recent")
+def get_recent_logs(
+    limit: int = 300,
+    level: str = "ALL",
+    q: str = "",
+    run_id: str = "",
+    component: str = "ALL",
+):
+    logs = ring_buffer_handler.get_recent(
+        limit=limit, level=level, q=q, run_id=run_id, component=component
+    )
+    return {
+        "logs": logs,
+        "counts": ring_buffer_handler.get_counts(),
+    }
+
+
+@app.post("/api/logs/clear")
+def clear_recent_logs():
+    ring_buffer_handler.clear()
+    logger.info("[API] Log buffer cleared by user.")
+    return {"status": "ok"}
+
+
+@app.get("/api/logs/snapshot")
+def get_logs_ai_snapshot():
+    """Structured diagnostic snapshot optimized for AI troubleshooting."""
+    merged_runs: dict[str, dict[str, Any]] = {}
+    try:
+        for r in (db.list_runs() or []):
+            if isinstance(r, dict) and r.get("id"):
+                merged_runs[r["id"]] = r
+    except Exception:
+        pass
+    for r in list(runs_store.values()):
+        if isinstance(r, dict) and r.get("id"):
+            merged_runs[r["id"]] = r
+    all_runs = list(merged_runs.values())
+
+    def _summarize_run(r: dict) -> dict:
+        traces = r.get("reasoning_trace") or []
+        inferred_mode = r.get("execution_mode") or r.get("mode")
+        if not inferred_mode and traces:
+            for t in traces:
+                act = str(t.get("action") or "").lower()
+                for m_prefix in ("gpu_finetune", "gpu_max", "cpu_min", "cpu_max", "hybrid", "gemini"):
+                    if act.startswith(m_prefix):
+                        inferred_mode = m_prefix
+                        break
+                if inferred_mode:
+                    break
+        return {
+            "id": r.get("id"),
+            "status": r.get("status"),
+            "mode": inferred_mode,
+            "document_id": r.get("document_id"),
+            "query": (r.get("query") or r.get("question") or "")[:160],
+            "created_at": r.get("created_at"),
+            "error": r.get("error"),
+            "steps_count": len(traces),
+            "last_step": traces[-1] if traces else None,
+            "traces": [
+                {
+                    "agent": t.get("agent") or t.get("stage"),
+                    "action": t.get("action"),
+                    "duration_s": t.get("duration_s"),
+                }
+                for t in traces[-8:]
+            ],
+        }
+
+    sorted_runs = sorted(all_runs, key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    active_runs = [_summarize_run(r) for r in sorted_runs if r.get("status") in ("running", "queued", "pending")]
+    recent_runs = [_summarize_run(r) for r in sorted_runs[:10]]
+
+    recent_errors = [
+        e for e in ring_buffer_handler.get_recent(limit=500)
+        if e.get("level") in ("ERROR", "WARNING")
+    ][-30:]
+
+    return {
+        "generated_at": datetime.datetime.now().isoformat(),
+        "system": {
+            "execution_mode": settings.EXECUTION_MODE,
+            "remote_inference_url": settings.REMOTE_INFERENCE_URL or None,
+            "db_path": getattr(db, "DB_PATH", None),
+        },
+        "log_counts": ring_buffer_handler.get_counts(),
+        "active_runs": active_runs,
+        "recent_runs": recent_runs,
+        "recent_errors": recent_errors,
+    }
+
+
+@app.get("/api/logs/stream")
+async def stream_logs(request: Request):
+    loop = asyncio.get_running_loop()
+    queue = ring_buffer_handler.register_subscriber(loop)
+
+    async def event_generator() -> AsyncGenerator[str, None]:
+        try:
+            init_payload = {
+                "event": "init",
+                "logs": ring_buffer_handler.get_recent(limit=250),
+                "counts": ring_buffer_handler.get_counts(),
+            }
+            yield f"data: {json.dumps(init_payload, ensure_ascii=False)}\n\n"
+
+            while True:
+                if await request.is_disconnected():
+                    break
+                try:
+                    entry = await asyncio.wait_for(queue.get(), timeout=15.0)
+                    yield f"data: {json.dumps({'event': 'log', 'entry': entry}, ensure_ascii=False)}\n\n"
+                except asyncio.TimeoutError:
+                    yield f"data: {json.dumps({'event': 'heartbeat', 'ts': datetime.datetime.now().isoformat()})}\n\n"
+        finally:
+            ring_buffer_handler.unregister_subscriber(loop, queue)
+
+    return StreamingResponse(
+        event_generator(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
 # Mount static Web Workspace UI & Assets
 
 @app.get("/web", include_in_schema=False)
 @app.get("/web/", include_in_schema=False)
 def redirect_to_web_root():
     return RedirectResponse(url="/", status_code=307)
+
+
+@app.get("/log", include_in_schema=False)
+@app.get("/web/log", include_in_schema=False)
+@app.get("/web/log/", include_in_schema=False)
+def redirect_to_log_slash():
+    return RedirectResponse(url="/log/", status_code=307)
 
 web_dir = os.path.join(settings.BASE_DIR, "web")
 
