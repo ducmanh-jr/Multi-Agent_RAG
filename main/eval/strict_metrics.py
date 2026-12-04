@@ -71,10 +71,187 @@ def is_strict_abstention(answer: str) -> bool:
     return False
 
 
+_CODE_SPAN_RE = re.compile(
+    r"```[\s\S]*?(?:```|\Z)|~~~[\s\S]*?(?:~~~|\Z)|`[^`\n]+`"
+)
+_INLINE_CITATION_BRACKET_RE = re.compile(r"\[(\d+(?:\s*,\s*\d+)*)\](?!\()")
+_ESCAPED_OR_RANGE_REF_RE = re.compile(r"\\?\[\d+(?:\s*(?:,|–|-|—)\s*\d+)*\]")
+_ESCAPED_CITATION_UNESCAPE_RE = re.compile(r"\\(\[\d+(?:\s*(?:,|–|-|—)\s*\d+)*\])")
+
+
+def _mask_code_blocks(text: str) -> str:
+    """Masks fenced and inline Markdown code blocks while preserving exact character offsets & newlines."""
+    if not text:
+        return ""
+    return _CODE_SPAN_RE.sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)), text)
+
+
+def _is_escaped_bracket(text: str, bracket_pos: int) -> bool:
+    """True when `text[bracket_pos]` is preceded by an odd number of consecutive backslashes."""
+    bs = 0
+    idx = bracket_pos - 1
+    while idx >= 0 and text[idx] == "\\":
+        bs += 1
+        idx -= 1
+    return (bs % 2) == 1
+
+
+def extract_inline_citation_indices(text: str) -> List[int]:
+    """
+    Shared strict citation parser extracting 1-based inline system citation indices (`[1]`, `[1, 2]`)
+    while ignoring:
+      - Fenced/inline Markdown code spans (e.g. `` `arr[1]` ``),
+      - Backslash-escaped upstream paper references with odd backslash parity (e.g. `\\[24]`, `\\[24, 25]`),
+      - Markdown links (`[1](https://...)`).
+    """
+    if not text:
+        return []
+    masked = _mask_code_blocks(text)
+    indices: List[int] = []
+    for m in _INLINE_CITATION_BRACKET_RE.finditer(masked):
+        if _is_escaped_bracket(masked, m.start()):
+            continue
+        for part in m.group(1).split(","):
+            tok = part.strip()
+            if tok.isdigit():
+                indices.append(int(tok))
+    return indices
+
+
+def strip_inline_citations(text: str, *, repl: str = " ") -> str:
+    """Removes only unescaped inline system citations outside code spans, preserving escaped source refs."""
+    if not text:
+        return ""
+    masked = _mask_code_blocks(text)
+    parts: List[str] = []
+    last = 0
+    for m in _INLINE_CITATION_BRACKET_RE.finditer(masked):
+        if _is_escaped_bracket(masked, m.start()):
+            continue
+        parts.append(text[last:m.start()])
+        parts.append(repl)
+        last = m.end()
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+def unescape_source_citations(text: str) -> str:
+    """Converts Writer-escaped upstream paper references (`\\[24]` -> `[24]`) after system citations are parsed."""
+    if not text:
+        return ""
+    masked = _mask_code_blocks(text)
+    parts: List[str] = []
+    last = 0
+    for m in _ESCAPED_CITATION_UNESCAPE_RE.finditer(masked):
+        # Unescape only when backslash parity before '[' is odd (m.start() is the escaping backslash)
+        if _is_escaped_bracket(masked, m.start() + 1):
+            parts.append(text[last:m.start()])
+            parts.append(m.group(1))
+            last = m.end()
+    parts.append(text[last:])
+    return "".join(parts)
+
+
+def split_answer_sentences_preserving_citations(answer: str) -> List[str]:
+    """
+    Splits an answer into claim sentences while keeping trailing unescaped system citations
+    attached to their sentence (`28.4. [1] [2]` -> `28.4.[1][2]`) and ignoring escaped upstream
+    references (`\\[24]`) and code blocks.
+    """
+    clean_ans = normalize_pdf_ligatures(re.sub(r"<think>.*?</think>", "", answer or "", flags=re.DOTALL))
+    if not clean_ans.strip():
+        return []
+
+    masked = _mask_code_blocks(clean_ans)
+    # 1. Attach trailing unescaped system citations immediately following sentence punctuation
+    attach_parts: List[str] = []
+    pos = 0
+    n = len(clean_ans)
+    while pos < n:
+        if masked[pos] in ".!?" and pos + 1 < n and masked[pos + 1] in " \t":
+            ws_end = pos + 1
+            while ws_end < n and masked[ws_end] in " \t":
+                ws_end += 1
+            # Greedily match 1+ consecutive unescaped system citations
+            scan = ws_end
+            cites: List[str] = []
+            while scan < n:
+                m_c = _INLINE_CITATION_BRACKET_RE.match(masked, scan)
+                if not m_c or _is_escaped_bracket(masked, m_c.start()):
+                    break
+                cites.append(clean_ans[m_c.start():m_c.end()])
+                scan = m_c.end()
+                ws_next = scan
+                while ws_next < n and masked[ws_next] in " \t":
+                    ws_next += 1
+                # Peek if another real citation follows
+                m_peek = _INLINE_CITATION_BRACKET_RE.match(masked, ws_next)
+                if m_peek and not _is_escaped_bracket(masked, m_peek.start()):
+                    scan = ws_next
+                else:
+                    break
+            if cites:
+                attach_parts.append(clean_ans[pos])
+                attach_parts.extend(cites)
+                pos = scan
+                continue
+        attach_parts.append(clean_ans[pos])
+        pos += 1
+
+    attached = "".join(attach_parts)
+    masked_att = _mask_code_blocks(attached)
+
+    # 2. Split on newlines or sentence punctuation (+ optional attached real citations) + whitespace outside code spans
+    raw_segments: List[str] = []
+    seg_start = 0
+    i = 0
+    m_len = len(attached)
+    while i < m_len:
+        if masked_att[i] == "\n":
+            raw_segments.append(attached[seg_start:i])
+            while i < m_len and masked_att[i] == "\n":
+                i += 1
+            seg_start = i
+            continue
+        if masked_att[i] in ".!?":
+            j = i + 1
+            while j < m_len:
+                m_c = _INLINE_CITATION_BRACKET_RE.match(masked_att, j)
+                if m_c and not _is_escaped_bracket(masked_att, m_c.start()):
+                    j = m_c.end()
+                else:
+                    break
+            if j < m_len and masked_att[j] in " \t":
+                # Avoid splitting on decimal numbers like 14.89 or abbreviations with digits
+                if masked_att[i] == "." and i > 0 and masked_att[i - 1].isdigit() and j == i + 1 and (i + 1 < m_len and masked_att[i + 1].isdigit()):
+                    i += 1
+                    continue
+                raw_segments.append(attached[seg_start:j])
+                while j < m_len and masked_att[j] in " \t":
+                    j += 1
+                seg_start = j
+                i = j
+                continue
+        i += 1
+    if seg_start < m_len:
+        raw_segments.append(attached[seg_start:])
+
+    raw_sents: List[str] = []
+    for seg in raw_segments:
+        s_clean = seg.strip()
+        if not s_clean or s_clean.startswith("#") or set(s_clean) <= {"-", "=", "*"}:
+            continue
+        s_no_cite = strip_inline_citations(s_clean, repl="").strip()
+        if len(s_no_cite) >= 2:
+            raw_sents.append(s_clean)
+    return raw_sents
+
+
 def extract_numbers_and_years_strict(text: str) -> List[str]:
     """Extract normalized numbers, comma-thousands integers, percentages, decimals, and 4-digit years."""
     cleaned = normalize_pdf_ligatures(text or "")
-    cleaned = re.sub(r"\[\d+\]", " ", cleaned)
+    cleaned = strip_inline_citations(cleaned, repl=" ")
+    cleaned = _ESCAPED_OR_RANGE_REF_RE.sub(" ", cleaned)
     cleaned = re.sub(r"(?i)\b(?:trang|page|mục|section|hình|figure|table|bảng)\s*\d+\b", " ", cleaned)
     cleaned = re.sub(r"\b\d{4}\.\d{4,5}(?:v\d+)?\b", " ", cleaned)
     raw_nums = re.findall(r"\b(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:[.,]\d+)?)%?\b", cleaned)
@@ -221,6 +398,34 @@ def _unit_identity_key(u: Dict[str, Any]) -> Tuple[str, int, str]:
     return (doc_k, page_k, f"txt:{txt_head}")
 
 
+def _norm_bbox_key(raw_bbox: Any) -> Optional[Tuple[float, float, float, float]]:
+    """Normalizes a 4-element `[x0, y0, x1, y1]` bounding box to match `report_builder.citation_region_key`."""
+    if not isinstance(raw_bbox, (list, tuple)) or len(raw_bbox) < 4:
+        return None
+    try:
+        x0, y0, x1, y1 = (float(raw_bbox[0]), float(raw_bbox[1]), float(raw_bbox[2]), float(raw_bbox[3]))
+    except (TypeError, ValueError):
+        return None
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return (round(x0, 1), round(y0, 1), round(x1, 1), round(y1, 1))
+
+
+def _merge_slot_units(items: List[Dict[str, Any]], *, r_text: str = "") -> Dict[str, Any]:
+    """Merges one or more evidence spans mapped to the same `ref_id` without losing sibling quotes."""
+    base = dict(items[0])
+    seen_texts: List[str] = []
+    for u in items:
+        t = str(u.get("text") or u.get("quote") or u.get("content") or "").strip()
+        if t and t not in seen_texts:
+            seen_texts.append(t)
+    merged_text = "\n".join(seen_texts)
+    if r_text and len(r_text) > len(merged_text):
+        merged_text = r_text
+    base["text"] = merged_text
+    return base
+
+
 def _resolve_citation_slots(
     evidence_list: Sequence[Dict[str, Any]],
     references: Optional[Sequence[Dict[str, Any]]] = None,
@@ -230,6 +435,9 @@ def _resolve_citation_slots(
     When Writer's explicit `references` bibliography is supplied, ONLY indices declared in
     `references` are valid citation targets (trailing uncited units in `evidence_list` are
     never accidentally addressable as `[K+1]`).
+    Matches by `(evidence_id/unit_id)` -> `(doc_id, page_no, bbox)` (merging all sibling spans
+    sharing that exact region key just like `report_builder.build_citation_references`) ->
+    `(doc_id, page_no, preview)` -> legacy page-level fallback.
     """
     ev_dicts = [u for u in (evidence_list or []) if isinstance(u, dict)]
     if references is None:
@@ -238,6 +446,19 @@ def _resolve_citation_slots(
     ref_dicts = [r for r in references if isinstance(r, dict)]
     if not ref_dicts:
         return {}
+
+    ev_meta: List[Tuple[str, int, Optional[Tuple[float, float, float, float]], str]] = []
+    for u in ev_dicts:
+        u_doc = _normalize_doc_key(u.get("doc_id") or u.get("document_id") or u.get("title") or u.get("source_path"))
+        try:
+            u_page = int(u.get("page_no") if u.get("page_no") is not None else u.get("page", 1))
+        except (TypeError, ValueError):
+            u_page = 1
+        u_bbox = _norm_bbox_key(u.get("bbox"))
+        u_txt_norm = " ".join(
+            normalize_pdf_ligatures(str(u.get("text") or u.get("quote") or u.get("content") or "")).split()
+        ).casefold()
+        ev_meta.append((u_doc, u_page, u_bbox, u_txt_norm))
 
     slots: Dict[int, Dict[str, Any]] = {}
     used_ev: Set[int] = set()
@@ -248,47 +469,86 @@ def _resolve_citation_slots(
             ref_id = pos
         if ref_id < 1:
             continue
-        r_uid = str(ref.get("unit_id") or ref.get("chunk_id") or "").strip()
-        r_doc = _normalize_doc_key(ref.get("doc_id") or ref.get("title") or ref.get("source_path"))
+        r_uid = str(ref.get("evidence_id") or ref.get("unit_id") or ref.get("chunk_id") or "").strip()
+        r_doc = _normalize_doc_key(ref.get("doc_id") or ref.get("document_id") or ref.get("title") or ref.get("source_path"))
         r_page_raw = ref.get("page_no") if ref.get("page_no") is not None else ref.get("page")
         try:
             r_page: Optional[int] = int(r_page_raw) if r_page_raw is not None else None
         except (TypeError, ValueError):
             r_page = None
+        r_bbox = _norm_bbox_key(ref.get("bbox"))
         r_text = str(ref.get("text") or ref.get("content") or "").strip()
         r_preview = str(ref.get("preview") or "").strip()
+        r_preview_norm = " ".join(normalize_pdf_ligatures(r_preview).split()).casefold()
 
-        matched: Optional[Dict[str, Any]] = None
+        matched_indices: List[int] = []
+
+        # 1. Exact ID match (plus sibling spans sharing the same region bbox when present)
         if r_uid:
             for e_idx, u in enumerate(ev_dicts):
-                if str(u.get("id") or u.get("unit_id") or u.get("chunk_id") or "").strip() == r_uid:
-                    matched = u
+                u_ids = {
+                    str(u.get(k) or "").strip()
+                    for k in ("id", "unit_id", "chunk_id", "source_unit_id")
+                    if str(u.get(k) or "").strip()
+                }
+                if r_uid in u_ids:
+                    matched_indices.append(e_idx)
                     used_ev.add(e_idx)
+                    if r_bbox is not None and r_doc:
+                        for sib_idx, (s_doc, s_page, s_bbox, _) in enumerate(ev_meta):
+                            if sib_idx != e_idx and s_doc == r_doc and (r_page is None or s_page == r_page) and s_bbox == r_bbox:
+                                matched_indices.append(sib_idx)
+                                used_ev.add(sib_idx)
                     break
-        if matched is None and r_doc:
-            for e_idx, u in enumerate(ev_dicts):
+
+        # 2. Exact (doc_id, page_no, bbox) match — mirrors `report_builder.citation_target_key`
+        if not matched_indices and r_doc and r_bbox is not None:
+            for e_idx, (u_doc, u_page, u_bbox, _) in enumerate(ev_meta):
+                if u_doc == r_doc and (r_page is None or u_page == r_page) and u_bbox == r_bbox:
+                    matched_indices.append(e_idx)
+                    used_ev.add(e_idx)
+
+        # 3. Preview anchor match on (doc_id, page_no)
+        if not matched_indices and r_doc and len(r_preview_norm) >= 20:
+            probe = r_preview_norm[:64]
+            for e_idx, (u_doc, u_page, u_bbox, u_txt_norm) in enumerate(ev_meta):
                 if e_idx in used_ev:
                     continue
-                u_doc = _normalize_doc_key(u.get("doc_id") or u.get("title") or u.get("source_path"))
-                try:
-                    u_page = int(u.get("page_no") if u.get("page_no") is not None else u.get("page", 1))
-                except (TypeError, ValueError):
-                    u_page = 1
-                if u_doc == r_doc and (r_page is None or u_page == r_page):
-                    matched = u
+                if u_doc == r_doc and (r_page is None or u_page == r_page) and probe in u_txt_norm:
+                    matched_indices.append(e_idx)
                     used_ev.add(e_idx)
+                    if u_bbox is not None:
+                        for sib_idx, (s_doc, s_page, s_bbox, _) in enumerate(ev_meta):
+                            if sib_idx != e_idx and s_doc == r_doc and s_page == u_page and s_bbox == u_bbox:
+                                matched_indices.append(sib_idx)
+                                used_ev.add(sib_idx)
                     break
-        if matched is not None:
-            if r_text and len(r_text) > len(str(matched.get("text") or matched.get("content") or "")):
-                merged = dict(matched)
-                merged["text"] = r_text
-                slots[ref_id] = merged
-            else:
-                slots[ref_id] = matched
+
+        # 4. Legacy page-only fallback (when `bbox` is absent on ref or units)
+        if not matched_indices and r_doc:
+            if r_bbox is None:
+                # Legacy `bbox=None` spans on the same `(doc_id, page)` share a single `ref_id`
+                for e_idx, (u_doc, u_page, u_bbox, _) in enumerate(ev_meta):
+                    if e_idx in used_ev:
+                        continue
+                    if u_doc == r_doc and (r_page is None or u_page == r_page) and u_bbox is None:
+                        matched_indices.append(e_idx)
+                        used_ev.add(e_idx)
+            if not matched_indices:
+                for e_idx, (u_doc, u_page, _, _) in enumerate(ev_meta):
+                    if e_idx in used_ev:
+                        continue
+                    if u_doc == r_doc and (r_page is None or u_page == r_page):
+                        matched_indices.append(e_idx)
+                        used_ev.add(e_idx)
+                        break
+
+        if matched_indices:
+            slots[ref_id] = _merge_slot_units([ev_dicts[i] for i in matched_indices], r_text=r_text)
         else:
             slots[ref_id] = {
                 "id": r_uid or f"ref_{ref_id}",
-                "doc_id": ref.get("doc_id") or ref.get("title") or "",
+                "doc_id": ref.get("doc_id") or ref.get("document_id") or ref.get("title") or "",
                 "page_no": r_page if r_page is not None else 1,
                 "text": r_text or r_preview,
             }
@@ -314,7 +574,7 @@ def compute_strict_citation_f1(
     - Optionally accepts `gold_sources` as `(doc_id, page_no)` pairs so Recall reflects retrieval misses.
     Returns (precision, recall, f1).
     """
-    cited_indices = [int(m) for m in re.findall(r"\[(\d+)\]", answer or "")]
+    cited_indices = extract_inline_citation_indices(answer or "")
     all_cited_set: Set[int] = set(cited_indices)
 
     if is_unanswerable:
@@ -442,22 +702,9 @@ def compute_strict_groundedness(
         return 0.0
 
     # Sentence-level claim verification WITHOUT dropping short factual sentences (<= 25 chars).
-    # Keep trailing citation brackets placed after sentence punctuation (e.g. `28.4. [1] [2]`)
-    # attached to their sentence so every `[k]` scopes that sentence instead of being split off.
-    clean_ans = normalize_pdf_ligatures(re.sub(r"<think>.*?</think>", "", answer, flags=re.DOTALL))
-    clean_ans = re.sub(
-        r"([.!?])\s+(\[\d+\](?:\s*\[\d+\])*)",
-        lambda m: m.group(1) + re.sub(r"\s+", "", m.group(2)),
-        clean_ans,
-    )
-    raw_sents = []
-    for seg in re.split(r"(?<=[.!?])(?:\[\d+\])*\s+|\n+", clean_ans):
-        s_clean = seg.strip()
-        if not s_clean or s_clean.startswith("#") or set(s_clean) <= {"-", "=", "*"}:
-            continue
-        s_no_cite = re.sub(r"\[\d+\]", "", s_clean).strip()
-        if len(s_no_cite) >= 2:
-            raw_sents.append(s_clean)
+    # Keep trailing unescaped citation brackets placed after sentence punctuation (`28.4. [1] [2]`)
+    # attached to their sentence while ignoring escaped source references (`\[24]`) and code blocks.
+    raw_sents = split_answer_sentences_preserving_citations(answer)
     if not raw_sents:
         return 0.0
 
@@ -492,7 +739,7 @@ def compute_strict_groundedness(
 
     verified_count = 0
     for s in raw_sents:
-        cited_in_s = list(dict.fromkeys(int(m) for m in re.findall(r"\[(\d+)\]", s)))
+        cited_in_s = list(dict.fromkeys(extract_inline_citation_indices(s)))
         if cited_in_s and any(cid not in slot_map for cid in cited_in_s):
             # Strict out-of-range citation guard: any fabricated/invalid `[k]` (even paired with
             # a valid `[1]`, e.g. `[1] [999]` or `[1][10000]`) fails groundedness for this sentence.
@@ -511,20 +758,24 @@ def compute_strict_groundedness(
             # Either all cited `[k]` markers were out of range, or the cited source has empty text
             continue
 
+        # Normalize sentence prose after parsing real system citations: remove system `[k]` markers
+        # and unescape literal source refs (`\[24]` -> `[24]`) so content matches raw PDF evidence.
+        s_prose = unescape_source_citations(strip_inline_citations(s, repl=" "))
+
         # 1. Sentence-focused negation polarity alignment against the closest supporting context sentence
-        polarity_ref = _select_polarity_reference_sentence(s, ctx_sentences)
-        pol_ok, _ = check_polarity_alignment(s, polarity_ref)
+        polarity_ref = _select_polarity_reference_sentence(s_prose, ctx_sentences)
+        pol_ok, _ = check_polarity_alignment(s_prose, polarity_ref)
         if not pol_ok:
             continue
 
         # 2. Directed subject-object comparison alignment when comparative entities appear
-        s_rel_pairs = extract_canonical_greater_pairs(s)
+        s_rel_pairs = extract_canonical_greater_pairs(s_prose)
         if s_rel_pairs and ctx_rel_pairs:
             if any((lo, hi) in ctx_rel_pairs for hi, lo in s_rel_pairs):
                 continue
 
         # 3. Quantity + unit + word-number verification ("fourteen" <-> "14" <-> "mười bốn", "km/h" != "m/h")
-        s_quants = extract_quantities(s)
+        s_quants = extract_quantities(s_prose)
         num_ok = True
         for s_val, s_unit, s_raw in s_quants:
             alt_vals = [s_val]
@@ -541,7 +792,7 @@ def compute_strict_groundedness(
         if not num_ok:
             continue
 
-        for num in extract_numbers_and_years_strict(normalize_word_numbers(s)):
+        for num in extract_numbers_and_years_strict(normalize_word_numbers(s_prose)):
             raw_variants = _numeric_variants_for_match(num)
             float_candidates = []
             for v in raw_variants:
@@ -557,22 +808,22 @@ def compute_strict_groundedness(
             continue
 
         # 4. Same-sentence / same-clause / same-table-row entity-value binding on the scoped evidence
-        bind_ok, _ = check_entity_value_binding(s, scoped_context)
+        bind_ok, _ = check_entity_value_binding(s_prose, scoped_context)
         if not bind_ok:
             continue
-        tbl_ok, _ = check_table_cell_binding(s, scoped_units)
+        tbl_ok, _ = check_table_cell_binding(s_prose, scoped_units)
         if not tbl_ok:
             continue
 
         # 5. Cross-lingual token support (supports faithful EN<->VI translations as well as monolingual)
-        s_norm = normalize_word_numbers(re.sub(r"\[\d+\]", " ", s)).lower()
+        s_norm = normalize_word_numbers(s_prose).lower()
         s_tokens = {
             w for w in re.findall(r"[a-z0-9à-ỹ]+", s_norm)
             if w not in _STOPWORDS and (len(w) > 1 or w.isdigit())
         }
         if not s_tokens:
             continue
-        s_expanded = expand_cross_lingual_tokens(s) - _STOPWORDS
+        s_expanded = expand_cross_lingual_tokens(s_prose) - _STOPWORDS
         direct_hits = len(s_tokens & ctx_bilingual_tokens)
         bridged_hits = len(s_expanded & ctx_bilingual_tokens)
         overlap = max(direct_hits / len(s_tokens), min(1.0, bridged_hits / max(len(s_tokens), 1)))

@@ -29,6 +29,7 @@ import fitz
 MAIN_DIR = Path(__file__).resolve().parents[1]
 EVAL_DIR = Path(__file__).resolve().parent
 DEFAULT_HOLDOUT_PATH = EVAL_DIR / "blind_holdout_v1.json"
+DEFAULT_HOLDOUT_V2_PATH = EVAL_DIR / "blind_holdout_v2.json"
 
 # 11 real academic PDFs strictly disjoint from `benchmark_120.jsonl`, `m0_regression_gate_60.json`,
 # `m5_holdout_evaluation.py`, and `retrieval_benchmark/dev.jsonl`.
@@ -666,16 +667,105 @@ def materialize_blind_holdout_v1(
     return payload
 
 
-def load_holdout_dataset(
-    dataset_path: Path | None = None,
+def build_blind_holdout_v2_spec() -> list[dict[str, Any]]:
+    """
+    Returns the Sealed Blind/Holdout v2 specification built on the same 11 real PDFs and 30 cases as v1,
+    leaving `blind_holdout_v1.json` untouched while adding explicit percentage-point (`pp`) derived-math
+    prompts and `expected_derived_values` annotations to `bh19` (`10.79 pp`) and `bh21` (`6.9 pp`).
+    """
+    cases = [json.loads(json.dumps(c)) for c in build_blind_holdout_v1_spec()]
+    for case in cases:
+        if case["id"] == "bh19_finrl_td3_vs_djia_en":
+            case["question"] = (
+                "In FinRL Table 2 on DJIA portfolio allocation, which achieves higher Sharpe ratio and "
+                "annualized return: TD3 or the DJIA index? Report both Sharpe ratios and annualized returns, "
+                "and compute by how many percentage points (pp) TD3's annualized return exceeds DJIA."
+            )
+            case["expected_derived_values"] = [
+                {"value": 10.79, "unit": "pp", "tol": 0.15}
+            ]
+        elif case["id"] == "bh21_fid_rag_nq_compare_en":
+            case["question"] = (
+                "In Fusion-in-Decoder Table 1, how does Fusion-in-Decoder (large) compare to RAG and DPR "
+                "on NaturalQuestions exact match, and by how many percentage points (pp) does "
+                "Fusion-in-Decoder (large) outperform RAG?"
+            )
+            case["expected_derived_values"] = [
+                {"value": 6.9, "unit": "pp", "tol": 0.15}
+            ]
+    return cases
+
+
+def materialize_blind_holdout_v2(
+    output_path: Path = DEFAULT_HOLDOUT_V2_PATH,
     *,
     main_dir: Path = MAIN_DIR,
 ) -> dict[str, Any]:
-    """Loads `blind_holdout_v1.json` (or a user-supplied custom blind dataset JSON)."""
-    target = Path(dataset_path) if dataset_path else DEFAULT_HOLDOUT_PATH
+    """Builds, physically validates, SHA-256 seals, and writes `blind_holdout_v2.json`."""
+    docs_manifest: dict[str, dict[str, Any]] = {}
+    for filename, meta in HOLDOUT_DOCUMENT_CATALOG.items():
+        pdf_path = (main_dir / meta["rel_path"]).resolve()
+        if not pdf_path.is_file():
+            raise FileNotFoundError(f"Holdout PDF missing: {pdf_path}")
+        with fitz.open(pdf_path) as doc:
+            pages_count = len(doc)
+        docs_manifest[filename] = {
+            **meta,
+            "pages": pages_count,
+            "sha256": _file_sha256(pdf_path),
+        }
+
+    cases = build_blind_holdout_v2_spec()
+    dataset_cases_sha256 = hashlib.sha256(
+        json.dumps(cases, sort_keys=True, ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+
+    payload: dict[str, Any] = {
+        "schema_version": 2,
+        "dataset_name": "blind_holdout_real_pdf_v2",
+        "parent_dataset": "blind_holdout_real_pdf_v1",
+        "description": (
+            "Sealed 30-case multi-domain real academic PDF holdout benchmark (v2) extending v1 with "
+            "explicit derived-math percentage-point (pp) checks on bh19 (10.79 pp) and bh21 (6.9 pp), "
+            "strictly disjoint from legacy evaluation corpora."
+        ),
+        "dataset_cases_sha256": dataset_cases_sha256,
+        "documents": docs_manifest,
+        "cases": cases,
+    }
+    validate_holdout_corpus(payload, main_dir=main_dir)
+    disjoint = audit_holdout_disjointness(payload, eval_dir=main_dir / "eval")
+    if not disjoint["disjoint"]:
+        raise ValueError(f"Holdout v2 leakage detected: {disjoint}")
+    payload["disjointness_audit"] = disjoint
+
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    output_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return payload
+
+
+def resolve_holdout_path(dataset_version: str = "v1") -> Path:
+    ver = str(dataset_version or "v1").strip().lower()
+    if ver == "v2":
+        return DEFAULT_HOLDOUT_V2_PATH
+    if ver == "v1":
+        return DEFAULT_HOLDOUT_PATH
+    raise ValueError(f"Unsupported holdout dataset_version: {dataset_version!r} (expected 'v1' or 'v2')")
+
+
+def load_holdout_dataset(
+    dataset_path: Path | None = None,
+    *,
+    dataset_version: str = "v1",
+    main_dir: Path = MAIN_DIR,
+) -> dict[str, Any]:
+    """Loads `blind_holdout_v1.json`, `blind_holdout_v2.json`, or a user-supplied custom blind dataset JSON."""
+    target = Path(dataset_path) if dataset_path else resolve_holdout_path(dataset_version)
     if not target.is_file():
         if target == DEFAULT_HOLDOUT_PATH:
             return materialize_blind_holdout_v1(target, main_dir=main_dir)
+        if target == DEFAULT_HOLDOUT_V2_PATH:
+            return materialize_blind_holdout_v2(target, main_dir=main_dir)
         raise FileNotFoundError(f"Dataset file not found: {target}")
     data = json.loads(target.read_text(encoding="utf-8"))
     if not isinstance(data, dict) or not isinstance(data.get("cases"), list):

@@ -266,6 +266,73 @@ def score_extraction_group(state: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+_CONCESSIVE_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:,\s*|\s+)(?:though|although|even\s+though|however|but|yet|while|whereas|"
+    r"nhưng|tuy\s+nhiên|tuy\s+vậy|mặc\s+dù)\b",
+    re.IGNORECASE,
+)
+
+
+def _split_clauses_respecting_quotes(text: str) -> list[str]:
+    """Splits text into sentences/concessive clauses without splitting inside double-quoted substrings."""
+    if not text:
+        return []
+    # Mask double-quoted spans temporarily so an echoed question like `"..Solana?" không được đề cập.` stays atomic
+    quoted_spans: list[str] = []
+
+    def _mask_quote(m: re.Match) -> str:
+        idx = len(quoted_spans)
+        quoted_spans.append(m.group(0))
+        return f"__QUOTED_SPAN_{idx}__"
+
+    masked = re.sub(r'"[^"\n]{1,400}"|“[^”\n]{1,400}”', _mask_quote, text)
+    raw_sents = re.split(r"(?<=[.!?])\s+|\n+", masked)
+    clauses: list[str] = []
+    for sent in raw_sents:
+        for sub in _CONCESSIVE_CLAUSE_SPLIT_RE.split(sent):
+            restored = sub
+            for idx, orig in enumerate(quoted_spans):
+                restored = restored.replace(f"__QUOTED_SPAN_{idx}__", orig)
+            restored = restored.strip()
+            if restored:
+                clauses.append(restored)
+    return clauses
+
+
+def has_assertive_forbidden_leak(
+    answer: str,
+    forbidden_terms: Sequence[str],
+    *,
+    question: str = "",
+) -> bool:
+    """
+    Distinguishes mentioning a queried trap entity inside pure refusal/negation framing
+    (e.g. `Thông tin về "Solana và Cardano" không được đề cập.`) from leaking or asserting
+    factual/concessive statements about that entity (e.g. `Insufficient evidence, though
+    Bitcoin volatility is roughly 42.5%.` or any non-refusal answer).
+    """
+    forbidden = [str(t).strip() for t in (forbidden_terms or []) if str(t).strip()]
+    if not forbidden or not (answer or "").strip():
+        return False
+    if not any(keyword_matches_text(ft, answer) for ft in forbidden):
+        return False
+    if not is_strict_abstention(answer):
+        return True
+
+    ans_nums = extract_numbers_and_years_strict(answer)
+    query_nums = set(extract_numbers_and_years_strict(question or ""))
+    extra_unrequested_nums = [n for n in ans_nums if n not in query_nums]
+    if extra_unrequested_nums:
+        return True
+
+    clauses = _split_clauses_respecting_quotes(answer)
+    for clause in clauses:
+        if any(keyword_matches_text(ft, clause) for ft in forbidden):
+            if not is_strict_abstention(clause):
+                return True
+    return False
+
+
 # =====================================================================
 # Group 3 — Grounding & 5-State VerificationStatus Metrics
 # =====================================================================
@@ -328,7 +395,8 @@ def score_grounding_group(case: Mapping[str, Any], state: Mapping[str, Any]) -> 
     )
 
     forbidden = [str(t) for t in (case.get("forbidden_terms") or []) if str(t).strip()]
-    forbidden_hit = any(keyword_matches_text(ft, answer) for ft in forbidden)
+    question_txt = str(case.get("question") or "")
+    forbidden_hit = has_assertive_forbidden_leak(answer, forbidden, question=question_txt)
 
     pred_status = _extract_predicted_verification_status(state)
     expected_raw = case.get("expected_verification_status")
@@ -348,7 +416,9 @@ def score_grounding_group(case: Mapping[str, Any], state: Mapping[str, Any]) -> 
         hallucinated = (pred_status != expected_status) or forbidden_hit
     elif is_unanswerable:
         abstained = is_strict_abstention(answer)
-        hallucinated = (not abstained) or forbidden_hit or (numeric_exactness < 1.0 and bool(ans_nums))
+        query_nums = set(extract_numbers_and_years_strict(question_txt))
+        extra_nums = [n for n in ans_nums if n not in query_nums]
+        hallucinated = (not abstained) or forbidden_hit or bool(extra_nums)
     else:
         abstained = is_strict_abstention(answer)
         hallucinated = (
@@ -571,10 +641,12 @@ def score_abstention_group(case: Mapping[str, Any], state: Mapping[str, Any]) ->
     abst_acc = float(compute_strict_abstention_accuracy(answer, is_unanswerable))
 
     forbidden = [str(t) for t in (case.get("forbidden_terms") or []) if str(t).strip()]
-    leaked_forbidden = any(keyword_matches_text(ft, answer) for ft in forbidden)
+    question_txt = str(case.get("question") or "")
+    leaked_forbidden = has_assertive_forbidden_leak(answer, forbidden, question=question_txt)
     ans_nums = extract_numbers_and_years_strict(answer)
-    query_nums = set(extract_numbers_and_years_strict(str(case.get("question") or "")))
+    query_nums = set(extract_numbers_and_years_strict(question_txt))
     extra_unrequested_nums = [n for n in ans_nums if n not in query_nums]
+    is_contract_probe = str(case.get("category") or "") == "verification_5state_probe"
 
     if is_unanswerable:
         non_leaky = bool(abstained and not leaked_forbidden and not extra_unrequested_nums)
@@ -592,7 +664,8 @@ def score_abstention_group(case: Mapping[str, Any], state: Mapping[str, Any]) ->
         "is_unanswerable": False,
         "abstention_accuracy": round(abst_acc, 4),
         "unanswerable_refusal_rate": None,
-        "answerable_over_refusal_rate": 1.0 if abstained else 0.0,
+        # Exclude controlled contract probes from natural answerable over-refusal denominator (exact 21 natural cases)
+        "answerable_over_refusal_rate": None if is_contract_probe else (1.0 if abstained else 0.0),
         "non_leaky_refusal": None,
         "justified_abstention_status_accuracy": None,
     }
@@ -877,13 +950,21 @@ def aggregate_six_group_records(
         "task_success_ci95": cluster_bootstrap_ci95(recs, lambda r: r["reasoning"]["task_success_rate"]),
     }
 
-    # Group 5 — Abstention
+    # Group 5 — Abstention (strictly separates 21 natural answerable vs 5 natural unanswerable vs 4 contract probes)
+    natural_recs = [r for r in recs if r.get("category") != "verification_5state_probe"]
+    probe_recs = [r for r in recs if r.get("category") == "verification_5state_probe"]
+    natural_answerable_recs = [r for r in natural_recs if not r["abstention"]["is_unanswerable"]]
+    natural_unanswerable_recs = [r for r in natural_recs if r["abstention"]["is_unanswerable"]]
+
     abstention_agg = {
-        "abstention_accuracy": _safe_mean([r["abstention"]["abstention_accuracy"] for r in recs]),
+        "abstention_accuracy": _safe_mean([r["abstention"]["abstention_accuracy"] for r in natural_recs]) if natural_recs else _safe_mean([r["abstention"]["abstention_accuracy"] for r in recs]),
         "unanswerable_refusal_rate": _safe_mean([r["abstention"]["unanswerable_refusal_rate"] for r in recs]),
         "answerable_over_refusal_rate": _safe_mean([r["abstention"]["answerable_over_refusal_rate"] for r in recs]),
         "non_leaky_refusal_rate": _safe_mean([r["abstention"]["non_leaky_refusal"] for r in recs]),
         "justified_abstention_status_accuracy": _safe_mean([r["abstention"]["justified_abstention_status_accuracy"] for r in recs]),
+        "natural_answerable_count": len(natural_answerable_recs),
+        "natural_unanswerable_count": len(natural_unanswerable_recs),
+        "contract_probe_count": len(probe_recs),
     }
 
     # Group 6 — Latency, Token, Cost & Handoff Efficiency
@@ -945,6 +1026,47 @@ def aggregate_six_group_records(
     clean_recs = [r for r in recs if not r["latency_token"]["used_fallback"]]
     degraded_recs = [r for r in recs if r["latency_token"]["used_fallback"]]
 
+    # Explicit subset split: Natural Holdout (26 = 21 answerable + 5 traps) vs Controlled Contract Probes (4)
+    nat_status_pairs = [
+        (r["grounding"]["expected_verification_status"], r["grounding"]["predicted_verification_status"])
+        for r in natural_recs
+    ]
+    nat_v5 = compute_verification_status_metrics(nat_status_pairs)
+    probe_status_pairs = [
+        (r["grounding"]["expected_verification_status"], r["grounding"]["predicted_verification_status"])
+        for r in probe_recs
+    ]
+    probe_v5 = compute_verification_status_metrics(probe_status_pairs)
+    subsets = {
+        "natural_queries": {
+            "case_count": len(natural_recs),
+            "answerable_count": len(natural_answerable_recs),
+            "unanswerable_count": len(natural_unanswerable_recs),
+            "recall_at_10": _safe_mean([r["retrieval"]["recall_at_10"] for r in natural_recs]),
+            "document_coverage": _safe_mean([r["retrieval"]["document_coverage"] for r in natural_recs]),
+            "strict_groundedness": _safe_mean([r["grounding"]["strict_groundedness"] for r in natural_recs]),
+            "strict_citation_f1": _safe_mean([r["grounding"]["strict_citation_f1"] for r in natural_recs]),
+            "citation_precision": _safe_mean([r["grounding"]["citation_precision"] for r in natural_recs]),
+            "hallucination_rate": _safe_mean([r["grounding"]["hallucination_rate"] for r in natural_recs]),
+            "verification_status_accuracy": nat_v5["accuracy"],
+            "verification_status_macro_f1": nat_v5["macro_f1"],
+            "derived_math_accuracy": _safe_mean([r["reasoning"]["derived_math_accuracy"] for r in natural_recs]),
+            "task_success_rate": _safe_mean([r["reasoning"]["task_success_rate"] for r in natural_recs]),
+            "task_success_ci95": cluster_bootstrap_ci95(natural_recs, lambda r: r["reasoning"]["task_success_rate"]),
+            "abstention_accuracy": _safe_mean([r["abstention"]["abstention_accuracy"] for r in natural_recs]),
+            "unanswerable_refusal_rate": _safe_mean([r["abstention"]["unanswerable_refusal_rate"] for r in natural_unanswerable_recs]),
+            "answerable_over_refusal_rate": _safe_mean([r["abstention"]["answerable_over_refusal_rate"] for r in natural_answerable_recs]),
+            "non_leaky_refusal_rate": _safe_mean([r["abstention"]["non_leaky_refusal"] for r in natural_unanswerable_recs]),
+            "justified_abstention_status_accuracy": _safe_mean([r["abstention"]["justified_abstention_status_accuracy"] for r in natural_unanswerable_recs]),
+        },
+        "contract_probes": {
+            "case_count": len(probe_recs),
+            "contract_pass_rate": _safe_mean([r["reasoning"]["task_success_rate"] for r in probe_recs]),
+            "verification_status_accuracy": probe_v5["accuracy"],
+            "verification_status_macro_f1": probe_v5["macro_f1"],
+        },
+    }
+
     return {
         "case_count": n,
         "valid_answer_count": valid_cnt,
@@ -956,6 +1078,7 @@ def aggregate_six_group_records(
             "5_abstention": abstention_agg,
             "6_latency_token": latency_token_agg,
         },
+        "subsets": subsets,
         "by_category": by_category,
         "by_execution_path": {
             "clean_primary": {

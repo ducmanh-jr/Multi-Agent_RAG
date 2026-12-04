@@ -21,6 +21,7 @@ from core.token_usage import TOKEN_USAGE_ACTION
 from core.worker_observations import PROVIDER_INFERENCE_ACTION
 from eval.blind_holdout_dataset import (
     DEFAULT_HOLDOUT_PATH,
+    DEFAULT_HOLDOUT_V2_PATH,
     audit_holdout_disjointness,
     load_holdout_dataset,
     validate_holdout_corpus,
@@ -33,11 +34,18 @@ from eval.six_group_metrics import (
     cluster_bootstrap_ci95,
     compute_verification_status_metrics,
     evaluate_case_six_groups,
+    has_assertive_forbidden_leak,
     score_abstention_group,
     score_grounding_group,
     score_latency_token_group,
     score_reasoning_group,
     score_retrieval_group,
+)
+from eval.strict_metrics import (
+    compute_strict_citation_f1,
+    compute_strict_groundedness,
+    extract_inline_citation_indices,
+    strip_inline_citations,
 )
 
 
@@ -353,3 +361,289 @@ def test_live_llm_mode_enforces_token_accounting_and_cost_budget_guard():
     assert lt["total_tokens"] == 120_000
     assert lt["estimated_cost_usd_total"] == pytest.approx(0.325, abs=1e-4)
     assert "gemini-2.5-pro" in lt["served_models"]
+
+
+# ---------------------------------------------------------------------------
+# 4. Phase 1 Hardening Tests (Shared Citation Parser, Non-Leaky Refusal,
+#    21/5/4 Subsets, Holdout v2, Global Cost Cap, Cache & ComparisonPlan)
+# ---------------------------------------------------------------------------
+
+def test_strict_citation_parser_handles_escaped_brackets_parity_code_blocks_and_grouped_refs():
+    sample = (
+        r"BERTbase \[25] achieves 34.7 MRR@10 on MS MARCO Ranking \[24, 25] [1]. "
+        r"Backslash literal \\[2] and odd-escaped \\\[88]. "
+        "Code span `arr[77]` and link [3](https://example.com) and grouped [1, 2].\n"
+        "```python\nx = values[99]\n```"
+    )
+    assert extract_inline_citation_indices(sample) == [1, 2, 1, 2]
+    stripped = strip_inline_citations(sample, repl="")
+    assert r"\[25]" in stripped
+    assert r"\[24, 25]" in stripped
+    assert "`arr[77]`" in stripped
+    assert "[3](https://example.com)" in stripped
+
+    ev = [
+        {
+            "id": "u1",
+            "doc_id": "colbert-2004.12832v2.pdf",
+            "page_no": 7,
+            "text": "BERTbase [25] achieves 34.7 MRR@10 and 10,700 ms latency on MS MARCO Ranking [24].",
+        }
+    ]
+    refs = [{"ref_id": 1, "doc_id": "colbert-2004.12832v2.pdf", "page_no": 7, "unit_id": "u1"}]
+    ans_escaped = r"BERTbase \[25] achieves 34.7 MRR@10 and 10,700 ms latency on MS MARCO Ranking \[24]. [1]"
+    prec, rec, f1 = compute_strict_citation_f1(
+        ans_escaped,
+        ev,
+        ["34.7", "10,700"],
+        gold_sources=[("colbert-2004.12832v2.pdf", 7)],
+        references=refs,
+    )
+    assert prec == 1.0 and rec == 1.0 and f1 == 1.0
+    assert compute_strict_groundedness(ans_escaped, ev, references=refs) == 1.0
+
+    # Real fabricated out-of-range citation [999] must still fail strictly
+    ans_bad = r"BERTbase \[25] achieves 34.7 MRR@10 [1] [999]."
+    prec_bad, _, _ = compute_strict_citation_f1(
+        ans_bad, ev, ["34.7"], gold_sources=[("colbert-2004.12832v2.pdf", 7)], references=refs
+    )
+    assert prec_bad == 0.5
+    assert compute_strict_groundedness(ans_bad, ev, references=refs) == 0.0
+
+    # Multi-span same-page bbox deduplication (bh04) must merge sibling spans & avoid off-by-one shift
+    refs_multi = [
+        {"ref_id": 1, "doc_id": "biobert_2019", "page_no": 4, "preview": "200K steps", "bbox": [63.16, 473.06, 297.23, 738.27]},
+        {"ref_id": 2, "doc_id": "biobert_2019", "page_no": 4, "preview": "pre-trained weights", "bbox": [315.16, 511.61, 549.22, 738.11]},
+    ]
+    ev_multi = [
+        {"id": "ev_1", "doc_id": "biobert_2019", "page_no": 4, "bbox": [63.16, 473.06, 297.23, 738.27], "text": "BioBERT v1.0 trained on PubMed for 200K steps and PMC for 270K steps."},
+        {"id": "ev_2", "doc_id": "biobert_2019", "page_no": 4, "bbox": [63.16, 473.06, 297.23, 738.27], "text": "BioBERT v1.0 (+ PubMed + PMC) is trained for 470 K steps."},
+        {"id": "ev_4", "doc_id": "biobert_2019", "page_no": 4, "bbox": [315.16, 511.61, 549.22, 738.11], "text": "We also saved the pre-trained weights from BioBERT v1.0."},
+    ]
+    ans_multi = (
+        "BioBERT v1.0 trained on PubMed for 200K steps and PMC for 270K steps. [1]\n\n"
+        "BioBERT v1.0 (+ PubMed + PMC) is trained for 470 K steps. [1]\n\n"
+        "We also saved the pre-trained weights from BioBERT v1.0. [2]"
+    )
+    assert compute_strict_groundedness(ans_multi, ev_multi, references=refs_multi) == 1.0
+
+    # arXiv IDs in source-attributed prefixes (**dpr-2004.04906v3:**) must not be flagged as fabricated floats
+    ev_arxiv = [{"id": "u_dpr", "doc_id": "dpr-2004.04906v3.pdf", "page_no": 5, "text": "Single DPR achieves 78.4 Top-20 accuracy on NQ."}]
+    refs_arxiv = [{"ref_id": 1, "doc_id": "dpr-2004.04906v3.pdf", "page_no": 5, "unit_id": "u_dpr"}]
+    ans_arxiv = "**dpr-2004.04906v3:** Single DPR achieves 78.4 Top-20 accuracy on NQ. [1]"
+    assert compute_strict_groundedness(ans_arxiv, ev_arxiv, references=refs_arxiv) == 1.0
+
+
+def test_abstention_distinguishes_pure_refusal_from_concessive_leak():
+    trap_vi = {
+        "id": "bh25_like",
+        "category": "abstention_trap",
+        "question": "Theo Table 2 của bài báo FinRL, tỷ số Sharpe của Solana và Cardano đạt bao nhiêu?",
+        "is_unanswerable": True,
+        "forbidden_terms": ["Solana", "Cardano"],
+        "expected_verification_status": "INSUFFICIENT_EVIDENCE",
+    }
+    pure_echo_refusal = (
+        'Dựa trên các tài liệu đã chọn, thông tin về "Theo Table 2 của bài báo FinRL, '
+        'tỷ số Sharpe của Solana và Cardano đạt bao nhiêu?" không được đề cập.'
+    )
+    assert has_assertive_forbidden_leak(pure_echo_refusal, ["Solana", "Cardano"], question=trap_vi["question"]) is False
+    st_ok = {"answer": pure_echo_refusal, "verification_status": "INSUFFICIENT_EVIDENCE"}
+    gr_ok = score_grounding_group(trap_vi, st_ok)
+    ab_ok = score_abstention_group(trap_vi, st_ok)
+    rs_ok = score_reasoning_group(trap_vi, st_ok, grounding=gr_ok, abstention=ab_ok)
+    assert gr_ok["hallucination"] is False
+    assert ab_ok["non_leaky_refusal"] == 1.0
+    assert rs_ok["task_success"] is True
+
+    # Concessive leak WITHOUT numbers must still be caught!
+    concessive_no_num = "Insufficient evidence, though Solana is discussed as a top trading asset."
+    assert has_assertive_forbidden_leak(concessive_no_num, ["Solana"], question=trap_vi["question"]) is True
+    ab_leak = score_abstention_group(trap_vi, {"answer": concessive_no_num, "verification_status": "INSUFFICIENT_EVIDENCE"})
+    assert ab_leak["non_leaky_refusal"] == 0.0
+
+
+def test_subsets_split_21_answerable_5_traps_and_4_probes():
+    records = []
+    # 21 natural answerable cases (0 over-refusal)
+    for i in range(21):
+        case = {
+            "id": f"nat_a_{i}",
+            "category": "single_hop_fact",
+            "doc_family": f"fam_{i % 5}",
+            "documents": ["doc.pdf"],
+            "question": "What is metric X?",
+            "gold_facts": ["91.4"],
+            "is_unanswerable": False,
+            "expected_verification_status": "SUPPORTED",
+        }
+        st = {
+            "answer": "Metric X is 91.4 [1].",
+            "source_units": [{"id": "u1", "doc_id": "doc.pdf", "page_no": 1, "text": "Metric X is 91.4."}],
+            "written_report_data": {
+                "answer": "Metric X is 91.4 [1].",
+                "references": [{"ref_id": 1, "doc_id": "doc.pdf", "page_no": 1, "unit_id": "u1"}],
+                "verification_status": "SUPPORTED",
+            },
+            "verification_status": "SUPPORTED",
+        }
+        records.append(evaluate_case_six_groups(case, st, elapsed_s=0.1))
+
+    # 5 natural unanswerable traps
+    for i in range(5):
+        case = {
+            "id": f"nat_u_{i}",
+            "category": "abstention_trap",
+            "doc_family": f"fam_u_{i}",
+            "documents": ["doc.pdf"],
+            "question": "What is Bitcoin Sharpe?",
+            "forbidden_terms": ["Bitcoin"],
+            "is_unanswerable": True,
+            "expected_verification_status": "INSUFFICIENT_EVIDENCE",
+        }
+        st = {
+            "answer": "Based on the selected documents, the requested information is not mentioned in the provided sources.",
+            "verification_status": "INSUFFICIENT_EVIDENCE",
+        }
+        records.append(evaluate_case_six_groups(case, st, elapsed_s=0.1))
+
+    # 4 contract probes (including withheld CONTRADICTED/VERIFICATION_FAILED that use refusal wording)
+    for idx, exp in enumerate(["SUPPORTED", "PARTIAL_EVIDENCE", "CONTRADICTED", "VERIFICATION_FAILED"]):
+        case = {
+            "id": f"probe_{idx}",
+            "category": "verification_5state_probe",
+            "doc_family": f"fam_p_{idx}",
+            "documents": ["doc.pdf"],
+            "question": "Probe question?",
+            "gold_facts": ["24"],
+            "is_unanswerable": False,
+            "expected_verification_status": exp,
+        }
+        ans = "Insufficient evidence to verify." if exp in {"CONTRADICTED", "VERIFICATION_FAILED"} else "Value is 24 [1]."
+        st = {"answer": ans, "verification_status": exp}
+        records.append(evaluate_case_six_groups(case, st, elapsed_s=0.05))
+
+    agg = aggregate_six_group_records(records)
+    assert agg["groups"]["5_abstention"]["natural_answerable_count"] == 21
+    assert agg["groups"]["5_abstention"]["natural_unanswerable_count"] == 5
+    assert agg["groups"]["5_abstention"]["contract_probe_count"] == 4
+    assert agg["groups"]["5_abstention"]["answerable_over_refusal_rate"] == 0.0
+    nat = agg["subsets"]["natural_queries"]
+    prb = agg["subsets"]["contract_probes"]
+    assert nat["case_count"] == 26
+    assert nat["answerable_count"] == 21
+    assert nat["unanswerable_count"] == 5
+    assert nat["answerable_over_refusal_rate"] == 0.0
+    assert prb["case_count"] == 4
+    assert prb["contract_pass_rate"] == 1.0
+
+
+def test_blind_holdout_v2_valid_disjoint_and_preserves_v1():
+    v1 = load_holdout_dataset(DEFAULT_HOLDOUT_PATH)
+    assert all(not c.get("expected_derived_values") for c in v1["cases"])
+
+    v2 = load_holdout_dataset(DEFAULT_HOLDOUT_V2_PATH)
+    val2 = validate_holdout_corpus(v2)
+    disj2 = audit_holdout_disjointness(v2)
+    assert val2["valid"] is True
+    assert val2["document_count"] == 11
+    assert val2["case_count"] == 30
+    assert disj2["disjoint"] is True
+    assert v2.get("dataset_cases_sha256")
+
+    derived_map = {c["id"]: c["expected_derived_values"] for c in v2["cases"] if c.get("expected_derived_values")}
+    assert derived_map["bh19_finrl_td3_vs_djia_en"][0]["value"] == pytest.approx(10.79, abs=0.01)
+    assert derived_map["bh19_finrl_td3_vs_djia_en"][0]["unit"] == "pp"
+    assert derived_map["bh21_fid_rag_nq_compare_en"][0]["value"] == pytest.approx(6.9, abs=0.01)
+    assert derived_map["bh21_fid_rag_nq_compare_en"][0]["unit"] == "pp"
+
+
+def test_global_max_cost_usd_caps_total_spend_across_multiple_configurations(tmp_path):
+    class _PaidFakeGraph:
+        def invoke(self, state):
+            return {
+                "answer": "GW150914 SNR is 24 [1].",
+                "retrieved_docs": [{"id": "u1", "doc_id": "ligo_gravitational_waves_2016.pdf", "page_no": 1, "text": "SNR 24"}],
+                "source_units": [{"id": "u1", "doc_id": "ligo_gravitational_waves_2016.pdf", "page_no": 1, "text": "SNR 24"}],
+                "evidence_spans": [{"id": "s1", "source_unit_id": "u1", "doc_id": "ligo_gravitational_waves_2016.pdf", "page_no": 1, "quote": "SNR 24"}],
+                "written_report_data": {
+                    "answer": "GW150914 SNR is 24 [1].",
+                    "references": [{"ref_id": 1, "doc_id": "ligo_gravitational_waves_2016.pdf", "page_no": 1, "evidence_id": "s1"}],
+                    "verification_status": "SUPPORTED",
+                },
+                "verification_status": "SUPPORTED",
+                "reasoning_trace": [
+                    {
+                        "action": TOKEN_USAGE_ACTION,
+                        "status": "reported",
+                        "agent": "summarizer",
+                        "provider": "gemini",
+                        "model": "gemini-2.5-pro",
+                        "input_tokens": 100_000,
+                        "output_tokens": 20_000,
+                        "total_tokens": 120_000,
+                    },
+                ],
+            }
+
+    # Each case costs $0.325; global cap $0.60 across 4 configs (gemini/hybrid x pipeline/hub) must NOT reset per config!
+    with patch("eval.run_real_llm_benchmark.build_research_rag_graph", return_value=_PaidFakeGraph()), \
+         patch("eval.run_real_llm_benchmark._prewarm_dataset_pdf_caches", return_value=2):
+        report = run_six_group_benchmark(
+            modes=["gemini", "hybrid"],
+            architectures=["pipeline", "hub"],
+            live_llm=True,
+            limit=2,
+            include_extraction_suite=False,
+            max_cost_usd=0.60,
+            output_dir=tmp_path / "budget_out",
+        )
+
+    assert report["manifest"]["max_cost_usd_scope"] == "global_across_all_configurations"
+    assert report["manifest"]["global_budget_stopped"] is True
+    # Total spend must stay strictly capped around <= $0.65 (at most 2 paid cases total across all 4 configs, NEVER 4x $0.60!)
+    assert report["manifest"]["global_estimated_cost_usd_total"] <= 0.66
+    # Later configurations must be skipped once global budget is exhausted
+    assert report["configurations"]["hybrid__pipeline"]["budget_stopped"] is True
+    assert report["configurations"]["hybrid__pipeline"]["records"] == []
+    assert report["configurations"]["hybrid__hub"]["budget_stopped"] is True
+    assert report["configurations"]["hybrid__hub"]["records"] == []
+
+
+def test_runner_prewarms_cache_and_enables_comparison_plan_for_multidoc(tmp_path):
+    build_calls: list[dict] = []
+
+    class _StubGraph:
+        def invoke(self, state):
+            return {
+                "answer": "Stub grounded response [1].",
+                "retrieved_docs": [],
+                "source_units": [],
+                "verification_status": "SUPPORTED",
+                "reasoning_trace": [],
+            }
+
+    def _spy_build(*args, **kwargs):
+        build_calls.append({"args": args, "kwargs": dict(kwargs)})
+        return _StubGraph()
+
+    with patch("eval.run_real_llm_benchmark.build_research_rag_graph", side_effect=_spy_build), \
+         patch("eval.run_real_llm_benchmark.load_or_parse_selected_pdf", return_value=[]) as mock_prewarm:
+        report = run_six_group_benchmark(
+            modes=["cpu_min"],
+            architectures=["pipeline", "hub"],
+            limit=3,  # stratified: 1 single_hop_fact, 1 multi_hop_synthesis, 1 cross_doc_comparison (2 PDFs)
+            include_extraction_suite=False,
+            cache_regime="warm_no_cache",
+            output_dir=tmp_path / "comp_out",
+        )
+
+    assert report["manifest"]["cache_prewarmed"] is True
+    assert report["manifest"]["latency_measurement_scope"] == "warm_cache_post_parse"
+    assert report["manifest"]["comparison_plan_enabled_for_multidoc"] is True
+    assert mock_prewarm.call_count >= 3
+    # Both pipeline and hub compiled comparison_plan=True for the multi-doc case
+    assert any(c["kwargs"].get("comparison_plan") is True and c["kwargs"].get("supervisor_mode") == "pipeline" for c in build_calls)
+    assert any(c["kwargs"].get("comparison_plan") is True and c["kwargs"].get("supervisor_mode") == "hub" for c in build_calls)
+    assert report["configurations"]["cpu_min__pipeline"]["comparison_plan_cases"] == 1
+    assert report["configurations"]["cpu_min__hub"]["comparison_plan_cases"] == 1

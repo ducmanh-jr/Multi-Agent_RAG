@@ -309,6 +309,28 @@ def _run_verification_5state_probe(case: Mapping[str, Any], pdf_paths: list[str]
     return {**res, "source_units": page_units, "retrieved_docs": page_units}
 
 
+def _prewarm_dataset_pdf_caches(
+    dataset: Mapping[str, Any],
+    cases: Sequence[Mapping[str, Any]],
+    *,
+    main_dir: Path = MAIN_DIR,
+) -> int:
+    """
+    Pre-parses every unique PDF referenced by `cases` once before timing any configuration
+    in `warm_no_cache` mode, eliminating cold-cache order bias between earlier and later architectures.
+    """
+    unique_paths: list[str] = []
+    seen: set[str] = set()
+    for case in cases:
+        for p in resolve_case_pdf_paths(case, dataset, main_dir=main_dir):
+            if p not in seen:
+                seen.add(p)
+                unique_paths.append(p)
+    for path in unique_paths:
+        load_or_parse_selected_pdf(path)
+    return len(unique_paths)
+
+
 def run_benchmark_configuration(
     *,
     mode: str,
@@ -318,9 +340,11 @@ def run_benchmark_configuration(
     main_dir: Path = MAIN_DIR,
     live_llm: bool = False,
     cache_regime: str = "warm_no_cache",
+    cache_prewarmed: bool = False,
     max_reflection_loops: int = 1,
     max_cost_usd: float | None = None,
     token_budget: int | None = None,
+    comparison_plan_for_multidoc: bool = True,
     hard_extraction_suite: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Executes one `(mode, architecture)` system configuration across `cases` with isolated SQLite & RunConfig."""
@@ -336,8 +360,10 @@ def run_benchmark_configuration(
     config_label = f"{norm_mode}__{architecture}"
     records: list[dict[str, Any]] = []
     cumulative_cost_usd = 0.0
+    paid_case_count = 0
     budget_stopped = False
     budget_stop_reason: str | None = None
+    comparison_plan_used_cases = 0
 
     orig_db_path = db_module.DB_PATH
     orig_db_init = db_module._db_initialized
@@ -360,27 +386,58 @@ def run_benchmark_configuration(
             db_module.init_db()
 
             with use_run_config(run_cfg):
-                compiled_graph = None
+                compiled_single_graph = None
+                compiled_comparison_graph = None
                 if architecture in ("pipeline", "hub"):
-                    compiled_graph = build_research_rag_graph(
+                    compiled_single_graph = build_research_rag_graph(
                         norm_mode,
                         auto_scout=False,
                         parallel_policy=ParallelPolicy.AUTO if architecture == "hub" else ParallelPolicy.DISABLED,
                         supervisor_mode=architecture,
+                        comparison_plan=False,
                         run_config=run_cfg,
                     )
 
                 for case in cases:
-                    if max_cost_usd is not None and cumulative_cost_usd >= max_cost_usd:
-                        budget_stopped = True
-                        budget_stop_reason = f"max_cost_usd_reached:{cumulative_cost_usd:.4f}>={max_cost_usd:.4f}"
-                        break
+                    if max_cost_usd is not None:
+                        remaining_usd = float(max_cost_usd) - cumulative_cost_usd
+                        if remaining_usd <= 0.0:
+                            budget_stopped = True
+                            budget_stop_reason = f"max_cost_usd_reached:{cumulative_cost_usd:.4f}>={float(max_cost_usd):.4f}"
+                            break
+                        if paid_case_count > 0:
+                            projected_case_cost = cumulative_cost_usd / paid_case_count
+                            if projected_case_cost > 0.0 and remaining_usd < projected_case_cost * 0.5:
+                                budget_stopped = True
+                                budget_stop_reason = (
+                                    f"projected_cost_exceeds_remaining_budget:"
+                                    f"{cumulative_cost_usd:.4f}+{projected_case_cost:.4f}>{float(max_cost_usd):.4f}"
+                                )
+                                break
 
                     if cache_regime == "cold":
                         clear_pdf_cache()
                         clear_ingest_caches()
 
                     pdf_paths = resolve_case_pdf_paths(case, dataset, main_dir=main_dir)
+                    use_comparison_graph = bool(
+                        comparison_plan_for_multidoc
+                        and architecture in ("pipeline", "hub")
+                        and len(pdf_paths) >= 2
+                        and case.get("category") != "verification_5state_probe"
+                    )
+                    if use_comparison_graph and compiled_comparison_graph is None:
+                        compiled_comparison_graph = build_research_rag_graph(
+                            norm_mode,
+                            auto_scout=False,
+                            parallel_policy=ParallelPolicy.AUTO if architecture == "hub" else ParallelPolicy.DISABLED,
+                            supervisor_mode=architecture,
+                            comparison_plan=True,
+                            run_config=run_cfg,
+                        )
+                    if use_comparison_graph:
+                        comparison_plan_used_cases += 1
+
                     started = time.perf_counter()
                     with capture_worker_observations(), capture_token_usage(token_budget) as ledger:
                         if case.get("category") == "verification_5state_probe":
@@ -388,6 +445,7 @@ def run_benchmark_configuration(
                         elif architecture == "single_agent_basic":
                             state_out = _run_single_agent_basic(case, pdf_paths)
                         else:
+                            active_graph = compiled_comparison_graph if use_comparison_graph else compiled_single_graph
                             initial_state: dict[str, Any] = {
                                 "query": str(case["question"]),
                                 "pdf_path": pdf_paths[0],
@@ -398,7 +456,7 @@ def run_benchmark_configuration(
                                 "supervisor_mode": architecture,
                             }
                             try:
-                                state_out = compiled_graph.invoke(initial_state)  # type: ignore[union-attr]
+                                state_out = active_graph.invoke(initial_state)  # type: ignore[union-attr]
                             except Exception as exc:
                                 state_out = {
                                     "answer": f"Execution error: {exc}",
@@ -425,7 +483,10 @@ def run_benchmark_configuration(
                         token_events=tok_events,
                         obs_events=obs_events,
                     )
-                    cumulative_cost_usd += float(rec["latency_token"]["estimated_cost_usd"])
+                    case_cost = float(rec["latency_token"]["estimated_cost_usd"])
+                    cumulative_cost_usd += case_cost
+                    if case_cost > 0.0:
+                        paid_case_count += 1
                     records.append(rec)
         finally:
             db_module.DB_PATH = orig_db_path
@@ -438,6 +499,12 @@ def run_benchmark_configuration(
         "architecture": architecture,
         "live_llm": bool(live_llm),
         "cache_regime": cache_regime,
+        "cache_prewarmed": bool(cache_prewarmed),
+        "latency_measurement_scope": (
+            "warm_cache_post_parse" if cache_regime == "warm_no_cache" else "cold_cache_including_pdf_parse"
+        ),
+        "comparison_plan_enabled_for_multidoc": bool(comparison_plan_for_multidoc),
+        "comparison_plan_cases": comparison_plan_used_cases,
         "budget_stopped": budget_stopped,
         "budget_stop_reason": budget_stop_reason,
         "summary": agg,
@@ -464,14 +531,16 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
         "",
         "> [!IMPORTANT]",
         f"> - **Chế độ đánh giá:** `{meta['evaluation_mode']}` (`uses_oracle_gold={meta['uses_oracle_gold']}`)",
-        f"> - **Tập dữ liệu:** `{meta['dataset_name']}` ({meta['evaluated_case_count']} câu trên {meta['document_count']} PDF học thuật thật đa lĩnh vực)",
+        f"> - **Tập dữ liệu:** `{meta['dataset_name']}` ({meta['evaluated_case_count']} câu trên {meta['document_count']} PDF học thuật thật đa lĩnh vực; `cases_sha256={str(meta.get('dataset_cases_sha256') or '')[:12]}`)",
         f"> - **Kiểm toán chống rò rỉ dữ liệu:** `disjoint={meta['disjointness_audit']['disjoint']}` "
         f"(đối chiếu {meta['disjointness_audit']['prior_documents_checked']} tài liệu & {meta['disjointness_audit']['prior_questions_checked']} câu hỏi cũ — 0 trùng lặp)",
+        f"> - **Điều kiện đo Latency & Multi-Doc:** `cache_regime={meta.get('cache_regime')}` (`cache_prewarmed={meta.get('cache_prewarmed', False)}`, `scope={meta.get('latency_measurement_scope', 'unknown')}`) | `comparison_plan_for_multidoc={meta.get('comparison_plan_enabled_for_multidoc', False)}`",
+        f"> - **Ngân sách & Chi phí toàn cục:** `\\${float(meta.get('global_estimated_cost_usd_total') or 0.0):.4f}` / cap `{meta.get('max_cost_usd')}` (`global_budget_stopped={meta.get('global_budget_stopped', False)}`)",
         f"> - **Commit / Branch / Thời gian:** `{meta['git']['commit_sha'][:10]}` (`{meta['git']['branch']}`) — {meta['timestamp_utc']}",
         "",
-        "## 1. Bảng Tổng hợp 6 Nhóm Chỉ số Theo Cấu hình",
+        "## 1. Bảng Tổng hợp 6 Nhóm Chỉ số Theo Cấu hình (Toàn tập)",
         "",
-        "| Cấu hình | 1. Retrieval (Recall@10 / DocCov) | 2. Extraction (Schema / Hard Suite) | 3. Grounding (Grounded / CitF1 / Halluc / 5-State F1) | 4. Reasoning (Task Success 95% CI) | 5. Abstention (Acc / Over-Refusal) | 6. Latency & Cost (p50 / p95 / Tokens / USD / Handoff Eff.) |",
+        "| Cấu hình | 1. Retrieval (Recall@10 / DocCov) | 2. Extraction (Schema / Hard Suite) | 3. Grounding (Grounded / CitF1 / Halluc / 5-State F1) | 4. Reasoning (Task Success 95% CI / Derived Math) | 5. Abstention (Acc / Over-Refusal [21 nat.]) | 6. Latency & Cost (p50 / p95 / Tokens / USD / Handoff Eff.) |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
 
@@ -492,9 +561,30 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             f"| `{cid}` | {_fmt_pct(g1['recall_at_10'])} / {_fmt_pct(g1['document_coverage'])} "
             f"| {_fmt_pct(g2['live_evidence_unit_schema_completeness'])} / {hard_str} "
             f"| {_fmt_pct(g3['strict_groundedness'])} / {_fmt_pct(g3['strict_citation_f1'])} / {_fmt_pct(g3['hallucination_rate'])} / {_fmt_pct(g3['verification_status_macro_f1'])} "
-            f"| {_fmt_ci(g4['task_success_ci95'])} "
+            f"| {_fmt_ci(g4['task_success_ci95'])} / {_fmt_pct(g4['derived_math_accuracy'])} "
             f"| {_fmt_pct(g5['abstention_accuracy'])} / {_fmt_pct(g5['answerable_over_refusal_rate'])} "
             f"| {g6['latency_p50_s']}s / {g6['latency_p95_s']}s / {g6['total_tokens']:,} / {cost_str} / {_fmt_pct(g6['handoff_efficiency'])} |"
+        )
+
+    # 1b. Separated Natural Holdout (26 = 21 answerable + 5 traps) vs Contract Probes (4)
+    lines.extend([
+        "",
+        "## 1b. Tách bạch Câu hỏi Tự nhiên vs Kiểm thử Contract 5 Trạng thái",
+        "",
+        "| Cấu hình | Tập Tự nhiên (Ans/Trap) | Natural Task Success (95% CI) | Natural Grounded / CitF1 / Halluc | Trap Refusal / Non-Leaky | Natural Over-Refusal (21 câu) | Contract Probes (4 câu) |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
+    ])
+    for cid, cfg in configs.items():
+        subs = cfg["summary"].get("subsets") or {}
+        nat = subs.get("natural_queries") or {}
+        prb = subs.get("contract_probes") or {}
+        lines.append(
+            f"| `{cid}` | {nat.get('case_count', 0)} ({nat.get('answerable_count', 0)}/{nat.get('unanswerable_count', 0)}) "
+            f"| {_fmt_ci(nat.get('task_success_ci95'))} "
+            f"| {_fmt_pct(nat.get('strict_groundedness'))} / {_fmt_pct(nat.get('strict_citation_f1'))} / {_fmt_pct(nat.get('hallucination_rate'))} "
+            f"| {_fmt_pct(nat.get('unanswerable_refusal_rate'))} / {_fmt_pct(nat.get('non_leaky_refusal_rate'))} "
+            f"| {_fmt_pct(nat.get('answerable_over_refusal_rate'))} "
+            f"| {_fmt_pct(prb.get('contract_pass_rate'))} ({prb.get('case_count', 0)} câu) |"
         )
 
     # Hard-PDF Extraction Suite detail if present
@@ -579,6 +669,7 @@ def run_six_group_benchmark(
     modes: Sequence[str] = ("cpu_min",),
     architectures: Sequence[str] = ("pipeline", "hub"),
     dataset_path: Path | None = None,
+    dataset_version: str = "v1",
     main_dir: Path = MAIN_DIR,
     live_llm: bool = False,
     limit: int | None = None,
@@ -587,19 +678,59 @@ def run_six_group_benchmark(
     max_reflection_loops: int = 1,
     max_cost_usd: float | None = None,
     token_budget: int | None = None,
+    comparison_plan_for_multidoc: bool = True,
     output_dir: Path | None = DEFAULT_OUTPUT_DIR,
 ) -> dict[str, Any]:
     """Top-level programmatic entry point for the 6-group Blind/Holdout benchmark."""
-    dataset = load_holdout_dataset(dataset_path, main_dir=main_dir)
+    dataset = load_holdout_dataset(dataset_path, dataset_version=dataset_version, main_dir=main_dir)
     validation = validate_holdout_corpus(dataset, main_dir=main_dir)
     disjoint = audit_holdout_disjointness(dataset, eval_dir=main_dir / "eval")
     cases = _select_cases(dataset["cases"], limit)
 
     hard_extraction_suite = run_document_intelligence_benchmark() if include_extraction_suite else None
 
+    # Pre-warm PDF parsing cache ONCE before timing any configuration when cache_regime == "warm_no_cache"
+    cache_prewarmed = False
+    prewarmed_pdf_count = 0
+    if cache_regime == "warm_no_cache":
+        prewarmed_pdf_count = _prewarm_dataset_pdf_caches(dataset, cases, main_dir=main_dir)
+        cache_prewarmed = True
+
     configurations: dict[str, dict[str, Any]] = {}
+    global_cost_usd = 0.0
+    global_budget_stopped = False
+    global_budget_stop_reason: str | None = None
+
     for m in modes:
+        norm_m = normalize_mode(m)
         for arch in architectures:
+            remaining_budget: float | None = (
+                None if max_cost_usd is None else max(0.0, float(max_cost_usd) - global_cost_usd)
+            )
+            if max_cost_usd is not None and (remaining_budget is not None and remaining_budget <= 0.0):
+                global_budget_stopped = True
+                reason = f"global_max_cost_usd_reached:{global_cost_usd:.4f}>={float(max_cost_usd):.4f}"
+                global_budget_stop_reason = global_budget_stop_reason or reason
+                cid = f"{norm_m}__{arch}"
+                configurations[cid] = {
+                    "config_id": cid,
+                    "mode": norm_m,
+                    "architecture": arch,
+                    "live_llm": bool(live_llm),
+                    "cache_regime": cache_regime,
+                    "cache_prewarmed": bool(cache_prewarmed),
+                    "latency_measurement_scope": (
+                        "warm_cache_post_parse" if cache_regime == "warm_no_cache" else "cold_cache_including_pdf_parse"
+                    ),
+                    "comparison_plan_enabled_for_multidoc": bool(comparison_plan_for_multidoc),
+                    "comparison_plan_cases": 0,
+                    "budget_stopped": True,
+                    "budget_stop_reason": reason,
+                    "summary": aggregate_six_group_records([], hard_extraction_suite=hard_extraction_suite),
+                    "records": [],
+                }
+                continue
+
             res = run_benchmark_configuration(
                 mode=m,
                 architecture=arch,
@@ -608,15 +739,25 @@ def run_six_group_benchmark(
                 main_dir=main_dir,
                 live_llm=live_llm,
                 cache_regime=cache_regime,
+                cache_prewarmed=cache_prewarmed,
                 max_reflection_loops=max_reflection_loops,
-                max_cost_usd=max_cost_usd,
+                max_cost_usd=remaining_budget,
                 token_budget=token_budget,
+                comparison_plan_for_multidoc=comparison_plan_for_multidoc,
                 hard_extraction_suite=hard_extraction_suite,
             )
             configurations[res["config_id"]] = res
+            cfg_cost = float(res["summary"]["groups"]["6_latency_token"]["estimated_cost_usd_total"])
+            global_cost_usd = round(global_cost_usd + cfg_cost, 6)
+            if res.get("budget_stopped"):
+                global_budget_stopped = True
+                global_budget_stop_reason = res.get("budget_stop_reason") or global_budget_stop_reason
+            elif max_cost_usd is not None and global_cost_usd >= float(max_cost_usd):
+                global_budget_stopped = True
+                global_budget_stop_reason = f"global_max_cost_usd_reached:{global_cost_usd:.4f}>={float(max_cost_usd):.4f}"
 
-    # Build blind pairwise comparisons between adjacent evaluated configurations (e.g. hub vs pipeline)
-    config_keys = list(configurations.keys())
+    # Build blind pairwise comparisons between adjacent evaluated configurations (with non-empty records)
+    config_keys = [k for k, cfg in configurations.items() if cfg.get("records")]
     blind_pairwise: dict[str, dict[str, Any]] = {}
     all_packets: list[dict[str, Any]] = []
     if len(config_keys) >= 2:
@@ -625,7 +766,7 @@ def run_six_group_benchmark(
         for m in dict.fromkeys(normalize_mode(x) for x in modes):
             k_hub = f"{m}__hub"
             k_pipe = f"{m}__pipeline"
-            if k_hub in configurations and k_pipe in configurations:
+            if k_hub in config_keys and k_pipe in config_keys:
                 pairs_to_compare.append((k_hub, k_pipe))
         for k_other in config_keys[1:]:
             pair = (k_other, config_keys[0])
@@ -651,12 +792,13 @@ def run_six_group_benchmark(
 
     report: dict[str, Any] = {
         "manifest": {
-            "schema_version": 1,
+            "schema_version": 2,
             "evaluation_mode": "live_real_llm" if live_llm else "offline_deterministic_ci",
             "uses_oracle_gold": False,
             "timestamp_utc": datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"),
             "git": _git_metadata(),
             "dataset_name": dataset.get("dataset_name") or "custom_blind_dataset",
+            "dataset_version": dataset_version if dataset_path is None else "custom",
             "dataset_cases_sha256": dataset_sha,
             "document_count": validation["document_count"],
             "total_dataset_cases": validation["case_count"],
@@ -666,7 +808,17 @@ def run_six_group_benchmark(
             "modes": [normalize_mode(m) for m in modes],
             "architectures": list(architectures),
             "cache_regime": cache_regime,
+            "cache_prewarmed": cache_prewarmed,
+            "prewarmed_pdf_count": prewarmed_pdf_count,
+            "latency_measurement_scope": (
+                "warm_cache_post_parse" if cache_regime == "warm_no_cache" else "cold_cache_including_pdf_parse"
+            ),
+            "comparison_plan_enabled_for_multidoc": bool(comparison_plan_for_multidoc),
             "max_cost_usd": max_cost_usd,
+            "max_cost_usd_scope": "global_across_all_configurations",
+            "global_estimated_cost_usd_total": round(global_cost_usd, 6),
+            "global_budget_stopped": global_budget_stopped,
+            "global_budget_stop_reason": global_budget_stop_reason,
             "token_budget": token_budget,
         },
         "hard_extraction_suite": hard_extraction_suite,
@@ -698,13 +850,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     mode_group.add_argument("--live-llm", action="store_true", help="Live Real-LLM evaluation mode using configured providers in .env.")
     parser.add_argument("--modes", nargs="+", default=["cpu_min"], help="Execution modes to benchmark (e.g. cpu_min gemini hybrid).")
     parser.add_argument("--architectures", nargs="+", choices=VALID_ARCHITECTURES, default=["pipeline", "hub"])
+    parser.add_argument("--dataset-version", choices=("v1", "v2"), default="v1", help="Sealed holdout version (v1 baseline or v2 with derived math).")
     parser.add_argument("--custom-dataset", type=Path, default=None, help="Path to a custom blind/holdout JSON dataset.")
     parser.add_argument("--limit", type=int, default=0, help="Optional max number of stratified cases (0 = all).")
     parser.add_argument("--include-extraction-suite", action="store_true", help="Run Group 2 Hard-PDF Document Intelligence suite.")
     parser.add_argument("--cache-regime", choices=("warm_no_cache", "cold"), default="warm_no_cache")
     parser.add_argument("--max-reflection-loops", type=int, default=1)
-    parser.add_argument("--max-cost-usd", type=float, default=None, help="Hard USD spend cap for --live-llm runs.")
+    parser.add_argument("--max-cost-usd", type=float, default=None, help="Global hard USD spend cap across ALL configurations for --live-llm runs.")
     parser.add_argument("--token-budget", type=int, default=None, help="Optional per-query RunTokenLedger budget.")
+    parser.add_argument("--disable-comparison-plan", action="store_true", help="Disable ComparisonPlan for multi-document cases (ablation only).")
     parser.add_argument("--output-dir", type=Path, default=DEFAULT_OUTPUT_DIR)
     args = parser.parse_args(argv)
 
@@ -713,6 +867,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         modes=args.modes,
         architectures=args.architectures,
         dataset_path=args.custom_dataset,
+        dataset_version=args.dataset_version,
         live_llm=live_llm,
         limit=(args.limit if args.limit and args.limit > 0 else None),
         include_extraction_suite=bool(args.include_extraction_suite),
@@ -720,6 +875,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         max_reflection_loops=args.max_reflection_loops,
         max_cost_usd=args.max_cost_usd,
         token_budget=args.token_budget,
+        comparison_plan_for_multidoc=not bool(args.disable_comparison_plan),
         output_dir=args.output_dir,
     )
 
