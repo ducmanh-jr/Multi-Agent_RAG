@@ -1874,6 +1874,7 @@ def get_run_status(run_id: str):
         "answer_status": run_answer_status(run_record),
         "verification_status": top_verif_status,
         "verification_summary": top_verif_summary,
+        "live_progress": research_runs.get_live_progress(run_id),
 
     }
 

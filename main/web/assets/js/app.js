@@ -1998,11 +1998,13 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       setButtonState("running");
       if (pdfAgentOverlay) pdfAgentOverlay.onLiveRunStart();
+      const liveRunStub = { id: data.id, question: text, status: "processing", document_ids: docIds, reasoning_trace: [] };
+      const liveMeta = buildMotionSessionMeta(null, { document_ids: docIds });
       if (agentMotionStudio) {
-        agentMotionStudio.onLiveRunUpdate(
-          { id: data.id, question: text, status: "processing", document_ids: docIds, reasoning_trace: [] },
-          buildMotionSessionMeta(null, { document_ids: docIds })
-        );
+        agentMotionStudio.onLiveRunUpdate(liveRunStub, liveMeta);
+      }
+      if (agentTheatre && typeof agentTheatre.onLiveRunStart === "function") {
+        agentTheatre.onLiveRunStart(liveRunStub, liveMeta);
       }
       await loadChatHistory();
 
@@ -2038,8 +2040,12 @@ document.addEventListener("DOMContentLoaded", () => {
         consecutiveErrors = 0;
 
         updateThinkingTraces(messageCard, data, startTime);
+        const pollMeta = buildMotionSessionMeta(null, data);
         if (agentMotionStudio) {
-          agentMotionStudio.onLiveRunUpdate(data, buildMotionSessionMeta(null, data));
+          agentMotionStudio.onLiveRunUpdate(data, pollMeta);
+        }
+        if (agentTheatre && typeof agentTheatre.onLiveRunUpdate === "function" && data.status !== "completed" && data.status !== "failed" && data.status !== "cancelled") {
+          agentTheatre.onLiveRunUpdate(data, pollMeta);
         }
         if (pdfAgentOverlay) {
           pdfAgentOverlay.onLiveRunUpdate(data, {
@@ -2059,7 +2065,13 @@ document.addEventListener("DOMContentLoaded", () => {
             await loadDocuments();
           }
           if (state.activeSessionId) invalidateSessionCache(state.activeSessionId);
-          if (agentTheatre) agentTheatre.openRun(data, buildMotionSessionMeta(null, data));
+          if (agentTheatre) {
+            if (typeof agentTheatre.onLiveRunUpdate === "function") {
+              agentTheatre.onLiveRunUpdate(data, buildMotionSessionMeta(null, data));
+            } else {
+              agentTheatre.openRun(data, buildMotionSessionMeta(null, data));
+            }
+          }
           renderFinalAnswer(messageCard, data, query, finalElapsed, { animateReveal: true });
           await loadChatHistory();
           updateGeminiUsageBadge();
@@ -2072,6 +2084,9 @@ document.addEventListener("DOMContentLoaded", () => {
           clearActivePolling();
           activeMessageCard = null;
           updateThinkingTraces(messageCard, data, startTime, true);
+          if (agentTheatre && typeof agentTheatre.onLiveRunUpdate === "function") {
+            agentTheatre.onLiveRunUpdate(data, pollMeta);
+          }
           const errMsg = data.status === "cancelled"
             ? "Đã dừng quá trình thực thi theo yêu cầu người dùng."
             : (data.error || "Quá trình nghiên cứu và đối soát tài liệu thất bại.");
