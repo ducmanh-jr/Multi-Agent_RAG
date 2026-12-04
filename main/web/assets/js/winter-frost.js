@@ -1,9 +1,9 @@
 /**
  * Antigravity Winter Frost & Snowfall Effect for MaX2 Input Dock
- * - 4-state cycle button: 1 (Light) -> 2 (Faster) -> 3 (Heavy Blizzard) -> 0 (Off)
- * - Organic rolling snowdrifts with 1D avalanche relaxation & side spill-off clumps
- * - Interactive mouse snow-plow: moving cursor across the ridge sweeps snow sideways/down & clears it
- * - Zero impact on pointer/keyboard events (pointer-events: none)
+ * - 4-state cycle: 1 (Light) -> 2 (Faster) -> 3 (Dense Blizzard) -> 0 (Off)
+ * - Natural uneven snowdrift peaks (chỗ cao chỗ thấp) hugging the 24px rounded-rect rock ledge
+ * - Strict evenodd clipping: snow & edge slides NEVER enter inside .input-dock-mono
+ * - Ultra-fine edge slides fall straight down outside the left/right rock shoulders
  */
 (function () {
   const STORAGE_KEY = "researchdesk_winter_frost_level";
@@ -22,7 +22,7 @@
     0: { label: "Tắt hiệu ứng tuyết", count: 0, speedMul: 0, gain: 0, vyBase: 0 },
     1: { label: "Tuyết rơi nhẹ (Mức 1)", count: 24, speedMul: 1.0, gain: 0.22, vyBase: 0.36 },
     2: { label: "Tuyết rơi nhanh (Mức 2)", count: 68, speedMul: 1.85, gain: 0.48, vyBase: 0.68 },
-    3: { label: "Tuyết dày & nhanh (Mức 3)", count: 165, speedMul: 2.85, gain: 0.96, vyBase: 1.15 },
+    3: { label: "Tuyết dày & nhanh (Mức 3)", count: 165, speedMul: 2.85, gain: 0.88, vyBase: 1.15 },
   };
 
   let rawSaved = localStorage.getItem(STORAGE_KEY);
@@ -30,12 +30,18 @@
   let rafId = null;
 
   const STEP_PX = 6;
-  const MAX_MOUND_HEIGHT = 20.0;
+  const ROCK_RADIUS = 24;
+  const CAP_TOP_OFFSET = 26; // .winter-snow-cap top: -26px
   let snowCapWidth = 0;
-  let snowCapHeight = 24;
+  let snowCapHeight = 44;
   let snowHeights = [];
   let targetSnowHeights = [];
+  let maxCapAt = [];
   let capNeedsRedraw = true;
+
+  // Ultra-fine wisps that slide off the outer left/right rock shoulders and fall straight down
+  const edgeDrops = [];
+  const MAX_EDGE_DROPS = 36;
 
   function mulberry32(seed) {
     let a = seed >>> 0;
@@ -48,26 +54,53 @@
     };
   }
 
+  // Exact y (in snowCapCanvas coordinates) of the 24px rounded-rect rock top border
+  function getRockSurfaceY(x, w) {
+    const base = CAP_TOP_OFFSET;
+    if (x < ROCK_RADIUS) {
+      const dx = ROCK_RADIUS - x;
+      return base + (ROCK_RADIUS - Math.sqrt(Math.max(0, ROCK_RADIUS * ROCK_RADIUS - dx * dx)));
+    }
+    if (x > w - ROCK_RADIUS) {
+      const dx = x - (w - ROCK_RADIUS);
+      return base + (ROCK_RADIUS - Math.sqrt(Math.max(0, ROCK_RADIUS * ROCK_RADIUS - dx * dx)));
+    }
+    return base;
+  }
+
   function initSnowHeights(w) {
-    const count = Math.max(20, Math.ceil(w / STEP_PX) + 1);
+    const count = Math.max(24, Math.ceil(w / STEP_PX) + 1);
     const rand = mulberry32(20261204);
     const nextTargets = new Array(count);
+    const nextMax = new Array(count);
+
     for (let i = 0; i < count; i++) {
-      const x = i * STEP_PX;
-      const edgeT = Math.min(x / 32, (w - x) / 32, 1);
+      const x = Math.min(w, i * STEP_PX);
+      const edgeT = Math.min(x / 36, (w - x) / 36, 1);
+
+      // Uneven natural mountain peak capacities (valleys ~7px, peaks ~21px — never a flat plateau!)
+      const peakProfile =
+        13.5 +
+        Math.sin(x * 0.017 + 0.4) * 4.2 +
+        Math.sin(x * 0.041 + 2.1) * 2.6 +
+        Math.cos(x * 0.089 + 0.9) * 1.4;
+      nextMax[i] = Math.max(4.5, Math.min(23.0, peakProfile)) * Math.max(0.35, edgeT);
+
       const hill =
-        Math.sin(x * 0.022 + 0.5) * 1.15 +
-        Math.sin(x * 0.058 + 1.9) * 0.85 +
-        Math.sin(x * 0.135 + 0.3) * 0.45 +
-        (rand() - 0.5) * 0.45;
-      const baseH = Math.max(1.2, (3.2 + hill) * edgeT);
+        Math.sin(x * 0.021 + 0.5) * 1.4 +
+        Math.sin(x * 0.056 + 1.9) * 1.05 +
+        Math.sin(x * 0.13 + 0.3) * 0.5 +
+        (rand() - 0.5) * 0.55;
+      const baseH = Math.max(0.8, (3.2 + hill) * edgeT);
+
       if (targetSnowHeights.length > 2) {
         const oldIdx = Math.min(targetSnowHeights.length - 1, Math.round((i / (count - 1)) * (targetSnowHeights.length - 1)));
-        nextTargets[i] = Math.max(baseH, targetSnowHeights[oldIdx]);
+        nextTargets[i] = Math.min(nextMax[i], Math.max(baseH, targetSnowHeights[oldIdx]));
       } else {
         nextTargets[i] = baseH;
       }
     }
+    maxCapAt = nextMax;
     targetSnowHeights = nextTargets;
     if (snowHeights.length !== count) {
       snowHeights = nextTargets.slice();
@@ -78,7 +111,7 @@
   function resizeSnowCap() {
     const rect = snowCapCanvas.getBoundingClientRect();
     const w = Math.max(120, Math.round(rect.width));
-    const h = Math.max(20, Math.round(rect.height));
+    const h = Math.max(36, Math.round(rect.height));
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     snowCapCanvas.width = Math.round(w * dpr);
     snowCapCanvas.height = Math.round(h * dpr);
@@ -87,45 +120,78 @@
     initSnowHeights(w);
   }
 
+  function spawnEdgeDrop(x, y) {
+    if (edgeDrops.length >= MAX_EDGE_DROPS) edgeDrops.shift();
+    edgeDrops.push({
+      x,
+      y,
+      vx: (Math.random() - 0.5) * 0.08,
+      vy: 0.25 + Math.random() * 0.35,
+      r: 0.6 + Math.random() * 0.55,
+      alpha: 0.42 + Math.random() * 0.26,
+      life: 1.0,
+    });
+  }
+
   function addSnowDepositAt(clientX, dockRect) {
     if (!snowHeights.length || snowCapWidth <= 0) return;
     const cfg = SNOW_LEVELS[level] || SNOW_LEVELS[1];
-    const capLeft = dockRect.left + 16;
-    const relX = Math.max(0, Math.min(snowCapWidth, clientX - capLeft));
+    const relX = Math.max(0, Math.min(snowCapWidth, clientX - dockRect.left));
     const centerIdx = Math.round(relX / STEP_PX);
     const radius = 5;
-    const peakGain = cfg.gain;
+    const peakGain = cfg.gain * (0.75 + Math.random() * 0.5);
+
     for (let d = -radius; d <= radius; d++) {
       const idx = centerIdx + d;
-      if (idx <= 0 || idx >= targetSnowHeights.length - 1) continue;
-      const x = idx * STEP_PX;
-      const edgeT = Math.min(x / 28, (snowCapWidth - x) / 28, 1);
-      const weight = Math.exp(-(d * d) / (2 * 2.2 * 2.2));
-      const nextVal = targetSnowHeights[idx] + peakGain * weight * Math.max(0.25, edgeT);
-      targetSnowHeights[idx] = Math.min(MAX_MOUND_HEIGHT, nextVal);
+      if (idx <= 1 || idx >= targetSnowHeights.length - 2) continue;
+      const weight = Math.exp(-(d * d) / (2 * 2.1 * 2.1));
+      const cap = maxCapAt[idx] || 14;
+      const nextVal = targetSnowHeights[idx] + peakGain * weight;
+      targetSnowHeights[idx] = Math.min(cap, nextVal);
     }
     capNeedsRedraw = true;
   }
 
-  // Cellular 1D smoothing relaxation so snow mounds stay soft & rounded
-  function relaxAvalanches() {
+  function relaxMounds(dockRect) {
     const n = targetSnowHeights.length;
-    if (n < 6) return;
-    const slopeLimit = 1.05;
+    if (n < 8) return;
+    const slopeLimit = 1.45; // Allows steeper natural peaks before gentle sliding
     let changed = false;
 
     for (let i = 1; i < n - 1; i++) {
       const diffRight = targetSnowHeights[i] - targetSnowHeights[i + 1];
       if (diffRight > slopeLimit) {
-        const flow = (diffRight - slopeLimit) * 0.22;
+        const flow = (diffRight - slopeLimit) * 0.14;
         targetSnowHeights[i] -= flow;
         targetSnowHeights[i + 1] += flow;
         changed = true;
       } else if (diffRight < -slopeLimit) {
-        const flow = (-diffRight - slopeLimit) * 0.22;
+        const flow = (-diffRight - slopeLimit) * 0.14;
         targetSnowHeights[i + 1] -= flow;
         targetSnowHeights[i] += flow;
         changed = true;
+      }
+    }
+
+    // Gentle avalanche at the outer curved rock shoulders -> falls STRAIGHT DOWN OUTSIDE the box
+    const edgeLimit = 4.2;
+    for (let edgeIdx = 1; edgeIdx <= 3; edgeIdx++) {
+      if (targetSnowHeights[edgeIdx] > edgeLimit) {
+        const spill = (targetSnowHeights[edgeIdx] - edgeLimit) * 0.14;
+        targetSnowHeights[edgeIdx] -= spill;
+        changed = true;
+        if (Math.random() < 0.04) {
+          spawnEdgeDrop(dockRect.left - 2 - Math.random() * 4, dockRect.top + 8 + Math.random() * 8);
+        }
+      }
+      const rIdx = n - 1 - edgeIdx;
+      if (targetSnowHeights[rIdx] > edgeLimit) {
+        const spill = (targetSnowHeights[rIdx] - edgeLimit) * 0.14;
+        targetSnowHeights[rIdx] -= spill;
+        changed = true;
+        if (Math.random() < 0.04) {
+          spawnEdgeDrop(dockRect.right + 2 + Math.random() * 4, dockRect.top + 8 + Math.random() * 8);
+        }
       }
     }
 
@@ -143,61 +209,66 @@
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, w, h);
 
-    const baselineY = h - 1.5;
-    const pts = [];
-    for (let i = 0; i < snowHeights.length; i++) {
-      const x = Math.min(w, i * STEP_PX);
-      const y = Math.max(1.5, baselineY - snowHeights[i]);
-      pts.push({ x, y });
+    // Start & end cleanly inside the outer rock corners (x = 4 .. w - 4)
+    const startIdx = 1;
+    const endIdx = snowHeights.length - 2;
+    if (endIdx <= startIdx) return;
+
+    const topPts = [];
+    const basePts = [];
+    for (let i = startIdx; i <= endIdx; i++) {
+      const x = Math.min(w - 4, Math.max(4, i * STEP_PX));
+      const rockY = getRockSurfaceY(x, w);
+      const topY = Math.max(1.5, rockY - snowHeights[i]);
+      topPts.push({ x, y: topY });
+      basePts.push({ x, y: rockY });
     }
 
+    // Fill area strictly between top snow contour and curved rock surface
     ctx.beginPath();
-    ctx.moveTo(0, baselineY);
-    ctx.lineTo(pts[0].x, pts[0].y);
-    for (let i = 1; i < pts.length; i++) {
-      const prev = pts[i - 1];
-      const cur = pts[i];
+    ctx.moveTo(basePts[0].x, basePts[0].y);
+    ctx.lineTo(topPts[0].x, topPts[0].y);
+    for (let i = 1; i < topPts.length; i++) {
+      const prev = topPts[i - 1];
+      const cur = topPts[i];
       ctx.quadraticCurveTo(prev.x, prev.y, (prev.x + cur.x) * 0.5, (prev.y + cur.y) * 0.5);
     }
-    ctx.lineTo(w, baselineY);
+    ctx.lineTo(topPts[topPts.length - 1].x, topPts[topPts.length - 1].y);
+    for (let i = basePts.length - 1; i >= 0; i--) {
+      ctx.lineTo(basePts[i].x, basePts[i].y);
+    }
     ctx.closePath();
 
-    const fillGrad = ctx.createLinearGradient(0, 0, 0, baselineY);
-    fillGrad.addColorStop(0, "rgba(191, 219, 254, 0.64)");
-    fillGrad.addColorStop(0.65, "rgba(210, 231, 254, 0.6)");
-    fillGrad.addColorStop(1, "rgba(224, 240, 255, 0.68)");
+    const fillGrad = ctx.createLinearGradient(0, 2, 0, CAP_TOP_OFFSET + 14);
+    fillGrad.addColorStop(0, "rgba(191, 219, 254, 0.62)");
+    fillGrad.addColorStop(0.65, "rgba(210, 231, 254, 0.58)");
+    fillGrad.addColorStop(1, "rgba(224, 240, 255, 0.65)");
     ctx.fillStyle = fillGrad;
     ctx.fill();
 
+    // Soft pale-blue upper ridge stroke
     ctx.beginPath();
-    ctx.moveTo(pts[0].x, pts[0].y);
-    for (let i = 1; i < pts.length; i++) {
-      const prev = pts[i - 1];
-      const cur = pts[i];
+    ctx.moveTo(topPts[0].x, topPts[0].y);
+    for (let i = 1; i < topPts.length; i++) {
+      const prev = topPts[i - 1];
+      const cur = topPts[i];
       ctx.quadraticCurveTo(prev.x, prev.y, (prev.x + cur.x) * 0.5, (prev.y + cur.y) * 0.5);
     }
     ctx.strokeStyle = "rgba(147, 197, 253, 0.72)";
     ctx.lineWidth = 1.1;
     ctx.lineCap = "round";
     ctx.stroke();
-
-    ctx.beginPath();
-    ctx.moveTo(4, baselineY);
-    ctx.lineTo(w - 4, baselineY);
-    ctx.strokeStyle = "rgba(147, 197, 253, 0.45)";
-    ctx.lineWidth = 0.9;
-    ctx.stroke();
   }
 
   function getRidgeClientY(clientX, dockRect) {
-    const capLeft = dockRect.left + 16;
-    const relX = Math.max(0, Math.min(snowCapWidth, clientX - capLeft));
+    const relX = Math.max(0, Math.min(snowCapWidth, clientX - dockRect.left));
+    const rockY = getRockSurfaceY(relX, snowCapWidth);
     let moundH = 3.0;
     if (snowHeights.length > 0) {
       const idx = Math.min(snowHeights.length - 1, Math.max(0, Math.round(relX / STEP_PX)));
       moundH = snowHeights[idx];
     }
-    return dockRect.top - 22 + (snowCapHeight - 1.5 - moundH);
+    return dockRect.top - CAP_TOP_OFFSET + Math.max(1.5, rockY - moundH);
   }
 
   function drawBranch(ctx, x, y, angle, len, depth, rand, alpha) {
@@ -280,8 +351,8 @@
   function spawnFlake(randomY) {
     const cfg = SNOW_LEVELS[level] || SNOW_LEVELS[1];
     const dockRect = dockEl.getBoundingClientRect();
-    const left = dockRect.width > 0 ? dockRect.left + 18 : vw * 0.25;
-    const span = dockRect.width > 36 ? dockRect.width - 36 : vw * 0.5;
+    const left = dockRect.width > 0 ? dockRect.left + 8 : vw * 0.25;
+    const span = dockRect.width > 16 ? dockRect.width - 16 : vw * 0.5;
     const topBase = dockRect.width > 0 ? dockRect.top - ZONE_HEIGHT : vh - 260;
     const yStart = randomY ? topBase + Math.random() * (ZONE_HEIGHT - 12) : topBase - Math.random() * 25;
 
@@ -310,9 +381,8 @@
     }
   }
 
-  // Interactive mouse snow-plow over the snowdrift ridge
+  // Interactive mouse snow-plow over the ridge (pushes snow sideways, never into the box)
   let lastMouseX = null;
-  let lastMouseY = null;
   window.addEventListener("mousemove", (e) => {
     if (level === 0 || !snowHeights.length) return;
     const dockRect = dockEl.getBoundingClientRect();
@@ -322,16 +392,14 @@
     const my = e.clientY;
     const dx = lastMouseX !== null ? mx - lastMouseX : 0;
     lastMouseX = mx;
-    lastMouseY = my;
 
     if (
-      mx >= dockRect.left + 8 &&
-      mx <= dockRect.right - 8 &&
-      my >= dockRect.top - 26 &&
-      my <= dockRect.top + 14
+      mx >= dockRect.left + 4 &&
+      mx <= dockRect.right - 4 &&
+      my >= dockRect.top - 28 &&
+      my <= dockRect.top + 12
     ) {
-      const capLeft = dockRect.left + 16;
-      const relX = Math.max(0, Math.min(snowCapWidth, mx - capLeft));
+      const relX = Math.max(0, Math.min(snowCapWidth, mx - dockRect.left));
       const centerIdx = Math.round(relX / STEP_PX);
       const pushDir = dx === 0 ? (Math.random() > 0.5 ? 1 : -1) : Math.sign(dx);
       const sweepSpeed = Math.min(18, Math.abs(dx));
@@ -339,25 +407,41 @@
 
       for (let d = -radius; d <= radius; d++) {
         const idx = centerIdx + d;
-        if (idx < 0 || idx >= targetSnowHeights.length) continue;
+        if (idx <= 0 || idx >= targetSnowHeights.length - 1) continue;
         const current = targetSnowHeights[idx];
         if (current <= 0.6) continue;
         const factor = 1 - Math.abs(d) / (radius + 1);
-        const removed = Math.min(current - 0.4, (0.9 + sweepSpeed * 0.14) * factor);
+        const removed = Math.min(current - 0.4, (0.85 + sweepSpeed * 0.14) * factor);
         if (removed <= 0) continue;
 
         targetSnowHeights[idx] -= removed;
         snowHeights[idx] = Math.max(0.4, snowHeights[idx] - removed * 0.65);
 
-        // Push some snow sideways along the sweep direction
         const pushIdx = idx + pushDir * 4;
         if (pushIdx > 1 && pushIdx < targetSnowHeights.length - 2) {
-          targetSnowHeights[pushIdx] = Math.min(MAX_MOUND_HEIGHT, targetSnowHeights[pushIdx] + removed * 0.42);
+          targetSnowHeights[pushIdx] = Math.min(maxCapAt[pushIdx] || 18, targetSnowHeights[pushIdx] + removed * 0.45);
+        } else if (Math.random() < 0.12) {
+          // If swept past the left/right rock edge, drop straight down outside the rock
+          const dropX = pushDir < 0 ? dockRect.left - 3 : dockRect.right + 3;
+          spawnEdgeDrop(dropX, dockRect.top + 6);
         }
       }
       capNeedsRedraw = true;
     }
   }, { passive: true });
+
+  // Build an evenodd clip path excluding the 24px rounded-rect interior of .input-dock-mono
+  function clipOutsideRock(ctx, dockRect) {
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(0, 0, vw, vh);
+    if (typeof ctx.roundRect === "function") {
+      ctx.roundRect(dockRect.left, dockRect.top, dockRect.width, dockRect.height, ROCK_RADIUS);
+    } else {
+      ctx.rect(dockRect.left, dockRect.top, dockRect.width, dockRect.height);
+    }
+    ctx.clip("evenodd");
+  }
 
   let lastTs = performance.now();
   let tick = 0;
@@ -379,7 +463,7 @@
       return;
     }
 
-    relaxAvalanches();
+    relaxMounds(dockRect);
 
     let anyMoved = false;
     for (let j = 0; j < snowHeights.length; j++) {
@@ -396,6 +480,9 @@
 
     const zoneTop = dockRect.top - ZONE_HEIGHT;
 
+    // Strictly clip so NO particle can ever draw inside the .input-dock-mono rock box
+    clipOutsideRock(ctx, dockRect);
+
     for (let i = 0; i < flakes.length; i++) {
       const f = flakes[i];
 
@@ -411,8 +498,8 @@
           f.y = targetY;
           f.phase = "resting";
           f.alpha = Math.min(0.88, f.baseAlpha + 0.12);
-          f.holdTimer = level === 3 ? 0.55 + Math.random() * 0.55 : 1.0 + Math.random() * 1.1;
-        } else if (f.x < dockRect.left + 8 || f.x > dockRect.right - 8 || f.y > dockRect.bottom) {
+          f.holdTimer = level === 3 ? 0.5 + Math.random() * 0.5 : 0.95 + Math.random() * 1.05;
+        } else if (f.x < dockRect.left - 8 || f.x > dockRect.right + 8 || f.y > dockRect.bottom) {
           Object.assign(f, spawnFlake(false));
           continue;
         }
@@ -421,13 +508,13 @@
         f.y = getRidgeClientY(f.x, dockRect);
         if (f.holdTimer <= 0) {
           f.phase = "melting";
-          f.meltTimer = level === 3 ? 0.45 : 0.65;
+          f.meltTimer = level === 3 ? 0.42 : 0.62;
           addSnowDepositAt(f.x, dockRect);
         }
       } else if (f.phase === "melting") {
         f.meltTimer -= dt;
-        const maxMelt = level === 3 ? 0.45 : 0.65;
-        f.y = getRidgeClientY(f.x, dockRect) + (maxMelt - Math.max(0, f.meltTimer)) * 1.2;
+        const maxMelt = level === 3 ? 0.42 : 0.62;
+        f.y = getRidgeClientY(f.x, dockRect) + (maxMelt - Math.max(0, f.meltTimer)) * 0.8;
         f.alpha = Math.max(0, f.baseAlpha * (f.meltTimer / maxMelt));
         if (f.meltTimer <= 0) {
           Object.assign(f, spawnFlake(false));
@@ -443,6 +530,24 @@
       }
     }
 
+    // Ultra-fine wisps falling straight down OUTSIDE the left/right rock shoulders
+    for (let k = edgeDrops.length - 1; k >= 0; k--) {
+      const d = edgeDrops[k];
+      d.vy = Math.min(1.1, d.vy + 0.02 * (dt * 60));
+      d.x += d.vx * (dt * 60);
+      d.y += d.vy * (dt * 60);
+      d.life -= dt * (d.y > dockRect.bottom - 10 ? 2.2 : 0.7);
+      if (d.life <= 0 || d.y > dockRect.bottom + 28) {
+        edgeDrops.splice(k, 1);
+        continue;
+      }
+      ctx.beginPath();
+      ctx.arc(d.x, d.y, d.r, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(147, 197, 253, ${(d.alpha * d.life).toFixed(3)})`;
+      ctx.fill();
+    }
+
+    ctx.restore();
     rafId = requestAnimationFrame(animateSnow);
   }
 
@@ -471,6 +576,7 @@
       }
     } else {
       flakes.length = 0;
+      edgeDrops.length = 0;
       const ctx = snowCanvas.getContext("2d");
       if (ctx) ctx.clearRect(0, 0, vw, vh);
     }
@@ -478,7 +584,6 @@
 
   if (toggleBtn) {
     toggleBtn.addEventListener("click", () => {
-      // Cycle: 1 -> 2 -> 3 -> 0 (Off) -> 1
       level = (level + 1) % 4;
       try { localStorage.setItem(STORAGE_KEY, String(level)); } catch (_) {}
       applyState();

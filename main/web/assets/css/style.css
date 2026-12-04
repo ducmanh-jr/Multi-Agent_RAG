@@ -973,10 +973,10 @@ body {
 
 .winter-snow-cap {
   position: absolute;
-  top: -22px;
-  left: 16px;
-  width: calc(100% - 32px);
-  height: 24px;
+  top: -26px;
+  left: 0;
+  width: 100%;
+  height: 44px;
   pointer-events: none;
   z-index: 3;
 }
