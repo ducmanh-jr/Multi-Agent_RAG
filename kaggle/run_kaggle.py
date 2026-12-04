@@ -151,6 +151,75 @@ def apply_profile_env_defaults(raw_profile: str | None, env: dict | None = None)
     return applied
 
 
+def _open_ssh_fallback_tunnel(port: int = 8000):
+    """Fallback HTTPS tunnel via Pinggy / localhost.run over SSH when Cloudflare returns 429."""
+    import re as _re
+    import shutil as _shutil
+
+    ssh_bin = _shutil.which("ssh")
+    if not ssh_bin:
+        return None, None
+    candidates = [
+        (
+            "pinggy.io",
+            [ssh_bin, "-p", "443", "-o", "StrictHostKeyChecking=no", "-o", "ServerAliveInterval=30", f"-R0:127.0.0.1:{port}", "a.pinggy.io"],
+            _re.compile(r"(https://[a-zA-Z0-9.-]+\.(?:pinggy\.link|pinggy\.io|free\.pinggy\.link))"),
+        ),
+        (
+            "localhost.run",
+            [ssh_bin, "-o", "StrictHostKeyChecking=no", "-o", "ServerAliveInterval=30", "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"],
+            _re.compile(r"(https://[a-zA-Z0-9.-]+\.lhr\.life)"),
+        ),
+    ]
+    for name, cmd, pat in candidates:
+        print(f"    🔄 Thử mở tunnel dự phòng qua {name}...")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                bufsize=1,
+            )
+        except OSError:
+            continue
+        deadline = time.time() + 25.0
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                break
+            line = proc.stdout.readline() if proc.stdout else ""
+            if not line:
+                time.sleep(0.2)
+                continue
+            m = pat.search(line)
+            if m:
+                return m.group(1).rstrip("/"), proc
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    return None, None
+
+
+def _open_ngrok_fallback_tunnel(port: int = 8000):
+    """Optional ngrok fallback when NGROK_AUTHTOKEN is configured."""
+    ngrok_token = os.environ.get("NGROK_AUTHTOKEN", "").strip()
+    if not ngrok_token:
+        return None, None
+    try:
+        from pyngrok import ngrok
+
+        ngrok.set_auth_token(ngrok_token)
+        tun = ngrok.connect(port, "http")
+        url = str(getattr(tun, "public_url", tun) or "").rstrip("/")
+        if url.startswith("https://"):
+            return url, None
+    except Exception:
+        pass
+    return None, None
+
+
 def register_tunnel_with_backend(
     tunnel_url: str,
     inference_token: str,
@@ -820,6 +889,9 @@ def run():
                 if m_url:
                     found = m_url.group(0).rstrip("/")
                     break
+                if "429" in content and "Tunnelstore" in content:
+                    last_err = "Cloudflare 429 Too Many Requests (Tunnelstore)"
+                    break
                 if content.strip():
                     last_err = content.strip().splitlines()[-1]
                 time.sleep(0.4)
@@ -836,9 +908,21 @@ def run():
                 log_file.close()
             except Exception:
                 pass
+            if "429" in last_err:
+                break
             time.sleep(2.0)
         if not tunnel_url:
-            raise RuntimeError(f"Cloudflared HTTP/2 fallback failed after 3 attempts (last: {last_err})")
+            ngrok_url, ngrok_proc = _open_ngrok_fallback_tunnel(port=8000)
+            if ngrok_url:
+                tunnel_url, tunnel_proc = ngrok_url, ngrok_proc
+                print(f"    ✔ Đã mở Tunnel dự phòng qua ngrok: {tunnel_url}", flush=True)
+        if not tunnel_url:
+            ssh_url, ssh_proc = _open_ssh_fallback_tunnel(port=8000)
+            if ssh_url:
+                tunnel_url, tunnel_proc = ssh_url, ssh_proc
+                print(f"    ✔ Đã mở Tunnel dự phòng qua SSH: {tunnel_url}", flush=True)
+        if not tunnel_url:
+            raise RuntimeError(f"All tunnel providers failed (Cloudflare/ngrok/SSH; last: {last_err})")
 
     try:
         with open("/tmp/kaggle_tunnel_url.txt", "w", encoding="utf-8") as uf:
