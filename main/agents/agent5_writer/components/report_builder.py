@@ -1051,9 +1051,17 @@ def build_academic_report(
             header_notes += (
                 f"\n> **Contradiction Notice:** {len(contradicted_claims)} draft assertion(s) conflicted with the source documents and were withheld from verified findings (see Audit Ledger)."
             )
+        if resolved_v_status == VerificationStatus.CONTRADICTED.value:
+            sec1_heading = (
+                f"## {sec_idx}. Verified Findings (Contradicted Draft Assertions Withheld)"
+                if verified_claims
+                else f"## {sec_idx}. Contradiction Notice (No Verified Findings)"
+            )
+        else:
+            sec1_heading = f"## {sec_idx}. Verified Answer & Key Findings"
         report_sections = [
             f"# {_escape_raw_citations(title)}\n\n{header_notes}\n\n---",
-            f"## {sec_idx}. Verified Answer & Key Findings\n{display_summary}",
+            f"{sec1_heading}\n{display_summary}",
         ]
         if gaps_md:
             sec_idx += 1
@@ -1088,9 +1096,17 @@ def build_academic_report(
             header_notes += (
                 f"\n> **Lưu ý Mâu thuẫn Nguồn:** Có {len(contradicted_claims)} nhận định bản nháp mâu thuẫn với tài liệu gốc và đã bị loại khỏi kết quả xác minh (xem Sổ cái Thẩm định)."
             )
+        if resolved_v_status == VerificationStatus.CONTRADICTED.value:
+            sec1_heading = (
+                f"## {sec_idx}. Luận điểm Đã Xác minh (Các nhận định mâu thuẫn đã bị loại trừ)"
+                if verified_claims
+                else f"## {sec_idx}. Thông báo Mâu thuẫn Nguồn (Chưa có luận điểm xác minh)"
+            )
+        else:
+            sec1_heading = f"## {sec_idx}. Nội dung Trả lời & Luận điểm Đã Xác minh"
         report_sections = [
             f"# {_escape_raw_citations(title)}\n\n{header_notes}\n\n---",
-            f"## {sec_idx}. Nội dung Trả lời & Luận điểm Đã Xác minh\n{display_summary}",
+            f"{sec1_heading}\n{display_summary}",
         ]
         if gaps_md:
             sec_idx += 1

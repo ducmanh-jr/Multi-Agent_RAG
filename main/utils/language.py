@@ -22,22 +22,43 @@ from typing import Any, Iterable, Literal, Optional
 
 LanguageCode = Literal["vi", "en"]
 
-# Exact Vietnamese characters (both cases listed explicitly; NEVER use a cross-block Unicode range)
-_VI_UNIQUE_CHARS = (
-    "ăằắẳẵặâầấẩẫậđêềếểễệôồốổỗộơờớởỡợưừứửữự"
-    "ảãạẻẽẹỉĩịỏõọủũụỳýỷỹỵ"
-    "ĂẰẮẲẴẶÂẦẤẨẪẬĐÊỀẾỂỄỆÔỒỐỔỖỘƠỜỚỞỠỢƯỪỨỬỮỰ"
-    "ẢÃẠẺẼẸỈĨỊỎÕỌỦŨỤỲÝỶỸỴ"
+# Strictly Vietnamese-exclusive characters (ZERO overlap with Portuguese, French, Spanish, or German):
+#   - Breve (ă), barred-d (đ), horn (ơ, ư) + all tone combinations
+#   - Stacked circumflex + tone (ầ..ậ, ề..ệ, ồ..ộ) — Romance languages only have bare â/ê/ô
+#   - Hook-above (hỏi: ả, ẻ, ỉ, ỏ, ủ, ỷ) and dot-below (nặng: ạ, ẹ, ị, ọ, ụ, ỵ)
+#   - Tilde on e/i/u/y (ẽ, ĩ, ũ, ỹ) — Portuguese only uses ã/õ, never ẽ/ĩ/ũ/ỹ
+_VI_STRICT_UNIQUE_CHARS = (
+    "ăằắẳẵặđơờớởỡợưừứửữự"
+    "ầấẩẫậềếểễệồốổỗộ"
+    "ảạẻẽẹỉĩịỏọủũụỳỷỹỵ"
+    "ĂẰẮẲẴẶĐƠỜỚỞỠỢƯỪỨỬỮỰ"
+    "ẦẤẨẪẬỀẾỂỄỆỒỐỔỖỘ"
+    "ẢẠẺẼẸỈĨỊỎỌỦŨỤỲỶỸỴ"
 )
-_VI_SHARED_ACCENT_CHARS = "àáèéìíòóùúÀÁÈÉÌÍÒÓÙÚ"
-_VI_ALL_DIACRITIC_CHARS = _VI_UNIQUE_CHARS + _VI_SHARED_ACCENT_CHARS
+# Backwards-compatible alias kept for any external callers importing `_VI_UNIQUE_CHARS`
+_VI_UNIQUE_CHARS = _VI_STRICT_UNIQUE_CHARS
+# Characters shared with Portuguese/French/Spanish/Czech (e.g. São, Inflação, Política, rôle, café)
+_VI_SHARED_ACCENT_CHARS = "àáâãèéêìíòóôõùúýÀÁÂÃÈÉÊÌÍÒÓÔÕÙÚÝ"
+_VI_ALL_DIACRITIC_CHARS = _VI_STRICT_UNIQUE_CHARS + _VI_SHARED_ACCENT_CHARS
 
-VI_UNIQUE_DIACRITIC_RE = re.compile(
-    f"[{_VI_UNIQUE_CHARS}]|[A-Za-z][\u0309\u0303\u0323\u031b]"
+VI_STRICT_UNIQUE_RE = re.compile(
+    f"[{_VI_STRICT_UNIQUE_CHARS}]|[A-Za-z][\u0309\u0323\u031b]|[EeIiUuYy]\u0303"
 )
+VI_UNIQUE_DIACRITIC_RE = VI_STRICT_UNIQUE_RE
 VI_ANY_DIACRITIC_RE = re.compile(
-    f"[{_VI_ALL_DIACRITIC_CHARS}]|[A-Za-z][\u0300\u0301\u0309\u0303\u0323\u031b]"
+    f"[{_VI_ALL_DIACRITIC_CHARS}]|[A-Za-z][\u0300\u0301\u0302\u0309\u0303\u0323\u031b]"
 )
+_EUROPEAN_NON_VI_RE = re.compile(
+    r"[çÇñÑäöüÄÖÜßøØåÅłŁžŽšŠčČřŘ]|\b(?:são|não|ção|ções|monetária|inflação|política|relatório|econômic\w*)\b",
+    re.IGNORECASE,
+)
+_VI_ACCENTED_OR_CORE_FUNCTION_WORDS = frozenset({
+    "là", "gì", "của", "không", "được", "trong", "này", "những", "các", "với",
+    "cho", "về", "từ", "khi", "theo", "như", "nào", "bao", "nhiêu", "đạt",
+    "tại", "bởi", "và", "hoặc", "hay", "có", "đã", "đang", "sẽ", "trên", "dưới",
+    "la", "gi", "cua", "khong", "duoc", "trong", "nay", "nhung", "cac", "voi",
+    "cho", "ve", "tu", "khi", "theo", "nhu", "nao", "bao", "nhieu", "dat",
+})
 
 # Common European loanwords in English academic prose that carry grave/acute accents
 _EUROPEAN_LOANWORDS = frozenset({
@@ -97,22 +118,32 @@ _EXPLICIT_ANSWER_VI_RE = re.compile(
 
 
 def has_vietnamese_diacritics(text: str) -> bool:
-    """True when `text` contains genuine Vietnamese diacritics (excluding European loanwords)."""
+    """True when `text` contains genuine Vietnamese diacritics (excluding European/Portuguese words)."""
     if not text:
         return False
     nfc = unicodedata.normalize("NFC", text)
-    if VI_UNIQUE_DIACRITIC_RE.search(nfc):
+    if VI_STRICT_UNIQUE_RE.search(nfc):
         return True
     if not VI_ANY_DIACRITIC_RE.search(nfc):
         return False
-    # Only grave/acute accents found: check they aren't solely European loanwords like 'café'
+    if _EUROPEAN_NON_VI_RE.search(nfc):
+        return False
+    # Only shared Romance/European accents found (à, á, â, ã, ê, ô, õ, ...):
+    # require non-loanword tokens corroborated by Vietnamese lexical cues or absence of Romance cues.
     accented_tokens = [
         tok.lower()
         for tok in re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ]+", nfc)
         if VI_ANY_DIACRITIC_RE.search(tok)
     ]
     non_loan = [tok for tok in accented_tokens if tok not in _EUROPEAN_LOANWORDS]
-    return bool(non_loan)
+    if not non_loan:
+        return False
+    lower_words = set(re.findall(r"[a-zà-ỹ]+", nfc.lower()))
+    if lower_words & _VI_ACCENTED_OR_CORE_FUNCTION_WORDS:
+        return True
+    # Single short Vietnamese accented word without English/Portuguese prose
+    en_hits = sum(1 for w in re.findall(r"[a-z]+", nfc.lower()) if w in _ENGLISH_FUNCTION_WORDS)
+    return en_hits == 0 and len(re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ]+", nfc)) <= 4
 
 
 def normalize_language_code(value: Any) -> Optional[LanguageCode]:
@@ -163,11 +194,9 @@ def detect_language(text: str, *, default: LanguageCode = "en") -> LanguageCode:
     ):
         return "vi"
 
-    if VI_UNIQUE_DIACRITIC_RE.search(cleaned):
-        return "vi"
-
     ascii_words = re.findall(r"[a-z]+", cleaned.lower())
     joined_ascii = " ".join(ascii_words)
+    lower_words = re.findall(r"[a-zà-ỹ]+", cleaned.lower())
 
     phrase_hits = sum(
         1
@@ -175,11 +204,26 @@ def detect_language(text: str, *, default: LanguageCode = "en") -> LanguageCode:
         if re.search(rf"(?<![a-z]){re.escape(phrase)}(?![a-z])", joined_ascii)
     )
     vi_word_hits = sum(1 for w in ascii_words if w in _UNACCENTED_VI_WORDS)
+    vi_core_hits = sum(1 for w in lower_words if w in _VI_ACCENTED_OR_CORE_FUNCTION_WORDS)
     en_word_hits = sum(1 for w in ascii_words if w in _ENGLISH_FUNCTION_WORDS)
 
+    strict_vi_hits = len(VI_STRICT_UNIQUE_RE.findall(cleaned))
+    if strict_vi_hits >= 1:
+        # Short queries/sentences with any strict Vietnamese character are unambiguously Vietnamese.
+        # On long English passages (> 25 ASCII words), require >= 3 strict chars or non-trivial VI lexical density
+        # so a single Vietnamese author surname in an English bibliography cannot flip the whole chunk.
+        if len(ascii_words) <= 25:
+            return "vi"
+        if (
+            strict_vi_hits >= 3
+            and (en_word_hits < 6 or strict_vi_hits >= en_word_hits * 0.4 or vi_core_hits >= 2 or phrase_hits >= 1)
+        ):
+            return "vi"
+
     if has_vietnamese_diacritics(cleaned):
-        # Shared acute/grave accents: confirm with VI words or absence of dominant English prose
-        if vi_word_hits >= 1 or phrase_hits >= 1 or en_word_hits == 0:
+        # Shared accents (à, á, â, ã, ê, ô, õ): never override Portuguese/Romance prose;
+        # require genuine Vietnamese lexical cues outnumbering English function words.
+        if (vi_core_hits >= 1 or vi_word_hits >= 1 or phrase_hits >= 1) and (vi_core_hits + vi_word_hits + phrase_hits * 2) > en_word_hits:
             return "vi"
 
     if phrase_hits >= 1 and phrase_hits * 2 + vi_word_hits > en_word_hits:
@@ -220,9 +264,10 @@ def detect_corpus_language(
         return default
     combined = "\n".join(samples)
     nfc = unicodedata.normalize("NFC", combined)
-    vi_unique_count = len(VI_UNIQUE_DIACRITIC_RE.findall(nfc))
+    vi_unique_count = len(VI_STRICT_UNIQUE_RE.findall(nfc))
     alpha_count = max(1, len(re.findall(r"[A-Za-zÀ-ỹ]", nfc)))
-    if vi_unique_count >= 10 and (vi_unique_count / alpha_count) >= 0.015:
+    en_word_hits = sum(1 for w in re.findall(r"[a-z]+", nfc.lower()) if w in _ENGLISH_FUNCTION_WORDS)
+    if vi_unique_count >= 10 and (vi_unique_count / alpha_count) >= 0.015 and vi_unique_count > en_word_hits * 0.5:
         return "vi"
     vi_votes = sum(1 for s in samples if detect_language(s, default="en") == "vi")
     return "vi" if (vi_votes / len(samples)) >= 0.4 else "en"
@@ -273,8 +318,6 @@ def localized_status_message(
 
     if lang == "en":
         if key == "NOT_FOUND_IN_DOCUMENT":
-            if clean_q:
-                return f'Based on the selected documents, information about "{clean_q}" is not mentioned in the provided sources.'
             return "Based on the selected documents, the requested information is not mentioned in the provided sources."
         if key == "CLARIFICATION_NEEDED":
             return "Please specify which document, section, or evaluation condition you would like clarified."
@@ -294,8 +337,6 @@ def localized_status_message(
 
     # Vietnamese ("vi")
     if key == "NOT_FOUND_IN_DOCUMENT":
-        if clean_q:
-            return f'Dựa trên các tài liệu đã chọn, thông tin về "{clean_q}" không được đề cập.'
         return "Dựa trên các tài liệu đã chọn, thông tin được hỏi không được đề cập."
     if key == "CLARIFICATION_NEEDED":
         return "Vui lòng cho biết tài liệu hoặc khía cạnh cần làm rõ."

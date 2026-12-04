@@ -597,13 +597,15 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
                     missing_values = [str(d_res.get("reason") or "invalid_derivation")]
 
         status = "verified"
+        conflict_reason = ""
         if not evidence_ids or missing_link:
             status = "unresolved_evidence"
         elif cited_spans:
-            sem_ok, _, _ = check_sentence_entailment_guards(text, combined_quotes)
-            math_ok, _ = check_math_and_domain_consistency(text, combined_quotes)
+            sem_ok, _, sem_reason = check_sentence_entailment_guards(text, combined_quotes)
+            math_ok, math_reason = check_math_and_domain_consistency(text, combined_quotes)
             if not sem_ok or not math_ok:
                 status = "semantic_or_math_conflict"
+                conflict_reason = (sem_reason if not sem_ok else math_reason) or status
             elif missing_values:
                 status = "missing_numeric_evidence"
 
@@ -612,6 +614,8 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
             "evidence_ids": evidence_ids if status == "verified" else [],
             "missing_values": missing_values,
         }
+        if conflict_reason:
+            entry["reason"] = conflict_reason
         if derived_audit_info is not None and derived_audit_info.get("passed") and status == "verified":
             entry["claim_type"] = "derived_claim"
             entry["computed_value"] = derived_audit_info.get("computed_value")
@@ -702,30 +706,71 @@ def write_with_citation_audit(
 ) -> dict[str, Any]:
     audit = audit_claim_citations(state)
     writer_state = state.copy()
-    # Never expose raw unverified source_units to Writer; Writer operates strictly on audited claims & spans
+    # Never expose raw unverified source_units to Writer; Writer operates strictly on audited claims & spans.
+    # Enforce Option A publication invariant:
+    #   - `writer_state["verified_claims"]` contains ONLY audit-approved claims.
+    #   - Claims failing `semantic_or_math_conflict` move out of `verified_claims` into `rejected_claims` (`status="CONTRADICT"`).
+    #   - Non-conflict audit drops (`missing_numeric_evidence`, `unresolved_evidence`, etc.) move into `unverified_claims`.
     writer_state["source_units"] = []
-    writer_state["verified_claims"] = []
     approved_claims: list[dict[str, Any]] = []
     audit_dropped_ids: list[str] = []
     audit_conflict_ids: list[str] = []
+    audit_rejected_claims: list[dict[str, Any]] = []
+    audit_unverified_claims: list[dict[str, Any]] = []
+
     for position, claim in enumerate(state.get("verified_claims") or [], start=1):
-        if isinstance(claim, dict):
-            cid = published_claim_id(claim, position)
-            check = audit["claims"].get(cid, {})
-            ev_ids = check.get("evidence_ids", [])
-            claim = {**claim, "evidence_ids": ev_ids}
-            if check.get("status") == "verified" and ev_ids:
-                approved_claims.append(claim)
-            else:
-                audit_dropped_ids.append(cid)
-                if check.get("status") == "semantic_or_math_conflict":
-                    audit_conflict_ids.append(cid)
-        writer_state["verified_claims"].append(claim)
+        if not isinstance(claim, dict):
+            continue
+        cid = published_claim_id(claim, position)
+        check = audit["claims"].get(cid, {})
+        ev_ids = check.get("evidence_ids", [])
+        status_code = str(check.get("status") or "").strip()
+        if status_code == "verified" and ev_ids:
+            approved_claims.append({**claim, "evidence_ids": ev_ids})
+            continue
+
+        audit_dropped_ids.append(cid)
+        missing_vals = check.get("missing_values") or []
+        detail_bits: list[str] = []
+        if check.get("reason"):
+            detail_bits.append(str(check["reason"]))
+        if missing_vals:
+            detail_bits.append(f"unmatched_values={missing_vals}")
+        reason_str = "; ".join(detail_bits) if detail_bits else (status_code or "citation_audit_failed")
+
+        if status_code == "semantic_or_math_conflict":
+            audit_conflict_ids.append(cid)
+            audit_rejected_claims.append(
+                {
+                    **claim,
+                    "id": cid,
+                    "evidence_ids": [],
+                    "status": "CONTRADICT",
+                    "audit_status": status_code,
+                    "reason": f"Citation audit conflict: {reason_str}",
+                }
+            )
+        else:
+            audit_unverified_claims.append(
+                {
+                    **claim,
+                    "id": cid,
+                    "evidence_ids": [],
+                    "status": "UNVERIFIED",
+                    "audit_status": status_code or "unresolved_evidence",
+                    "reason": f"Citation audit dropped: {reason_str}",
+                }
+            )
+
+    raw_rejected = list(state.get("rejected_claims") or [])
+    raw_unverified = list(state.get("unverified_claims") or [])
+    writer_state["verified_claims"] = list(approved_claims)
+    writer_state["rejected_claims"] = [*raw_rejected, *audit_rejected_claims]
+    writer_state["unverified_claims"] = [*raw_unverified, *audit_unverified_claims]
 
     audit["audit_dropped_claim_ids"] = list(audit_dropped_ids)
     audit["audit_conflict_claim_ids"] = list(audit_conflict_ids)
 
-    raw_rejected = list(state.get("rejected_claims") or [])
     state_contradicted = sum(
         1 for r in raw_rejected
         if isinstance(r, dict) and str(r.get("status") or "").strip().lower() in {"contradict", "contradicted", "refuted"}
@@ -879,6 +924,9 @@ def write_with_citation_audit(
     if isinstance(report_data, dict):
         report_data["verification_status"] = result["verification_status"]
         report_data["verification_summary"] = final_v_summary
+    result["verified_claims"] = list(approved_claims)
+    result["rejected_claims"] = list(writer_state["rejected_claims"])
+    result["unverified_claims"] = list(writer_state["unverified_claims"])
     audit["verification_status"] = result["verification_status"]
 
     result["reasoning_trace"] = [
