@@ -7429,7 +7429,7 @@ def test_wave23_session_switch_auto_pdf_sync_and_caching():
     index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
 
     assert '"Cache-Control": "private, max-age=3600"' in app_py
-    assert re.search(r"app\.js\?v=202612\d+_wave2[3-9]", index_html)
+    assert re.search(r"app\.js\?v=202612\d+_wave(?:2[3-9]|3\d)", index_html)
 
     assert "const sessionDetailCache = new Map();" in app_js
     assert "activeSessionAbortController" in app_js
@@ -7467,8 +7467,8 @@ def test_wave24_continuous_multipage_pdf_viewer_and_citation_only_navigation():
     assert 'id="pdfPagesStack"' in index_html
     assert 'id="pdfPageWrapper"' in index_html
     assert 'id="pdfHighlightLayer"' in index_html
-    assert re.search(r"app\.js\?v=202612\d+_wave2[4-9]", index_html)
-    assert "style.css?v=20261202_wave24" in index_html
+    assert re.search(r"app\.js\?v=202612\d+_wave(?:2[4-9]|3\d)", index_html)
+    assert re.search(r"style\.css\?v=202612\d+_(?:wave2[4-9]|v\d+)", index_html)
 
     assert ".pdf-pages-stack" in style_css
     assert ".pdf-page-wrapper" in style_css
@@ -7506,8 +7506,8 @@ def test_wave25_agent_motion_studio_and_pdf_overlay_contract():
 
     # Asset wiring & DOM structure
     import re
-    assert re.search(r"agent-motion\.css\?v=202612\d+_wave2[5-9]", index_html)
-    assert re.search(r"agent-motion\.js\?v=202612\d+_wave2[5-9]", index_html)
+    assert re.search(r"agent-motion\.css\?v=202612\d+_wave(?:2[5-9]|3\d)", index_html)
+    assert re.search(r"agent-motion\.js\?v=202612\d+_wave(?:2[5-9]|3\d)", index_html)
     assert 'id="agentMotionView"' in index_html
     assert 'data-workspace-view="research"' in index_html
     assert 'data-workspace-view="motion"' in index_html
@@ -7833,9 +7833,10 @@ def test_wave29_theatre_multipage_overview_minimap_and_agent_camera_follow():
         'id="theatreOffscreenBottom"',
         'id="theatreMinimapRail"',
         'id="theatreMinimapTrack"',
-        "v=20261203_wave29",
     ):
         assert token in index_html, f"Missing Wave 29 HTML token: {token}"
+    import re
+    assert re.search(r"agent-motion\.js\?v=202612\d+_wave(?:29|3\d)", index_html)
 
     # 2. CSS Multi-page overview grid, Agent Bar, Offscreen Pills & Minimap Rail
     for css_tok in (
