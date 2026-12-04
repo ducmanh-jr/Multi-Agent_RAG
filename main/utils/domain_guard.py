@@ -706,7 +706,13 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
     doc_is_vietnamese = detect_corpus_language(source_units, default="en") == "vi"
 
     # 1. Check quoted entities FIRST: if user explicitly probes quoted entities absent from document
-    quotes = re.findall(r"[\"\'\`“](.*?)[\"\'\`”]", clean_q)
+    # Match paired double/smart/backtick quotes or whitespace-delimited single quotes
+    # (never math primes like O', IHO' or apostrophes).
+    quotes: list[str] = []
+    quotes.extend(re.findall(r'"([^"\n]{3,80})"', clean_q))
+    quotes.extend(re.findall(r'“([^”\n]{3,80})”', clean_q))
+    quotes.extend(re.findall(r'`([^`\n]{3,80})`', clean_q))
+    quotes.extend(re.findall(r"(?:^|\s)'([^'\n]{3,60})'(?=$|[\s.,;:!?])", clean_q))
     substantive_quotes = [q.strip() for q in quotes if len(q.strip()) >= 3]
     if not doc_is_vietnamese:
         # On an English document, a Vietnamese translated concept in quotes (e.g. 'tính điển hình', 'tinh thần đồng đội')
@@ -829,6 +835,15 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
             if found_contiguous:
                 break
         if not found_contiguous:
+            is_doc_structural_query = bool(
+                re.search(
+                    r"\b(?:trang|page|bảng|table|hình|figure|mục|phần|section)\s*\d+\b",
+                    clean_q,
+                    re.IGNORECASE,
+                )
+            )
+            if is_doc_structural_query:
+                return False, "doc_structural_in_domain"
             return True, f"no_core_subject_matched: {phrases[:4]}"
 
     return False, "in_domain"

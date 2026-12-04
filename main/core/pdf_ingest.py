@@ -1207,13 +1207,32 @@ def extract_page_tables_sharded(
 
             merged_headers = []
             col_units = []
+            r0 = [(header_rows[0][i] if i < len(header_rows[0]) else "").strip() for i in range(ncols)]
+            r1 = [(header_rows[1][i] if len(header_rows) > 1 and i < len(header_rows[1]) else "").strip() for i in range(ncols)]
+            has_grouped_top_header = (
+                len(header_rows) == 2
+                and any(not cell for cell in r0)
+                and sum(1 for cell in r1 if cell and not re.match(r"^\d[\d\s.,]*$", cell)) >= max(2, ncols - 2)
+            )
             for col_i in range(ncols):
-                h_parts = []
-                for hr in header_rows:
-                    val = hr[col_i] if col_i < len(hr) else ""
-                    if val and val not in h_parts:
-                        h_parts.append(val)
-                col_name = " / ".join(h_parts) if h_parts else f"Col_{col_i + 1}"
+                if has_grouped_top_header:
+                    grp = r0[col_i]
+                    if not grp and col_i + 1 < ncols and r0[col_i + 1] and r1[col_i]:
+                        grp = r0[col_i + 1]
+                    elif not grp and col_i > 0 and r0[col_i - 1] and r1[col_i]:
+                        grp = r0[col_i - 1]
+                    sub = r1[col_i]
+                    if grp and sub and grp != sub:
+                        col_name = f"{grp} ({sub})"
+                    else:
+                        col_name = grp or sub or f"Col_{col_i + 1}"
+                else:
+                    h_parts = []
+                    for hr in header_rows:
+                        val = hr[col_i] if col_i < len(hr) else ""
+                        if val and val not in h_parts:
+                            h_parts.append(val)
+                    col_name = " / ".join(h_parts) if h_parts else f"Col_{col_i + 1}"
                 merged_headers.append(col_name)
                 u_match = _UNIT_IN_HEADER_RE.search(col_name)
                 col_units.append((u_match.group(1) or u_match.group(2) or "").strip() if u_match else "")

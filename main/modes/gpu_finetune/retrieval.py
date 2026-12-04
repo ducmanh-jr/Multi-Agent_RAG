@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from typing import Any
 
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
@@ -217,6 +218,39 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                 dense_trace = {"status": "used", "model": self.settings.EMBEDDING_MODEL, "revision": revision}
         if not fused_docs and active_pool:
             fused_docs = active_pool[:candidate_limit]
+
+        # Explicit Table N / Bảng N pinning & same-page continuation expansion (ported from main)
+        if pdf_chunks and fused_docs:
+            explicit_table_nums = re.findall(r"\b(?:bảng|table|tab\.?)\s*(\d+)\b", effective_query, re.IGNORECASE)
+            if explicit_table_nums:
+                pinned: list[dict[str, Any]] = []
+                pinned_pages: set[int] = set()
+                for tnum in explicit_table_nums:
+                    tpat = re.compile(rf"\b(?:bảng|table|tab\.?)\s*{re.escape(tnum)}\b", re.IGNORECASE)
+                    for ch in pdf_chunks:
+                        ch_txt = str(ch.get("text") or ch.get("content") or "")
+                        if tpat.search(ch_txt):
+                            pinned.append(ch)
+                            if ch.get("page_no"):
+                                pinned_pages.add(int(ch["page_no"]))
+                if pinned:
+                    existing_ids = {d.get("id") for d in pinned}
+                    fused_docs = pinned + [d for d in fused_docs if d.get("id") not in existing_ids]
+                    self.logger.info(
+                        f"[GPU Finetune Retrieval] Pinned {len(pinned)} table chunks from pages {sorted(pinned_pages)}"
+                    )
+            elif not self.page_diverse:
+                top_page = int(fused_docs[0].get("page_no") or 0)
+                if top_page > 0:
+                    same_page_chunks = [c for c in pdf_chunks if int(c.get("page_no") or 0) == top_page]
+                    if len(same_page_chunks) > 1:
+                        same_ids = {c.get("id") for c in same_page_chunks}
+                        fused_docs = same_page_chunks + [d for d in fused_docs if d.get("id") not in same_ids]
+                        top_k = max(top_k, len(same_page_chunks) + 3)
+                        self.logger.info(
+                            f"[GPU Finetune Retrieval] Expanded {len(same_page_chunks)} same-page chunks from top page {top_page}"
+                        )
+
         # Before page-diversity deduplication, ensure structured table/equation/figure chunks
         # win their page's primary slot over unstructured plain-text page dumps!
         if any(
