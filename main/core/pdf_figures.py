@@ -118,6 +118,112 @@ def _closest_caption(box, captions):
     return best[1] if best is not None else None
 
 
+def _longest_true_run(arr1d) -> int:
+    import numpy as np
+    if not arr1d.any():
+        return 0
+    padded = np.concatenate(([False], arr1d, [False]))
+    diffs = np.diff(padded.astype(np.int8))
+    starts = np.where(diffs == 1)[0]
+    ends = np.where(diffs == -1)[0]
+    return int((ends - starts).max()) if len(starts) else 0
+
+
+def _detect_scanned_diagram_boxes(page, bounds: fitz.Rect) -> list[fitz.Rect]:
+    """Locate clean geometric diagram sub-regions on a scanned page (2-column & multi-figure aware)."""
+    try:
+        import numpy as np
+
+        pix = page.get_pixmap(dpi=72, alpha=False)
+        arr = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+        if pix.n >= 3:
+            rgb = arr[:, :, :3].astype(np.int16)
+            colored = (np.max(rgb, axis=2) - np.min(rgb, axis=2)) > 18
+            dark = np.min(rgb, axis=2) < 200
+            mask = colored if int(colored.sum()) > 150 else dark
+        else:
+            mask = arr[:, :, 0] < 200
+
+        mx, my = max(4, int(pix.width * 0.04)), max(4, int(pix.height * 0.04))
+        mask[:my, :] = False
+        mask[-my:, :] = False
+        mask[:, :mx] = False
+        mask[:, -mx:] = False
+
+        gx0, gx1 = int(pix.width * 0.45), int(pix.width * 0.55)
+        col_sums = mask.sum(axis=0)
+        mid_x = gx0 + int(np.argmin(col_sums[gx0:gx1])) if gx1 > gx0 else pix.width // 2
+        col_ranges = (
+            [(mx, mid_x), (mid_x, pix.width - mx)]
+            if int(col_sums[mid_x]) <= 12
+            else [(mx, pix.width - mx)]
+        )
+
+        sx = bounds.width / float(pix.width)
+        sy = bounds.height / float(pix.height)
+        rects: list[fitz.Rect] = []
+        pad = 6.0
+
+        for cx0, cx1 in col_ranges:
+            sub = mask[:, cx0:cx1]
+            row_runs = np.array([_longest_true_run(sub[y, :]) for y in range(pix.height)])
+            row_has_ink = sub.sum(axis=1) >= 2
+            bridged = row_has_ink.copy()
+            last_true = -1
+            for y in range(len(row_has_ink)):
+                if row_has_ink[y]:
+                    if last_true != -1 and 0 < (y - last_true) <= 8:
+                        bridged[last_true : y + 1] = True
+                    last_true = y
+
+            y = 0
+            while y < len(bridged):
+                if bridged[y]:
+                    y0 = y
+                    while y < len(bridged) and bridged[y]:
+                        y += 1
+                    y1 = y
+                    if (y1 - y0) >= 28:
+                        band_sub = sub[y0:y1, :]
+                        col_runs = np.array([_longest_true_run(band_sub[:, x]) for x in range(band_sub.shape[1])])
+                        tall_xs = np.where(col_runs >= 22)[0]
+                        geom_mask = row_runs[y0:y1] >= 18
+                        if len(tall_xs) > 0:
+                            geom_mask = geom_mask | band_sub[:, tall_xs].any(axis=1)
+                        geom_rows = np.where(geom_mask)[0]
+                        max_h = int(row_runs[y0:y1].max()) if y1 > y0 else 0
+                        max_v = int(col_runs.max()) if len(col_runs) else 0
+                        if len(geom_rows) >= 1 and (max_h >= 40 or max_v >= 28):
+                            gy0 = max(y0, y0 + int(geom_rows[0]) - 10)
+                            gy1 = min(y1, y0 + int(geom_rows[-1]) + 12)
+                            if gy0 >= int(pix.height * 0.88) and max_v < 24:
+                                continue
+                            if 28 <= (gy1 - gy0) <= int(pix.height * 0.72):
+                                cols = np.where(sub[gy0:gy1, :].any(axis=0))[0]
+                                if len(cols) > 0:
+                                    x0, x1 = cx0 + int(cols[0]), cx0 + int(cols[-1]) + 1
+                                    w = x1 - x0
+                                    if w >= 50 and (w * (gy1 - gy0)) < 0.72 * pix.width * pix.height:
+                                        rect = fitz.Rect(
+                                            bounds.x0 + max(0.0, x0 * sx - pad),
+                                            bounds.y0 + max(0.0, gy0 * sy - pad),
+                                            bounds.x0 + min(bounds.width, x1 * sx + pad),
+                                            bounds.y0 + min(bounds.height, gy1 * sy + 14.0),
+                                        )
+                                        if rect.get_area() > 0:
+                                            rects.append(rect)
+                else:
+                    y += 1
+        return rects[:4]
+    except Exception:
+        return []
+
+
+def _detect_scanned_diagram_box(page, bounds: fitz.Rect) -> fitz.Rect | None:
+    boxes = _detect_scanned_diagram_boxes(page, bounds)
+    return boxes[0] if boxes else None
+
+
 def _page_figures(page):
     bounds = page.rect * page.derotation_matrix
     blocks = _text_blocks(page)
@@ -197,8 +303,18 @@ def _page_figures(page):
                     changed = True
 
     if not groups and full_images:
-        # A full-page scan has no reliable intra-page figure boundary.
-        groups[("scan", 0)] = [max(full_images, key=lambda box: box.get_area()), "scan"]
+        # Crop clean intra-page geometric diagrams on standard unrotated full-page scans
+        # (preserve full-page pixels on small/rotated scan pages to respect rotation/bounds contracts).
+        cropped_list = (
+            _detect_scanned_diagram_boxes(page, bounds)
+            if (int(getattr(page, "rotation", 0) or 0) == 0 and bounds.width >= 350 and bounds.height >= 450)
+            else []
+        )
+        if cropped_list:
+            for idx, box in enumerate(cropped_list):
+                groups[("scan", idx)] = [box, "scan"]
+        else:
+            groups[("scan", 0)] = [max(full_images, key=lambda box: box.get_area()), "scan"]
 
     figures = []
     for (group_type, index), (box, kind) in groups.items():
