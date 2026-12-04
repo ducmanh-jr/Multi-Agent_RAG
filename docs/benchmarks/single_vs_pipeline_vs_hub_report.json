@@ -17,61 +17,61 @@
   "summary": {
     "single_agent_basic": {
       "task_count": 20,
-      "evidence_recall": 0.925,
-      "document_coverage": 0.9583,
+      "evidence_recall": 0.9125,
+      "document_coverage": 0.9292,
       "citation_precision": 0.8,
-      "claim_verification_accuracy": 0.7625,
+      "claim_verification_accuracy": 0.7562,
       "hallucination_rate": 0.2,
-      "task_success_rate": 0.65,
+      "task_success_rate": 0.55,
       "handoffs_total": 0,
       "handoffs_productive": 0,
       "handoff_efficiency": 1.0,
-      "latency_avg_ms": 16.18,
-      "latency_p95_ms": 29.69,
-      "total_tokens_est": 9413,
+      "latency_avg_ms": 17.47,
+      "latency_p95_ms": 26.83,
+      "total_tokens_est": 9585,
       "tokens_by_agent_est": {
-        "single_agent": 9413
+        "single_agent": 9585
       }
     },
     "single_agent_verified": {
       "task_count": 20,
-      "evidence_recall": 0.925,
-      "document_coverage": 0.9583,
+      "evidence_recall": 0.9125,
+      "document_coverage": 0.9292,
       "citation_precision": 1.0,
-      "claim_verification_accuracy": 0.9625,
+      "claim_verification_accuracy": 0.9562,
       "hallucination_rate": 0.0,
-      "task_success_rate": 0.85,
+      "task_success_rate": 0.75,
       "handoffs_total": 0,
       "handoffs_productive": 0,
       "handoff_efficiency": 1.0,
-      "latency_avg_ms": 11.99,
-      "latency_p95_ms": 17.27,
-      "total_tokens_est": 17359,
+      "latency_avg_ms": 13.92,
+      "latency_p95_ms": 22.2,
+      "total_tokens_est": 17669,
       "tokens_by_agent_est": {
-        "single_agent": 9413,
-        "fact_checker": 7946
+        "single_agent": 9585,
+        "fact_checker": 8084
       }
     },
     "multi_agent_pipeline": {
       "task_count": 20,
-      "evidence_recall": 0.9667,
-      "document_coverage": 0.9667,
+      "evidence_recall": 0.9625,
+      "document_coverage": 0.975,
       "citation_precision": 1.0,
-      "claim_verification_accuracy": 0.9833,
+      "claim_verification_accuracy": 0.9812,
       "hallucination_rate": 0.0,
-      "task_success_rate": 0.9,
+      "task_success_rate": 0.95,
       "handoffs_total": 0,
       "handoffs_productive": 0,
       "handoff_efficiency": 1.0,
-      "latency_avg_ms": 101.12,
-      "latency_p95_ms": 142.7,
-      "total_tokens_est": 27840,
+      "latency_avg_ms": 90.13,
+      "latency_p95_ms": 106.54,
+      "total_tokens_est": 26643,
       "tokens_by_agent_est": {
-        "retrieval": 6911,
-        "reader": 6470,
-        "summarizer": 5142,
-        "fact_checker": 4808,
-        "writer": 4509
+        "retrieval": 6633,
+        "reader": 6192,
+        "summarizer": 4925,
+        "fact_checker": 4600,
+        "writer": 4293
       }
     },
     "multi_agent_hub": {
@@ -85,15 +85,15 @@
       "handoffs_total": 4,
       "handoffs_productive": 4,
       "handoff_efficiency": 1.0,
-      "latency_avg_ms": 93.77,
-      "latency_p95_ms": 159.24,
-      "total_tokens_est": 34015,
+      "latency_avg_ms": 99.67,
+      "latency_p95_ms": 142.42,
+      "total_tokens_est": 33815,
       "tokens_by_agent_est": {
-        "retrieval": 8851,
-        "reader": 6535,
-        "summarizer": 5737,
-        "fact_checker": 5352,
-        "writer": 4370,
+        "retrieval": 8770,
+        "reader": 6604,
+        "summarizer": 5676,
+        "fact_checker": 5288,
+        "writer": 4307,
         "supervisor": 3170
       }
     }
@@ -111,8 +111,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 15.56,
-        "latency_p95_ms": 29.69,
+        "latency_avg_ms": 17.03,
+        "latency_p95_ms": 32.26,
         "total_tokens_est": 1850,
         "tokens_by_agent_est": {
           "single_agent": 1850
@@ -129,8 +129,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 7.85,
-        "latency_p95_ms": 9.91,
+        "latency_avg_ms": 9.08,
+        "latency_p95_ms": 10.83,
         "total_tokens_est": 3535,
         "tokens_by_agent_est": {
           "single_agent": 1850,
@@ -148,8 +148,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 176.23,
-        "latency_p95_ms": 530.89,
+        "latency_avg_ms": 167.79,
+        "latency_p95_ms": 501.64,
         "total_tokens_est": 4438,
         "tokens_by_agent_est": {
           "retrieval": 980,
@@ -170,8 +170,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 72.55,
-        "latency_p95_ms": 105.14,
+        "latency_avg_ms": 75.66,
+        "latency_p95_ms": 96.64,
         "total_tokens_est": 4977,
         "tokens_by_agent_est": {
           "retrieval": 980,
@@ -186,61 +186,61 @@
     "multi_doc_synthesis": {
       "single_agent_basic": {
         "task_count": 6,
-        "evidence_recall": 0.8333,
-        "document_coverage": 0.9445,
+        "evidence_recall": 0.7917,
+        "document_coverage": 0.8472,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.9167,
+        "claim_verification_accuracy": 0.8958,
         "hallucination_rate": 0.0,
-        "task_success_rate": 0.6667,
+        "task_success_rate": 0.3333,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 17.23,
-        "latency_p95_ms": 20.5,
-        "total_tokens_est": 3279,
+        "latency_avg_ms": 22.24,
+        "latency_p95_ms": 26.83,
+        "total_tokens_est": 3451,
         "tokens_by_agent_est": {
-          "single_agent": 3279
+          "single_agent": 3451
         }
       },
       "single_agent_verified": {
         "task_count": 6,
-        "evidence_recall": 0.8333,
-        "document_coverage": 0.9445,
+        "evidence_recall": 0.7917,
+        "document_coverage": 0.8472,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.9167,
+        "claim_verification_accuracy": 0.8958,
         "hallucination_rate": 0.0,
-        "task_success_rate": 0.6667,
+        "task_success_rate": 0.3333,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 15.3,
-        "latency_p95_ms": 18.04,
-        "total_tokens_est": 6355,
+        "latency_avg_ms": 19.28,
+        "latency_p95_ms": 22.86,
+        "total_tokens_est": 6665,
         "tokens_by_agent_est": {
-          "single_agent": 3279,
-          "fact_checker": 3076
+          "single_agent": 3451,
+          "fact_checker": 3214
         }
       },
       "multi_agent_pipeline": {
         "task_count": 6,
-        "evidence_recall": 0.9722,
-        "document_coverage": 0.9722,
+        "evidence_recall": 0.9583,
+        "document_coverage": 1.0,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.9861,
+        "claim_verification_accuracy": 0.9792,
         "hallucination_rate": 0.0,
-        "task_success_rate": 0.8333,
+        "task_success_rate": 1.0,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 112.55,
-        "latency_p95_ms": 142.7,
-        "total_tokens_est": 11470,
+        "latency_avg_ms": 77.3,
+        "latency_p95_ms": 94.69,
+        "total_tokens_est": 10800,
         "tokens_by_agent_est": {
-          "retrieval": 2985,
-          "reader": 2842,
-          "summarizer": 1922,
-          "fact_checker": 1798,
-          "writer": 1923
+          "retrieval": 2830,
+          "reader": 2687,
+          "summarizer": 1801,
+          "fact_checker": 1679,
+          "writer": 1803
         }
       },
       "multi_agent_hub": {
@@ -254,15 +254,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 136.24,
-        "latency_p95_ms": 170.81,
-        "total_tokens_est": 13752,
+        "latency_avg_ms": 130.78,
+        "latency_p95_ms": 183.75,
+        "total_tokens_est": 13434,
         "tokens_by_agent_est": {
           "retrieval": 4704,
-          "reader": 2926,
-          "summarizer": 1748,
-          "fact_checker": 1624,
-          "writer": 1749,
+          "reader": 2881,
+          "summarizer": 1657,
+          "fact_checker": 1534,
+          "writer": 1657,
           "supervisor": 1001
         }
       }
@@ -279,8 +279,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 13.18,
-        "latency_p95_ms": 15.79,
+        "latency_avg_ms": 15.98,
+        "latency_p95_ms": 18.27,
         "total_tokens_est": 2106,
         "tokens_by_agent_est": {
           "single_agent": 2106
@@ -297,8 +297,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 13.64,
-        "latency_p95_ms": 15.46,
+        "latency_avg_ms": 13.29,
+        "latency_p95_ms": 15.33,
         "total_tokens_est": 4012,
         "tokens_by_agent_est": {
           "single_agent": 2106,
@@ -316,15 +316,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 91.03,
-        "latency_p95_ms": 114.91,
-        "total_tokens_est": 6748,
+        "latency_avg_ms": 76.63,
+        "latency_p95_ms": 95.33,
+        "total_tokens_est": 6221,
         "tokens_by_agent_est": {
-          "retrieval": 1569,
-          "reader": 1479,
-          "summarizer": 1261,
-          "fact_checker": 1178,
-          "writer": 1261
+          "retrieval": 1446,
+          "reader": 1356,
+          "summarizer": 1165,
+          "fact_checker": 1089,
+          "writer": 1165
         }
       },
       "multi_agent_hub": {
@@ -338,15 +338,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 99.44,
-        "latency_p95_ms": 123.06,
-        "total_tokens_est": 7493,
+        "latency_avg_ms": 114.64,
+        "latency_p95_ms": 133.57,
+        "total_tokens_est": 7611,
         "tokens_by_agent_est": {
-          "retrieval": 1697,
-          "reader": 1437,
-          "summarizer": 1270,
-          "fact_checker": 1188,
-          "writer": 1271,
+          "retrieval": 1616,
+          "reader": 1551,
+          "summarizer": 1300,
+          "fact_checker": 1214,
+          "writer": 1300,
           "supervisor": 630
         }
       }
@@ -363,8 +363,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 9.46,
-        "latency_p95_ms": 12.63,
+        "latency_avg_ms": 12.31,
+        "latency_p95_ms": 15.2,
         "total_tokens_est": 1633,
         "tokens_by_agent_est": {
           "single_agent": 1633
@@ -381,8 +381,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 9.65,
-        "latency_p95_ms": 11.48,
+        "latency_avg_ms": 10.58,
+        "latency_p95_ms": 11.56,
         "total_tokens_est": 2418,
         "tokens_by_agent_est": {
           "single_agent": 1633,
@@ -400,8 +400,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 39.48,
-        "latency_p95_ms": 53.09,
+        "latency_avg_ms": 51.17,
+        "latency_p95_ms": 61.18,
         "total_tokens_est": 3233,
         "tokens_by_agent_est": {
           "retrieval": 898,
@@ -422,8 +422,8 @@
         "handoffs_total": 4,
         "handoffs_productive": 4,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 53.61,
-        "latency_p95_ms": 65.97,
+        "latency_avg_ms": 59.99,
+        "latency_p95_ms": 65.85,
         "total_tokens_est": 5317,
         "tokens_by_agent_est": {
           "retrieval": 898,
@@ -447,8 +447,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 33.7,
-        "latency_p95_ms": 52.41,
+        "latency_avg_ms": 17.38,
+        "latency_p95_ms": 20.52,
         "total_tokens_est": 545,
         "tokens_by_agent_est": {
           "single_agent": 545
@@ -465,8 +465,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 11.75,
-        "latency_p95_ms": 17.27,
+        "latency_avg_ms": 15.52,
+        "latency_p95_ms": 22.2,
         "total_tokens_est": 1039,
         "tokens_by_agent_est": {
           "single_agent": 545,
@@ -484,8 +484,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 60.06,
-        "latency_p95_ms": 88.58,
+        "latency_avg_ms": 78.22,
+        "latency_p95_ms": 106.54,
         "total_tokens_est": 1951,
         "tokens_by_agent_est": {
           "retrieval": 479,
@@ -506,8 +506,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 77.76,
-        "latency_p95_ms": 107.3,
+        "latency_avg_ms": 103.78,
+        "latency_p95_ms": 133.57,
         "total_tokens_est": 2476,
         "tokens_by_agent_est": {
           "retrieval": 572,
@@ -536,7 +536,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 29.69,
+        "latency_ms": 32.26,
         "agent_tokens": {
           "single_agent": 613
         }
@@ -555,7 +555,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 8.94,
+        "latency_ms": 10.23,
         "agent_tokens": {
           "single_agent": 616
         }
@@ -574,7 +574,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.1,
+        "latency_ms": 12.06,
         "agent_tokens": {
           "single_agent": 376
         }
@@ -593,7 +593,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 11.53,
+        "latency_ms": 13.56,
         "agent_tokens": {
           "single_agent": 245
         }
@@ -612,7 +612,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 20.5,
+        "latency_ms": 23.85,
         "agent_tokens": {
           "single_agent": 581
         }
@@ -621,19 +621,19 @@
         "task_id": "T06",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
-        "evidence_recall": 1.0,
-        "answer_fact_recall": 1.0,
-        "document_coverage": 1.0,
+        "evidence_recall": 0.6667,
+        "answer_fact_recall": 0.6667,
+        "document_coverage": 0.6667,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 1.0,
+        "claim_verification_accuracy": 0.8333,
         "hallucination_rate": 0.0,
-        "task_success": true,
+        "task_success": false,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 17.76,
+        "latency_ms": 26.83,
         "agent_tokens": {
-          "single_agent": 491
+          "single_agent": 632
         }
       },
       {
@@ -650,66 +650,66 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.73,
+        "latency_ms": 20.58,
         "agent_tokens": {
-          "single_agent": 527
+          "single_agent": 515
         }
       },
       {
         "task_id": "T08",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
-        "evidence_recall": 0.5,
-        "answer_fact_recall": 0.5,
-        "document_coverage": 1.0,
+        "evidence_recall": 0.75,
+        "answer_fact_recall": 0.75,
+        "document_coverage": 0.75,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.75,
+        "claim_verification_accuracy": 0.875,
         "hallucination_rate": 0.0,
         "task_success": false,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 19.91,
+        "latency_ms": 21.09,
         "agent_tokens": {
-          "single_agent": 614
+          "single_agent": 582
         }
       },
       {
         "task_id": "T09",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
-        "evidence_recall": 0.5,
+        "evidence_recall": 0.6667,
         "answer_fact_recall": 0.5,
         "document_coverage": 0.6667,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.75,
+        "claim_verification_accuracy": 0.8333,
         "hallucination_rate": 0.0,
         "task_success": false,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.79,
+        "latency_ms": 25.51,
         "agent_tokens": {
-          "single_agent": 700
+          "single_agent": 633
         }
       },
       {
         "task_id": "T10",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
-        "evidence_recall": 1.0,
-        "answer_fact_recall": 1.0,
+        "evidence_recall": 0.6667,
+        "answer_fact_recall": 0.6667,
         "document_coverage": 1.0,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 1.0,
+        "claim_verification_accuracy": 0.8333,
         "hallucination_rate": 0.0,
-        "task_success": true,
+        "task_success": false,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 13.68,
+        "latency_ms": 15.58,
         "agent_tokens": {
-          "single_agent": 366
+          "single_agent": 508
         }
       },
       {
@@ -726,7 +726,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.79,
+        "latency_ms": 18.27,
         "agent_tokens": {
           "single_agent": 616
         }
@@ -745,7 +745,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 13.53,
+        "latency_ms": 16.9,
         "agent_tokens": {
           "single_agent": 522
         }
@@ -764,7 +764,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 11.75,
+        "latency_ms": 14.92,
         "agent_tokens": {
           "single_agent": 394
         }
@@ -783,7 +783,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 11.67,
+        "latency_ms": 13.83,
         "agent_tokens": {
           "single_agent": 574
         }
@@ -802,7 +802,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 10.06,
+        "latency_ms": 15.2,
         "agent_tokens": {
           "single_agent": 615
         }
@@ -821,7 +821,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 8.29,
+        "latency_ms": 12.54,
         "agent_tokens": {
           "single_agent": 381
         }
@@ -840,7 +840,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 6.84,
+        "latency_ms": 8.56,
         "agent_tokens": {
           "single_agent": 245
         }
@@ -859,7 +859,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.63,
+        "latency_ms": 12.94,
         "agent_tokens": {
           "single_agent": 392
         }
@@ -878,7 +878,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 14.98,
+        "latency_ms": 14.24,
         "agent_tokens": {
           "single_agent": 72
         }
@@ -897,7 +897,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 52.41,
+        "latency_ms": 20.52,
         "agent_tokens": {
           "single_agent": 473
         }
@@ -918,7 +918,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.71,
+        "latency_ms": 9.05,
         "agent_tokens": {
           "single_agent": 613,
           "fact_checker": 575
@@ -938,7 +938,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 9.91,
+        "latency_ms": 10.83,
         "agent_tokens": {
           "single_agent": 616,
           "fact_checker": 575
@@ -958,7 +958,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 6.91,
+        "latency_ms": 8.55,
         "agent_tokens": {
           "single_agent": 376,
           "fact_checker": 311
@@ -978,7 +978,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 6.87,
+        "latency_ms": 7.9,
         "agent_tokens": {
           "single_agent": 245,
           "fact_checker": 224
@@ -998,7 +998,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.14,
+        "latency_ms": 18.24,
         "agent_tokens": {
           "single_agent": 581,
           "fact_checker": 553
@@ -1008,20 +1008,20 @@
         "task_id": "T06",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
-        "evidence_recall": 1.0,
-        "answer_fact_recall": 1.0,
-        "document_coverage": 1.0,
+        "evidence_recall": 0.6667,
+        "answer_fact_recall": 0.6667,
+        "document_coverage": 0.6667,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 1.0,
+        "claim_verification_accuracy": 0.8333,
         "hallucination_rate": 0.0,
-        "task_success": true,
+        "task_success": false,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 16.45,
+        "latency_ms": 16.46,
         "agent_tokens": {
-          "single_agent": 491,
-          "fact_checker": 468
+          "single_agent": 632,
+          "fact_checker": 591
         }
       },
       {
@@ -1038,70 +1038,70 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 10.94,
+        "latency_ms": 15.64,
         "agent_tokens": {
-          "single_agent": 527,
-          "fact_checker": 507
+          "single_agent": 515,
+          "fact_checker": 474
         }
       },
       {
         "task_id": "T08",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
-        "evidence_recall": 0.5,
-        "answer_fact_recall": 0.5,
-        "document_coverage": 1.0,
+        "evidence_recall": 0.75,
+        "answer_fact_recall": 0.75,
+        "document_coverage": 0.75,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.75,
+        "claim_verification_accuracy": 0.875,
         "hallucination_rate": 0.0,
         "task_success": false,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.77,
+        "latency_ms": 21.25,
         "agent_tokens": {
-          "single_agent": 614,
-          "fact_checker": 584
+          "single_agent": 582,
+          "fact_checker": 552
         }
       },
       {
         "task_id": "T09",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
-        "evidence_recall": 0.5,
+        "evidence_recall": 0.6667,
         "answer_fact_recall": 0.5,
         "document_coverage": 0.6667,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.75,
+        "claim_verification_accuracy": 0.8333,
         "hallucination_rate": 0.0,
         "task_success": false,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 18.04,
+        "latency_ms": 21.21,
         "agent_tokens": {
-          "single_agent": 700,
-          "fact_checker": 648
+          "single_agent": 633,
+          "fact_checker": 564
         }
       },
       {
         "task_id": "T10",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
-        "evidence_recall": 1.0,
-        "answer_fact_recall": 1.0,
+        "evidence_recall": 0.6667,
+        "answer_fact_recall": 0.6667,
         "document_coverage": 1.0,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 1.0,
+        "claim_verification_accuracy": 0.8333,
         "hallucination_rate": 0.0,
-        "task_success": true,
+        "task_success": false,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.44,
+        "latency_ms": 22.86,
         "agent_tokens": {
-          "single_agent": 366,
-          "fact_checker": 316
+          "single_agent": 508,
+          "fact_checker": 480
         }
       },
       {
@@ -1118,7 +1118,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.77,
+        "latency_ms": 15.33,
         "agent_tokens": {
           "single_agent": 616,
           "fact_checker": 575
@@ -1138,7 +1138,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 13.34,
+        "latency_ms": 14.54,
         "agent_tokens": {
           "single_agent": 522,
           "fact_checker": 499
@@ -1178,7 +1178,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.46,
+        "latency_ms": 10.28,
         "agent_tokens": {
           "single_agent": 574,
           "fact_checker": 522
@@ -1198,7 +1198,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 11.41,
+        "latency_ms": 11.38,
         "agent_tokens": {
           "single_agent": 615,
           "fact_checker": 304
@@ -1218,7 +1218,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 8.51,
+        "latency_ms": 11.44,
         "agent_tokens": {
           "single_agent": 381,
           "fact_checker": 174
@@ -1238,7 +1238,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.19,
+        "latency_ms": 7.93,
         "agent_tokens": {
           "single_agent": 245,
           "fact_checker": 133
@@ -1258,7 +1258,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 11.48,
+        "latency_ms": 11.56,
         "agent_tokens": {
           "single_agent": 392,
           "fact_checker": 174
@@ -1278,7 +1278,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 6.23,
+        "latency_ms": 8.83,
         "agent_tokens": {
           "single_agent": 72,
           "fact_checker": 46
@@ -1298,7 +1298,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 17.27,
+        "latency_ms": 22.2,
         "agent_tokens": {
           "single_agent": 473,
           "fact_checker": 448
@@ -1320,7 +1320,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 530.89,
+        "latency_ms": 501.64,
         "agent_tokens": {
           "retrieval": 317,
           "reader": 299,
@@ -1344,7 +1344,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 78.91,
+        "latency_ms": 80.39,
         "agent_tokens": {
           "retrieval": 320,
           "reader": 299,
@@ -1368,7 +1368,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 51.88,
+        "latency_ms": 49.29,
         "agent_tokens": {
           "retrieval": 214,
           "reader": 195,
@@ -1392,7 +1392,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 43.23,
+        "latency_ms": 39.84,
         "agent_tokens": {
           "retrieval": 129,
           "reader": 110,
@@ -1416,7 +1416,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 127.08,
+        "latency_ms": 74.65,
         "agent_tokens": {
           "retrieval": 524,
           "reader": 500,
@@ -1431,7 +1431,7 @@
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
         "evidence_recall": 1.0,
-        "answer_fact_recall": 1.0,
+        "answer_fact_recall": 0.6667,
         "document_coverage": 1.0,
         "citation_precision": 1.0,
         "claim_verification_accuracy": 1.0,
@@ -1440,13 +1440,13 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 142.7,
+        "latency_ms": 94.69,
         "agent_tokens": {
           "retrieval": 509,
           "reader": 489,
-          "summarizer": 340,
-          "fact_checker": 320,
-          "writer": 340
+          "summarizer": 366,
+          "fact_checker": 345,
+          "writer": 367
         },
         "runtime_engine": "langgraph_pipeline"
       },
@@ -1464,18 +1464,42 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 79.89,
+        "latency_ms": 61.4,
         "agent_tokens": {
-          "retrieval": 351,
-          "reader": 335,
-          "summarizer": 264,
-          "fact_checker": 243,
-          "writer": 264
+          "retrieval": 307,
+          "reader": 291,
+          "summarizer": 246,
+          "fact_checker": 228,
+          "writer": 246
         },
         "runtime_engine": "langgraph_pipeline"
       },
       {
         "task_id": "T08",
+        "category": "multi_doc_synthesis",
+        "expected_answerable": true,
+        "evidence_recall": 0.75,
+        "answer_fact_recall": 0.75,
+        "document_coverage": 1.0,
+        "citation_precision": 1.0,
+        "claim_verification_accuracy": 0.875,
+        "hallucination_rate": 0.0,
+        "task_success": true,
+        "handoffs_total": 0,
+        "handoffs_productive": 0,
+        "handoff_efficiency": 1.0,
+        "latency_ms": 67.55,
+        "agent_tokens": {
+          "retrieval": 517,
+          "reader": 490,
+          "summarizer": 286,
+          "fact_checker": 266,
+          "writer": 286
+        },
+        "runtime_engine": "langgraph_pipeline"
+      },
+      {
+        "task_id": "T09",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
         "evidence_recall": 1.0,
@@ -1488,37 +1512,13 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 97.61,
+        "latency_ms": 74.08,
         "agent_tokens": {
-          "retrieval": 557,
-          "reader": 530,
-          "summarizer": 373,
-          "fact_checker": 353,
-          "writer": 373
-        },
-        "runtime_engine": "langgraph_pipeline"
-      },
-      {
-        "task_id": "T09",
-        "category": "multi_doc_synthesis",
-        "expected_answerable": true,
-        "evidence_recall": 0.8333,
-        "answer_fact_recall": 0.5,
-        "document_coverage": 0.8333,
-        "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.9167,
-        "hallucination_rate": 0.0,
-        "task_success": false,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 108.21,
-        "agent_tokens": {
-          "retrieval": 610,
-          "reader": 580,
-          "summarizer": 335,
-          "fact_checker": 313,
-          "writer": 335
+          "retrieval": 539,
+          "reader": 509,
+          "summarizer": 293,
+          "fact_checker": 271,
+          "writer": 293
         },
         "runtime_engine": "langgraph_pipeline"
       },
@@ -1536,7 +1536,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 119.83,
+        "latency_ms": 91.41,
         "agent_tokens": {
           "retrieval": 434,
           "reader": 408,
@@ -1560,7 +1560,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 114.91,
+        "latency_ms": 95.33,
         "agent_tokens": {
           "retrieval": 472,
           "reader": 451,
@@ -1584,13 +1584,13 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 78.09,
+        "latency_ms": 73.42,
         "agent_tokens": {
-          "retrieval": 438,
-          "reader": 417,
-          "summarizer": 333,
-          "fact_checker": 312,
-          "writer": 333
+          "retrieval": 396,
+          "reader": 375,
+          "summarizer": 323,
+          "fact_checker": 302,
+          "writer": 323
         },
         "runtime_engine": "langgraph_pipeline"
       },
@@ -1608,13 +1608,13 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 94.68,
+        "latency_ms": 60.62,
         "agent_tokens": {
-          "retrieval": 314,
-          "reader": 292,
-          "summarizer": 247,
-          "fact_checker": 228,
-          "writer": 247
+          "retrieval": 233,
+          "reader": 211,
+          "summarizer": 161,
+          "fact_checker": 149,
+          "writer": 161
         },
         "runtime_engine": "langgraph_pipeline"
       },
@@ -1632,7 +1632,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 76.43,
+        "latency_ms": 77.15,
         "agent_tokens": {
           "retrieval": 345,
           "reader": 319,
@@ -1656,7 +1656,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 53.09,
+        "latency_ms": 61.18,
         "agent_tokens": {
           "retrieval": 319,
           "reader": 299,
@@ -1680,7 +1680,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 41.29,
+        "latency_ms": 44.16,
         "agent_tokens": {
           "retrieval": 219,
           "reader": 195,
@@ -1704,7 +1704,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 28.69,
+        "latency_ms": 46.48,
         "agent_tokens": {
           "retrieval": 129,
           "reader": 110,
@@ -1728,7 +1728,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 34.85,
+        "latency_ms": 52.87,
         "agent_tokens": {
           "retrieval": 231,
           "reader": 211,
@@ -1752,7 +1752,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 31.54,
+        "latency_ms": 49.91,
         "agent_tokens": {
           "retrieval": 48,
           "reader": 22,
@@ -1776,7 +1776,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 88.58,
+        "latency_ms": 106.54,
         "agent_tokens": {
           "retrieval": 431,
           "reader": 409,
@@ -1802,7 +1802,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 76.37,
+        "latency_ms": 83.82,
         "agent_tokens": {
           "retrieval": 317,
           "reader": 299,
@@ -1829,7 +1829,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 105.14,
+        "latency_ms": 96.64,
         "agent_tokens": {
           "retrieval": 320,
           "reader": 299,
@@ -1856,7 +1856,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 62.15,
+        "latency_ms": 66.4,
         "agent_tokens": {
           "retrieval": 214,
           "reader": 195,
@@ -1883,7 +1883,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 46.55,
+        "latency_ms": 55.77,
         "agent_tokens": {
           "retrieval": 129,
           "reader": 110,
@@ -1910,13 +1910,13 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 113.93,
+        "latency_ms": 122.67,
         "agent_tokens": {
           "retrieval": 810,
           "reader": 448,
-          "summarizer": 327,
-          "fact_checker": 305,
-          "writer": 327,
+          "summarizer": 287,
+          "fact_checker": 266,
+          "writer": 287,
           "supervisor": 168
         },
         "runtime_engine": "langgraph_hub",
@@ -1937,7 +1937,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 137.54,
+        "latency_ms": 121.96,
         "agent_tokens": {
           "retrieval": 593,
           "reader": 438,
@@ -1964,7 +1964,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 91.12,
+        "latency_ms": 90.86,
         "agent_tokens": {
           "retrieval": 367,
           "reader": 335,
@@ -1982,7 +1982,7 @@
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
         "evidence_recall": 1.0,
-        "answer_fact_recall": 0.5,
+        "answer_fact_recall": 0.75,
         "document_coverage": 1.0,
         "citation_precision": 1.0,
         "claim_verification_accuracy": 1.0,
@@ -1991,13 +1991,13 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 170.81,
+        "latency_ms": 142.42,
         "agent_tokens": {
           "retrieval": 972,
-          "reader": 518,
-          "summarizer": 325,
-          "fact_checker": 305,
-          "writer": 325,
+          "reader": 462,
+          "summarizer": 278,
+          "fact_checker": 258,
+          "writer": 278,
           "supervisor": 189
         },
         "runtime_engine": "langgraph_hub",
@@ -2018,10 +2018,10 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 159.24,
+        "latency_ms": 183.75,
         "agent_tokens": {
           "retrieval": 1319,
-          "reader": 772,
+          "reader": 761,
           "summarizer": 270,
           "fact_checker": 249,
           "writer": 270,
@@ -2045,13 +2045,13 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 144.82,
+        "latency_ms": 123.05,
         "agent_tokens": {
           "retrieval": 643,
-          "reader": 415,
-          "summarizer": 286,
-          "fact_checker": 266,
-          "writer": 287,
+          "reader": 437,
+          "summarizer": 282,
+          "fact_checker": 262,
+          "writer": 282,
           "supervisor": 182
         },
         "runtime_engine": "langgraph_hub",
@@ -2072,7 +2072,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 123.06,
+        "latency_ms": 133.57,
         "agent_tokens": {
           "retrieval": 493,
           "reader": 451,
@@ -2099,13 +2099,13 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 98.81,
+        "latency_ms": 111.18,
         "agent_tokens": {
           "retrieval": 497,
           "reader": 375,
-          "summarizer": 333,
-          "fact_checker": 312,
-          "writer": 333,
+          "summarizer": 329,
+          "fact_checker": 308,
+          "writer": 329,
           "supervisor": 147
         },
         "runtime_engine": "langgraph_hub",
@@ -2126,13 +2126,13 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 87.88,
+        "latency_ms": 123.49,
         "agent_tokens": {
-          "retrieval": 336,
-          "reader": 292,
-          "summarizer": 247,
-          "fact_checker": 228,
-          "writer": 247,
+          "retrieval": 255,
+          "reader": 406,
+          "summarizer": 281,
+          "fact_checker": 259,
+          "writer": 281,
           "supervisor": 154
         },
         "runtime_engine": "langgraph_hub",
@@ -2153,13 +2153,13 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 88.02,
+        "latency_ms": 90.32,
         "agent_tokens": {
           "retrieval": 371,
           "reader": 319,
           "summarizer": 272,
-          "fact_checker": 251,
-          "writer": 273,
+          "fact_checker": 250,
+          "writer": 272,
           "supervisor": 182
         },
         "runtime_engine": "langgraph_hub",
@@ -2180,7 +2180,7 @@
         "handoffs_total": 1,
         "handoffs_productive": 1,
         "handoff_efficiency": 1.0,
-        "latency_ms": 65.97,
+        "latency_ms": 64.71,
         "agent_tokens": {
           "retrieval": 319,
           "reader": 299,
@@ -2207,7 +2207,7 @@
         "handoffs_total": 1,
         "handoffs_productive": 1,
         "handoff_efficiency": 1.0,
-        "latency_ms": 52.0,
+        "latency_ms": 55.33,
         "agent_tokens": {
           "retrieval": 219,
           "reader": 195,
@@ -2234,7 +2234,7 @@
         "handoffs_total": 1,
         "handoffs_productive": 1,
         "handoff_efficiency": 1.0,
-        "latency_ms": 41.8,
+        "latency_ms": 54.08,
         "agent_tokens": {
           "retrieval": 129,
           "reader": 110,
@@ -2261,7 +2261,7 @@
         "handoffs_total": 1,
         "handoffs_productive": 1,
         "handoff_efficiency": 1.0,
-        "latency_ms": 54.68,
+        "latency_ms": 65.85,
         "agent_tokens": {
           "retrieval": 231,
           "reader": 211,
@@ -2288,7 +2288,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 48.22,
+        "latency_ms": 73.98,
         "agent_tokens": {
           "retrieval": 97,
           "reader": 45,
@@ -2315,7 +2315,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 107.3,
+        "latency_ms": 133.57,
         "agent_tokens": {
           "retrieval": 475,
           "reader": 409,
