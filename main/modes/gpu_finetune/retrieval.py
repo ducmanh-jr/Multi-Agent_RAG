@@ -17,25 +17,23 @@ from typing import Any
 
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
-from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
+from agents.agent1_retrieval.tools.hybrid_pipeline import (
+    HybridRetrievalConfig,
+    merge_retrieval_telemetry_into_schema,
+    run_unified_hybrid_retrieval,
+)
 from agents.agent1_retrieval.tools.remote_dense import (
     DEFAULT_DENSE_RRF_K,
     DEFAULT_DENSE_WEIGHT,
-    DenseRetrievalError,
     RemoteDenseRetriever,
 )
-from agents.agent1_retrieval.tools.remote_rerank import MAX_CANDIDATES, RerankError, rerank_passages
+from agents.agent1_retrieval.tools.remote_rerank import MAX_CANDIDATES
 from agents.agent1_retrieval.tools.semantic_pipeline import (
-    MAX_REMOTE_DENSE_POOL,
-    _select_dense_candidate_pool,
-    boost_entities_tables_and_equations,
-    build_cross_lingual_subqueries,
     build_retrieval_scope_metadata,
-    extract_searchable_figure_chunks,
-    merge_retrieval_scope_into_schema,
     resolve_scoped_retrieval_pool,
 )
 from core.base_agent import BaseAgent
+from core.handoff_inputs import is_focused_retrieval
 from core.schemas import RouterPlanOutput
 from core.state import AgentState
 from core.supervisor import supervisor_planner
@@ -175,180 +173,72 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
         pdf_chunks = scope["pdf_chunks"]
         scope_meta = build_retrieval_scope_metadata(scope)
 
-        # 3. Multi-query hybrid search over FTS5 + BM25 (with VI<->EN & structural bridging)
+        # 3. Execute unified Hybrid Retrieval Pipeline (Alpha-Weighted FTS5+BM25 RRF + Dense BGE-M3/Qwen3 +
+        #    Structural Anchor/Math/List Rescue + Page Diversity + Guarded Rerank + Entity/Numeric Coverage)
         effective_query = str(state.get("resolved_query") or query).strip() or query
-        bridged_queries = build_cross_lingual_subqueries(effective_query, active_pool)
-        search_queries = list(dict.fromkeys([*sub_queries[:4], *bridged_queries]))[:6]
-        candidate_limit = 2 * top_k if self.page_diverse else top_k
-        candidate_lists = []
-        for sq in search_queries:
-            raise_if_task_cancelled("gpu_finetune_lexical_search")
-            res_fts = active_fts.search(sq, top_k=candidate_limit)
-            res_bm25 = active_bm25.search(sq, top_k=candidate_limit)
-            if res_fts:
-                candidate_lists.append(res_fts)
-            if res_bm25:
-                candidate_lists.append(res_bm25)
-
-        # 4. Fuse the lexical rankings, then combine them with scoped dense results.
-        fused_docs = reciprocal_rank_fusion(candidate_lists, k=60, top_n=candidate_limit) if candidate_lists else []
-        dense_trace = {"status": "disabled"}
-        sparse_hashes = None
-        if self.dense is not None and active_pool:
-            raise_if_task_cancelled("gpu_finetune_dense")
-            try:
-                if not self.settings.REMOTE_INFERENCE_URL:
-                    raise DenseRetrievalError("embedding_worker_not_configured")
-                bounded_pool = _select_dense_candidate_pool(fused_docs, active_pool, limit=MAX_REMOTE_DENSE_POOL)
-                dense_docs, revision = self.dense.rank(
-                    query, bounded_pool, top_k=candidate_limit, client=llm_client.http_client,
-                    url=self.settings.REMOTE_INFERENCE_URL, model=self.settings.EMBEDDING_MODEL,
-                    timeout=float(self.settings.REMOTE_TIMEOUT_SECONDS),
-                )
-                raise_if_task_cancelled("gpu_finetune_post_dense")
-            except DenseRetrievalError as exc:
-                dense_trace = {"status": "fallback", "reason": str(exc)}
-                self.logger.warning("[GPU Finetune Retrieval] Dense fallback to Sparse: %s", exc)
-            else:
-                sparse_hashes = {doc["context_hash"] for doc in fused_docs}
-                fusion_limit = 2 * candidate_limit if self.page_diverse else top_k
-                fused_docs = reciprocal_rank_fusion(
-                    [fused_docs, dense_docs], k=self.dense_rrf_k, top_n=fusion_limit, weights=[1.0, self.dense_weight],
-                )
-                dense_trace = {"status": "used", "model": self.settings.EMBEDDING_MODEL, "revision": revision}
-        if not fused_docs and active_pool:
-            fused_docs = active_pool[:candidate_limit]
-
-        # Explicit Table N / Bảng N pinning & same-page continuation expansion (ported from main)
-        if pdf_chunks and fused_docs:
-            explicit_table_nums = re.findall(r"\b(?:bảng|table|tab\.?)\s*(\d+)\b", effective_query, re.IGNORECASE)
-            if explicit_table_nums:
-                pinned: list[dict[str, Any]] = []
-                pinned_pages: set[int] = set()
-                for tnum in explicit_table_nums:
-                    tpat = re.compile(rf"\b(?:bảng|table|tab\.?)\s*{re.escape(tnum)}\b", re.IGNORECASE)
-                    for ch in pdf_chunks:
-                        ch_txt = str(ch.get("text") or ch.get("content") or "")
-                        if tpat.search(ch_txt):
-                            pinned.append(ch)
-                            if ch.get("page_no"):
-                                pinned_pages.add(int(ch["page_no"]))
-                if pinned:
-                    existing_ids = {d.get("id") for d in pinned}
-                    fused_docs = pinned + [d for d in fused_docs if d.get("id") not in existing_ids]
-                    self.logger.info(
-                        f"[GPU Finetune Retrieval] Pinned {len(pinned)} table chunks from pages {sorted(pinned_pages)}"
-                    )
-            elif not self.page_diverse:
-                top_page = int(fused_docs[0].get("page_no") or 0)
-                if top_page > 0:
-                    same_page_chunks = [c for c in pdf_chunks if int(c.get("page_no") or 0) == top_page]
-                    if len(same_page_chunks) > 1:
-                        same_ids = {c.get("id") for c in same_page_chunks}
-                        fused_docs = same_page_chunks + [d for d in fused_docs if d.get("id") not in same_ids]
-                        top_k = max(top_k, len(same_page_chunks) + 3)
-                        self.logger.info(
-                            f"[GPU Finetune Retrieval] Expanded {len(same_page_chunks)} same-page chunks from top page {top_page}"
-                        )
-
-        # Before page-diversity deduplication, ensure structured table/equation/figure chunks
-        # win their page's primary slot over unstructured plain-text page dumps!
-        if any(
-            str(d.get("unit_type") or "") in {"equation", "table", "figure", "ocr_scan"}
-            for d in fused_docs
-        ):
-            fused_docs = boost_entities_tables_and_equations(
-                effective_query, fused_docs, required_entities, len(fused_docs)
-            )
-        if self.page_diverse:
-            unseen_docs = [doc for doc in fused_docs if doc.get("id") not in seen_chunks]
-            fused_docs = _prefer_distinct_pages(unseen_docs or fused_docs)[:top_k]
-
-        # Deduplicate seen chunks
-        final_docs = [d for d in fused_docs if d.get("id") not in seen_chunks][:top_k]
-        if not final_docs and fused_docs:
-            final_docs = fused_docs[:top_k]
-        if sparse_hashes is not None:
-            dense_trace["admitted_passages"] = sum(doc["context_hash"] not in sparse_hashes for doc in final_docs)
-
-        raise_if_task_cancelled("gpu_finetune_pre_rerank")
-        rerank_trace = {"status": "disabled"}
-        if self.enable_rerank:
-            if dense_trace["status"] == "fallback":
-                rerank_trace = {"status": "skipped", "reason": "dense_fallback"}
-            elif min(len(final_docs), MAX_CANDIDATES) - self.rerank_keep_prefix < 2:
-                rerank_trace = {"status": "skipped", "reason": "insufficient_candidates"}
-            else:
-                try:
-                    if not self.settings.REMOTE_INFERENCE_URL:
-                        raise RerankError("reranker_not_configured")
-                    final_docs, revision, changed = rerank_passages(
-                        query, final_docs, client=llm_client.http_client,
-                        url=self.settings.REMOTE_INFERENCE_URL, model=self.settings.RERANKER_MODEL,
-                        timeout=float(self.settings.REMOTE_TIMEOUT_SECONDS),
-                        keep_prefix=self.rerank_keep_prefix,
-                        max_text_length=1600,
-                    )
-                    raise_if_task_cancelled("gpu_finetune_post_rerank")
-                except RerankError as exc:
-                    rerank_trace = {"status": "fallback", "reason": str(exc)}
-                    self.logger.warning("[GPU Finetune Retrieval] Keeping original ranking: %s", exc)
-                else:
-                    rerank_trace = {
-                        "status": "used", "model": self.settings.RERANKER_MODEL,
-                        "revision": revision, "changed": changed,
-                        "kept_prefix": self.rerank_keep_prefix,
-                    }
-
-        if any(
-            str(d.get("unit_type") or "") in {"equation", "table", "figure", "ocr_scan"}
-            for d in final_docs
-        ) and dense_trace.get("status") != "used" and rerank_trace.get("status") != "used":
-            final_docs = boost_entities_tables_and_equations(effective_query, final_docs, required_entities, top_k)
-
-        new_seen = list(set(seen_chunks + [d.get("id") for d in final_docs if d.get("id")]))
-
-        fallback_chain: list[dict[str, str]] = []
-        if dense_trace.get("status") == "fallback":
-            fallback_chain.append({"stage": "dense", "reason": str(dense_trace.get("reason") or "unknown")})
-        if rerank_trace.get("status") in {"fallback", "skipped"}:
-            fallback_chain.append({"stage": "rerank", "status": str(rerank_trace.get("status")), "reason": str(rerank_trace.get("reason") or "unknown")})
-
-        if dense_trace.get("status") == "used" and rerank_trace.get("status") == "used":
-            strategy_used = "hybrid_rerank"
-        elif dense_trace.get("status") == "used":
-            strategy_used = "hybrid"
-        elif rerank_trace.get("status") == "used":
-            strategy_used = "sparse_rerank"
-        else:
-            strategy_used = "sparse"
+        focused = is_focused_retrieval(state)
+        pipe_res = run_unified_hybrid_retrieval(
+            query=query,
+            effective_query=effective_query,
+            sub_queries=sub_queries,
+            required_entities=required_entities,
+            active_fts=active_fts,
+            active_bm25=active_bm25,
+            active_pool=active_pool,
+            pdf_paths=pdf_paths,
+            seen_chunks=seen_chunks,
+            retry_count=retry_count,
+            focused=focused,
+            http_client=llm_client.http_client,
+            dense_retriever=self.dense,
+            config=HybridRetrievalConfig(
+                alpha=alpha,
+                top_k=top_k,
+                enable_kaggle_dense=self.dense is not None,
+                enable_gemini_dense=False,
+                enable_rerank=self.enable_rerank,
+                rerank_keep_prefix=self.rerank_keep_prefix,
+                page_diverse=self.page_diverse,
+                dense_weight=self.dense_weight,
+                dense_rrf_k=self.dense_rrf_k,
+                enable_anchor_rescue=True,
+                enable_math_and_list_rescue=True,
+                enable_coverage_rescue=True,
+                include_dense_backend_in_trace=False,
+                merge_seen_into_output=False,
+            ),
+        )
 
         trace = self.log_action(
             "gpu_finetune_retrieval_completed",
             {
                 "query": query,
-                "retrieved_count": len(final_docs),
+                "retrieved_count": len(pipe_res.retrieved_docs),
                 "intent": intent,
                 "sub_queries": sub_queries,
-                "cross_lingual_queries": bridged_queries,
-                "strategy_used": strategy_used,
-                "fallback_chain": fallback_chain,
+                "cross_lingual_queries": pipe_res.cross_lingual_queries,
+                "strategy_used": pipe_res.strategy_used,
+                "fallback_chain": pipe_res.fallback_chain,
                 "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
                 "retrieval_scope": scope_meta,
+                "retrieval_coverage": pipe_res.retrieval_coverage,
+                "coverage_rescue_applied": pipe_res.coverage_rescue_applied,
                 "alpha": alpha,
                 "top_k": top_k,
-                "dense": dense_trace,
-                "rerank": rerank_trace,
+                "dense": pipe_res.dense_trace,
+                "rerank": pipe_res.rerank_trace,
             },
         )
 
         return {
-            "retrieved_docs": final_docs,
+            "retrieved_docs": pipe_res.retrieved_docs,
             "sub_queries": sub_queries,
             "required_entities": required_entities,
             "alpha": alpha,
             "top_k": top_k,
-            "seen_chunks": new_seen,
-            "document_schema": merge_retrieval_scope_into_schema(state, scope),
+            "seen_chunks": pipe_res.seen_chunks,
+            "no_new_evidence": pipe_res.no_new_evidence,
+            "tools_used": pipe_res.tools_used,
+            "document_schema": merge_retrieval_telemetry_into_schema(state, scope, pipe_res.retrieval_coverage),
             "reasoning_trace": [trace],
         }

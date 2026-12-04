@@ -17,21 +17,15 @@ from pydantic import BaseModel, Field, StringConstraints
 
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
-from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
+from agents.agent1_retrieval.tools.hybrid_pipeline import (
+    HybridRetrievalConfig,
+    merge_retrieval_telemetry_into_schema,
+    run_unified_hybrid_retrieval,
+)
 from agents.agent1_retrieval.tools.perspective import generate_research_perspectives
-from agents.agent1_retrieval.tools.remote_dense import RemoteDenseRetriever
 from agents.agent1_retrieval.tools.semantic_pipeline import (
     _SHARED_DENSE_RETRIEVER,
-    boost_entities_and_tables,
-    boost_entities_tables_and_equations,
-    build_cached_pdf_lexical_pool,
-    build_cross_lingual_subqueries,
     build_retrieval_scope_metadata,
-    enhance_with_dense_and_rerank,
-    extract_searchable_figure_chunks,
-    find_referenced_table_chunks,
-    find_referenced_theorem_chunks,
-    merge_retrieval_scope_into_schema,
     resolve_scoped_retrieval_pool,
 )
 from core.base_agent import BaseAgent
@@ -200,37 +194,10 @@ class HybridRetrievalAgent(BaseAgent):
         pdf_chunks = scope["pdf_chunks"]
         scope_meta = build_retrieval_scope_metadata(scope)
 
-        # Cross-lingual bilingual query bridging (Vietnamese <-> English)
+        # Execute unified Hybrid Retrieval pipeline (Sparse FTS5/BM25 + Alpha-RRF + Dense BGE-M3/Gemini +
+        # Structural Anchor/Math/List Rescue + Page Diversity + Guarded Rerank + Entity/Numeric Coverage)
         effective_q = str(state.get("resolved_query") or query).strip() or query
-        bridged = build_cross_lingual_subqueries(effective_q, active_pool)
-        search_queries = list(dict.fromkeys([*sub_queries, *bridged]))[:6]
-        candidate_limit = 2 * top_k
-
-        # Multi-query FTS5 + BM25 search with weighted RRF
-        all_lists = []
-        list_weights = []
-        lexical_weight = max(0.1, 1.0 - alpha)
-        expansion_weight = max(0.1, alpha)
-
-        expansion_count = sum(q != query for q in search_queries)
-        for q in search_queries:
-            raise_if_task_cancelled("hybrid_lexical_search")
-            weight = lexical_weight if q == query else expansion_weight / max(1, expansion_count)
-            res_fts = active_fts.search(q, top_k=candidate_limit)
-            res_bm25 = active_bm25.search(q, top_k=candidate_limit)
-            if res_fts:
-                all_lists.append(res_fts)
-                list_weights.append(weight)
-            if res_bm25:
-                all_lists.append(res_bm25)
-                list_weights.append(weight)
-
-        sparse_fused = reciprocal_rank_fusion(all_lists, top_n=candidate_limit, weights=list_weights) if all_lists else []
-        if not sparse_fused and active_pool:
-            sparse_fused = active_pool[: min(candidate_limit, len(active_pool))]
-
-        # Adaptive Dense (Kaggle BGE-M3 primary, optional Gemini embedding secondary) + Guarded MiniLM Rerank
-        raise_if_task_cancelled("hybrid_dense_rerank")
+        focused = is_focused_retrieval(state)
         use_kaggle_dense = bool(self.enable_dense and is_gpu_online and self.settings.REMOTE_INFERENCE_URL)
         use_gemini_dense = bool(
             self.enable_dense
@@ -240,147 +207,69 @@ class HybridRetrievalAgent(BaseAgent):
         )
         use_kaggle_rerank = bool(self.enable_rerank and is_gpu_online and self.settings.REMOTE_INFERENCE_URL)
 
-        fused, dense_trace, rerank_trace = enhance_with_dense_and_rerank(
-            query,
-            sparse_fused,
-            active_pool,
-            top_k=max(top_k + 2, 6),
+        raise_if_task_cancelled("hybrid_unified_pipeline")
+        pipe_res = run_unified_hybrid_retrieval(
+            query=query,
+            effective_query=effective_q,
+            sub_queries=sub_queries,
+            required_entities=required_entities,
+            active_fts=active_fts,
+            active_bm25=active_bm25,
+            active_pool=active_pool,
+            pdf_paths=pdf_paths,
+            seen_chunks=seen_chunks,
+            retry_count=retry_count,
+            focused=focused,
             http_client=llm_client.http_client,
             dense_retriever=self.dense,
-            enable_kaggle_dense=use_kaggle_dense,
-            enable_gemini_dense=use_gemini_dense,
-            enable_rerank=use_kaggle_rerank,
-            keep_prefix=self.rerank_keep_prefix,
-            page_diverse=True,
+            config=HybridRetrievalConfig(
+                alpha=alpha,
+                top_k=top_k,
+                enable_kaggle_dense=use_kaggle_dense,
+                enable_gemini_dense=use_gemini_dense,
+                enable_rerank=use_kaggle_rerank,
+                rerank_keep_prefix=self.rerank_keep_prefix,
+                page_diverse=True,
+                enable_anchor_rescue=True,
+                enable_math_and_list_rescue=True,
+                enable_coverage_rescue=True,
+                include_dense_backend_in_trace=True,
+                merge_seen_into_output=True,
+                max_output_docs=top_k + 4,
+            ),
         )
         raise_if_task_cancelled("hybrid_post_semantic")
 
-        # Priority reranking via required entities, intact tables, theorems & equations (Round 0 + focused handoffs)
-        focused = is_focused_retrieval(state)
-        boost_q = " ".join(dict.fromkeys([*sub_queries[:2], effective_q])) if focused and sub_queries else effective_q
-        seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
-        if active_pool:
-            anchor_queries = [effective_q, *search_queries]
-            targeted_tables = find_referenced_table_chunks(active_pool, anchor_queries, seen_ids if focused else set())
-            targeted_theorems = find_referenced_theorem_chunks(active_pool, anchor_queries, seen_ids if focused else set())
-            targeted_anchors = [*targeted_tables, *targeted_theorems]
-            if targeted_anchors:
-                target_ids = {t.get("id") for t in targeted_anchors}
-                fused = [*targeted_anchors, *(d for d in fused if d.get("id") not in target_ids)]
-        # When the query asks for mathematical formulas/equations/theorems, rescue matching equation chunks
-        # on the top retrieved pages (which `page_diverse=True` would otherwise drop in favor of prose).
-        is_math_q = bool(re.search(
-            r"(?:\b(?:equation|eq\.?|formula|formulas|latex|softmax|loss\s+function|objective\s+function|"
-            r"theorem\s*[A-Z]?\d+|proposition\s*[A-Z]?\d+|lemma\s*[A-Z]?\d+|io-?complexity)\b|"
-            r"công\s+thức|phương\s+trình|biểu\s+thức|hàm\s+mất\s+mát|định\s+lý\s*[A-Z]?\d+|độ\s+phức\s+tạp|p\s*\(\s*y\s*\|\s*x\s*\))",
-            boost_q,
-            re.IGNORECASE,
-        ))
-        if is_math_q and active_pool:
-            top_pages = {d.get("page_no") for d in fused[: max(top_k, 5)] if d.get("page_no") is not None}
-            # Include adjacent page (+1) for multi-page formula sections (e.g., Attention p.4 -> Multi-Head p.5)
-            expanded_pages = set(top_pages) | {p + 1 for p in top_pages if isinstance(p, int)}
-            q_terms = {w.lower() for w in re.findall(r"[A-Za-z0-9À-ỹ_]{3,}", boost_q)}
-            eq_cands: list[tuple[float, dict[str, Any]]] = []
-            fused_ids = {d.get("id") for d in fused}
-            for cand in active_pool:
-                if cand.get("unit_type") != "equation" or cand.get("id") in fused_ids or cand.get("id") in seen_ids:
-                    continue
-                c_txt_l = str(cand.get("text") or "").lower()
-                overlap = sum(1 for t in q_terms if t in c_txt_l)
-                on_top = 2.0 if cand.get("page_no") in top_pages else (1.0 if cand.get("page_no") in expanded_pages else 0.0)
-                if on_top > 0 or overlap >= 2:
-                    eq_cands.append((on_top * 2.0 + overlap, cand))
-            if eq_cands:
-                eq_cands.sort(key=lambda pair: pair[0], reverse=True)
-                rescued = [c for _, c in eq_cands[:3]]
-                fused = [*fused[:3], *rescued, *fused[3:]]
-        # For enumeration/multi-item narrative queries (e.g. "which unsuccessful attempts", "những phương pháp nào"),
-        # rescue the immediate continuation chunk on `page_no + 1` of the top retrieved page so multi-page
-        # sections (e.g. item 1 at bottom of p.63, item 2 at top of p.64) are not split across page boundaries.
-        is_list_q = bool(re.search(
-            r"(?:\b(?:which|what)\s+(?:methods|approaches|attempts|techniques|limitations|factors)\b|"
-            r"những\s+(?:phương\s+pháp|cách|thử\s+nghiệm|hạn\s+chế|yếu\s+tố)\s+nào|liệt\s+kê|unsuccessful\s+attempts)",
-            boost_q,
-            re.IGNORECASE,
-        ))
-        if is_list_q and active_pool and fused:
-            top_doc_id = fused[0].get("doc_id")
-            top_p = fused[0].get("page_no")
-            if isinstance(top_p, int):
-                fused_ids = {d.get("id") for d in fused}
-                next_p_cands = [
-                    c for c in active_pool
-                    if c.get("doc_id") == top_doc_id
-                    and c.get("page_no") == top_p + 1
-                    and str(c.get("unit_type") or "text").lower() == "text"
-                    and c.get("id") not in fused_ids
-                    and c.get("id") not in seen_ids
-                ]
-                if next_p_cands:
-                    fused = [*fused[:4], next_p_cands[0], *fused[4:]]
-        fused = boost_entities_tables_and_equations(boost_q, fused, required_entities, max(top_k, len(fused[: top_k + 3])))
-
-        fresh_docs = [d for d in fused if d.get("id") not in seen_ids]
-        no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
-
-        merged_docs = list(fresh_docs) if fresh_docs else list(fused[:top_k])
-        for sc in seen_chunks:
-            if isinstance(sc, dict) and sc.get("id") not in {d.get("id") for d in merged_docs}:
-                merged_docs.append(sc)
-
-        all_seen = list(seen_chunks) + [d for d in fresh_docs if d.get("id") not in seen_ids]
-
-        fallback_chain: list[dict[str, str]] = []
-        if dense_trace.get("status") == "fallback":
-            fallback_chain.append({"stage": "dense", "reason": str(dense_trace.get("reason") or "unknown")})
-        if rerank_trace.get("status") in {"fallback", "skipped"}:
-            fallback_chain.append({"stage": "rerank", "status": str(rerank_trace.get("status")), "reason": str(rerank_trace.get("reason") or "unknown")})
-
-        if dense_trace.get("status") == "used" and rerank_trace.get("status") == "used":
-            strategy_used = "hybrid_rerank"
-        elif dense_trace.get("status") == "used":
-            strategy_used = "hybrid"
-        elif rerank_trace.get("status") == "used":
-            strategy_used = "sparse_rerank"
-        else:
-            strategy_used = "sparse"
-
         trace = self.log_action(
-            f"Truy hồi Hybrid ({planning_backend}) kết nối {len(merged_docs)} đoạn trích",
+            f"Truy hồi Hybrid ({planning_backend}) kết nối {len(pipe_res.retrieved_docs)} đoạn trích",
             {
                 "planning_backend": planning_backend,
-                "strategy_used": strategy_used,
-                "fallback_chain": fallback_chain,
+                "strategy_used": pipe_res.strategy_used,
+                "fallback_chain": pipe_res.fallback_chain,
                 "top_k": top_k,
+                "alpha": alpha,
                 "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
                 "retrieval_scope": scope_meta,
-                "sub_queries": search_queries,
-                "cross_lingual_queries": bridged,
-                "dense": dense_trace,
-                "rerank": rerank_trace,
-                "retrieved_count": len(merged_docs),
-                "fresh_count": len(fresh_docs),
+                "retrieval_coverage": pipe_res.retrieval_coverage,
+                "coverage_rescue_applied": pipe_res.coverage_rescue_applied,
+                "sub_queries": pipe_res.search_queries,
+                "cross_lingual_queries": pipe_res.cross_lingual_queries,
+                "dense": pipe_res.dense_trace,
+                "rerank": pipe_res.rerank_trace,
+                "retrieved_count": len(pipe_res.retrieved_docs),
+                "fresh_count": len(pipe_res.fresh_docs),
             },
         )
-
-        tools_used = ["fts5_bm25_rrf"]
-        if dense_trace.get("status") == "used":
-            tools_used.append(f"dense_{dense_trace.get('backend', 'bge_m3')}")
-        if rerank_trace.get("status") == "used":
-            tools_used.append("cross_encoder_rerank")
-        if focused:
-            tools_used.append("referenced_table_lookup")
 
         return {
             "alpha": alpha,
             "perspectives": perspectives,
-            "sub_queries": search_queries,
+            "sub_queries": pipe_res.search_queries,
             "required_entities": required_entities,
-            "retrieved_docs": merged_docs[: top_k + 4],
-            "seen_chunks": all_seen,
-            "no_new_evidence": no_new_evidence,
-            "tools_used": tools_used,
-            "document_schema": merge_retrieval_scope_into_schema(state, scope),
+            "retrieved_docs": pipe_res.retrieved_docs,
+            "seen_chunks": pipe_res.seen_chunks,
+            "no_new_evidence": pipe_res.no_new_evidence,
+            "tools_used": pipe_res.tools_used,
+            "document_schema": merge_retrieval_telemetry_into_schema(state, scope, pipe_res.retrieval_coverage),
             "reasoning_trace": [trace],
         }

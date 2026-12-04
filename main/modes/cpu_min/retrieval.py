@@ -19,14 +19,25 @@ from typing import Any
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
 from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
+from agents.agent1_retrieval.tools.hybrid_pipeline import (
+    append_seen_chunks,
+    ensure_chunk_score_and_hash,
+    extract_seen_chunk_ids,
+    merge_retrieval_telemetry_into_schema,
+    weighted_sparse_rrf_search,
+)
 from agents.agent1_retrieval.tools.semantic_pipeline import (
     boost_entities_tables_and_equations,
     build_cross_lingual_subqueries,
     build_retrieval_scope_metadata,
+    evaluate_retrieval_coverage,
     extract_searchable_figure_chunks,
     find_referenced_table_chunks,
     find_referenced_theorem_chunks,
     merge_retrieval_scope_into_schema,
+    rescue_coverage_gaps,
+    rescue_math_equations_and_list_continuations,
+    rescue_structural_anchors,
     resolve_scoped_retrieval_pool,
 )
 from core.base_agent import BaseAgent
@@ -84,7 +95,19 @@ class CPUMinRetrievalAgent(BaseAgent):
         fts: SQLiteFTS5Searcher,
         bm25: SimpleBM25,
         top_k: int = 6,
+        *,
+        primary_query: str = "",
+        alpha: float | None = None,
     ) -> list[dict[str, Any]]:
+        if alpha is not None:
+            return weighted_sparse_rrf_search(
+                queries,
+                primary_query=primary_query or (queries[0] if queries else ""),
+                alpha=alpha,
+                active_fts=fts,
+                active_bm25=bm25,
+                top_k=top_k,
+            )
         candidate_lists: list[list[dict[str, Any]]] = []
         for q in queries:
             raise_if_task_cancelled("cpu_min_search_query")
@@ -101,7 +124,14 @@ class CPUMinRetrievalAgent(BaseAgent):
         return reciprocal_rank_fusion(candidate_lists, top_n=top_k)
 
     async def _scheduled_search(
-        self, queries: list[str], fts: SQLiteFTS5Searcher, bm25: SimpleBM25, top_k: int,
+        self,
+        queries: list[str],
+        fts: SQLiteFTS5Searcher,
+        bm25: SimpleBM25,
+        top_k: int,
+        *,
+        primary_query: str = "",
+        alpha: float | None = None,
     ) -> tuple[list[dict[str, Any]] | None, dict[str, Any]]:
         outer_cancel = get_current_cancel_event()
         if outer_cancel is not None and outer_cancel.is_set():
@@ -128,9 +158,26 @@ class CPUMinRetrievalAgent(BaseAgent):
                 raise TaskCancelledError("Scheduled task cooperatively cancelled at stage 'cpu_min_scheduled_execute'.")
             if task.id in engines:
                 return await run_in_thread_cancellable(search_all, engines[task.id])
-            pairs = zip(inputs["fts5"].output, inputs["bm25"].output, strict=True)
-            candidates = [ranking for pair in pairs for ranking in pair if ranking]
-            return reciprocal_rank_fusion(candidates, top_n=top_k) if candidates else []
+            pairs = list(zip(inputs["fts5"].output, inputs["bm25"].output, strict=True))
+            if alpha is None:
+                candidates = [ranking for pair in pairs for ranking in pair if ranking]
+                return reciprocal_rank_fusion(candidates, top_n=top_k) if candidates else []
+            clamped_alpha = max(0.0, min(1.0, float(alpha)))
+            lexical_weight = max(0.1, 1.0 - clamped_alpha)
+            expansion_weight = max(0.1, clamped_alpha)
+            p_norm = (primary_query or (queries[0] if queries else "")).strip().casefold()
+            exp_count = sum(1 for q in queries if q.strip().casefold() != p_norm)
+            candidates = []
+            weights = []
+            for q, (fts_rank, bm_rank) in zip(queries, pairs, strict=True):
+                w = lexical_weight if (q.strip().casefold() == p_norm or exp_count == 0) else (expansion_weight / max(1, exp_count))
+                if fts_rank:
+                    candidates.append(fts_rank)
+                    weights.append(w)
+                if bm_rank:
+                    candidates.append(bm_rank)
+                    weights.append(w)
+            return reciprocal_rank_fusion(candidates, top_n=top_k, weights=weights) if candidates else []
 
         outcomes = await scheduler.run(execute)
         if outer_cancel is not None and outer_cancel.is_set():
@@ -212,12 +259,14 @@ class CPUMinRetrievalAgent(BaseAgent):
         sub_queries = state.get("sub_queries") or []
         required_entities = state.get("required_entities") or []
         top_k = int(state.get("top_k") or 8)
+        alpha = float(state.get("alpha", 0.5))
 
         if not sub_queries:
             plan = supervisor_planner.plan_query(clean_q, state.get("evidence_gaps"), retry_count)
             sub_queries = plan.sub_queries
             required_entities = plan.required_entities
             top_k = plan.top_k
+            alpha = plan.alpha
 
         # Detect summary / overview intent (avoid generic substrings like 'chính' which match 'độ chính xác')
         is_summary_query = any(
@@ -250,24 +299,42 @@ class CPUMinRetrievalAgent(BaseAgent):
         scope_meta = build_retrieval_scope_metadata(scope)
 
         schedules = []
+        effective_q = str(state.get("resolved_query") or clean_q).strip() or clean_q
 
         def search(queries, limit, stage):
             if parallel_search:
-                ranking, event = asyncio.run(self._scheduled_search(queries, active_fts, active_bm25, limit))
+                ranking, event = asyncio.run(
+                    self._scheduled_search(
+                        queries,
+                        active_fts,
+                        active_bm25,
+                        limit,
+                        primary_query=effective_q,
+                        alpha=alpha,
+                    )
+                )
                 event["details"].update(stage=stage, retry_count=retry_count)
                 schedules.append(event)
                 if ranking is not None:
                     return ranking
-            return self._search_index(queries, active_fts, active_bm25, top_k=limit)
+            return self._search_index(
+                queries,
+                active_fts,
+                active_bm25,
+                top_k=limit,
+                primary_query=effective_q,
+                alpha=alpha,
+            )
 
         # 2. Retrieval Strategy via Bounded Specialist Tool Loop (max 3 local tools, zero LLM calls)
         tool_ctx: dict[str, Any] = {
             "results": [],
             "focused": is_focused_retrieval(state),
-            "effective_q": str(state.get("resolved_query") or clean_q).strip() or clean_q,
+            "effective_q": effective_q,
             "primary_queries": [],
-            "boost_q": str(state.get("resolved_query") or clean_q).strip() or clean_q,
+            "boost_q": effective_q,
             "coverage_ratio": 1.0,
+            "coverage_rescue_applied": False,
         }
 
         def _tool_summary_sample() -> int:
@@ -318,18 +385,16 @@ class CPUMinRetrievalAgent(BaseAgent):
 
         def _tool_referenced_table_lookup() -> int:
             raise_if_task_cancelled("cpu_min_tool_table_lookup")
-            seen_id_set = {c.get("id") for c in seen_chunks if isinstance(c, dict)} if tool_ctx["focused"] else set()
+            seen_id_set = extract_seen_chunk_ids(seen_chunks) if tool_ctx["focused"] else set()
             anchor_queries = [tool_ctx["effective_q"], *tool_ctx["primary_queries"]]
-            targeted_tables = find_referenced_table_chunks(active_pool, anchor_queries, seen_id_set)
-            targeted_theorems = find_referenced_theorem_chunks(active_pool, anchor_queries, seen_id_set)
-            targeted_anchors = [*targeted_tables, *targeted_theorems]
-            if targeted_anchors:
-                target_ids = {t.get("id") for t in targeted_anchors}
-                merged = [*targeted_anchors, *(d for d in tool_ctx["results"] if d.get("id") not in target_ids)]
+            merged, rescued_count = rescue_structural_anchors(
+                active_pool, anchor_queries, tool_ctx["results"], seen_ids=seen_id_set
+            )
+            if rescued_count > 0:
                 tool_ctx["results"] = boost_entities_tables_and_equations(
                     tool_ctx["boost_q"], merged, required_entities, top_k
                 )
-            return len(targeted_anchors)
+            return rescued_count
 
         def _tool_bilingual_coverage_expansion() -> int:
             raise_if_task_cancelled("cpu_min_tool_bilingual_expansion")
@@ -344,11 +409,27 @@ class CPUMinRetrievalAgent(BaseAgent):
             if required_entities:
                 expanded_queries.append(" ".join(required_entities))
             res_expanded = search(expanded_queries, top_k + 2, "coverage_expansion")
+            merged_now = list(tool_ctx["results"])
             if res_expanded:
+                seen_now = {d.get("id") for d in merged_now if isinstance(d, dict)}
+                merged_now.extend(d for d in res_expanded if d.get("id") not in seen_now)
+            rescued_list, rescued_cnt = rescue_coverage_gaps(
+                tool_ctx["boost_q"],
+                merged_now,
+                active_pool,
+                active_fts,
+                active_bm25,
+                required_entities=required_entities,
+                top_k=top_k,
+                seen_ids=extract_seen_chunk_ids(seen_chunks),
+            )
+            if rescued_cnt > 0:
+                tool_ctx["coverage_rescue_applied"] = True
+            if rescued_list:
                 tool_ctx["results"] = boost_entities_tables_and_equations(
-                    str(state.get("resolved_query") or clean_q), res_expanded, required_entities, top_k
+                    tool_ctx["boost_q"], rescued_list, required_entities, top_k
                 )
-            return len(res_expanded)
+            return len(rescued_list)
 
         def _retrieval_tool_planner(step_idx: int, history: list[dict[str, Any]]):
             if step_idx == 0:
@@ -367,14 +448,21 @@ class CPUMinRetrievalAgent(BaseAgent):
                 return ("referenced_table_lookup", {})
             if last_tool in {"fts5_bm25_search", "referenced_table_lookup"} and not is_summary_query:
                 res_now = tool_ctx["results"]
-                if required_entities and res_now:
-                    combined_text = " ".join(str(r.get("text", "")) for r in res_now).lower()
-                    covered = sum(1 for ent in required_entities if ent.lower() in combined_text)
-                    cov = covered / max(len(required_entities), 1)
-                else:
-                    cov = 1.0 if res_now else 0.0
-                tool_ctx["coverage_ratio"] = cov
-                if cov < 0.5 or not res_now:
+                cov_report = evaluate_retrieval_coverage(
+                    tool_ctx["boost_q"],
+                    res_now,
+                    required_entities=required_entities,
+                    pdf_paths=pdf_paths,
+                )
+                ent_cov = float(cov_report["entity_coverage"])
+                num_cov = float(cov_report["numeric_coverage"])
+                tool_ctx["coverage_ratio"] = float(cov_report["coverage_score"])
+                needs_rescue = (
+                    not res_now
+                    or (bool(cov_report["missing_entities"]) and ent_cov < 0.75)
+                    or (bool(cov_report["missing_numerics"]) and num_cov < 0.75)
+                )
+                if needs_rescue:
                     return ("bilingual_coverage_expansion", {})
             return None
 
@@ -390,31 +478,57 @@ class CPUMinRetrievalAgent(BaseAgent):
         )
         results = tool_ctx["results"]
 
+        # Shared math equation & enumeration continuation rescue when non-summary search succeeded
+        if results and active_pool and not is_summary_query:
+            results, _ = rescue_math_equations_and_list_continuations(
+                tool_ctx["boost_q"],
+                active_pool,
+                results,
+                seen_ids=extract_seen_chunk_ids(seen_chunks),
+                top_k=top_k,
+            )
+            results = boost_entities_tables_and_equations(tool_ctx["boost_q"], results, required_entities, top_k)
+
         # Fallback to first chunks of selected PDF only if results is still empty
         if not results and active_pool and is_summary_query:
             results = active_pool[: min(top_k, len(active_pool))]
 
+        results = [
+            ensure_chunk_score_and_hash(d, fallback_score=round(1.0 / (60 + idx + 1), 5))
+            for idx, d in enumerate(results)
+        ]
+
         # 4. Deduplicate against seen_chunks across outer retries
-        seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
+        seen_ids = extract_seen_chunk_ids(seen_chunks)
         fresh_docs = [d for d in results if d.get("id") not in seen_ids]
         no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
         if not fresh_docs and results:
             fresh_docs = results[: max(top_k, 10)]
 
-        all_seen = list(seen_chunks) + [d for d in fresh_docs if d.get("id") not in seen_ids]
+        all_seen = append_seen_chunks(seen_chunks, fresh_docs)
+        coverage = evaluate_retrieval_coverage(
+            tool_ctx["boost_q"],
+            fresh_docs,
+            required_entities=required_entities,
+            pdf_paths=pdf_paths,
+        )
 
         trace = self.log_action(
             "cpu_min_agentic_retrieval_completed",
             {
                 "engine": "Distributed_Sampling_FTS5_BM25",
                 "strategy_used": "sparse",
+                "fallback_chain": [],
+                "alpha": alpha,
                 "tools_used": tool_loop["tools_used"],
                 "top_k": top_k,
                 "docs_scoped": len(pdf_paths),
                 "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
                 "retrieval_scope": scope_meta,
+                "retrieval_coverage": coverage,
+                "coverage_rescue_applied": bool(tool_ctx["coverage_rescue_applied"]),
                 "is_summary_query": is_summary_query,
-                "cross_lingual_queries": build_cross_lingual_subqueries(str(state.get("resolved_query") or clean_q), active_pool),
+                "cross_lingual_queries": build_cross_lingual_subqueries(effective_q, active_pool),
                 "dense": {"status": "disabled"},
                 "rerank": {"status": "disabled"},
                 "retrieved_count": len(fresh_docs),
@@ -425,10 +539,11 @@ class CPUMinRetrievalAgent(BaseAgent):
         return {
             "sub_queries": sub_queries,
             "required_entities": required_entities,
+            "alpha": alpha,
             "retrieved_docs": fresh_docs,
             "seen_chunks": all_seen,
             "no_new_evidence": no_new_evidence,
             "tools_used": tool_loop["tools_used"],
-            "document_schema": merge_retrieval_scope_into_schema(state, scope),
+            "document_schema": merge_retrieval_telemetry_into_schema(state, scope, coverage),
             "reasoning_trace": [*schedules, trace],
         }

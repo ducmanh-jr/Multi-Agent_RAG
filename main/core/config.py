@@ -181,6 +181,18 @@ class Settings(_AgentModeSettings):
     GPU_FINETUNE_RERANK_KEEP_PREFIX: int = field(
         default_factory=lambda: int(os.getenv("GPU_FINETUNE_RERANK_KEEP_PREFIX", "0"))
     )
+    GPU_MAX_DENSE_ENABLED: bool = field(
+        default_factory=lambda: os.getenv("GPU_MAX_DENSE_ENABLED", "true").strip().lower() == "true"
+    )
+    GPU_MAX_RERANK_ENABLED: bool = field(
+        default_factory=lambda: os.getenv("GPU_MAX_RERANK_ENABLED", "true").strip().lower() == "true"
+    )
+    GPU_MAX_RERANK_KEEP_PREFIX: int = field(
+        default_factory=lambda: int(os.getenv("GPU_MAX_RERANK_KEEP_PREFIX", "3"))
+    )
+    CPU_MAX_DENSE_ENABLED: bool = field(
+        default_factory=lambda: os.getenv("CPU_MAX_DENSE_ENABLED", "false").strip().lower() == "true"
+    )
     HYBRID_DENSE_ENABLED: bool = field(
         default_factory=lambda: os.getenv("HYBRID_DENSE_ENABLED", "true").strip().lower() == "true"
     )

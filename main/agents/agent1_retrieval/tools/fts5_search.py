@@ -102,7 +102,11 @@ class SQLiteFTS5Searcher:
             stop_words = {
                 "là", "gì", "và", "của", "cho", "với", "như", "thế", "nào", "được", "khi",
                 "ở", "đâu", "các", "những", "này", "đó", "ra", "vào", "từ", "về", "trong",
-                "để", "có", "hãy", "biết", "ai", "mấy", "bao_nhiêu"
+                "để", "có", "hãy", "biết", "ai", "mấy", "bao_nhiêu",
+                "the", "and", "for", "with", "from", "that", "this", "what", "which", "where",
+                "when", "who", "how", "are", "was", "were", "have", "has", "had", "into",
+                "about", "does", "did", "can", "will", "would", "should", "could", "of", "to",
+                "in", "on", "at", "by", "is", "be", "an", "or", "as",
             }
             single_char_stopwords = {"a", "i", "o", "u", "e", "ở", "à", "ừ", "ý", "ô"}
             is_math_query = bool(
@@ -126,8 +130,29 @@ class SQLiteFTS5Searcher:
             ]
             tokens = content_tokens if content_tokens else raw_tokens
 
-            # Formulate query: token1 OR token2 OR token3
-            fts_query = " OR ".join([f'"{t}"' for t in tokens])
+            # Preserve compound hyphenated identifiers (Aurora-7B, 1979-2018) and decimals (68.4)
+            # as adjacent FTS5 phrases alongside individual tokens for sharper exact-entity/numeric BM25 rank.
+            clauses: list[str] = []
+            seen_clauses: set[str] = set()
+            for comp in re.findall(
+                r"(?:[A-Za-zÀ-ỹ0-9]+(?:-[A-Za-zÀ-ỹ0-9]+)+|\d+(?:[.,]\d+)+|[A-Za-z_][A-Za-z0-9_]*=[A-Za-z0-9._-]+)",
+                query,
+            ):
+                parts = [p for p in re.findall(r"\w+", comp) if p]
+                if len(parts) >= 2:
+                    phrase = " ".join(parts)
+                    key = phrase.casefold()
+                    if key not in seen_clauses:
+                        seen_clauses.add(key)
+                        clauses.append(f'"{phrase}"')
+            for t in tokens:
+                key = t.casefold()
+                if key not in seen_clauses:
+                    seen_clauses.add(key)
+                    clauses.append(f'"{t}"')
+
+            # Formulate query: "phrase" OR "token1" OR "token2"
+            fts_query = " OR ".join(clauses)
 
             cursor = self.conn.cursor()
             try:

@@ -593,6 +593,204 @@ def prefer_distinct_pages(chunks: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return first_hits + remaining
 
 
+_NUMERIC_UNIT_RE = re.compile(
+    r"(?:%|\b(?:ms/tok|j/tok|gpu-hours|s\^-1|mg/l|km/h|tok/s|tokens/s|ms|msec|gb|mb|kb|hz|mhz|ghz|km|mm|kg|kwh|qps|tps|minutes?|seconds?|hours?|days?|liters?|lít)\b)",
+    re.IGNORECASE,
+)
+_NUMERIC_METRIC_RE = re.compile(
+    r"\b(?:p99|p95|p90|p50|auroc|auc|f1|bleu|rouge|ndcg(?:@\d+)?|mrr(?:@\d+)?|rmse|mae|mse|wer|cer|"
+    r"vram|latency|độ\s+trễ|accuracy|độ\s+chính\s+xác|precision|recall|throughput|uptime|"
+    r"sensitivity|specificity|selectivity|hallucination|sparsity|clearance|tolerance|turnover)\b",
+    re.IGNORECASE,
+)
+_NUMERIC_INTENT_RE = re.compile(
+    r"\b(?:bao\s+nhiêu|tỷ\s+lệ|phần\s+trăm|số\s+liệu|giá\s+trị|how\s+many|how\s+much|"
+    r"percentage|rate|ratio|score|value|values|cost|reduction|change|increase|decrease|time|hours|years)\b",
+    re.IGNORECASE,
+)
+_STRUCTURAL_NUMBER_PREFIX_RE = re.compile(
+    r"(?:table|tab\.?|bảng|bang|figure|fig\.?|hình|hinh|equation|eq\.?|phương\s+trình|"
+    r"theorem|thm\.?|định\s+lý|proposition|lemma|algorithm|section|page|trang|stage|category)\s*\(?$",
+    re.IGNORECASE,
+)
+_QUERY_NUMERIC_VALUE_RE = re.compile(
+    r"(?:\b\d{4}-\d{4}\b|\b[a-zA-Z_][a-zA-Z0-9_]*=\d+(?:[.,]\d+)?\b|\b\d+(?:\.\d+)?e[+-]?\d+\b|\b\d+(?:[.,]\d+)?%|\b\d+[.,]\d+\b|\b(?:19|20)\d{2}\b)",
+    re.IGNORECASE,
+)
+_MATH_RESCUE_QUERY_RE = re.compile(
+    r"(?:\b(?:equation|eq\.?|formula|formulas|latex|softmax|loss\s+function|objective\s+function|"
+    r"theorem\s*[A-Z]?\d+|proposition\s*[A-Z]?\d+|lemma\s*[A-Z]?\d+|io-?complexity)\b|"
+    r"công\s+thức|phương\s+trình|biểu\s+thức|hàm\s+mất\s+mát|định\s+lý\s*[A-Z]?\d+|độ\s+phức\s+tạp|p\s*\(\s*y\s*\|\s*x\s*\))",
+    re.IGNORECASE,
+)
+_LIST_RESCUE_QUERY_RE = re.compile(
+    r"(?:\b(?:which|what)\s+(?:methods|approaches|attempts|techniques|limitations|factors)\b|"
+    r"những\s+(?:phương\s+pháp|cách|thử\s+nghiệm|hạn\s+chế|yếu\s+tố)\s+nào|liệt\s+kê|unsuccessful\s+attempts)",
+    re.IGNORECASE,
+)
+
+
+def _entity_matches_text(entity: str, text_l: str) -> bool:
+    """Case-insensitive entity check tolerating hyphen/underscore/space filename or identifier variants."""
+    ent = str(entity or "").strip().lower()
+    if not ent or not text_l:
+        return False
+    if ent in text_l:
+        return True
+    if "-" in ent and (ent.replace("-", "_") in text_l or ent.replace("-", " ") in text_l):
+        return True
+    if "_" in ent and (ent.replace("_", "-") in text_l or ent.replace("_", " ") in text_l):
+        return True
+    return False
+
+
+def extract_query_numeric_requirements(query: str) -> dict[str, Any]:
+    """
+    Deterministically extracts target numeric values, physical/metric units, and quantitative
+    metric keywords from `query`, ignoring structural numbering like 'Table 2' or 'Page 4'.
+    """
+    clean_q = str(query or "").strip()
+    if not clean_q:
+        return {"numbers": [], "units": [], "metrics": [], "expects_numeric": False}
+
+    numbers: list[str] = []
+    for m in _QUERY_NUMERIC_VALUE_RE.finditer(clean_q):
+        prefix = clean_q[max(0, m.start() - 24): m.start()]
+        if _STRUCTURAL_NUMBER_PREFIX_RE.search(prefix):
+            continue
+        val = m.group(0).strip()
+        if val and val.lower() not in {x.lower() for x in numbers}:
+            numbers.append(val)
+
+    units: list[str] = []
+    for m in _NUMERIC_UNIT_RE.finditer(clean_q):
+        u = m.group(0).strip().lower()
+        if u and u not in units:
+            units.append(u)
+
+    metrics: list[str] = []
+    for m in _NUMERIC_METRIC_RE.finditer(clean_q):
+        mt = " ".join(m.group(0).split()).lower()
+        if mt and mt not in metrics:
+            metrics.append(mt)
+
+    expects_numeric = bool(numbers or units or metrics or _NUMERIC_INTENT_RE.search(clean_q))
+    return {
+        "numbers": numbers[:8],
+        "units": units[:8],
+        "metrics": metrics[:8],
+        "expects_numeric": expects_numeric,
+    }
+
+
+def _numeric_target_in_text(target: str, text_l: str) -> bool:
+    t = str(target or "").strip().lower()
+    if not t or not text_l:
+        return False
+    if t == "%":
+        return "%" in text_l
+    if t in text_l:
+        return True
+    if t.endswith("%") and t[:-1] in text_l:
+        return True
+    if "=" in t:
+        lhs, rhs = [p.strip() for p in t.split("=", 1)]
+        if lhs and rhs and re.search(rf"\b{re.escape(lhs)}\s*=\s*{re.escape(rhs)}\b", text_l):
+            return True
+    if re.fullmatch(r"[a-z0-9_]+", t):
+        return bool(re.search(rf"\b{re.escape(t)}\b", text_l))
+    return False
+
+
+def _doc_matches_pdf_path(doc: dict[str, Any], pdf_path: str) -> bool:
+    target_cpath = canonical_doc_path(pdf_path)
+    doc_src = str(doc.get("source_path") or "").strip()
+    if doc_src and canonical_doc_path(doc_src) == target_cpath:
+        return True
+    target_base = os.path.basename(pdf_path).lower()
+    target_stem = os.path.splitext(target_base)[0]
+    target_stem_clean = re.sub(r"^[0-9a-f]{8}_", "", target_stem, flags=re.IGNORECASE)
+    doc_id = str(doc.get("doc_id") or "").strip().lower()
+    if doc_id and (
+        doc_id == target_base
+        or doc_id == target_stem
+        or doc_id == target_stem_clean
+        or os.path.splitext(doc_id)[0] == target_stem_clean
+    ):
+        return True
+    return False
+
+
+def evaluate_retrieval_coverage(
+    query: str,
+    docs: list[dict[str, Any]],
+    *,
+    required_entities: list[str] | None = None,
+    pdf_paths: list[str] | None = None,
+) -> dict[str, Any]:
+    """
+    Standardized Entity, Numeric/Metric, Document, and Page Coverage evaluator shared across
+    all 6 retrieval modes (`cpu_min`, `cpu_max`, `gemini`, `gpu_finetune`, `gpu_max`, `hybrid`).
+    """
+    valid_docs = [d for d in (docs or []) if isinstance(d, dict)]
+    combined_l = "\n".join(str(d.get("text") or d.get("content") or "") for d in valid_docs).lower()
+
+    clean_ents = list(dict.fromkeys(
+        str(e).strip() for e in (required_entities or []) if isinstance(e, str) and len(str(e).strip()) >= 2
+    ))
+    covered_entities = [e for e in clean_ents if _entity_matches_text(e, combined_l)]
+    missing_entities = [e for e in clean_ents if e not in covered_entities]
+    entity_cov = round(len(covered_entities) / float(len(clean_ents)), 4) if clean_ents else (1.0 if valid_docs else 0.0)
+
+    num_reqs = extract_query_numeric_requirements(query)
+    num_targets = list(dict.fromkeys([*num_reqs["numbers"], *num_reqs["units"], *num_reqs["metrics"]]))
+    covered_numerics = [t for t in num_targets if _numeric_target_in_text(t, combined_l)]
+    missing_numerics = [t for t in num_targets if t not in covered_numerics]
+    has_numeric_evidence = bool(re.search(r"\b\d+(?:[.,]\d+)?%?\b", combined_l))
+    if num_targets:
+        numeric_cov = round(len(covered_numerics) / float(len(num_targets)), 4)
+    elif num_reqs["expects_numeric"]:
+        numeric_cov = 1.0 if has_numeric_evidence else 0.0
+    else:
+        numeric_cov = 1.0 if valid_docs else 0.0
+
+    valid_pdfs = [str(p).strip() for p in dict.fromkeys(pdf_paths or ()) if isinstance(p, str) and p.strip()]
+    if valid_pdfs:
+        covered_pdfs = sum(1 for p in valid_pdfs if any(_doc_matches_pdf_path(d, p) for d in valid_docs))
+        doc_cov = round(covered_pdfs / float(len(valid_pdfs)), 4)
+    else:
+        doc_cov = 1.0 if valid_docs else 0.0
+
+    distinct_pages = len({
+        (str(d.get("doc_id") or d.get("source_path") or ""), int(d.get("page_no") or d.get("page") or 0))
+        for d in valid_docs
+        if d.get("doc_id") or d.get("source_path") or d.get("page_no") or d.get("page")
+    })
+
+    active_dims: list[float] = []
+    if clean_ents:
+        active_dims.append(entity_cov)
+    if num_targets or num_reqs["expects_numeric"]:
+        active_dims.append(numeric_cov)
+    if valid_pdfs:
+        active_dims.append(doc_cov)
+    coverage_score = round(sum(active_dims) / float(len(active_dims)), 4) if active_dims else (1.0 if valid_docs else 0.0)
+
+    return {
+        "entity_coverage": entity_cov,
+        "covered_entities": covered_entities,
+        "missing_entities": missing_entities,
+        "numeric_coverage": numeric_cov,
+        "covered_numerics": covered_numerics,
+        "missing_numerics": missing_numerics,
+        "expects_numeric": bool(num_reqs["expects_numeric"]),
+        "has_numeric_evidence": has_numeric_evidence,
+        "doc_coverage": doc_cov,
+        "distinct_pages": distinct_pages,
+        "coverage_score": coverage_score,
+    }
+
+
 def boost_entities_tables_and_equations(
     query: str,
     candidates: list[dict[str, Any]],
@@ -600,8 +798,9 @@ def boost_entities_tables_and_equations(
     top_k: int,
 ) -> list[dict[str, Any]]:
     """
-    Applies entity coverage, intact-table, equation-number/variable-symbol, and figure/OCR
-    structural priority boosts while preserving RRF rank ordering.
+    Applies entity coverage, numeric/unit/metric coverage, intact-table, equation-number/variable-symbol,
+    and figure/OCR structural priority boosts while preserving RRF rank ordering and promoting
+    multi-entity coverage diversity within `top_k`.
     """
     if not candidates:
         return []
@@ -616,8 +815,19 @@ def boost_entities_tables_and_equations(
     tbl_nums = {m.group(1).strip().lower() for m in _TABLE_NUM_REF_RE.finditer(clean_q)}
     fig_nums = {m.group(1).strip().lower() for m in _FIGURE_NUM_REF_RE.finditer(clean_q)}
     math_vars = [v.lower() for v in _MATH_VAR_TOKEN_RE.findall(clean_q)]
+    num_reqs = extract_query_numeric_requirements(clean_q)
+    num_values = num_reqs["numbers"]
+    num_units_metrics = list(dict.fromkeys([*num_reqs["units"], *num_reqs["metrics"]]))
 
-    if not required_entities and not wants_table and not wants_eq and not tbl_nums and not fig_nums:
+    if (
+        not required_entities
+        and not wants_table
+        and not wants_eq
+        and not tbl_nums
+        and not fig_nums
+        and not num_values
+        and not num_units_metrics
+    ):
         return candidates[:top_k]
 
     def _score(idx_doc: tuple[int, dict[str, Any]]) -> float:
@@ -625,8 +835,15 @@ def boost_entities_tables_and_equations(
         txt = str(doc.get("text") or doc.get("content") or "")
         txt_l = txt.lower()
         u_type = str(doc.get("unit_type") or "text").lower()
-        ent_hits = sum(1 for e in required_entities if e and e.lower() in txt_l)
+        ent_hits = sum(1 for e in required_entities if e and _entity_matches_text(e, txt_l))
+        num_val_hits = sum(1 for nv in num_values if _numeric_target_in_text(nv, txt_l))
+        num_um_hits = sum(1 for um in num_units_metrics if _numeric_target_in_text(um, txt_l))
         bonus = 0.0
+
+        bonus += 0.30 * min(num_val_hits, 3)
+        bonus += 0.15 * min(num_um_hits, 3)
+        if num_reqs["expects_numeric"] and u_type != "figure" and re.search(r"\b\d+(?:[.,]\d+)?%?\b", txt_l):
+            bonus += 0.08
 
         if wants_table and u_type == "table":
             bonus += 0.25
@@ -645,14 +862,262 @@ def boost_entities_tables_and_equations(
             var_hits = sum(1 for v in math_vars if v in txt_l)
             bonus += 0.20 * min(var_hits, 3)
 
-        if fig_nums and u_type in {"figure", "ocr_scan"}:
-            if any(f"figure {n}" in txt_l or f"fig. {n}" in txt_l or f"hình {n}" in txt_l for n in fig_nums):
+        if fig_nums and u_type in {"figure", "chart", "diagram", "ocr_scan"}:
+            if any(
+                f"figure {n}" in txt_l
+                or f"fig. {n}" in txt_l
+                or f"hình {n}" in txt_l
+                or f"biểu đồ {n}" in txt_l
+                for n in fig_nums
+            ):
                 bonus += 0.50
+        elif u_type == "chart" and re.search(
+            r"\b(?:chart|plot|bar|line|graph|figure|fig\.?|biểu\s+đồ|đồ\s+thị|cột)\b",
+            clean_q,
+            re.IGNORECASE,
+        ):
+            bonus += 0.30
 
         return (1.0 / (rank_idx + 1)) + 0.35 * ent_hits + bonus
 
     ranked = sorted(enumerate(candidates), key=_score, reverse=True)
-    return [doc for _, doc in ranked[:top_k]]
+    ordered = [doc for _, doc in ranked]
+    selected = ordered[:top_k]
+    overflow = ordered[top_k:]
+
+    # Coverage-aware diversity promotion: when >=2 required entities exist and top_k misses an entity
+    # that IS present in overflow, swap it into the lowest-ranked redundant slot (never touching rank 0).
+    clean_ents = [str(e).strip() for e in (required_entities or []) if isinstance(e, str) and len(str(e).strip()) >= 2]
+    if overflow and len(clean_ents) >= 2 and len(selected) >= 2:
+        def _doc_ents(d: dict[str, Any]) -> set[str]:
+            tl = str(d.get("text") or d.get("content") or "").lower()
+            return {e for e in clean_ents if _entity_matches_text(e, tl)}
+
+        covered = set().union(*(_doc_ents(d) for d in selected)) if selected else set()
+        uncovered = [e for e in clean_ents if e not in covered]
+        for miss_ent in uncovered:
+            cand_idx = next(
+                (i for i, d in enumerate(overflow) if miss_ent in _doc_ents(d)),
+                None,
+            )
+            if cand_idx is None:
+                continue
+            # Find the lowest-ranked slot (> 0) whose removal does not drop any unique covered entity
+            replace_pos: int | None = None
+            for pos in range(len(selected) - 1, 0, -1):
+                others_cov = set().union(*(_doc_ents(d) for idx_s, d in enumerate(selected) if idx_s != pos))
+                if covered.issubset(others_cov):
+                    replace_pos = pos
+                    break
+            if replace_pos is not None:
+                promoted = overflow.pop(cand_idx)
+                selected[replace_pos] = promoted
+                covered |= _doc_ents(promoted)
+
+    return selected
+
+
+def rescue_structural_anchors(
+    active_pool: list[dict[str, Any]],
+    queries: Iterable[str],
+    current_docs: list[dict[str, Any]],
+    seen_ids: set[Any] | None = None,
+) -> tuple[list[dict[str, Any]], int]:
+    """
+    Shared Table + Theorem/Proposition/Lemma/Algorithm anchor rescue across all 6 modes.
+    Preserves existing `rrf_score` metadata and assigns rescued anchors a top-tier score
+    so multi-branch parallel merges never demote explicitly referenced tables/theorems.
+    Returns `(merged_docs, rescued_count)`.
+    """
+    if not active_pool:
+        return list(current_docs), 0
+    seen = seen_ids or set()
+    targeted_tables = find_referenced_table_chunks(active_pool, queries, seen)
+    targeted_theorems = find_referenced_theorem_chunks(active_pool, queries, seen)
+    targeted_anchors = [*targeted_tables, *targeted_theorems]
+    if not targeted_anchors:
+        return list(current_docs), 0
+
+    existing_by_id = {
+        d.get("id"): d
+        for d in current_docs
+        if isinstance(d, dict) and d.get("id") is not None
+    }
+    top_rrf = max(
+        (
+            float(d.get("rrf_score") or 0.0)
+            for d in current_docs
+            if isinstance(d, dict) and isinstance(d.get("rrf_score"), (int, float))
+        ),
+        default=0.0,
+    )
+    anchor_floor = round(max(top_rrf + 0.005, 0.025), 5)
+
+    enriched_anchors: list[dict[str, Any]] = []
+    target_ids: set[Any] = set()
+    for offset, raw_anchor in enumerate(targeted_anchors):
+        cid = raw_anchor.get("id")
+        if cid in target_ids:
+            continue
+        target_ids.add(cid)
+        prior = existing_by_id.get(cid)
+        item = dict(prior) if isinstance(prior, dict) else dict(raw_anchor)
+        prev_score = float(item.get("rrf_score") or 0.0) if isinstance(item.get("rrf_score"), (int, float)) else 0.0
+        item["rrf_score"] = round(max(prev_score, anchor_floor - offset * 0.0005), 5)
+        enriched_anchors.append(item)
+
+    merged = [*enriched_anchors, *(d for d in current_docs if d.get("id") not in target_ids)]
+    return merged, len(enriched_anchors)
+
+
+def rescue_math_equations_and_list_continuations(
+    query: str,
+    active_pool: list[dict[str, Any]],
+    current_docs: list[dict[str, Any]],
+    seen_ids: set[Any] | None = None,
+    *,
+    top_k: int = 8,
+) -> tuple[list[dict[str, Any]], int]:
+    """
+    Shared mathematical equation neighborhood rescue and enumeration next-page continuation rescue:
+      - For math/equation/theorem queries: rescues equation chunks on top pages (and page + 1)
+        that `page_diverse=True` would otherwise suppress behind prose chunks.
+      - For multi-item enumeration queries: rescues the top text continuation chunk on `page_no + 1`
+        so split lists across page boundaries stay intact.
+    """
+    if not active_pool or not current_docs:
+        return list(current_docs), 0
+    seen = seen_ids or set()
+    fused = list(current_docs)
+    rescued_total = 0
+
+    if _MATH_RESCUE_QUERY_RE.search(query or ""):
+        top_pages = {d.get("page_no") for d in fused[: max(top_k, 5)] if d.get("page_no") is not None}
+        expanded_pages = set(top_pages) | {p + 1 for p in top_pages if isinstance(p, int)}
+        q_terms = {w.lower() for w in re.findall(r"[A-Za-z0-9À-ỹ_]{3,}", query or "")}
+        eq_cands: list[tuple[float, dict[str, Any]]] = []
+        fused_ids = {d.get("id") for d in fused}
+        for cand in active_pool:
+            if cand.get("unit_type") != "equation" or cand.get("id") in fused_ids or cand.get("id") in seen:
+                continue
+            c_txt_l = str(cand.get("text") or "").lower()
+            overlap = sum(1 for t in q_terms if t in c_txt_l)
+            on_top = 2.0 if cand.get("page_no") in top_pages else (1.0 if cand.get("page_no") in expanded_pages else 0.0)
+            if on_top > 0 or overlap >= 2:
+                eq_cands.append((on_top * 2.0 + overlap, cand))
+        if eq_cands:
+            eq_cands.sort(key=lambda pair: pair[0], reverse=True)
+            rescued = [c for _, c in eq_cands[:3]]
+            fused = [*fused[:3], *rescued, *fused[3:]]
+            rescued_total += len(rescued)
+
+    if _LIST_RESCUE_QUERY_RE.search(query or "") and fused:
+        top_doc_id = fused[0].get("doc_id")
+        top_p = fused[0].get("page_no")
+        if isinstance(top_p, int):
+            fused_ids = {d.get("id") for d in fused}
+            next_p_cands = [
+                c for c in active_pool
+                if c.get("doc_id") == top_doc_id
+                and c.get("page_no") == top_p + 1
+                and str(c.get("unit_type") or "text").lower() == "text"
+                and c.get("id") not in fused_ids
+                and c.get("id") not in seen
+            ]
+            if next_p_cands:
+                fused = [*fused[:4], next_p_cands[0], *fused[4:]]
+                rescued_total += 1
+
+    return fused, rescued_total
+
+
+def rescue_coverage_gaps(
+    query: str,
+    current_docs: list[dict[str, Any]],
+    active_pool: list[dict[str, Any]],
+    active_fts: Any,
+    active_bm25: Any,
+    *,
+    required_entities: list[str] | None = None,
+    top_k: int = 8,
+    seen_ids: set[Any] | None = None,
+    max_added: int = 3,
+) -> tuple[list[dict[str, Any]], int]:
+    """
+    Bounded 1-shot local coverage rescue (zero extra network/Dense/LLM calls):
+    Triggered ONLY when `current_docs` misses required entities or numeric/metric targets
+    while `active_pool` contains unseen matching chunks.
+    """
+    if not active_pool:
+        return list(current_docs), 0
+
+    cov = evaluate_retrieval_coverage(query, current_docs, required_entities=required_entities)
+    missing_ents = list(cov.get("missing_entities") or [])
+    missing_nums = list(cov.get("missing_numerics") or [])
+    if not missing_ents and not missing_nums:
+        return list(current_docs), 0
+
+    existing_ids = {d.get("id") for d in current_docs if isinstance(d, dict) and d.get("id")}
+    blocked_ids = set(existing_ids) | set(seen_ids or set())
+
+    gap_queries: list[str] = []
+    if missing_ents:
+        gap_queries.append(" ".join(missing_ents[:6]))
+    if missing_nums:
+        gap_queries.append(" ".join([*missing_ents[:3], *missing_nums[:6]]).strip())
+    gap_queries = list(dict.fromkeys(q for q in gap_queries if q.strip()))
+
+    candidates: list[dict[str, Any]] = []
+    cand_ids: set[Any] = set()
+
+    def _collect(items: Iterable[dict[str, Any]]) -> None:
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            cid = item.get("id") or item.get("chunk_id")
+            if cid in blocked_ids or cid in cand_ids:
+                continue
+            cand_ids.add(cid)
+            candidates.append(item)
+
+    for gq in gap_queries[:2]:
+        raise_if_task_cancelled("coverage_gap_rescue_search")
+        if active_fts is not None:
+            _collect(active_fts.search(gq, top_k=max(4, top_k)))
+        if active_bm25 is not None:
+            _collect(active_bm25.search(gq, top_k=max(4, top_k)))
+
+    # Direct lightweight scan over active_pool catches exact hyphenated/numeric hits missed by index
+    for chunk in active_pool:
+        if not isinstance(chunk, dict):
+            continue
+        cid = chunk.get("id") or chunk.get("chunk_id")
+        if cid in blocked_ids or cid in cand_ids:
+            continue
+        txt_l = str(chunk.get("text") or chunk.get("content") or "").lower()
+        if any(_entity_matches_text(e, txt_l) for e in missing_ents) or any(
+            _numeric_target_in_text(n, txt_l) for n in missing_nums
+        ):
+            cand_ids.add(cid)
+            candidates.append(chunk)
+
+    if not candidates:
+        return list(current_docs), 0
+
+    def _gap_hit_score(doc: dict[str, Any]) -> tuple[int, int]:
+        txt_l = str(doc.get("text") or doc.get("content") or "").lower()
+        e_hits = sum(1 for e in missing_ents if _entity_matches_text(e, txt_l))
+        n_hits = sum(1 for n in missing_nums if _numeric_target_in_text(n, txt_l))
+        return (e_hits * 2 + n_hits, 1 if str(doc.get("unit_type") or "") in {"table", "equation"} else 0)
+
+    scored = [(doc, _gap_hit_score(doc)) for doc in candidates]
+    scored = [(doc, sc) for doc, sc in scored if sc[0] > 0]
+    if not scored:
+        return list(current_docs), 0
+    scored.sort(key=lambda pair: pair[1], reverse=True)
+    rescued = [doc for doc, _ in scored[:max_added]]
+    merged = [*current_docs, *rescued]
+    return merged, len(rescued)
 
 
 def boost_entities_and_tables(
@@ -917,16 +1382,20 @@ def enhance_with_dense_and_rerank(
     page_diverse: bool = True,
     dense_weight: float = DEFAULT_DENSE_WEIGHT,
     dense_rrf_k: int = DEFAULT_DENSE_RRF_K,
+    seen_ids: set[Any] | None = None,
+    include_backend: bool = True,
 ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, Any]]:
     """
-    Fuses sparse lexical candidates with dense multilingual retrieval (Kaggle BGE-M3 primary,
-    optional Gemini embedding secondary), applies page diversity, and runs Guarded MiniLM
+    Fuses sparse lexical candidates with dense multilingual retrieval (Kaggle BGE-M3 / Qwen3 primary,
+    optional Gemini embedding secondary), applies page diversity, and runs Guarded Cross-Encoder
     reranking when available. Always fails open to sparse_docs on remote unavailability.
     """
     settings = get_run_settings()
     candidate_limit = 2 * top_k if page_diverse else top_k
     fused = list(sparse_docs)
     dense_trace: dict[str, Any] = {"status": "disabled"}
+    sparse_hashes: set[str] | None = None
+    kaggle_dense_failed = False
 
     raise_if_task_cancelled("semantic_pre_dense")
 
@@ -947,6 +1416,11 @@ def enhance_with_dense_and_rerank(
                 timeout=float(settings.REMOTE_TIMEOUT_SECONDS),
             )
             raise_if_task_cancelled("semantic_post_kaggle_dense")
+            sparse_hashes = {
+                str(doc.get("context_hash") or doc.get("id") or "")
+                for doc in fused
+                if isinstance(doc, dict)
+            }
             fusion_limit = 2 * candidate_limit if page_diverse else top_k
             fused = reciprocal_rank_fusion(
                 [fused, dense_docs] if fused else [dense_docs],
@@ -956,12 +1430,16 @@ def enhance_with_dense_and_rerank(
             )
             dense_trace = {
                 "status": "used",
-                "backend": "kaggle_bge_m3",
                 "model": settings.EMBEDDING_MODEL,
                 "revision": revision,
             }
+            if include_backend:
+                dense_trace["backend"] = "kaggle_bge_m3"
         except DenseRetrievalError as exc:
-            dense_trace = {"status": "fallback", "backend": "kaggle_bge_m3", "reason": str(exc)}
+            kaggle_dense_failed = True
+            dense_trace = {"status": "fallback", "reason": str(exc)}
+            if include_backend:
+                dense_trace["backend"] = "kaggle_bge_m3"
             logger.warning("[SemanticPipeline] Kaggle dense fallback to sparse: %s", exc)
 
     # 2. Secondary Dense: Gemini Embedding API (when Kaggle dense wasn't used & Gemini dense is enabled)
@@ -986,6 +1464,11 @@ def enhance_with_dense_and_rerank(
                 reverse=True,
             )
             dense_docs = [doc for doc, _ in scored[:candidate_limit]]
+            sparse_hashes = {
+                str(doc.get("context_hash") or doc.get("id") or "")
+                for doc in fused
+                if isinstance(doc, dict)
+            }
             fusion_limit = 2 * candidate_limit if page_diverse else top_k
             fused = reciprocal_rank_fusion(
                 [fused, dense_docs] if fused else [dense_docs],
@@ -995,33 +1478,50 @@ def enhance_with_dense_and_rerank(
             )
             dense_trace = {
                 "status": "used",
-                "backend": "gemini_embedding",
                 "model": settings.GEMINI_EMBEDDING_MODEL,
             }
+            if include_backend:
+                dense_trace["backend"] = "gemini_embedding"
         except TaskCancelledError:
             raise
         except Exception as exc:
-            dense_trace = {"status": "fallback", "backend": "gemini_embedding", "reason": type(exc).__name__}
+            dense_trace = {"status": "fallback", "reason": type(exc).__name__}
+            if include_backend:
+                dense_trace["backend"] = "gemini_embedding"
             logger.warning("[SemanticPipeline] Gemini dense fallback to sparse: %s", exc)
 
     if not fused and active_pool:
         fused = active_pool[:candidate_limit]
 
+    blocked = seen_ids or set()
+    if blocked and fused:
+        unseen_fused = [d for d in fused if d.get("id") not in blocked]
+        if unseen_fused:
+            fused = unseen_fused
+
     if page_diverse and fused:
         fused = prefer_distinct_pages(fused)
 
     final_docs = fused[:top_k]
+    if sparse_hashes is not None and dense_trace.get("status") == "used":
+        dense_trace["admitted_passages"] = sum(
+            str(doc.get("context_hash") or doc.get("id") or "") not in sparse_hashes
+            for doc in final_docs
+            if isinstance(doc, dict)
+        )
 
     raise_if_task_cancelled("semantic_pre_rerank")
 
     # 3. Guarded Cross-Encoder Reranking (Kaggle /api/rerank, protecting top-k prefix)
     rerank_trace: dict[str, Any] = {"status": "disabled"}
     safe_prefix = max(0, min(int(keep_prefix), MAX_CANDIDATES - 1))
-    if enable_rerank and settings.REMOTE_INFERENCE_URL:
-        if dense_trace.get("status") == "fallback" and dense_trace.get("backend") == "kaggle_bge_m3":
+    if enable_rerank:
+        if kaggle_dense_failed or (dense_trace.get("status") == "fallback" and dense_trace.get("backend") == "kaggle_bge_m3"):
             rerank_trace = {"status": "skipped", "reason": "dense_fallback"}
         elif min(len(final_docs), MAX_CANDIDATES) - safe_prefix < 2:
             rerank_trace = {"status": "skipped", "reason": "insufficient_candidates"}
+        elif not settings.REMOTE_INFERENCE_URL:
+            rerank_trace = {"status": "fallback", "reason": "reranker_not_configured"}
         else:
             try:
                 final_docs, revision, changed = rerank_passages(

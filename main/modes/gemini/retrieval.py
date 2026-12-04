@@ -14,17 +14,13 @@ from typing import Any
 
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
-from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
+from agents.agent1_retrieval.tools.hybrid_pipeline import (
+    HybridRetrievalConfig,
+    merge_retrieval_telemetry_into_schema,
+    run_unified_hybrid_retrieval,
+)
 from agents.agent1_retrieval.tools.semantic_pipeline import (
-    boost_entities_and_tables,
-    build_cached_pdf_lexical_pool,
-    build_cross_lingual_subqueries,
     build_retrieval_scope_metadata,
-    enhance_with_dense_and_rerank,
-    extract_searchable_figure_chunks,
-    find_referenced_table_chunks,
-    find_referenced_theorem_chunks,
-    merge_retrieval_scope_into_schema,
     resolve_scoped_retrieval_pool,
 )
 from core.base_agent import BaseAgent
@@ -71,11 +67,13 @@ class GeminiRetrievalAgent(BaseAgent):
         required_entities = state.get("required_entities") or []
         top_k = int(state.get("top_k") or 7)
 
+        alpha = float(state.get("alpha", 0.5))
         if not sub_queries:
             plan = supervisor_planner.plan_query(query, state.get("evidence_gaps"), retry_count)
             sub_queries = plan.sub_queries
             required_entities = plan.required_entities
             top_k = plan.top_k
+            alpha = plan.alpha
 
         self.logger.info(
             f"[Gemini Retrieval] Query='{query[:65]}' | SubQueries={len(sub_queries)} | "
@@ -95,91 +93,67 @@ class GeminiRetrievalAgent(BaseAgent):
         active_fts = scope["active_fts"]
         active_bm25 = scope["active_bm25"]
         active_pool = scope["active_pool"]
-        pdf_chunks = scope["pdf_chunks"]
         scope_meta = build_retrieval_scope_metadata(scope)
 
-        # 2. Cross-lingual bilingual bridging + multi-query hybrid search over FTS5 + BM25
+        # 2. Execute unified Hybrid Retrieval Pipeline (Alpha-Weighted FTS5+BM25 RRF + Optional Gemini Dense +
+        #    Structural Anchor/Math/List Rescue + Page Diversity + Entity/Numeric Coverage)
         effective_q = str(state.get("resolved_query") or query).strip() or query
-        bridged = build_cross_lingual_subqueries(effective_q, active_pool)
-        search_queries = list(dict.fromkeys([*sub_queries[:4], *bridged]))[:6]
-        candidate_limit = 2 * top_k
-
-        all_results = []
-        for sq in search_queries:
-            res_fts = active_fts.search(sq, top_k=candidate_limit)
-            res_bm25 = active_bm25.search(sq, top_k=candidate_limit)
-            if res_fts:
-                all_results.append(res_fts)
-            if res_bm25:
-                all_results.append(res_bm25)
-
-        sparse_fused = reciprocal_rank_fusion(all_results, top_n=candidate_limit) if all_results else []
-        if not sparse_fused and active_pool:
-            sparse_fused = active_pool[: min(candidate_limit, len(active_pool))]
-
-        # 3. Optional Gemini Dense Embedding + Page Diversity
-        fused, dense_trace, rerank_trace = enhance_with_dense_and_rerank(
-            effective_q,
-            sparse_fused,
-            active_pool,
-            top_k=max(top_k + 2, top_k),
-            http_client=llm_client.http_client,
-            enable_kaggle_dense=False,
-            enable_gemini_dense=bool(self.settings.GEMINI_DENSE_ENABLED and self.settings.GEMINI_API_KEY),
-            enable_rerank=False,
-            page_diverse=True,
-        )
-
-        # 4. Entity & Intact-Table/Theorem/Equation priority boost (Round 0 + focused handoffs)
         focused = is_focused_retrieval(state)
-        boost_q = " ".join(dict.fromkeys([*sub_queries[:2], effective_q])) if focused and sub_queries else effective_q
-        seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
-        if active_pool:
-            anchor_queries = [effective_q, *search_queries]
-            targeted_tables = find_referenced_table_chunks(active_pool, anchor_queries, seen_ids if focused else set())
-            targeted_theorems = find_referenced_theorem_chunks(active_pool, anchor_queries, seen_ids if focused else set())
-            targeted_anchors = [*targeted_tables, *targeted_theorems]
-            if targeted_anchors:
-                target_ids = {t.get("id") for t in targeted_anchors}
-                fused = [*targeted_anchors, *(d for d in fused if d.get("id") not in target_ids)]
-        fused = boost_entities_and_tables(boost_q, fused, required_entities, top_k)
-
-        fresh_docs = [d for d in fused if d.get("id") not in seen_ids]
-        no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
-        if not fresh_docs and fused:
-            fresh_docs = fused[:top_k]
-
-        all_seen = list(seen_chunks) + [d for d in fresh_docs if d.get("id") not in seen_ids]
-
-        fallback_chain = (
-            [{"stage": "dense", "reason": str(dense_trace.get("reason") or "unknown")}]
-            if dense_trace.get("status") == "fallback"
-            else []
+        pipe_res = run_unified_hybrid_retrieval(
+            query=query,
+            effective_query=effective_q,
+            sub_queries=sub_queries,
+            required_entities=required_entities,
+            active_fts=active_fts,
+            active_bm25=active_bm25,
+            active_pool=active_pool,
+            pdf_paths=pdf_paths,
+            seen_chunks=seen_chunks,
+            retry_count=retry_count,
+            focused=focused,
+            http_client=llm_client.http_client,
+            config=HybridRetrievalConfig(
+                alpha=alpha,
+                top_k=top_k,
+                enable_kaggle_dense=False,
+                enable_gemini_dense=bool(self.settings.GEMINI_DENSE_ENABLED and self.settings.GEMINI_API_KEY),
+                enable_rerank=False,
+                page_diverse=True,
+                enable_anchor_rescue=True,
+                enable_math_and_list_rescue=True,
+                enable_coverage_rescue=True,
+                include_dense_backend_in_trace=True,
+                merge_seen_into_output=False,
+            ),
         )
-        strategy_used = "hybrid" if dense_trace.get("status") == "used" else "sparse"
 
         trace = self.log_action(
             "gemini_retrieval_completed",
             {
                 "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
                 "retrieval_scope": scope_meta,
+                "retrieval_coverage": pipe_res.retrieval_coverage,
+                "coverage_rescue_applied": pipe_res.coverage_rescue_applied,
+                "alpha": alpha,
                 "top_k": top_k,
-                "strategy_used": strategy_used,
-                "fallback_chain": fallback_chain,
-                "sub_queries_count": len(search_queries),
-                "cross_lingual_queries": bridged,
-                "dense": dense_trace,
-                "rerank": rerank_trace,
-                "retrieved_count": len(fresh_docs),
+                "strategy_used": pipe_res.strategy_used,
+                "fallback_chain": pipe_res.fallback_chain,
+                "sub_queries_count": len(pipe_res.search_queries),
+                "cross_lingual_queries": pipe_res.cross_lingual_queries,
+                "dense": pipe_res.dense_trace,
+                "rerank": pipe_res.rerank_trace,
+                "retrieved_count": len(pipe_res.retrieved_docs),
             },
         )
 
         return {
-            "sub_queries": search_queries,
+            "sub_queries": pipe_res.search_queries,
             "required_entities": required_entities,
-            "retrieved_docs": fresh_docs,
-            "seen_chunks": all_seen,
-            "no_new_evidence": no_new_evidence,
-            "document_schema": merge_retrieval_scope_into_schema(state, scope),
+            "alpha": alpha,
+            "retrieved_docs": pipe_res.retrieved_docs,
+            "seen_chunks": pipe_res.seen_chunks,
+            "no_new_evidence": pipe_res.no_new_evidence,
+            "tools_used": pipe_res.tools_used,
+            "document_schema": merge_retrieval_telemetry_into_schema(state, scope, pipe_res.retrieval_coverage),
             "reasoning_trace": [trace],
         }

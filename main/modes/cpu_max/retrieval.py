@@ -16,14 +16,19 @@ from typing import Any
 
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
-from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
+from agents.agent1_retrieval.tools.hybrid_pipeline import (
+    HybridRetrievalConfig,
+    append_seen_chunks,
+    extract_seen_chunk_ids,
+    merge_retrieval_telemetry_into_schema,
+    run_unified_hybrid_retrieval,
+)
 from agents.agent1_retrieval.tools.perspective import generate_research_perspectives
 from agents.agent1_retrieval.tools.semantic_pipeline import (
-    boost_entities_tables_and_equations,
+    _SHARED_DENSE_RETRIEVER,
     build_cross_lingual_subqueries,
     build_retrieval_scope_metadata,
-    extract_searchable_figure_chunks,
-    merge_retrieval_scope_into_schema,
+    evaluate_retrieval_coverage,
     resolve_scoped_retrieval_pool,
 )
 from core.base_agent import BaseAgent
@@ -31,10 +36,11 @@ from core.handoff_inputs import is_focused_retrieval
 from core.state import AgentState
 from core.supervisor import supervisor_planner
 from core.tools import load_or_parse_selected_pdf
+from utils.llm_client import llm_client
 
 
 class CPUMaxRetrievalAgent(BaseAgent):
-    """Retrieval Agent for CPU Max: Full STORM expansion + Multi-Doc Scoped Hybrid RRF + Entity Rerank."""
+    """Retrieval Agent for CPU Max: Full STORM expansion + Unified Hybrid RRF + Entity/Numeric Coverage."""
 
     def __init__(self, max_internal_retry: int = 2):
         super().__init__(name="CPUMaxRetrievalAgent", max_internal_retry=max_internal_retry)
@@ -74,26 +80,32 @@ class CPUMaxRetrievalAgent(BaseAgent):
         focused = is_focused_retrieval(state)
         required_entities = state.get("required_entities") or []
         top_k = int(state.get("top_k") or 8)
+        alpha = float(state.get("alpha", 0.5))
 
         if not plan_subs:
             plan = supervisor_planner.plan_query(clean_q, evidence_gaps, retry_count)
             plan_subs = plan.sub_queries
             required_entities = plan.required_entities
             top_k = plan.top_k
+            alpha = plan.alpha
 
-        # Detect summary / overview / comparison intent (avoid generic substrings like 'chính' which match 'độ chính xác')
-        is_summary_query = any(
-            w in clean_q.lower()
-            for w in [
-                "tóm tắt", "tổng quan", "nội dung chính", "ý chính", "điểm chính", "summary", "overview",
-                "abstract", "giới thiệu", "đóng góp chính", "2 bài báo",
-                "các bài báo", "nói về gì", "nói về cái gì", "/tom-tat", "tom-tat",
-                "so sánh", "đối chiếu", "so sanh", "doi chieu", "khác nhau", "khác biệt", "so-sanh", "so_sanh", "compare", "/so-sanh"
-            ]
-        ) or bool(state.get("is_comparative_query") or state.get("intent") == "compare")
+        # Detect broad summary/overview intent ONLY (comparative metric queries MUST use Hybrid RRF search!)
+        is_comparative = bool(state.get("is_comparative_query") or state.get("intent") == "compare")
+        is_summary_query = (
+            not is_comparative
+            and any(
+                w in clean_q.lower()
+                for w in [
+                    "tóm tắt", "tổng quan", "nội dung chính", "ý chính", "điểm chính", "summary", "overview",
+                    "abstract", "giới thiệu", "đóng góp chính", "2 bài báo",
+                    "các bài báo", "nói về gì", "nói về cái gì", "/tom-tat", "tom-tat",
+                ]
+            )
+            and not required_entities
+        )
 
         self.logger.info(
-            f"[CPU Max Retrieval] Running STORM + Hybrid RRF for: '{clean_q[:65]}' "
+            f"[CPU Max Retrieval] Running STORM + Unified Hybrid RRF for: '{clean_q[:65]}' "
             f"(Retry={retry_count}, PDFs={len(pdf_paths)}, IsSummary={is_summary_query})"
         )
 
@@ -109,12 +121,13 @@ class CPUMaxRetrievalAgent(BaseAgent):
         active_fts = scope["active_fts"]
         active_bm25 = scope["active_bm25"]
         active_pool = scope["active_pool"]
-        pdf_chunks = scope["pdf_chunks"]
         scope_meta = build_retrieval_scope_metadata(scope)
 
+        effective_q = str(state.get("resolved_query") or clean_q).strip() or clean_q
+        perspectives: list[str] = []
+
         # 2. Retrieval Strategy:
-        # If this is a general summary/overview query: sample chunks distributed across representative pages!
-        perspectives = []
+        # Broad whole-document overview -> distributed page sampling; all factual/comparative queries -> unified pipeline!
         if is_summary_query and active_pool and not focused:
             docs_by_id: dict[str, dict[int, list[dict[str, Any]]]] = {}
             for chunk in active_pool:
@@ -126,15 +139,11 @@ class CPUMaxRetrievalAgent(BaseAgent):
             for d_id, page_dict in docs_by_id.items():
                 sorted_pages = sorted(page_dict.keys())
                 max_page = sorted_pages[-1] if sorted_pages else 1
-
-                # If large document (e.g. textbook > 20 pages), skip frontmatter (pages 1-15) to avoid cover, copyright & editor lists
                 if max_page > 20:
                     body_pages = [p for p in sorted_pages if p >= 16]
                     pages_to_sample = body_pages if len(body_pages) >= 5 else sorted_pages
                 else:
                     pages_to_sample = sorted_pages
-
-                # Evenly sample 16-20 representative pages across the document body
                 sample_count = min(len(pages_to_sample), 20)
                 if sample_count > 0:
                     step = len(pages_to_sample) / float(sample_count)
@@ -144,69 +153,93 @@ class CPUMaxRetrievalAgent(BaseAgent):
                         best_chunk = max(chunks_on_page, key=lambda c: len(str(c.get("text", "")).strip()))
                         sampled_summary.append(best_chunk)
 
-            fused = sampled_summary if sampled_summary else active_pool[: max(top_k, 20)]
+            fused = (sampled_summary if sampled_summary else active_pool[: max(top_k, 20)])[: max(top_k, 8)]
+            seen_ids = extract_seen_chunk_ids(seen_chunks)
+            fresh_docs = [d for d in fused if d.get("id") not in seen_ids]
+            no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
+            if not fresh_docs and fused:
+                fresh_docs = fused[:top_k]
+            all_seen = append_seen_chunks(seen_chunks, fresh_docs)
+            coverage = evaluate_retrieval_coverage(
+                effective_q, fresh_docs, required_entities=required_entities, pdf_paths=pdf_paths
+            )
             combined_queries = [clean_q]
+            bridged = build_cross_lingual_subqueries(effective_q, active_pool)
+            strategy_used = "sparse"
+            fallback_chain: list[dict[str, str]] = []
+            dense_trace: dict[str, Any] = {"status": "disabled"}
+            rerank_trace: dict[str, Any] = {"status": "disabled"}
+            coverage_rescue_applied = False
+            tools_used = ["distributed_page_sampler"]
         else:
-            # Multi-perspective STORM expansion (bypassed if Ollama local server is offline)
             from utils.llm_client import probe_ollama_models
             if not focused and probe_ollama_models(timeout=1.5).get("online"):
                 perspectives, storm_subs = generate_research_perspectives(clean_q)
             else:
                 perspectives, storm_subs = [], []
-            effective_q = str(state.get("resolved_query") or clean_q).strip() or clean_q
-            bridged_queries = build_cross_lingual_subqueries(effective_q, active_pool)
-            combined_queries = []
-            query_candidates = [*plan_subs, effective_q, *bridged_queries] if focused else [effective_q, *plan_subs, *bridged_queries, *storm_subs]
-            for q_cand in query_candidates:
-                if q_cand and q_cand not in combined_queries:
-                    combined_queries.append(q_cand)
-            combined_queries = combined_queries[:6]
-
-            # Multi-query FTS5 + BM25 search
-            all_candidate_lists = []
-            for q in combined_queries:
-                fts5_res = active_fts.search(q, top_k=top_k)
-                bm25_res = active_bm25.search(q, top_k=top_k)
-                if fts5_res:
-                    all_candidate_lists.append(fts5_res)
-                if bm25_res:
-                    all_candidate_lists.append(bm25_res)
-
-            fused = reciprocal_rank_fusion(all_candidate_lists, top_n=top_k + 4) if all_candidate_lists else []
-
-            # Only fallback to first chunks if it's a summary query (never for specific questions, to avoid hallucinations!)
-            if not fused and active_pool and is_summary_query:
-                fused = active_pool[: min(top_k, len(active_pool))]
-
-        # 3. Structural Equation/Table & Entity Reranking on fused candidates
-        if fused and not is_summary_query:
-            fused = boost_entities_tables_and_equations(
-                str(state.get("resolved_query") or clean_q), fused, required_entities, top_k
+            query_candidates = [*plan_subs, effective_q] if focused else [effective_q, *plan_subs, *storm_subs]
+            seed_queries = list(dict.fromkeys(q for q in query_candidates if isinstance(q, str) and q.strip()))[:4]
+            opt_in_dense = bool(self.settings.CPU_MAX_DENSE_ENABLED)
+            pipe_res = run_unified_hybrid_retrieval(
+                query=clean_q,
+                effective_query=effective_q,
+                sub_queries=seed_queries,
+                required_entities=required_entities,
+                active_fts=active_fts,
+                active_bm25=active_bm25,
+                active_pool=active_pool,
+                pdf_paths=pdf_paths,
+                seen_chunks=seen_chunks,
+                retry_count=retry_count,
+                focused=focused,
+                http_client=llm_client.http_client,
+                dense_retriever=_SHARED_DENSE_RETRIEVER,
+                config=HybridRetrievalConfig(
+                    alpha=alpha,
+                    top_k=top_k,
+                    enable_kaggle_dense=bool(opt_in_dense and self.settings.REMOTE_INFERENCE_URL),
+                    enable_gemini_dense=bool(
+                        opt_in_dense and self.settings.GEMINI_DENSE_ENABLED and self.settings.GEMINI_API_KEY
+                    ),
+                    enable_rerank=False,
+                    page_diverse=True,
+                    enable_anchor_rescue=True,
+                    enable_math_and_list_rescue=True,
+                    enable_coverage_rescue=True,
+                    include_dense_backend_in_trace=True,
+                    merge_seen_into_output=False,
+                ),
             )
-        else:
-            fused = fused[: max(top_k, 8)]
-
-        seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
-        fresh_docs = [d for d in fused if d.get("id") not in seen_ids]
-        no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
-        if not fresh_docs and fused:
-            fresh_docs = fused[:top_k]
-
-        all_seen = list(seen_chunks) + [d for d in fresh_docs if d.get("id") not in seen_ids]
+            fresh_docs = pipe_res.retrieved_docs
+            all_seen = pipe_res.seen_chunks
+            no_new_evidence = pipe_res.no_new_evidence
+            combined_queries = pipe_res.search_queries
+            bridged = pipe_res.cross_lingual_queries
+            strategy_used = pipe_res.strategy_used
+            fallback_chain = pipe_res.fallback_chain
+            dense_trace = pipe_res.dense_trace
+            rerank_trace = pipe_res.rerank_trace
+            coverage = pipe_res.retrieval_coverage
+            coverage_rescue_applied = pipe_res.coverage_rescue_applied
+            tools_used = pipe_res.tools_used
 
         trace = self.log_action(
             "cpu_max_retrieval_completed",
             {
-                "engine": "STORM_Hybrid_RRF_EntityRerank",
-                "strategy_used": "sparse",
+                "engine": "STORM_Unified_Hybrid_RRF_Coverage",
+                "strategy_used": strategy_used,
+                "fallback_chain": fallback_chain,
+                "alpha": alpha,
                 "top_k": top_k,
                 "scoped_to_selected_pdfs": len(pdf_paths),
                 "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
                 "retrieval_scope": scope_meta,
+                "retrieval_coverage": coverage,
+                "coverage_rescue_applied": coverage_rescue_applied,
                 "is_summary_query": is_summary_query,
-                "cross_lingual_queries": build_cross_lingual_subqueries(str(state.get("resolved_query") or clean_q), active_pool),
-                "dense": {"status": "disabled"},
-                "rerank": {"status": "disabled"},
+                "cross_lingual_queries": bridged,
+                "dense": dense_trace,
+                "rerank": rerank_trace,
                 "queries_executed": len(combined_queries),
                 "retrieved_count": len(fresh_docs),
                 "perspectives_count": len(perspectives),
@@ -217,9 +250,11 @@ class CPUMaxRetrievalAgent(BaseAgent):
             "perspectives": perspectives,
             "sub_queries": combined_queries,
             "required_entities": required_entities,
+            "alpha": alpha,
             "retrieved_docs": fresh_docs,
             "seen_chunks": all_seen,
             "no_new_evidence": no_new_evidence,
-            "document_schema": merge_retrieval_scope_into_schema(state, scope),
+            "tools_used": tools_used,
+            "document_schema": merge_retrieval_telemetry_into_schema(state, scope, coverage),
             "reasoning_trace": [trace],
         }

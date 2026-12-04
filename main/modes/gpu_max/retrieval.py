@@ -14,16 +14,18 @@ from typing import Any
 
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
 from agents.agent1_retrieval.tools.fts5_search import SQLiteFTS5Searcher
-from agents.agent1_retrieval.tools.hybrid import reciprocal_rank_fusion
+from agents.agent1_retrieval.tools.hybrid_pipeline import (
+    HybridRetrievalConfig,
+    merge_retrieval_telemetry_into_schema,
+    run_unified_hybrid_retrieval,
+)
 from agents.agent1_retrieval.tools.semantic_pipeline import (
-    boost_entities_tables_and_equations,
-    build_cross_lingual_subqueries,
+    _SHARED_DENSE_RETRIEVER,
     build_retrieval_scope_metadata,
-    extract_searchable_figure_chunks,
-    merge_retrieval_scope_into_schema,
     resolve_scoped_retrieval_pool,
 )
 from core.base_agent import BaseAgent
+from core.handoff_inputs import is_focused_retrieval
 from core.schemas import RouterPlanOutput
 from core.state import AgentState
 from core.supervisor import supervisor_planner
@@ -32,13 +34,26 @@ from utils.llm_client import llm_client
 
 
 class GPUMaxRetrievalAgent(BaseAgent):
-    """Retrieval Agent for GPU Max: 32B /no_think planner + Document-Scoped Hybrid RRF."""
+    """Retrieval Agent for GPU Max: 32B /no_think planner + Unified Hybrid BGE-M3 + Reranker Pipeline."""
 
-    def __init__(self, max_internal_retry: int = 2):
+    def __init__(
+        self,
+        max_internal_retry: int = 2,
+        *,
+        enable_dense: bool | None = None,
+        enable_rerank: bool | None = None,
+        rerank_keep_prefix: int | None = None,
+    ):
         super().__init__(name="GPUMaxRetrievalAgent", max_internal_retry=max_internal_retry)
         self.fts5_searcher = SQLiteFTS5Searcher()
         self.bm25_fallback = SimpleBM25()
         self.corpus_docs: list[dict[str, Any]] = []
+        self.enable_dense = self.settings.GPU_MAX_DENSE_ENABLED if enable_dense is None else enable_dense
+        self.enable_rerank = self.settings.GPU_MAX_RERANK_ENABLED if enable_rerank is None else enable_rerank
+        self.rerank_keep_prefix = (
+            self.settings.GPU_MAX_RERANK_KEEP_PREFIX if rerank_keep_prefix is None else rerank_keep_prefix
+        )
+        self.dense = _SHARED_DENSE_RETRIEVER
         self._load_corpus()
 
     def _load_corpus(self):
@@ -65,15 +80,24 @@ class GPUMaxRetrievalAgent(BaseAgent):
         retry_count = state.get("retry_count", 0)
         seen_chunks = state.get("seen_chunks", []) or []
 
+        schema = state.get("document_schema") if isinstance(state.get("document_schema"), dict) else {}
+        supervisor_planned = bool(schema.get("planner_source"))
         local_plan = supervisor_planner.plan_query(query, state.get("evidence_gaps"), retry_count)
         sub_queries = list(state.get("sub_queries") or local_plan.sub_queries)
         required_entities = list(state.get("required_entities") or local_plan.required_entities)
+        alpha = float(state.get("alpha", local_plan.alpha))
         top_k = int(state.get("top_k") or 8)
 
-        self.logger.info(f"[GPU Max Retrieval] 32B /no_think routing + Hybrid search for: '{query[:65]}'")
+        self.logger.info(f"[GPU Max Retrieval] 32B /no_think routing + Unified Hybrid search for: '{query[:65]}'")
 
-        # Fast /no_think 32B query decomposition on first pass if complex
-        if self.settings.REMOTE_INFERENCE_URL and retry_count == 0 and local_plan.complexity == "HIGH":
+        # Single-Planner rule: only invoke standalone 32B /no_think router when Supervisor hasn't planned yet
+        if (
+            not supervisor_planned
+            and not state.get("sub_queries")
+            and self.settings.REMOTE_INFERENCE_URL
+            and retry_count == 0
+            and local_plan.complexity == "HIGH"
+        ):
             try:
                 res_32b = llm_client.call_gpu_max_32b(
                     prompt=(
@@ -104,72 +128,73 @@ class GPUMaxRetrievalAgent(BaseAgent):
         active_fts = scope["active_fts"]
         active_bm25 = scope["active_bm25"]
         active_pool = scope["active_pool"]
-        pdf_chunks = scope["pdf_chunks"]
         scope_meta = build_retrieval_scope_metadata(scope)
 
-        # 2. Multi-query hybrid search (with cross-lingual VI<->EN & structural bridging)
+        # 2. Execute unified Hybrid Retrieval Pipeline (Dense BGE-M3/Qwen3 + Alpha-Weighted FTS5/BM25 RRF +
+        #    Structural Anchor/Math/List Rescue + Page Diversity + Guarded Reranker + Entity/Numeric Coverage)
         effective_q = str(state.get("resolved_query") or query).strip() or query
-        bridged = build_cross_lingual_subqueries(effective_q, active_pool)
-        search_queries = list(dict.fromkeys([*sub_queries[:4], *bridged]))[:6]
-        all_lists = []
-        for q in search_queries:
-            res_fts = active_fts.search(q, top_k=top_k)
-            res_bm25 = active_bm25.search(q, top_k=top_k)
-            if res_fts:
-                all_lists.append(res_fts)
-            if res_bm25:
-                all_lists.append(res_bm25)
-
-        is_summary_query = any(
-            w in query.lower()
-            for w in [
-                "tóm tắt", "tổng quan", "nội dung chính", "chính", "summary", "overview",
-                "abstract", "giới thiệu", "phương pháp", "kết quả", "đóng góp", "2 bài báo",
-                "các bài báo", "nói về gì", "nói về cái gì", "/tom-tat", "tom-tat",
-                "so sánh", "đối chiếu", "so sanh", "doi chieu", "khác nhau", "khác biệt", "so-sanh", "so_sanh", "compare", "/so-sanh"
-            ]
-        ) or bool(state.get("is_comparative_query") or state.get("intent") == "compare")
-
-        fused = reciprocal_rank_fusion(all_lists, top_n=top_k + 4) if all_lists else []
-        if not fused and active_pool and is_summary_query:
-            fused = active_pool[: min(top_k, len(active_pool))]
-
-        # 3. Structural Equation/Table & Entity priority boost
-        if fused:
-            fused = boost_entities_tables_and_equations(effective_q, fused, required_entities, top_k)
-
-        seen_ids = {c.get("id") for c in seen_chunks if isinstance(c, dict)}
-        fresh_docs = [d for d in fused if d.get("id") not in seen_ids]
-        no_new_evidence = len(fresh_docs) == 0 and retry_count > 0
-        if not fresh_docs and fused:
-            fresh_docs = fused[:top_k]
-
-        all_seen = list(seen_chunks) + [d for d in fresh_docs if d.get("id") not in seen_ids]
+        focused = is_focused_retrieval(state)
+        has_remote = bool(self.settings.REMOTE_INFERENCE_URL)
+        pipe_res = run_unified_hybrid_retrieval(
+            query=query,
+            effective_query=effective_q,
+            sub_queries=sub_queries,
+            required_entities=required_entities,
+            active_fts=active_fts,
+            active_bm25=active_bm25,
+            active_pool=active_pool,
+            pdf_paths=pdf_paths,
+            seen_chunks=seen_chunks,
+            retry_count=retry_count,
+            focused=focused,
+            http_client=llm_client.http_client,
+            dense_retriever=self.dense,
+            config=HybridRetrievalConfig(
+                alpha=alpha,
+                top_k=top_k,
+                enable_kaggle_dense=bool(self.enable_dense and has_remote),
+                enable_gemini_dense=False,
+                enable_rerank=bool(self.enable_rerank and has_remote),
+                rerank_keep_prefix=self.rerank_keep_prefix,
+                page_diverse=True,
+                enable_anchor_rescue=True,
+                enable_math_and_list_rescue=True,
+                enable_coverage_rescue=True,
+                include_dense_backend_in_trace=True,
+                merge_seen_into_output=False,
+            ),
+        )
 
         trace = self.log_action(
             "gpu_max_retrieval_completed",
             {
                 "gpu": "Dual_T4_32GB_TP2",
                 "model": "Qwen3-32B-AWQ (/no_think router)",
-                "strategy_used": "sparse",
+                "strategy_used": pipe_res.strategy_used,
+                "fallback_chain": pipe_res.fallback_chain,
+                "alpha": alpha,
                 "top_k": top_k,
-                "cross_lingual_queries": bridged,
-                "dense": {"status": "disabled"},
-                "rerank": {"status": "disabled"},
+                "cross_lingual_queries": pipe_res.cross_lingual_queries,
+                "dense": pipe_res.dense_trace,
+                "rerank": pipe_res.rerank_trace,
                 "scoped_to_selected_pdf": bool(scope["is_pdf_scoped"]),
                 "retrieval_scope": scope_meta,
-                "sub_queries": search_queries,
-                "retrieved_count": len(fresh_docs),
+                "retrieval_coverage": pipe_res.retrieval_coverage,
+                "coverage_rescue_applied": pipe_res.coverage_rescue_applied,
+                "sub_queries": pipe_res.search_queries,
+                "retrieved_count": len(pipe_res.retrieved_docs),
             },
         )
 
         return {
             "sub_queries": sub_queries,
             "required_entities": required_entities,
-            "retrieved_docs": fresh_docs,
-            "seen_chunks": all_seen,
-            "no_new_evidence": no_new_evidence,
-            "document_schema": merge_retrieval_scope_into_schema(state, scope),
+            "alpha": alpha,
+            "retrieved_docs": pipe_res.retrieved_docs,
+            "seen_chunks": pipe_res.seen_chunks,
+            "no_new_evidence": pipe_res.no_new_evidence,
+            "tools_used": pipe_res.tools_used,
+            "document_schema": merge_retrieval_telemetry_into_schema(state, scope, pipe_res.retrieval_coverage),
             "reasoning_trace": [trace],
         }
 
