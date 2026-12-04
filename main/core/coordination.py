@@ -480,6 +480,132 @@ def propose_agent_decision(sender: Sender, state: AgentState) -> AgentDecision |
     return None
 
 
+def _est_text_tokens(text: Any) -> int:
+    s = str(text or "")
+    return max(1, len(s) // 4) if s else 0
+
+
+def estimate_state_tokens(state: Mapping[str, Any]) -> int:
+    """
+    Estimate cumulative tokens consumed so far in a Hub run.
+    Prefers explicit `state['token_usage']` when supplied, then explicit trace token fields,
+    falling back to a deterministic 4-chars/token estimate over state artifacts + trace overhead.
+    """
+    raw_usage = state.get("token_usage")
+    if isinstance(raw_usage, (int, float)) and not isinstance(raw_usage, bool):
+        return max(0, int(raw_usage))
+    if isinstance(raw_usage, Mapping) and raw_usage:
+        for total_key in ("total_tokens", "total"):
+            val = raw_usage.get(total_key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool):
+                return max(0, int(val))
+        summed = sum(
+            int(v)
+            for v in raw_usage.values()
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+        )
+        if summed > 0:
+            return summed
+
+    trace = state.get("reasoning_trace") or []
+    trace_explicit = 0
+    for ev in trace:
+        if not isinstance(ev, Mapping):
+            continue
+        for key in ("total_tokens", "estimated_tokens", "token_count", "tokens"):
+            val = ev.get(key)
+            if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                trace_explicit += int(val)
+                break
+    if trace_explicit > 0:
+        return trace_explicit
+
+    est = _est_text_tokens(state.get("resolved_query") or state.get("query") or "")
+    for doc in state.get("retrieved_docs") or []:
+        if isinstance(doc, Mapping):
+            est += _est_text_tokens(doc.get("text") or doc.get("content") or "")
+    for unit in state.get("source_units") or []:
+        if isinstance(unit, Mapping):
+            est += _est_text_tokens(unit.get("text") or unit.get("content") or "")
+    est += _est_text_tokens(state.get("answer") or "")
+    est += _est_text_tokens(state.get("final_report") or "")
+    for bucket in ("claims", "verified_claims", "rejected_claims"):
+        for item in state.get(bucket) or []:
+            if isinstance(item, Mapping):
+                est += _est_text_tokens(item.get("claim_text") or item.get("claim") or item.get("text") or "")
+            elif isinstance(item, str):
+                est += _est_text_tokens(item)
+    est += len(trace) * 24
+    return max(0, est)
+
+
+def resolve_hub_token_budget(state: Mapping[str, Any]) -> int | None:
+    """Resolve optional Hub token budget from state, `handoff_budget_limits['max_tokens']`, or RunConfig."""
+    candidates: list[Any] = [state.get("hub_token_budget")]
+    raw_limits = state.get("handoff_budget_limits")
+    if isinstance(raw_limits, Mapping):
+        candidates.append(raw_limits.get("max_tokens"))
+    candidates.append(getattr(get_run_settings(), "HUB_TOKEN_BUDGET", None))
+    for cand in candidates:
+        if cand is None or isinstance(cand, bool):
+            continue
+        try:
+            val = int(cand)
+        except (TypeError, ValueError):
+            continue
+        if val > 0:
+            return val
+    return None
+
+
+def _is_zero_progress_revision_loop(state: Mapping[str, Any]) -> bool:
+    """
+    Detect a futile revision loop where a prior `revise_rejected_claims` / `revise_draft`
+    handoff already ran, zero claims are verified (`len(verified_claims) == 0`), AND no new
+    `source_units` / evidence arrived since that revision handoff.
+    """
+    if state.get("verified_claims"):
+        return False
+    trace = [ev for ev in (state.get("reasoning_trace") or []) if isinstance(ev, Mapping)]
+    last_rev_idx = -1
+    last_rev_ev: Mapping[str, Any] | None = None
+    for idx, ev in enumerate(trace):
+        if ev.get("action") == "agent_handoff" and str(ev.get("reason") or "") in {
+            "revise_rejected_claims",
+            "revise_draft",
+        }:
+            last_rev_idx = idx
+            last_rev_ev = ev
+    if last_rev_idx < 0 or last_rev_ev is None:
+        return False
+
+    if state.get("no_new_evidence"):
+        return True
+
+    recorded_units = last_rev_ev.get("source_units_count")
+    if recorded_units is not None:
+        try:
+            if len(state.get("source_units") or []) <= int(recorded_units):
+                return True
+            return False
+        except (TypeError, ValueError):
+            pass
+
+    for ev in trace[last_rev_idx + 1:]:
+        if ev.get("action") == "agent_handoff" and str(ev.get("recipient") or "") in {
+            "retrieval",
+            "reader",
+            "scout",
+        }:
+            return False
+        if ev.get("action") == "handoff_outcome_recorded" and str(ev.get("outcome_status") or "") in {
+            "evidence_retrieved",
+            "units_extracted",
+        }:
+            return False
+    return True
+
+
 def supervisor_evaluate_decision(
     decision: AgentDecision | Mapping[str, Any] | None,
     state: AgentState,
@@ -586,6 +712,13 @@ def supervisor_evaluate_decision(
         if isinstance(dag_info, Mapping) and dag_info.get("budget_exhausted") and target in {"retrieval", "scout"}:
             rejection_reason = "dag_task_budget_exhausted"
 
+    token_budget = resolve_hub_token_budget(state)
+    estimated_tokens = estimate_state_tokens(state) if token_budget is not None else None
+
+    if rejection_reason is None and decision.action != "escalate_or_finalize":
+        if token_budget is not None and estimated_tokens is not None and estimated_tokens >= token_budget:
+            rejection_reason = "hub_token_budget_exhausted"
+
     if rejection_reason is None and decision.action != "escalate_or_finalize":
         repeated = any(
             isinstance(event, dict)
@@ -595,6 +728,13 @@ def supervisor_evaluate_decision(
         )
         if repeated:
             rejection_reason = "duplicate_handoff_signature"
+
+    if (
+        rejection_reason is None
+        and decision.action in {"revise_rejected_claims", "revise_draft"}
+        and _is_zero_progress_revision_loop(state)
+    ):
+        rejection_reason = "zero_progress_revision_loop"
 
     approved = rejection_reason is None
     audit_event = {
@@ -615,6 +755,9 @@ def supervisor_evaluate_decision(
         "rejection_reason": rejection_reason,
         "signature": canonical_signature,
     }
+    if token_budget is not None:
+        audit_event["hub_token_budget"] = token_budget
+        audit_event["estimated_tokens_so_far"] = estimated_tokens
     if not approved or decision.action == "escalate_or_finalize":
         return None, audit_event
     return decision.to_handoff(), audit_event

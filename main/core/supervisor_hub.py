@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from typing import Any, Callable, Mapping, Optional
 
 from langgraph.graph import END
@@ -72,6 +73,58 @@ _ROLE_TO_NODE: dict[str, str] = {
     "comparison_review": "comparison_review_node",
     "escalation": "escalation_node",
 }
+
+
+_HUB_SUBQUERY_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "what", "which", "where",
+    "when", "how", "are", "was", "were", "does", "did", "can", "into", "about",
+    "in", "on", "at", "by", "to", "of", "as", "or", "is", "be", "an", "a",
+    "compare", "contrast", "summarize", "synthesize", "explain", "describe",
+    "analyze", "evaluate", "between", "across", "versus", "vs", "both", "all",
+    "và", "của", "cho", "với", "trong", "các", "những", "so", "sánh", "tóm", "tắt",
+})
+_HUB_SUBQUERY_TOKEN_RE = re.compile(r"[a-zA-ZÀ-ỹ0-9][a-zA-ZÀ-ỹ0-9_.-]*")
+
+
+def _deduplicate_subqueries_semantic(
+    sub_queries: list[str],
+    *,
+    threshold: float = 0.72,
+) -> list[str]:
+    """
+    Drop exact and near-duplicate sub-queries (token Jaccard >= `threshold`) before parallel
+    fan-out so SupervisorHub never launches redundant retrieval branches for overlapping queries.
+    """
+    kept: list[str] = []
+    kept_tokens: list[set[str]] = []
+    seen_norm: set[str] = set()
+    for raw in sub_queries:
+        sq = " ".join(str(raw or "").split()).strip()
+        if not sq:
+            continue
+        norm = sq.casefold()
+        if norm in seen_norm:
+            continue
+        toks = {
+            tok.lower()
+            for tok in _HUB_SUBQUERY_TOKEN_RE.findall(sq)
+            if len(tok) >= 2 and tok.lower() not in _HUB_SUBQUERY_STOPWORDS
+        }
+        duplicate = False
+        if toks:
+            for prev in kept_tokens:
+                if not prev:
+                    continue
+                union = toks | prev
+                if union and (len(toks & prev) / float(len(union))) >= threshold:
+                    duplicate = True
+                    break
+        if duplicate:
+            continue
+        seen_norm.add(norm)
+        kept.append(sq)
+        kept_tokens.append(toks)
+    return kept
 
 
 def _hub_steps_so_far(state: Mapping[str, Any]) -> int:
@@ -405,6 +458,7 @@ def supervisor_hub_step(
     parallel_policy: ParallelPolicy | str | None = None,
     arbiter_llm_fn: Optional[Callable[[str], Any]] = None,
     execution_mode: Optional[str] = None,
+    hub_token_budget: Optional[int] = None,
 ) -> dict[str, Any]:
     """
     Core Supervisor Hub node executed between every specialist turn in `supervisor_mode="hub"`.
@@ -529,10 +583,12 @@ def supervisor_hub_step(
                     round_index=round_idx,
                 ))
         else:
-            reviewed_state = {
+            reviewed_state: dict[str, Any] = {
                 **state,
                 "allow_scout_handoff": allow_scout_handoff,
             }
+            if hub_token_budget is not None:
+                reviewed_state["hub_token_budget"] = hub_token_budget
             approved_handoff, audit_event = supervisor_evaluate_decision(
                 raw_decision,
                 reviewed_state,  # type: ignore[arg-type]
@@ -541,6 +597,8 @@ def supervisor_hub_step(
             if audit_event is not None:
                 if not audit_event.get("approved"):
                     decision_rejected = True
+                    if audit_event.get("rejection_reason") == "hub_token_budget_exhausted":
+                        updates["budget_exhausted"] = True
                 trace.append(audit_event)
                 messages.append(make_agent_message(
                     sender="supervisor",
@@ -798,6 +856,7 @@ def supervisor_hub_step(
             "agent": last_role,
             "retry_count": attempt,
             "budget_category": budget_cat,
+            "source_units_count": len(state.get("source_units") or []),
             "task_id": dispatched_tasks[0].task_id,
             "parent_task_id": dispatched_tasks[0].parent_task_id,
         }
@@ -985,6 +1044,7 @@ def supervisor_hub_step(
             "round_index": round_idx,
         })
         return {
+            **updates,
             "pending_tasks": [],
             "agent_messages": messages,
             "reasoning_trace": trace,
@@ -1024,14 +1084,18 @@ def supervisor_hub_step(
             p for p in (state.get("pdf_paths") or ([state["pdf_path"]] if state.get("pdf_path") else []))
             if isinstance(p, str) and p.strip()
         ))
-        sub_queries = list(dict.fromkeys(
+        raw_sub_queries = list(dict.fromkeys(
             q.strip() for q in (state.get("sub_queries") or [])
             if isinstance(q, str) and q.strip()
         ))
+        sub_queries = _deduplicate_subqueries_semantic(raw_sub_queries, threshold=0.72)
         dag_info = (state.get("document_schema") or {}).get("research_dag") if isinstance(state.get("document_schema"), Mapping) else {}
         dag_budget = dag_info.get("budget") if isinstance(dag_info, Mapping) and isinstance(dag_info.get("budget"), Mapping) else {}
         rem_budget = max(0, int(dag_budget.get("max_tasks", 16) or 16) - int(dag_info.get("total_tasks", 0) or 0)) if isinstance(dag_info, Mapping) else 6
-        indep_count = max(len(sub_queries), len(selected_pdfs))
+        # On multi-PDF queries, prefer per-document fan-out (1 scoped branch per PDF) so we get
+        # 100% document coverage without running N overlapping sub-queries across all PDFs.
+        prefer_doc_fanout = len(selected_pdfs) >= 2
+        indep_count = len(selected_pdfs) if prefer_doc_fanout else len(sub_queries)
         can_parallel = should_enable_parallel_dispatch(
             resolved_par_policy,
             independent_task_count=indep_count,
@@ -1043,6 +1107,37 @@ def supervisor_hub_step(
         batch_id = ""
         if not can_parallel:
             pass
+        elif prefer_doc_fanout:
+            batch_kind = "document"
+            selected_docs = selected_pdfs[:6]
+            batch_hash = hashlib.sha256(
+                json.dumps([batch_kind, round_idx, parent_task_id, selected_docs], ensure_ascii=False).encode("utf-8")
+            ).hexdigest()[:8]
+            batch_id = f"batch_{batch_kind}_r{round_idx}_{batch_hash}"
+            batch_corr = correlation_id or batch_id
+            doc_focus_query = str(state.get("resolved_query") or state.get("query") or "")
+            for idx_d, pdf_p in enumerate(selected_docs, start=1):
+                parallel_tasks.append(AgentTask(
+                    role="retrieval",
+                    objective=f"Parallel document retrieval #{idx_d}: {pdf_p[-80:]}",
+                    sender="supervisor",
+                    reason="parallel_document_batch",
+                    focus=(doc_focus_query,),
+                    source_ids=(pdf_p,),
+                    round_index=round_idx,
+                    task_id=f"doc_fanout_{idx_d}",
+                    metadata={
+                        "parallel_batch": True,
+                        "batch_id": batch_id,
+                        "batch_kind": "document",
+                        "branch_index": idx_d,
+                        "target_pdf": pdf_p,
+                    },
+                    parent_task_id=parent_task_id,
+                    correlation_id=batch_corr,
+                    run_id=run_id,
+                    deadline_seconds=75.0,
+                ))
         elif len(sub_queries) >= 2:
             batch_kind = "sub_query"
             selected_subs = sub_queries[:3]
@@ -1066,36 +1161,6 @@ def supervisor_hub_step(
                         "batch_kind": "sub_query",
                         "branch_index": idx_q,
                         "target_query": sub_q,
-                    },
-                    parent_task_id=parent_task_id,
-                    correlation_id=batch_corr,
-                    run_id=run_id,
-                    deadline_seconds=75.0,
-                ))
-        elif len(selected_pdfs) >= 2:
-            batch_kind = "document"
-            selected_docs = selected_pdfs[:6]
-            batch_hash = hashlib.sha256(
-                json.dumps([batch_kind, round_idx, parent_task_id, selected_docs], ensure_ascii=False).encode("utf-8")
-            ).hexdigest()[:8]
-            batch_id = f"batch_{batch_kind}_r{round_idx}_{batch_hash}"
-            batch_corr = correlation_id or batch_id
-            for idx_d, pdf_p in enumerate(selected_docs, start=1):
-                parallel_tasks.append(AgentTask(
-                    role="retrieval",
-                    objective=f"Parallel document retrieval #{idx_d}: {pdf_p[-80:]}",
-                    sender="supervisor",
-                    reason="parallel_document_batch",
-                    focus=(str(state.get("query") or ""),),
-                    source_ids=(pdf_p,),
-                    round_index=round_idx,
-                    task_id=f"doc_fanout_{idx_d}",
-                    metadata={
-                        "parallel_batch": True,
-                        "batch_id": batch_id,
-                        "batch_kind": "document",
-                        "branch_index": idx_d,
-                        "target_pdf": pdf_p,
                     },
                     parent_task_id=parent_task_id,
                     correlation_id=batch_corr,
@@ -1140,6 +1205,7 @@ def supervisor_hub_step(
                     round_index=round_idx,
                 ))
             return {
+                **updates,
                 "pending_tasks": [t.to_dict() for t in parallel_tasks],
                 "agent_messages": messages,
                 "reasoning_trace": trace,
@@ -1186,6 +1252,7 @@ def supervisor_hub_step(
         round_index=round_idx,
     ))
     return {
+        **updates,
         "pending_tasks": [next_task.to_dict()],
         "agent_messages": messages,
         "reasoning_trace": trace,

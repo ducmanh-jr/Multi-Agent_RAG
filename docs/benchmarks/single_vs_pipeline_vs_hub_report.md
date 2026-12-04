@@ -11,10 +11,10 @@
 
 | Architecture | Evidence Recall | Doc Coverage | Citation Precision | Claim Verif Acc | Hallucination Rate | Task Success Rate | Handoff Efficiency | Latency avg / p95 (ms) | Est. Tokens |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1. Single-Agent Basic | 92.5% | 95.8% | 80.0% | 76.2% | 20.0% | **65.0%** | 100.0% (0/0) | 63.6 / 127.4 | 9413 |
-| 2. Single-Agent + Verification | 92.5% | 95.8% | 100.0% | 96.2% | 0.0% | **85.0%** | 100.0% (0/0) | 43.9 / 76.0 | 17359 |
-| 3. Multi-Agent Pipeline (+ Same Audit) | 96.7% | 96.7% | 100.0% | 98.3% | 0.0% | **90.0%** | 100.0% (0/0) | 361.6 / 465.4 | 27726 |
-| 4. Multi-Agent Hub-and-Spoke (Research V2) | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | **100.0%** | 71.4% (5/7) | 543.4 / 999.8 | 41732 |
+| 1. Single-Agent Basic | 92.5% | 95.8% | 80.0% | 76.2% | 20.0% | **65.0%** | 100.0% (0/0) | 16.2 / 29.7 | 9413 |
+| 2. Single-Agent + Verification | 92.5% | 95.8% | 100.0% | 96.2% | 0.0% | **85.0%** | 100.0% (0/0) | 12.0 / 17.3 | 17359 |
+| 3. Multi-Agent Pipeline (+ Same Audit) | 96.7% | 96.7% | 100.0% | 98.3% | 0.0% | **90.0%** | 100.0% (0/0) | 101.1 / 142.7 | 27840 |
+| 4. Multi-Agent Hub-and-Spoke (Research V2) | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | **100.0%** | 100.0% (4/4) | 93.8 / 159.2 | 34015 |
 
 ## Per-Category Task Success & Document Coverage
 
@@ -30,12 +30,12 @@
 
 | Agent Role | Estimated Tokens |
 | :--- | :---: |
-| `fact_checker` | 5694 |
-| `reader` | 7616 |
-| `retrieval` | 14604 |
-| `summarizer` | 6095 |
-| `supervisor` | 3292 |
-| `writer` | 4431 |
+| `fact_checker` | 5352 |
+| `reader` | 6535 |
+| `retrieval` | 8851 |
+| `summarizer` | 5737 |
+| `supervisor` | 3170 |
+| `writer` | 4370 |
 
 ## Key Findings & Honest Limitations
 

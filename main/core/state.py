@@ -363,6 +363,8 @@ class AgentState(TypedDict, total=False):
     disabled_agent_handoffs: list[str]
     handoff_budgets: dict[str, int]
     handoff_budget_limits: dict[str, int]
+    hub_token_budget: Optional[int]
+    token_usage: dict[str, int]
     dag_round_index: int
     draft_revision_needed: bool
     budget_exhausted: bool

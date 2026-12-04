@@ -215,6 +215,14 @@ class Settings(_AgentModeSettings):
     MAX_FACTCHECK_CALLS: int = int(os.getenv("MAX_FACTCHECK_CALLS", "120"))
     MAX_RETRIEVED_CHUNKS: int = int(os.getenv("MAX_RETRIEVED_CHUNKS", "10"))
     TOP_K_RERANK: int = int(os.getenv("TOP_K_RERANK", "5"))
+    HUB_TOKEN_BUDGET: int | None = field(
+        default_factory=lambda: (
+            int(os.getenv("HUB_TOKEN_BUDGET", "").strip())
+            if os.getenv("HUB_TOKEN_BUDGET", "").strip().isdigit()
+            and int(os.getenv("HUB_TOKEN_BUDGET", "").strip()) > 0
+            else None
+        )
+    )
 
     # Data & Storage Paths
     BASE_DIR: str = field(default_factory=lambda: os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))

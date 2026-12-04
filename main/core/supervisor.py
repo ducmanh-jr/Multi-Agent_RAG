@@ -32,6 +32,59 @@ _STOP_WORDS_VI_EN = {
     "are", "was", "were", "have", "has", "had", "into", "about", "paper", "document",
 }
 
+_NON_ENTITY_ACTION_WORDS = frozenset({
+    "compare", "contrast", "explain", "describe", "analyze", "analyse",
+    "evaluate", "summarize", "summarise", "synthesize", "synthesise",
+    "identify", "list", "show", "tell", "give", "find", "discuss",
+    "report", "state", "compute", "calculate", "determine", "check",
+    "which", "where", "when", "who", "does", "did", "can", "could",
+    "would", "should", "across", "between", "versus", "vs", "despite",
+    "in", "on", "at", "by", "to", "of", "under", "over", "using",
+    "both", "all", "main", "key", "exact", "headline", "reported",
+    "so", "sánh", "tóm", "tắt", "giải", "thích", "liệt", "kê",
+    "mô", "tả", "soạn", "đối", "chiếu", "tổng", "hợp",
+})
+
+_SUBQUERY_TOKEN_RE = re.compile(r"[a-zA-ZÀ-ỹ0-9][a-zA-ZÀ-ỹ0-9_.-]*")
+
+
+def _subquery_tokens(text: str) -> set[str]:
+    return {
+        tok.lower()
+        for tok in _SUBQUERY_TOKEN_RE.findall(str(text or ""))
+        if len(tok) >= 2 and tok.lower() not in _STOP_WORDS_VI_EN and tok.lower() not in _NON_ENTITY_ACTION_WORDS
+    }
+
+
+def _deduplicate_subqueries_jaccard(sub_queries: list[str], *, threshold: float = 0.75) -> list[str]:
+    """Preserve order while dropping exact and high-overlap near-duplicate sub-queries."""
+    kept: list[str] = []
+    kept_token_sets: list[set[str]] = []
+    seen_norm: set[str] = set()
+    for raw in sub_queries:
+        sq = " ".join(str(raw or "").split()).strip()
+        if not sq:
+            continue
+        norm = sq.casefold()
+        if norm in seen_norm:
+            continue
+        toks = _subquery_tokens(sq)
+        is_dup = False
+        if toks:
+            for prev_toks in kept_token_sets:
+                if not prev_toks:
+                    continue
+                union = toks | prev_toks
+                if union and (len(toks & prev_toks) / float(len(union))) >= threshold:
+                    is_dup = True
+                    break
+        if is_dup:
+            continue
+        seen_norm.add(norm)
+        kept.append(sq)
+        kept_token_sets.append(toks)
+    return kept
+
 
 _FOLLOWUP_TRIGGER_RE = re.compile(
     r"(?:^\s*(?:còn|thế\s+còn|vậy\s+còn|và\s+còn|còn\s+trên|còn\s+ở|còn\s+với|với\s+nó|"
@@ -314,7 +367,13 @@ class AgenticSupervisorPlanner:
         required_entities: list[str] = []
         for item in years_and_nums + capitalized + quoted:
             it_clean = item.strip()
-            if it_clean and it_clean.lower() not in _STOP_WORDS_VI_EN and it_clean not in required_entities:
+            it_low = it_clean.lower()
+            if (
+                it_clean
+                and it_low not in _STOP_WORDS_VI_EN
+                and it_low not in _NON_ENTITY_ACTION_WORDS
+                and it_clean not in required_entities
+            ):
                 required_entities.append(it_clean)
 
         # 3. Decompose Multi-Hop Query into Sub-Queries
@@ -347,25 +406,52 @@ class AgenticSupervisorPlanner:
                         sub_queries.append(c)
 
             if is_comparative and len(required_entities) >= 2:
-                for ent in required_entities[:2]:
-                    ent_q = f"{ent} {clean_q}"
+                # Prefer named entities (non-numeric) for focused per-entity sub-queries
+                named_ents = [
+                    e for e in required_entities
+                    if not re.fullmatch(r"\d+(?:[.,]\d+)?%?", e)
+                ]
+                target_ents = (named_ents if len(named_ents) >= 2 else required_entities)[:3]
+                entity_token_bag: set[str] = set()
+                for ent in required_entities:
+                    for tok in _SUBQUERY_TOKEN_RE.findall(ent.lower()):
+                        entity_token_bag.add(tok)
+                core_topic_terms: list[str] = []
+                for tok in _SUBQUERY_TOKEN_RE.findall(clean_q):
+                    tl = tok.lower()
+                    if (
+                        len(tl) >= 2
+                        and tl not in _STOP_WORDS_VI_EN
+                        and tl not in _NON_ENTITY_ACTION_WORDS
+                        and tl not in entity_token_bag
+                        and tl not in {t.lower() for t in core_topic_terms}
+                    ):
+                        core_topic_terms.append(tok)
+                topic_suffix = " ".join(core_topic_terms[:5]).strip()
+                for ent in target_ents:
+                    ent_q = f"{ent} {topic_suffix}".strip() if topic_suffix else f"{ent} key results"
                     if ent_q not in sub_queries:
                         sub_queries.append(ent_q)
 
-            if is_summary and len(sub_queries) == 1:
-                sub_queries.extend(
-                    [
-                        f"{clean_q} mục tiêu phương pháp chính",
-                        f"{clean_q} kết quả thực nghiệm đóng góp",
-                    ]
-                )
+            if is_summary and len(sub_queries) == 1 and not required_entities:
+                is_vi = bool(re.search(r"[àáạảãâầấậẩẫăằắặẳẵèéẹẻẽêềếệểễìíịỉĩòóọỏõôồốộổỗơờớợởỡùúụủũưừứựửữỳýỵỷỹđ]", q_lower))
+                if is_vi:
+                    sub_queries.extend(
+                        [
+                            f"{clean_q} mục tiêu phương pháp chính",
+                            f"{clean_q} kết quả thực nghiệm đóng góp",
+                        ]
+                    )
+                else:
+                    sub_queries.extend(
+                        [
+                            f"{clean_q} main objective methodology",
+                            f"{clean_q} empirical results contributions",
+                        ]
+                    )
 
-        # Deduplicate and cap at 4 sub-queries
-        dedup_subs: list[str] = []
-        for sq in sub_queries:
-            if sq and sq not in dedup_subs:
-                dedup_subs.append(sq)
-        dedup_subs = dedup_subs[:4]
+        # Deduplicate exact & near-duplicate sub-queries and cap at 4
+        dedup_subs = _deduplicate_subqueries_jaccard(sub_queries, threshold=0.80)[:4]
 
         # 4. Determine Complexity & Optimal Hybrid alpha / top_k
         word_count = len(clean_q.split())
