@@ -2,7 +2,7 @@
 set -Eeuo pipefail
 
 REPO_URL="${REPO_URL:-https://github.com/ducmanh-jr/Multi-Agent_RAG.git}"
-BRANCH="${BRANCH:-tatmanh}"
+BRANCH="${BRANCH:-animotion-agent}"
 GIT_COMMIT_SHA="${GIT_COMMIT_SHA:-}"
 REQUIRE_PINNED_COMMIT="${REQUIRE_PINNED_COMMIT:-false}"
 KAGGLE_WORKER_PROFILE="${KAGGLE_WORKER_PROFILE:-qa_dual_gpu}"
