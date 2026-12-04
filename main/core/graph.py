@@ -491,6 +491,49 @@ def apply_publication_gate(
     return gated, gate_audit  # type: ignore[return-value]
 
 
+def _write_with_citation_audit_fail_closed(
+    state: AgentState,
+    writer_fn: Callable[[AgentState], dict[str, Any]],
+) -> tuple[dict[str, Any], bool]:
+    """Run Writer through Citation Audit in strict fail-closed mode.
+
+    If `write_with_citation_audit` raises an unexpected exception, never bypass verification
+    by falling back to an unaudited writer call; instead return a deterministic
+    VERIFICATION_FAILED payload with `confidence='low'`.
+    """
+    try:
+        return write_with_citation_audit(state, writer_fn), False
+    except Exception as exc:
+        logger.error(f"[CitationAudit] Fail-closed abort during publication audit: {exc}")
+        lang = str(state.get("answer_language") or "").strip().lower()
+        msg = (
+            "Unable to complete citation verification. Report cannot be published as verified."
+            if lang == "en"
+            else "Không thể hoàn thành việc kiểm chứng nguồn trích dẫn. Báo cáo chưa được xác minh."
+        )
+        return (
+            {
+                "processing_status": "VERIFICATION_FAILED",
+                "answer_status": "VERIFICATION_FAILED",
+                "confidence": "low",
+                "final_report": msg,
+                "answer": msg,
+                "error_message": str(exc),
+                "verification_incomplete": True,
+                "research_completed": False,
+                "reasoning_trace": [
+                    {
+                        "node": "CitationAudit",
+                        "action": "citation_audit_failed_closed",
+                        "status": "VERIFICATION_FAILED",
+                        "error": str(exc),
+                    }
+                ],
+            },
+            True,
+        )
+
+
 def _write_escalated_report(
     state: AgentState, write: Callable[[AgentState], dict[str, Any]]
 ) -> dict[str, Any]:
@@ -514,10 +557,10 @@ def _write_escalated_report(
                 "reasoning_trace": [{"node": "EscalationNode", "action": "escalate_with_warning"}],
             }
 
-    result = write_with_citation_audit(state_copy, write_or_warn)
+    result, audit_failed = _write_with_citation_audit_fail_closed(state_copy, write_or_warn)
     result["confidence"] = "low"
     result["budget_exhausted"] = bool(gate_audit["budget_exhausted"])
-    result["verification_incomplete"] = bool(gate_audit["verification_incomplete"])
+    result["verification_incomplete"] = bool(gate_audit["verification_incomplete"] or audit_failed)
     result["research_completed"] = False
     result["document_schema"] = {
         **(gated_state.get("document_schema") or {}),
@@ -529,27 +572,24 @@ def _write_escalated_report(
         query=str(state.get("query") or ""),
     )
     result["final_report"] = f"{banner}\n\n" + (result.get("final_report") or "")
-    result["reasoning_trace"].append(gate_audit)
-    result["reasoning_trace"].append({
-        "node": "EscalationNode", "action": "unresolved_review", "retry_count": state.get("retry_count", 0),
-    })
+    result["reasoning_trace"] = [
+        *(result.get("reasoning_trace") or []),
+        gate_audit,
+        {"node": "EscalationNode", "action": "unresolved_review", "retry_count": state.get("retry_count", 0)},
+    ]
     return result
 
 
 def writer_node(state: AgentState) -> dict[str, Any]:
     gated_state, gate_audit = apply_publication_gate(state, is_escalation=False)
-    res = write_with_citation_audit(gated_state, _get_fallback_agents()["writer"].run)
-    if "confidence" not in res:
-        res["confidence"] = (
-            "high"
-            if (gated_state.get("verified_claims") and not gate_audit["verification_incomplete"])
-            else "low"
-        )
-    elif gate_audit["verification_incomplete"]:
+    res, audit_failed = _write_with_citation_audit_fail_closed(gated_state, _get_fallback_agents()["writer"].run)
+    if audit_failed or gate_audit["verification_incomplete"]:
         res["confidence"] = "low"
+    elif "confidence" not in res:
+        res["confidence"] = "high" if gated_state.get("verified_claims") else "low"
     res["budget_exhausted"] = bool(gate_audit["budget_exhausted"])
-    res["verification_incomplete"] = bool(gate_audit["verification_incomplete"])
-    res["research_completed"] = bool(gate_audit["research_completed"])
+    res["verification_incomplete"] = bool(gate_audit["verification_incomplete"] or audit_failed)
+    res["research_completed"] = False if audit_failed else bool(gate_audit["research_completed"])
     res["document_schema"] = {
         **(gated_state.get("document_schema") or {}),
         **(res.get("document_schema") or {}),
@@ -1591,15 +1631,17 @@ def build_research_rag_graph(
         task = _active_task_for(state, "writer") if hub_mode else None
         gated_state, gate_audit = apply_publication_gate(state, is_escalation=False)
         writer = write_visual_answer if figure_context(gated_state).get("explicit") else run_agents["writer"]
-        result = write_with_citation_audit(gated_state, writer)
+        result, audit_failed = _write_with_citation_audit_fail_closed(gated_state, writer)
         result["document_schema"] = {
             **(gated_state.get("document_schema") or {}),
             **(result.get("document_schema") or {}),
         }
         result["budget_exhausted"] = bool(gate_audit["budget_exhausted"])
-        result["verification_incomplete"] = bool(gate_audit["verification_incomplete"])
-        result["research_completed"] = bool(gate_audit["research_completed"])
+        result["verification_incomplete"] = bool(gate_audit["verification_incomplete"] or audit_failed)
+        result["research_completed"] = False if audit_failed else bool(gate_audit["research_completed"])
         result["reasoning_trace"] = [*(result.get("reasoning_trace") or []), gate_audit]
+        if audit_failed:
+            return _attach_protocol_envelope("writer", state, result, task)
         comparison = comparison_schedule(state.get("reasoning_trace") or []) if comparison_enabled else None
         if comparison:
             references = get_citation_audit(result["reasoning_trace"]).get("references", [])
@@ -1818,16 +1860,16 @@ def build_research_rag_graph(
             with use_run_config(run_config):
                 gated_state, gate_audit = apply_publication_gate(branch_state, is_escalation=False)
                 writer_fn = write_visual_answer if figure_context(gated_state).get("explicit") else run_agents["writer"]
-                out = write_with_citation_audit(gated_state, writer_fn)
+                out, audit_failed = _write_with_citation_audit_fail_closed(gated_state, writer_fn)
                 out["document_schema"] = {
                     **(gated_state.get("document_schema") or {}),
                     **(out.get("document_schema") or {}),
                 }
                 out["budget_exhausted"] = bool(gate_audit["budget_exhausted"])
-                out["verification_incomplete"] = bool(gate_audit["verification_incomplete"])
-                out["research_completed"] = bool(gate_audit["research_completed"])
+                out["verification_incomplete"] = bool(gate_audit["verification_incomplete"] or audit_failed)
+                out["research_completed"] = False if audit_failed else bool(gate_audit["research_completed"])
                 out["reasoning_trace"] = [*(out.get("reasoning_trace") or []), gate_audit]
-                if branch_state.get("critic_action") == "lower_confidence" or gate_audit["verification_incomplete"]:
+                if audit_failed or branch_state.get("critic_action") == "lower_confidence" or gate_audit["verification_incomplete"]:
                     out["confidence"] = "low"
                 else:
                     out.setdefault("confidence", "high" if gated_state.get("verified_claims") else "low")
