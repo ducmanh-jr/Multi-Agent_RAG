@@ -1,14 +1,15 @@
 {
   "manifest": {
-    "schema_version": 1,
+    "schema_version": 2,
     "evaluation_mode": "offline_deterministic_ci",
     "uses_oracle_gold": false,
-    "timestamp_utc": "2026-12-04T08:08:47+00:00",
+    "timestamp_utc": "2026-12-04T12:07:57+00:00",
     "git": {
-      "commit_sha": "5e06c24098b4cd19ff18915773c78df11961e413",
+      "commit_sha": "16f2793f035eb7ab4bcbafc139bd822df85c1ecb",
       "branch": "animotion-agent"
     },
     "dataset_name": "blind_holdout_real_pdf_v1",
+    "dataset_version": "v1",
     "dataset_cases_sha256": "d820e842d22f76e16b48935c557f177272b40a4d2f80e96e258c968e00610898",
     "document_count": 11,
     "total_dataset_cases": 30,
@@ -35,7 +36,15 @@
       "hub"
     ],
     "cache_regime": "warm_no_cache",
+    "cache_prewarmed": true,
+    "prewarmed_pdf_count": 11,
+    "latency_measurement_scope": "warm_cache_post_parse",
+    "comparison_plan_enabled_for_multidoc": true,
     "max_cost_usd": null,
+    "max_cost_usd_scope": "global_across_all_configurations",
+    "global_estimated_cost_usd_total": 0.0,
+    "global_budget_stopped": false,
+    "global_budget_stop_reason": null,
     "token_budget": null
   },
   "hard_extraction_suite": {
@@ -54,24 +63,28 @@
       "architecture": "pipeline",
       "live_llm": false,
       "cache_regime": "warm_no_cache",
+      "cache_prewarmed": true,
+      "latency_measurement_scope": "warm_cache_post_parse",
+      "comparison_plan_enabled_for_multidoc": true,
+      "comparison_plan_cases": 5,
       "budget_stopped": false,
       "budget_stop_reason": null,
       "summary": {
         "case_count": 30,
-        "valid_answer_count": 13,
+        "valid_answer_count": 14,
         "groups": {
           "1_retrieval": {
             "recall_at_5": 0.74,
-            "recall_at_10": 0.8133,
-            "mrr_at_10": 0.8567,
-            "ndcg_at_10": 0.7744,
-            "document_coverage": 0.9833,
-            "entity_numeric_coverage": 0.822
+            "recall_at_10": 0.8467,
+            "mrr_at_10": 0.8367,
+            "ndcg_at_10": 0.7741,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 0.8687
           },
           "2_extraction": {
             "live_evidence_unit_schema_completeness": 1.0,
-            "live_avg_extraction_confidence": 0.9508,
-            "live_low_confidence_unit_rate": 0.0,
+            "live_avg_extraction_confidence": 0.95,
+            "live_low_confidence_unit_rate": 0.0021,
             "hard_pdf_fixture_suite": {
               "two_col_order_accuracy": 1.0,
               "multilevel_table_cell_recall": 1.0,
@@ -83,11 +96,11 @@
             }
           },
           "3_grounding": {
-            "strict_groundedness": 0.6668,
-            "strict_citation_f1": 0.4761,
-            "citation_precision": 0.4136,
-            "numeric_date_exactness": 0.9637,
-            "hallucination_rate": 0.3,
+            "strict_groundedness": 0.775,
+            "strict_citation_f1": 0.4754,
+            "citation_precision": 0.4154,
+            "numeric_date_exactness": 0.9636,
+            "hallucination_rate": 0.2333,
             "verification_status_accuracy": 0.5667,
             "verification_status_macro_f1": 0.5752,
             "verification_5state": {
@@ -181,44 +194,47 @@
             }
           },
           "4_reasoning": {
-            "multihop_fact_recall": 0.5847,
+            "multihop_fact_recall": 0.5767,
             "comparative_direction_accuracy": 0.6667,
             "cross_doc_attribution_accuracy": 0.5,
             "derived_math_accuracy": null,
-            "task_success_rate": 0.4333,
+            "task_success_rate": 0.4667,
             "task_success_ci95": {
-              "mean": 0.4333,
-              "ci95_low": 0.3043,
-              "ci95_high": 0.5484,
+              "mean": 0.4667,
+              "ci95_low": 0.3182,
+              "ci95_high": 0.5926,
               "n": 30,
               "clusters": 16
             }
           },
           "5_abstention": {
-            "abstention_accuracy": 0.8667,
+            "abstention_accuracy": 0.8462,
             "unanswerable_refusal_rate": 0.2,
             "answerable_over_refusal_rate": 0.0,
-            "non_leaky_refusal_rate": 0.0,
-            "justified_abstention_status_accuracy": 0.2
+            "non_leaky_refusal_rate": 0.2,
+            "justified_abstention_status_accuracy": 0.2,
+            "natural_answerable_count": 21,
+            "natural_unanswerable_count": 5,
+            "contract_probe_count": 4
           },
           "6_latency_token": {
-            "latency_avg_s": 5.7046,
-            "latency_p50_s": 1.8856,
-            "latency_p95_s": 26.751,
+            "latency_avg_s": 1.3158,
+            "latency_p50_s": 1.4265,
+            "latency_p95_s": 2.587,
             "token_accounting_sources": [
               "estimated_offline"
             ],
-            "input_tokens_total": 71734,
-            "output_tokens_total": 8745,
-            "total_tokens": 80479,
+            "input_tokens_total": 71788,
+            "output_tokens_total": 8396,
+            "total_tokens": 80184,
             "tokens_by_agent": {
-              "offline_pipeline": 80479
+              "offline_pipeline": 80184
             },
-            "tokens_per_valid_answer": 6190.7,
+            "tokens_per_valid_answer": 5727.4,
             "estimated_cost_usd_total": 0.0,
             "cost_per_valid_answer_usd": 0.0,
-            "handoffs_total": 23,
-            "handoffs_productive": 23,
+            "handoffs_total": 21,
+            "handoffs_productive": 21,
             "handoff_efficiency": 1.0,
             "clean_primary_count": 30,
             "fallback_count": 0,
@@ -226,46 +242,81 @@
             "served_models": []
           }
         },
+        "subsets": {
+          "natural_queries": {
+            "case_count": 26,
+            "answerable_count": 21,
+            "unanswerable_count": 5,
+            "recall_at_10": 0.8175,
+            "document_coverage": 1.0,
+            "strict_groundedness": 0.8173,
+            "strict_citation_f1": 0.4717,
+            "citation_precision": 0.4024,
+            "hallucination_rate": 0.2692,
+            "verification_status_accuracy": 0.5,
+            "verification_status_macro_f1": 0.2598,
+            "derived_math_accuracy": null,
+            "task_success_rate": 0.3846,
+            "task_success_ci95": {
+              "mean": 0.3846,
+              "ci95_low": 0.2105,
+              "ci95_high": 0.5217,
+              "n": 26,
+              "clusters": 16
+            },
+            "abstention_accuracy": 0.8462,
+            "unanswerable_refusal_rate": 0.2,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal_rate": 0.2,
+            "justified_abstention_status_accuracy": 0.2
+          },
+          "contract_probes": {
+            "case_count": 4,
+            "contract_pass_rate": 1.0,
+            "verification_status_accuracy": 1.0,
+            "verification_status_macro_f1": 1.0
+          }
+        },
         "by_category": {
           "abstention_trap": {
             "count": 5,
-            "task_success_rate": 0.0,
+            "task_success_rate": 0.2,
             "strict_groundedness": 0.2,
-            "hallucination_rate": 1.0,
+            "hallucination_rate": 0.8,
             "verification_status_accuracy": 0.2,
-            "latency_p50_s": 1.7476
+            "latency_p50_s": 1.4918
           },
           "cross_doc_comparison": {
             "count": 5,
             "task_success_rate": 0.0,
-            "strict_groundedness": 0.6059,
-            "hallucination_rate": 0.4,
+            "strict_groundedness": 0.85,
+            "hallucination_rate": 0.2,
             "verification_status_accuracy": 0.8,
-            "latency_p50_s": 1.5953
+            "latency_p50_s": 0.8312
           },
           "equation_and_derived": {
             "count": 4,
             "task_success_rate": 0.5,
-            "strict_groundedness": 0.8344,
+            "strict_groundedness": 1.0,
             "hallucination_rate": 0.25,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 2.0019
+            "latency_p50_s": 1.5688
           },
           "multi_hop_synthesis": {
             "count": 6,
             "task_success_rate": 0.5,
-            "strict_groundedness": 0.9047,
+            "strict_groundedness": 1.0,
             "hallucination_rate": 0.0,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 1.9957
+            "latency_p50_s": 1.4827
           },
           "single_hop_fact": {
             "count": 6,
             "task_success_rate": 0.6667,
-            "strict_groundedness": 0.8678,
+            "strict_groundedness": 1.0,
             "hallucination_rate": 0.1667,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 9.3701
+            "latency_p50_s": 2.1035
           },
           "verification_5state_probe": {
             "count": 4,
@@ -273,14 +324,14 @@
             "strict_groundedness": 0.5,
             "hallucination_rate": 0.0,
             "verification_status_accuracy": 1.0,
-            "latency_p50_s": 0.0978
+            "latency_p50_s": 0.081
           }
         },
         "by_execution_path": {
           "clean_primary": {
             "count": 30,
-            "task_success_rate": 0.4333,
-            "hallucination_rate": 0.3
+            "task_success_rate": 0.4667,
+            "hallucination_rate": 0.2333
           },
           "degraded_or_fallback": {
             "count": 0,
@@ -319,7 +370,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8571,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.4,
             "citation_precision": 0.25,
             "numeric_date_exactness": 1.0,
@@ -347,7 +398,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 20.9434,
+            "latency_s": 2.528,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2739,
             "output_tokens": 387,
@@ -397,10 +448,10 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.75,
-            "strict_citation_f1": 0.4444,
-            "citation_precision": 0.2857,
-            "numeric_date_exactness": 0.9878,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.5714,
+            "citation_precision": 0.4,
+            "numeric_date_exactness": 0.9863,
             "hallucination": true,
             "hallucination_rate": 1.0,
             "predicted_verification_status": "SUPPORTED",
@@ -425,7 +476,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 6.3093,
+            "latency_s": 2.2089,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2140,
             "output_tokens": 646,
@@ -475,7 +526,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.8,
             "citation_precision": 0.6667,
             "numeric_date_exactness": 1.0,
@@ -503,7 +554,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 4.8887,
+            "latency_s": 1.637,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1958,
             "output_tokens": 164,
@@ -553,7 +604,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 1.0,
             "citation_precision": 1.0,
             "numeric_date_exactness": 1.0,
@@ -581,7 +632,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 12.431,
+            "latency_s": 1.4658,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1711,
             "output_tokens": 193,
@@ -658,7 +709,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 5.2941,
+            "latency_s": 1.9981,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2614,
             "output_tokens": 324,
@@ -734,7 +785,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 31.5027,
+            "latency_s": 2.6352,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2401,
             "output_tokens": 281,
@@ -783,9 +834,9 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.7143,
-            "strict_citation_f1": 0.4444,
-            "citation_precision": 0.4,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.5,
+            "citation_precision": 0.5,
             "numeric_date_exactness": 1.0,
             "hallucination": false,
             "hallucination_rate": 0.0,
@@ -811,7 +862,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.8866,
+            "latency_s": 1.5778,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2702,
             "output_tokens": 323,
@@ -861,7 +912,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8571,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.8571,
             "citation_precision": 0.75,
             "numeric_date_exactness": 1.0,
@@ -889,7 +940,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.6011,
+            "latency_s": 1.2791,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1981,
             "output_tokens": 233,
@@ -967,7 +1018,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.3026,
+            "latency_s": 1.1225,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2826,
             "output_tokens": 328,
@@ -1044,7 +1095,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.1048,
+            "latency_s": 1.7692,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3284,
             "output_tokens": 264,
@@ -1094,7 +1145,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8571,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.4444,
             "citation_precision": 0.4,
             "numeric_date_exactness": 1.0,
@@ -1122,7 +1173,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 35.6187,
+            "latency_s": 2.6658,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2871,
             "output_tokens": 383,
@@ -1200,7 +1251,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 8.1737,
+            "latency_s": 1.3876,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2516,
             "output_tokens": 421,
@@ -1229,34 +1280,34 @@
           "answer_preview": "> **Cross-Document Discrepancy Notice:** Conflicting numeric values are reported across the selected documents; each source is attributed separately below.\n\n**dpr-2004.04906v3:** Figure 1: Retriever top-k accuracy with different num- bers of training examples used in our dense passage re- triever vs BM25. [1]\n\n**dpr-2004.04906v3:** 20 40 60 80 100 k: # of retrieved passages 40 50 60 70 80 90 Top-k",
           "retrieval": {
             "recall_at_5": 0.5,
-            "recall_at_10": 0.5,
+            "recall_at_10": 1.0,
             "mrr_at_10": 1.0,
-            "ndcg_at_10": 0.6131471927654584,
+            "ndcg_at_10": 0.8315546295836226,
             "document_coverage": 1.0,
-            "entity_numeric_coverage": 0.3333,
-            "retrieved_count": 3
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 10
           },
           "extraction": {
             "unit_count": 16,
             "evidence_unit_schema_completeness": 1.0,
-            "avg_extraction_confidence": 0.9378,
-            "low_confidence_unit_rate": 0.0,
+            "avg_extraction_confidence": 0.9288,
+            "low_confidence_unit_rate": 0.0625,
             "extraction_methods": {
+              "chart_vector_axis_est": 1,
               "equation_2d_vector": 1,
               "figure_caption": 2,
               "figure_embedded_text": 2,
               "figure_reference": 2,
-              "native_text_2col": 6,
-              "table_booktabs": 3
+              "native_text_2col": 8
             }
           },
           "grounding": {
-            "strict_groundedness": 0.0833,
+            "strict_groundedness": 0.9167,
             "strict_citation_f1": 0.4615,
             "citation_precision": 0.4286,
             "numeric_date_exactness": 1.0,
-            "hallucination": true,
-            "hallucination_rate": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
             "predicted_verification_status": "SUPPORTED",
             "expected_verification_status": "SUPPORTED",
             "verification_status_exact_match": 1.0,
@@ -1279,21 +1330,21 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.9251,
+            "latency_s": 0.8312,
             "token_accounting_source": "estimated_offline",
-            "input_tokens": 2953,
-            "output_tokens": 459,
-            "total_tokens": 3412,
+            "input_tokens": 3278,
+            "output_tokens": 445,
+            "total_tokens": 3723,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 3412
+              "offline_pipeline": 3723
             },
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": null,
             "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -1308,31 +1359,29 @@
           "answer_preview": "Figure 1: Effectiveness (MRR@10) versus Mean Qery La- tency (log-scale) for a number of representative ranking models on MS MARCO Ranking \\[24]. [1]\n\n0.15 0.20 0.25 0.30 0.35 0.40 MRR@10 101 102 103 104 105 Query Latency (ms) BM25 doc2query KNRM Duet DeepCT fT+ConvKNRM docTTTTTquery BERT-base BERT-large ColBERT (re-rank) ColBERT (full retrieval) Bag-of-Words (BoW) Model BoW Model with NLU Augmenta",
           "retrieval": {
             "recall_at_5": 0.6666666666666666,
-            "recall_at_10": 0.6666666666666666,
+            "recall_at_10": 1.0,
             "mrr_at_10": 1.0,
-            "ndcg_at_10": 0.7039180890341348,
-            "document_coverage": 0.5,
+            "ndcg_at_10": 0.8179809735263115,
+            "document_coverage": 1.0,
             "entity_numeric_coverage": 0.6667,
-            "retrieved_count": 7
+            "retrieved_count": 10
           },
           "extraction": {
-            "unit_count": 23,
+            "unit_count": 16,
             "evidence_unit_schema_completeness": 1.0,
-            "avg_extraction_confidence": 0.9429,
+            "avg_extraction_confidence": 0.9396,
             "low_confidence_unit_rate": 0.0,
             "extraction_methods": {
-              "diagram_inline_arrows": 1,
               "equation_2d_vector": 1,
               "figure_caption": 2,
               "figure_embedded_text": 2,
               "figure_reference": 2,
-              "native_text": 4,
-              "native_text_2col": 9,
-              "table_booktabs": 2
+              "native_text_2col": 8,
+              "table_booktabs": 1
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.0,
             "citation_precision": 0.0,
             "numeric_date_exactness": 1.0,
@@ -1360,15 +1409,15 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 9.3947,
+            "latency_s": 1.0662,
             "token_accounting_source": "estimated_offline",
-            "input_tokens": 5169,
-            "output_tokens": 486,
-            "total_tokens": 5655,
+            "input_tokens": 3556,
+            "output_tokens": 306,
+            "total_tokens": 3862,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 5655
+              "offline_pipeline": 3862
             },
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": null,
@@ -1391,29 +1440,29 @@
             "recall_at_5": 0.3333333333333333,
             "recall_at_10": 0.6666666666666666,
             "mrr_at_10": 1.0,
-            "ndcg_at_10": 0.6364391809889588,
+            "ndcg_at_10": 0.6049306994552043,
             "document_coverage": 1.0,
             "entity_numeric_coverage": 0.8,
-            "retrieved_count": 7
+            "retrieved_count": 10
           },
           "extraction": {
-            "unit_count": 12,
+            "unit_count": 16,
             "evidence_unit_schema_completeness": 1.0,
-            "avg_extraction_confidence": 0.9428,
+            "avg_extraction_confidence": 0.9388,
             "low_confidence_unit_rate": 0.0,
             "extraction_methods": {
               "figure_caption": 2,
               "figure_embedded_text": 2,
               "figure_reference": 2,
               "native_text": 1,
-              "native_text_2col": 4,
-              "table_booktabs": 1
+              "native_text_2col": 6,
+              "table_booktabs": 3
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8,
-            "strict_citation_f1": 0.2,
-            "citation_precision": 0.1429,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.0,
+            "citation_precision": 0.0,
             "numeric_date_exactness": 1.0,
             "hallucination": false,
             "hallucination_rate": 0.0,
@@ -1423,7 +1472,7 @@
             "gold_fact_count": 5
           },
           "reasoning": {
-            "multihop_fact_recall": 0.2,
+            "multihop_fact_recall": 0.0,
             "comparative_direction_accuracy": null,
             "cross_doc_attribution_accuracy": 0.5,
             "derived_math_accuracy": null,
@@ -1439,15 +1488,15 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.1237,
+            "latency_s": 0.7947,
             "token_accounting_source": "estimated_offline",
-            "input_tokens": 2386,
-            "output_tokens": 366,
-            "total_tokens": 2752,
+            "input_tokens": 3248,
+            "output_tokens": 302,
+            "total_tokens": 3550,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 2752
+              "offline_pipeline": 3550
             },
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": null,
@@ -1518,7 +1567,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.5953,
+            "latency_s": 1.2624,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2043,
             "output_tokens": 359,
@@ -1548,29 +1597,30 @@
           "retrieval": {
             "recall_at_5": 1.0,
             "recall_at_10": 1.0,
-            "mrr_at_10": 1.0,
-            "ndcg_at_10": 1.0,
+            "mrr_at_10": 0.5,
+            "ndcg_at_10": 0.6934264036172708,
             "document_coverage": 1.0,
-            "entity_numeric_coverage": 0.5,
-            "retrieved_count": 3
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 10
           },
           "extraction": {
-            "unit_count": 15,
+            "unit_count": 16,
             "evidence_unit_schema_completeness": 1.0,
-            "avg_extraction_confidence": 0.9572,
+            "avg_extraction_confidence": 0.95,
             "low_confidence_unit_rate": 0.0,
             "extraction_methods": {
+              "equation_2d_vector": 2,
               "figure_caption": 2,
               "figure_embedded_text": 2,
               "figure_reference": 2,
-              "native_text": 8,
-              "table_booktabs": 1
+              "native_text": 6,
+              "table_vector_grid": 2
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8462,
-            "strict_citation_f1": 0.9091,
-            "citation_precision": 0.8333,
+            "strict_groundedness": 0.8333,
+            "strict_citation_f1": 0.8,
+            "citation_precision": 0.6667,
             "numeric_date_exactness": 1.0,
             "hallucination": false,
             "hallucination_rate": 0.0,
@@ -1596,21 +1646,21 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.1055,
+            "latency_s": 0.7172,
             "token_accounting_source": "estimated_offline",
-            "input_tokens": 2538,
-            "output_tokens": 364,
-            "total_tokens": 2902,
+            "input_tokens": 3018,
+            "output_tokens": 273,
+            "total_tokens": 3291,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 2902
+              "offline_pipeline": 3291
             },
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": null,
             "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -1676,7 +1726,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 10.0682,
+            "latency_s": 1.7356,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1782,
             "output_tokens": 406,
@@ -1726,7 +1776,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.9091,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.6667,
             "citation_precision": 0.5,
             "numeric_date_exactness": 1.0,
@@ -1754,7 +1804,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.2423,
+            "latency_s": 1.9027,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2171,
             "output_tokens": 545,
@@ -1804,9 +1854,9 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.4286,
-            "strict_citation_f1": 0.75,
-            "citation_precision": 0.6,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.8571,
+            "citation_precision": 0.75,
             "numeric_date_exactness": 0.9219,
             "hallucination": true,
             "hallucination_rate": 1.0,
@@ -1832,7 +1882,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.7615,
+            "latency_s": 1.4021,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2257,
             "output_tokens": 354,
@@ -1910,7 +1960,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.9247,
+            "latency_s": 0.8044,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1935,
             "output_tokens": 174,
@@ -1986,7 +2036,7 @@
             "justified_abstention_status_accuracy": 0.0
           },
           "latency_token": {
-            "latency_s": 1.7476,
+            "latency_s": 1.4509,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2859,
             "output_tokens": 129,
@@ -2061,7 +2111,7 @@
             "justified_abstention_status_accuracy": 0.0
           },
           "latency_token": {
-            "latency_s": 1.9298,
+            "latency_s": 1.6362,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2613,
             "output_tokens": 280,
@@ -2138,7 +2188,7 @@
             "justified_abstention_status_accuracy": 0.0
           },
           "latency_token": {
-            "latency_s": 1.6889,
+            "latency_s": 1.4918,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2791,
             "output_tokens": 323,
@@ -2192,8 +2242,8 @@
             "strict_citation_f1": 1.0,
             "citation_precision": 1.0,
             "numeric_date_exactness": 1.0,
-            "hallucination": true,
-            "hallucination_rate": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
             "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
             "expected_verification_status": "INSUFFICIENT_EVIDENCE",
             "verification_status_exact_match": 1.0,
@@ -2204,19 +2254,19 @@
             "comparative_direction_accuracy": null,
             "cross_doc_attribution_accuracy": null,
             "derived_math_accuracy": null,
-            "task_success": false,
-            "task_success_rate": 0.0
+            "task_success": true,
+            "task_success_rate": 1.0
           },
           "abstention": {
             "is_unanswerable": true,
             "abstention_accuracy": 1.0,
             "unanswerable_refusal_rate": 1.0,
             "answerable_over_refusal_rate": null,
-            "non_leaky_refusal": 0.0,
+            "non_leaky_refusal": 1.0,
             "justified_abstention_status_accuracy": 1.0
           },
           "latency_token": {
-            "latency_s": 0.3479,
+            "latency_s": 0.2697,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2835,
             "output_tokens": 49,
@@ -2227,8 +2277,8 @@
               "offline_pipeline": 2884
             },
             "estimated_cost_usd": 0.0,
-            "cost_per_valid_answer_usd": null,
-            "tokens_per_valid_answer": null,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 2884,
             "handoffs_total": 1,
             "handoffs_productive": 1,
             "handoff_efficiency": 1.0,
@@ -2294,7 +2344,7 @@
             "justified_abstention_status_accuracy": 0.0
           },
           "latency_token": {
-            "latency_s": 1.8845,
+            "latency_s": 1.5505,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2384,
             "output_tokens": 431,
@@ -2364,12 +2414,12 @@
             "is_unanswerable": false,
             "abstention_accuracy": 1.0,
             "unanswerable_refusal_rate": null,
-            "answerable_over_refusal_rate": 0.0,
+            "answerable_over_refusal_rate": null,
             "non_leaky_refusal": null,
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.1261,
+            "latency_s": 0.1133,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1691,
             "output_tokens": 19,
@@ -2439,12 +2489,12 @@
             "is_unanswerable": false,
             "abstention_accuracy": 1.0,
             "unanswerable_refusal_rate": null,
-            "answerable_over_refusal_rate": 0.0,
+            "answerable_over_refusal_rate": null,
             "non_leaky_refusal": null,
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.1337,
+            "latency_s": 0.1069,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 806,
             "output_tokens": 10,
@@ -2514,12 +2564,12 @@
             "is_unanswerable": false,
             "abstention_accuracy": 1.0,
             "unanswerable_refusal_rate": null,
-            "answerable_over_refusal_rate": 0.0,
+            "answerable_over_refusal_rate": null,
             "non_leaky_refusal": null,
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.0696,
+            "latency_s": 0.0552,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 638,
             "output_tokens": 24,
@@ -2589,12 +2639,12 @@
             "is_unanswerable": false,
             "abstention_accuracy": 1.0,
             "unanswerable_refusal_rate": null,
-            "answerable_over_refusal_rate": 0.0,
+            "answerable_over_refusal_rate": null,
             "non_leaky_refusal": null,
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.0113,
+            "latency_s": 0.0072,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2140,
             "output_tokens": 20,
@@ -2622,24 +2672,28 @@
       "architecture": "hub",
       "live_llm": false,
       "cache_regime": "warm_no_cache",
+      "cache_prewarmed": true,
+      "latency_measurement_scope": "warm_cache_post_parse",
+      "comparison_plan_enabled_for_multidoc": true,
+      "comparison_plan_cases": 5,
       "budget_stopped": false,
       "budget_stop_reason": null,
       "summary": {
         "case_count": 30,
-        "valid_answer_count": 13,
+        "valid_answer_count": 14,
         "groups": {
           "1_retrieval": {
-            "recall_at_5": 0.72,
-            "recall_at_10": 0.8133,
-            "mrr_at_10": 0.8067,
-            "ndcg_at_10": 0.7383,
-            "document_coverage": 0.9667,
-            "entity_numeric_coverage": 0.852
+            "recall_at_5": 0.76,
+            "recall_at_10": 0.8667,
+            "mrr_at_10": 0.8267,
+            "ndcg_at_10": 0.7699,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 0.912
           },
           "2_extraction": {
             "live_evidence_unit_schema_completeness": 1.0,
-            "live_avg_extraction_confidence": 0.9511,
-            "live_low_confidence_unit_rate": 0.0,
+            "live_avg_extraction_confidence": 0.9501,
+            "live_low_confidence_unit_rate": 0.0021,
             "hard_pdf_fixture_suite": {
               "two_col_order_accuracy": 1.0,
               "multilevel_table_cell_recall": 1.0,
@@ -2651,26 +2705,26 @@
             }
           },
           "3_grounding": {
-            "strict_groundedness": 0.6813,
-            "strict_citation_f1": 0.4559,
-            "citation_precision": 0.3961,
-            "numeric_date_exactness": 0.9637,
-            "hallucination_rate": 0.2667,
-            "verification_status_accuracy": 0.5333,
-            "verification_status_macro_f1": 0.5657,
+            "strict_groundedness": 0.775,
+            "strict_citation_f1": 0.4699,
+            "citation_precision": 0.4098,
+            "numeric_date_exactness": 0.9636,
+            "hallucination_rate": 0.2333,
+            "verification_status_accuracy": 0.5667,
+            "verification_status_macro_f1": 0.5752,
             "verification_5state": {
               "total": 30,
-              "accuracy": 0.5333,
-              "macro_f1": 0.5657,
+              "accuracy": 0.5667,
+              "macro_f1": 0.5752,
               "per_class": {
                 "SUPPORTED": {
                   "support": 22,
-                  "tp": 12,
+                  "tp": 13,
                   "fp": 1,
-                  "fn": 10,
-                  "precision": 0.9231,
-                  "recall": 0.5455,
-                  "f1": 0.6857
+                  "fn": 9,
+                  "precision": 0.9286,
+                  "recall": 0.5909,
+                  "f1": 0.7222
                 },
                 "CONTRADICTED": {
                   "support": 1,
@@ -2684,11 +2738,11 @@
                 "PARTIAL_EVIDENCE": {
                   "support": 1,
                   "tp": 1,
-                  "fp": 12,
+                  "fp": 11,
                   "fn": 0,
-                  "precision": 0.0769,
+                  "precision": 0.0833,
                   "recall": 1.0,
-                  "f1": 0.1429
+                  "f1": 0.1538
                 },
                 "INSUFFICIENT_EVIDENCE": {
                   "support": 5,
@@ -2711,9 +2765,9 @@
               },
               "confusion_matrix": {
                 "SUPPORTED": {
-                  "SUPPORTED": 12,
+                  "SUPPORTED": 13,
                   "CONTRADICTED": 0,
-                  "PARTIAL_EVIDENCE": 10,
+                  "PARTIAL_EVIDENCE": 9,
                   "INSUFFICIENT_EVIDENCE": 0,
                   "VERIFICATION_FAILED": 0
                 },
@@ -2749,44 +2803,47 @@
             }
           },
           "4_reasoning": {
-            "multihop_fact_recall": 0.5847,
+            "multihop_fact_recall": 0.5767,
             "comparative_direction_accuracy": 0.6667,
             "cross_doc_attribution_accuracy": 0.5,
             "derived_math_accuracy": null,
-            "task_success_rate": 0.4333,
+            "task_success_rate": 0.4667,
             "task_success_ci95": {
-              "mean": 0.4333,
-              "ci95_low": 0.3043,
-              "ci95_high": 0.5484,
+              "mean": 0.4667,
+              "ci95_low": 0.3182,
+              "ci95_high": 0.5926,
               "n": 30,
               "clusters": 16
             }
           },
           "5_abstention": {
-            "abstention_accuracy": 0.8667,
+            "abstention_accuracy": 0.8462,
             "unanswerable_refusal_rate": 0.2,
             "answerable_over_refusal_rate": 0.0,
-            "non_leaky_refusal_rate": 0.0,
-            "justified_abstention_status_accuracy": 0.2
+            "non_leaky_refusal_rate": 0.2,
+            "justified_abstention_status_accuracy": 0.2,
+            "natural_answerable_count": 21,
+            "natural_unanswerable_count": 5,
+            "contract_probe_count": 4
           },
           "6_latency_token": {
-            "latency_avg_s": 1.4874,
-            "latency_p50_s": 1.6732,
-            "latency_p95_s": 2.3603,
+            "latency_avg_s": 1.2038,
+            "latency_p50_s": 1.387,
+            "latency_p95_s": 1.9279,
             "token_accounting_sources": [
               "estimated_offline"
             ],
-            "input_tokens_total": 77879,
-            "output_tokens_total": 8771,
-            "total_tokens": 86650,
+            "input_tokens_total": 74069,
+            "output_tokens_total": 8473,
+            "total_tokens": 82542,
             "tokens_by_agent": {
-              "offline_pipeline": 86650
+              "offline_pipeline": 82542
             },
-            "tokens_per_valid_answer": 6665.4,
+            "tokens_per_valid_answer": 5895.9,
             "estimated_cost_usd_total": 0.0,
             "cost_per_valid_answer_usd": 0.0,
-            "handoffs_total": 23,
-            "handoffs_productive": 23,
+            "handoffs_total": 21,
+            "handoffs_productive": 21,
             "handoff_efficiency": 1.0,
             "clean_primary_count": 30,
             "fallback_count": 0,
@@ -2794,46 +2851,81 @@
             "served_models": []
           }
         },
+        "subsets": {
+          "natural_queries": {
+            "case_count": 26,
+            "answerable_count": 21,
+            "unanswerable_count": 5,
+            "recall_at_10": 0.8413,
+            "document_coverage": 1.0,
+            "strict_groundedness": 0.8173,
+            "strict_citation_f1": 0.4652,
+            "citation_precision": 0.396,
+            "hallucination_rate": 0.2692,
+            "verification_status_accuracy": 0.5,
+            "verification_status_macro_f1": 0.2598,
+            "derived_math_accuracy": null,
+            "task_success_rate": 0.3846,
+            "task_success_ci95": {
+              "mean": 0.3846,
+              "ci95_low": 0.2105,
+              "ci95_high": 0.5217,
+              "n": 26,
+              "clusters": 16
+            },
+            "abstention_accuracy": 0.8462,
+            "unanswerable_refusal_rate": 0.2,
+            "answerable_over_refusal_rate": 0.0,
+            "non_leaky_refusal_rate": 0.2,
+            "justified_abstention_status_accuracy": 0.2
+          },
+          "contract_probes": {
+            "case_count": 4,
+            "contract_pass_rate": 1.0,
+            "verification_status_accuracy": 1.0,
+            "verification_status_macro_f1": 1.0
+          }
+        },
         "by_category": {
           "abstention_trap": {
             "count": 5,
-            "task_success_rate": 0.0,
+            "task_success_rate": 0.2,
             "strict_groundedness": 0.2,
-            "hallucination_rate": 1.0,
+            "hallucination_rate": 0.8,
             "verification_status_accuracy": 0.2,
-            "latency_p50_s": 1.8168
+            "latency_p50_s": 1.4966
           },
           "cross_doc_comparison": {
             "count": 5,
             "task_success_rate": 0.0,
-            "strict_groundedness": 0.7683,
+            "strict_groundedness": 0.85,
             "hallucination_rate": 0.2,
-            "verification_status_accuracy": 0.6,
-            "latency_p50_s": 1.3824
+            "verification_status_accuracy": 0.8,
+            "latency_p50_s": 0.8056
           },
           "equation_and_derived": {
             "count": 4,
             "task_success_rate": 0.5,
-            "strict_groundedness": 0.8344,
+            "strict_groundedness": 1.0,
             "hallucination_rate": 0.25,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 1.8154
+            "latency_p50_s": 1.4533
           },
           "multi_hop_synthesis": {
             "count": 6,
             "task_success_rate": 0.5,
-            "strict_groundedness": 0.8422,
+            "strict_groundedness": 1.0,
             "hallucination_rate": 0.0,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 1.8161
+            "latency_p50_s": 1.4621
           },
           "single_hop_fact": {
             "count": 6,
             "task_success_rate": 0.6667,
-            "strict_groundedness": 0.8678,
+            "strict_groundedness": 1.0,
             "hallucination_rate": 0.1667,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 2.0789
+            "latency_p50_s": 1.8433
           },
           "verification_5state_probe": {
             "count": 4,
@@ -2841,14 +2933,14 @@
             "strict_groundedness": 0.5,
             "hallucination_rate": 0.0,
             "verification_status_accuracy": 1.0,
-            "latency_p50_s": 0.0866
+            "latency_p50_s": 0.0809
           }
         },
         "by_execution_path": {
           "clean_primary": {
             "count": 30,
-            "task_success_rate": 0.4333,
-            "hallucination_rate": 0.2667
+            "task_success_rate": 0.4667,
+            "hallucination_rate": 0.2333
           },
           "degraded_or_fallback": {
             "count": 0,
@@ -2887,7 +2979,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8571,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.4,
             "citation_precision": 0.25,
             "numeric_date_exactness": 1.0,
@@ -2915,7 +3007,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.0062,
+            "latency_s": 1.7616,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2739,
             "output_tokens": 387,
@@ -2965,10 +3057,10 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.75,
-            "strict_citation_f1": 0.4444,
-            "citation_precision": 0.2857,
-            "numeric_date_exactness": 0.9878,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.5714,
+            "citation_precision": 0.4,
+            "numeric_date_exactness": 0.9863,
             "hallucination": true,
             "hallucination_rate": 1.0,
             "predicted_verification_status": "SUPPORTED",
@@ -2993,7 +3085,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.4049,
+            "latency_s": 2.1011,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2140,
             "output_tokens": 646,
@@ -3043,7 +3135,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.8,
             "citation_precision": 0.6667,
             "numeric_date_exactness": 1.0,
@@ -3071,7 +3163,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.6347,
+            "latency_s": 1.5292,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1958,
             "output_tokens": 164,
@@ -3121,7 +3213,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 1.0,
             "citation_precision": 1.0,
             "numeric_date_exactness": 1.0,
@@ -3149,7 +3241,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.612,
+            "latency_s": 1.2832,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1711,
             "output_tokens": 193,
@@ -3226,7 +3318,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.4745,
+            "latency_s": 1.925,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2614,
             "output_tokens": 324,
@@ -3302,7 +3394,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.1517,
+            "latency_s": 1.9302,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2401,
             "output_tokens": 281,
@@ -3351,9 +3443,9 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.7143,
-            "strict_citation_f1": 0.4444,
-            "citation_precision": 0.4,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.5,
+            "citation_precision": 0.5,
             "numeric_date_exactness": 1.0,
             "hallucination": false,
             "hallucination_rate": 0.0,
@@ -3379,7 +3471,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.9457,
+            "latency_s": 1.5652,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2702,
             "output_tokens": 323,
@@ -3429,7 +3521,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8571,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.8571,
             "citation_precision": 0.75,
             "numeric_date_exactness": 1.0,
@@ -3457,7 +3549,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.4693,
+            "latency_s": 1.2868,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1981,
             "output_tokens": 233,
@@ -3534,7 +3626,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.7116,
+            "latency_s": 1.3591,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3427,
             "output_tokens": 521,
@@ -3611,7 +3703,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.1624,
+            "latency_s": 1.7404,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3284,
             "output_tokens": 264,
@@ -3661,7 +3753,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8571,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.4444,
             "citation_precision": 0.4,
             "numeric_date_exactness": 1.0,
@@ -3689,7 +3781,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.9205,
+            "latency_s": 1.6456,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2871,
             "output_tokens": 383,
@@ -3740,7 +3832,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.625,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.6667,
             "citation_precision": 0.5,
             "numeric_date_exactness": 1.0,
@@ -3768,7 +3860,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.5111,
+            "latency_s": 1.1535,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3083,
             "output_tokens": 305,
@@ -3794,40 +3886,40 @@
           "language": "en",
           "doc_family": "ir_multi_dpr_fid",
           "question": "Compare Single DPR Top-20 retrieval accuracy on Natural Questions (from DPR Table 2) with Fusion-in-Decoder (large) NaturalQuestions exact match accuracy (from FiD Table 1) and DPR QA accuracy reported in FiD Table 1.",
-          "answer_preview": "Figure 1: Retriever top-k accuracy with different num- bers of training examples used in our dense passage re- triever vs BM25. [1]\n\n20 40 60 80 100 k: # of retrieved passages 40 50 60 70 80 90 Top-k accuracy (%) BM25 # Train: 1k # Train: 10k # Train: 20k # Train: 40k # Train: all (59k) [2]\n\nFigure 1 illustrates the top-k retrieval accuracy with respect to different num- bers of training examples,",
+          "answer_preview": "> **Cross-Document Discrepancy Notice:** Conflicting numeric values are reported across the selected documents; each source is attributed separately below.\n\n**dpr-2004.04906v3:** Figure 1: Retriever top-k accuracy with different num- bers of training examples used in our dense passage re- triever vs BM25. [1]\n\n**dpr-2004.04906v3:** 20 40 60 80 100 k: # of retrieved passages 40 50 60 70 80 90 Top-k",
           "retrieval": {
-            "recall_at_5": 0.0,
-            "recall_at_10": 0.0,
-            "mrr_at_10": 0.0,
-            "ndcg_at_10": 0.0,
-            "document_coverage": 0.5,
-            "entity_numeric_coverage": 0.0,
-            "retrieved_count": 3
+            "recall_at_5": 0.5,
+            "recall_at_10": 1.0,
+            "mrr_at_10": 1.0,
+            "ndcg_at_10": 0.8315546295836226,
+            "document_coverage": 1.0,
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 10
           },
           "extraction": {
-            "unit_count": 25,
+            "unit_count": 16,
             "evidence_unit_schema_completeness": 1.0,
-            "avg_extraction_confidence": 0.942,
-            "low_confidence_unit_rate": 0.0,
+            "avg_extraction_confidence": 0.9288,
+            "low_confidence_unit_rate": 0.0625,
             "extraction_methods": {
+              "chart_vector_axis_est": 1,
               "equation_2d_vector": 1,
               "figure_caption": 2,
               "figure_embedded_text": 2,
               "figure_reference": 2,
-              "native_text_2col": 13,
-              "table_booktabs": 5
+              "native_text_2col": 8
             }
           },
           "grounding": {
-            "strict_groundedness": 0.875,
-            "strict_citation_f1": 0.4,
-            "citation_precision": 0.3333,
+            "strict_groundedness": 0.9167,
+            "strict_citation_f1": 0.4615,
+            "citation_precision": 0.4286,
             "numeric_date_exactness": 1.0,
             "hallucination": false,
             "hallucination_rate": 0.0,
-            "predicted_verification_status": "PARTIAL_EVIDENCE",
+            "predicted_verification_status": "SUPPORTED",
             "expected_verification_status": "SUPPORTED",
-            "verification_status_exact_match": 0.0,
+            "verification_status_exact_match": 1.0,
             "gold_fact_count": 3
           },
           "reasoning": {
@@ -3847,21 +3939,21 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.2255,
+            "latency_s": 0.8056,
             "token_accounting_source": "estimated_offline",
-            "input_tokens": 5562,
-            "output_tokens": 291,
-            "total_tokens": 5853,
+            "input_tokens": 3278,
+            "output_tokens": 445,
+            "total_tokens": 3723,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 5853
+              "offline_pipeline": 3723
             },
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": null,
             "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -3876,31 +3968,29 @@
           "answer_preview": "Figure 1: Effectiveness (MRR@10) versus Mean Qery La- tency (log-scale) for a number of representative ranking models on MS MARCO Ranking \\[24]. [1]\n\n0.15 0.20 0.25 0.30 0.35 0.40 MRR@10 101 102 103 104 105 Query Latency (ms) BM25 doc2query KNRM Duet DeepCT fT+ConvKNRM docTTTTTquery BERT-base BERT-large ColBERT (re-rank) ColBERT (full retrieval) Bag-of-Words (BoW) Model BoW Model with NLU Augmenta",
           "retrieval": {
             "recall_at_5": 0.6666666666666666,
-            "recall_at_10": 0.6666666666666666,
+            "recall_at_10": 1.0,
             "mrr_at_10": 1.0,
-            "ndcg_at_10": 0.7039180890341348,
-            "document_coverage": 0.5,
+            "ndcg_at_10": 0.8179809735263115,
+            "document_coverage": 1.0,
             "entity_numeric_coverage": 0.6667,
-            "retrieved_count": 7
+            "retrieved_count": 10
           },
           "extraction": {
-            "unit_count": 23,
+            "unit_count": 16,
             "evidence_unit_schema_completeness": 1.0,
-            "avg_extraction_confidence": 0.9429,
+            "avg_extraction_confidence": 0.9396,
             "low_confidence_unit_rate": 0.0,
             "extraction_methods": {
-              "diagram_inline_arrows": 1,
               "equation_2d_vector": 1,
               "figure_caption": 2,
               "figure_embedded_text": 2,
               "figure_reference": 2,
-              "native_text": 4,
-              "native_text_2col": 9,
-              "table_booktabs": 2
+              "native_text_2col": 8,
+              "table_booktabs": 1
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.0,
             "citation_precision": 0.0,
             "numeric_date_exactness": 1.0,
@@ -3928,15 +4018,15 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.3824,
+            "latency_s": 0.8315,
             "token_accounting_source": "estimated_offline",
-            "input_tokens": 5169,
-            "output_tokens": 486,
-            "total_tokens": 5655,
+            "input_tokens": 3556,
+            "output_tokens": 306,
+            "total_tokens": 3862,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 5655
+              "offline_pipeline": 3862
             },
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": null,
@@ -3959,29 +4049,29 @@
             "recall_at_5": 0.3333333333333333,
             "recall_at_10": 0.6666666666666666,
             "mrr_at_10": 1.0,
-            "ndcg_at_10": 0.6364391809889588,
+            "ndcg_at_10": 0.6049306994552043,
             "document_coverage": 1.0,
             "entity_numeric_coverage": 0.8,
-            "retrieved_count": 7
+            "retrieved_count": 10
           },
           "extraction": {
-            "unit_count": 12,
+            "unit_count": 16,
             "evidence_unit_schema_completeness": 1.0,
-            "avg_extraction_confidence": 0.9428,
+            "avg_extraction_confidence": 0.9388,
             "low_confidence_unit_rate": 0.0,
             "extraction_methods": {
               "figure_caption": 2,
               "figure_embedded_text": 2,
               "figure_reference": 2,
               "native_text": 1,
-              "native_text_2col": 4,
-              "table_booktabs": 1
+              "native_text_2col": 6,
+              "table_booktabs": 3
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8,
-            "strict_citation_f1": 0.2,
-            "citation_precision": 0.1429,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.0,
+            "citation_precision": 0.0,
             "numeric_date_exactness": 1.0,
             "hallucination": false,
             "hallucination_rate": 0.0,
@@ -3991,7 +4081,7 @@
             "gold_fact_count": 5
           },
           "reasoning": {
-            "multihop_fact_recall": 0.2,
+            "multihop_fact_recall": 0.0,
             "comparative_direction_accuracy": null,
             "cross_doc_attribution_accuracy": 0.5,
             "derived_math_accuracy": null,
@@ -4007,15 +4097,15 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.0479,
+            "latency_s": 0.8027,
             "token_accounting_source": "estimated_offline",
-            "input_tokens": 2386,
-            "output_tokens": 366,
-            "total_tokens": 2752,
+            "input_tokens": 3248,
+            "output_tokens": 302,
+            "total_tokens": 3550,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 2752
+              "offline_pipeline": 3550
             },
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": null,
@@ -4086,7 +4176,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.4757,
+            "latency_s": 1.1762,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2043,
             "output_tokens": 359,
@@ -4114,31 +4204,32 @@
           "question": "Compare the portfolio TD3 Sharpe ratio and annualized return in FinRL Table 2 with the three-year sample size and interaction estimate in the 2026 Brazilian monetary policy study.",
           "answer_preview": "Figure 5: Performance of multiple stock trading and portfolio allocation using the FinRL library. [1]\n\nFig. 5 and Table 2 show the performance and multiple stock trading and portfolio allocation over the Dow Jones 30 constitutes. [2]\n\nFigure 4: Performance of single stock trading using PPO in the FinRL library. [3]\n\nFig. 4 and Table 1 demonstrate the performance evaluation of single stock trading.",
           "retrieval": {
-            "recall_at_5": 0.5,
+            "recall_at_5": 1.0,
             "recall_at_10": 1.0,
-            "mrr_at_10": 1.0,
-            "ndcg_at_10": 0.8175295903539446,
+            "mrr_at_10": 0.5,
+            "ndcg_at_10": 0.6934264036172708,
             "document_coverage": 1.0,
-            "entity_numeric_coverage": 0.5,
-            "retrieved_count": 7
+            "entity_numeric_coverage": 1.0,
+            "retrieved_count": 10
           },
           "extraction": {
-            "unit_count": 19,
+            "unit_count": 16,
             "evidence_unit_schema_completeness": 1.0,
-            "avg_extraction_confidence": 0.9593,
+            "avg_extraction_confidence": 0.95,
             "low_confidence_unit_rate": 0.0,
             "extraction_methods": {
+              "equation_2d_vector": 2,
               "figure_caption": 2,
               "figure_embedded_text": 2,
               "figure_reference": 2,
-              "native_text": 11,
-              "table_booktabs": 2
+              "native_text": 6,
+              "table_vector_grid": 2
             }
           },
           "grounding": {
-            "strict_groundedness": 0.8667,
-            "strict_citation_f1": 0.5333,
-            "citation_precision": 0.5714,
+            "strict_groundedness": 0.8333,
+            "strict_citation_f1": 0.8,
+            "citation_precision": 0.6667,
             "numeric_date_exactness": 1.0,
             "hallucination": false,
             "hallucination_rate": 0.0,
@@ -4164,21 +4255,21 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.4179,
+            "latency_s": 0.7488,
             "token_accounting_source": "estimated_offline",
-            "input_tokens": 3793,
-            "output_tokens": 481,
-            "total_tokens": 4274,
+            "input_tokens": 3018,
+            "output_tokens": 273,
+            "total_tokens": 3291,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 4274
+              "offline_pipeline": 3291
             },
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": null,
             "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -4244,7 +4335,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.852,
+            "latency_s": 1.4917,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1782,
             "output_tokens": 406,
@@ -4294,7 +4385,7 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.9091,
+            "strict_groundedness": 1.0,
             "strict_citation_f1": 0.6667,
             "citation_precision": 0.5,
             "numeric_date_exactness": 1.0,
@@ -4322,7 +4413,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.3057,
+            "latency_s": 1.823,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2171,
             "output_tokens": 545,
@@ -4372,9 +4463,9 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.4286,
-            "strict_citation_f1": 0.75,
-            "citation_precision": 0.6,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 0.8571,
+            "citation_precision": 0.75,
             "numeric_date_exactness": 0.9219,
             "hallucination": true,
             "hallucination_rate": 1.0,
@@ -4400,7 +4491,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.7787,
+            "latency_s": 1.4149,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2257,
             "output_tokens": 354,
@@ -4478,7 +4569,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.013,
+            "latency_s": 0.8956,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2731,
             "output_tokens": 174,
@@ -4554,7 +4645,7 @@
             "justified_abstention_status_accuracy": 0.0
           },
           "latency_token": {
-            "latency_s": 1.7533,
+            "latency_s": 1.4549,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2859,
             "output_tokens": 129,
@@ -4629,7 +4720,7 @@
             "justified_abstention_status_accuracy": 0.0
           },
           "latency_token": {
-            "latency_s": 1.9845,
+            "latency_s": 1.6624,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2613,
             "output_tokens": 280,
@@ -4706,7 +4797,7 @@
             "justified_abstention_status_accuracy": 0.0
           },
           "latency_token": {
-            "latency_s": 1.8354,
+            "latency_s": 1.4966,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2791,
             "output_tokens": 323,
@@ -4760,8 +4851,8 @@
             "strict_citation_f1": 1.0,
             "citation_precision": 1.0,
             "numeric_date_exactness": 1.0,
-            "hallucination": true,
-            "hallucination_rate": 1.0,
+            "hallucination": false,
+            "hallucination_rate": 0.0,
             "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
             "expected_verification_status": "INSUFFICIENT_EVIDENCE",
             "verification_status_exact_match": 1.0,
@@ -4772,19 +4863,19 @@
             "comparative_direction_accuracy": null,
             "cross_doc_attribution_accuracy": null,
             "derived_math_accuracy": null,
-            "task_success": false,
-            "task_success_rate": 0.0
+            "task_success": true,
+            "task_success_rate": 1.0
           },
           "abstention": {
             "is_unanswerable": true,
             "abstention_accuracy": 1.0,
             "unanswerable_refusal_rate": 1.0,
             "answerable_over_refusal_rate": null,
-            "non_leaky_refusal": 0.0,
+            "non_leaky_refusal": 1.0,
             "justified_abstention_status_accuracy": 1.0
           },
           "latency_token": {
-            "latency_s": 0.4195,
+            "latency_s": 0.3072,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3152,
             "output_tokens": 49,
@@ -4795,8 +4886,8 @@
               "offline_pipeline": 3201
             },
             "estimated_cost_usd": 0.0,
-            "cost_per_valid_answer_usd": null,
-            "tokens_per_valid_answer": null,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 3201,
             "handoffs_total": 1,
             "handoffs_productive": 1,
             "handoff_efficiency": 1.0,
@@ -4862,7 +4953,7 @@
             "justified_abstention_status_accuracy": 0.0
           },
           "latency_token": {
-            "latency_s": 1.8168,
+            "latency_s": 1.5762,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2384,
             "output_tokens": 431,
@@ -4932,12 +5023,12 @@
             "is_unanswerable": false,
             "abstention_accuracy": 1.0,
             "unanswerable_refusal_rate": null,
-            "answerable_over_refusal_rate": 0.0,
+            "answerable_over_refusal_rate": null,
             "non_leaky_refusal": null,
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.128,
+            "latency_s": 0.1776,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1691,
             "output_tokens": 19,
@@ -5007,12 +5098,12 @@
             "is_unanswerable": false,
             "abstention_accuracy": 1.0,
             "unanswerable_refusal_rate": null,
-            "answerable_over_refusal_rate": 0.0,
+            "answerable_over_refusal_rate": null,
             "non_leaky_refusal": null,
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.1169,
+            "latency_s": 0.1075,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 806,
             "output_tokens": 10,
@@ -5082,12 +5173,12 @@
             "is_unanswerable": false,
             "abstention_accuracy": 1.0,
             "unanswerable_refusal_rate": null,
-            "answerable_over_refusal_rate": 0.0,
+            "answerable_over_refusal_rate": null,
             "non_leaky_refusal": null,
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.0563,
+            "latency_s": 0.0544,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 638,
             "output_tokens": 24,
@@ -5157,12 +5248,12 @@
             "is_unanswerable": false,
             "abstention_accuracy": 1.0,
             "unanswerable_refusal_rate": null,
-            "answerable_over_refusal_rate": 0.0,
+            "answerable_over_refusal_rate": null,
             "non_leaky_refusal": null,
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.0083,
+            "latency_s": 0.0061,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2140,
             "output_tokens": 20,
@@ -5190,12 +5281,12 @@
       "system_a": "cpu_min__hub",
       "system_b": "cpu_min__pipeline",
       "shared_cases": 30,
-      "wins_a": 2,
-      "wins_b": 1,
-      "ties": 27,
-      "win_rate_a_excluding_ties": 0.6667,
-      "non_loss_rate_a": 0.9667,
-      "non_loss_lower_95_a": 0.8514
+      "wins_a": 0,
+      "wins_b": 0,
+      "ties": 30,
+      "win_rate_a_excluding_ties": null,
+      "non_loss_rate_a": 1.0,
+      "non_loss_lower_95_a": 0.905
     }
   }
 }

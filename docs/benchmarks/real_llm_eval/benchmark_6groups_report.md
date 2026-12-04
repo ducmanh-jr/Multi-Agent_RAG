@@ -2,16 +2,25 @@
 
 > [!IMPORTANT]
 > - **Chế độ đánh giá:** `offline_deterministic_ci` (`uses_oracle_gold=False`)
-> - **Tập dữ liệu:** `blind_holdout_real_pdf_v1` (30 câu trên 11 PDF học thuật thật đa lĩnh vực)
+> - **Tập dữ liệu:** `blind_holdout_real_pdf_v1` (30 câu trên 11 PDF học thuật thật đa lĩnh vực; `cases_sha256=d820e842d22f`)
 > - **Kiểm toán chống rò rỉ dữ liệu:** `disjoint=True` (đối chiếu 15 tài liệu & 204 câu hỏi cũ — 0 trùng lặp)
-> - **Commit / Branch / Thời gian:** `5e06c24098` (`animotion-agent`) — 2026-12-04T08:08:47+00:00
+> - **Điều kiện đo Latency & Multi-Doc:** `cache_regime=warm_no_cache` (`cache_prewarmed=True`, `scope=warm_cache_post_parse`) | `comparison_plan_for_multidoc=True`
+> - **Ngân sách & Chi phí toàn cục:** `\$0.0000` / cap `None` (`global_budget_stopped=False`)
+> - **Commit / Branch / Thời gian:** `16f2793f03` (`animotion-agent`) — 2026-12-04T12:07:57+00:00
 
-## 1. Bảng Tổng hợp 6 Nhóm Chỉ số Theo Cấu hình
+## 1. Bảng Tổng hợp 6 Nhóm Chỉ số Theo Cấu hình (Toàn tập)
 
-| Cấu hình | 1. Retrieval (Recall@10 / DocCov) | 2. Extraction (Schema / Hard Suite) | 3. Grounding (Grounded / CitF1 / Halluc / 5-State F1) | 4. Reasoning (Task Success 95% CI) | 5. Abstention (Acc / Over-Refusal) | 6. Latency & Cost (p50 / p95 / Tokens / USD / Handoff Eff.) |
+| Cấu hình | 1. Retrieval (Recall@10 / DocCov) | 2. Extraction (Schema / Hard Suite) | 3. Grounding (Grounded / CitF1 / Halluc / 5-State F1) | 4. Reasoning (Task Success 95% CI / Derived Math) | 5. Abstention (Acc / Over-Refusal [21 nat.]) | 6. Latency & Cost (p50 / p95 / Tokens / USD / Handoff Eff.) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `cpu_min__pipeline` | 81.3% / 98.3% | 100.0% / 100.0% | 66.7% / 47.6% / 30.0% / 57.5% | 43.3% [30.4%, 54.8%] | 86.7% / 0.0% | 1.8856s / 26.751s / 80,479 / \$0.0000 / 100.0% |
-| `cpu_min__hub` | 81.3% / 96.7% | 100.0% / 100.0% | 68.1% / 45.6% / 26.7% / 56.6% | 43.3% [30.4%, 54.8%] | 86.7% / 0.0% | 1.6732s / 2.3603s / 86,650 / \$0.0000 / 100.0% |
+| `cpu_min__pipeline` | 84.7% / 100.0% | 100.0% / 100.0% | 77.5% / 47.5% / 23.3% / 57.5% | 46.7% [31.8%, 59.3%] / — | 84.6% / 0.0% | 1.4265s / 2.587s / 80,184 / \$0.0000 / 100.0% |
+| `cpu_min__hub` | 86.7% / 100.0% | 100.0% / 100.0% | 77.5% / 47.0% / 23.3% / 57.5% | 46.7% [31.8%, 59.3%] / — | 84.6% / 0.0% | 1.387s / 1.9279s / 82,542 / \$0.0000 / 100.0% |
+
+## 1b. Tách bạch Câu hỏi Tự nhiên vs Kiểm thử Contract 5 Trạng thái
+
+| Cấu hình | Tập Tự nhiên (Ans/Trap) | Natural Task Success (95% CI) | Natural Grounded / CitF1 / Halluc | Trap Refusal / Non-Leaky | Natural Over-Refusal (21 câu) | Contract Probes (4 câu) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `cpu_min__pipeline` | 26 (21/5) | 38.5% [21.1%, 52.2%] | 81.7% / 47.2% / 26.9% | 20.0% / 20.0% | 0.0% | 100.0% (4 câu) |
+| `cpu_min__hub` | 26 (21/5) | 38.5% [21.1%, 52.2%] | 81.7% / 46.5% / 26.9% | 20.0% / 20.0% | 0.0% | 100.0% (4 câu) |
 
 ## 2. Nhóm 2 — Extraction Hard-PDF Benchmark (5 Họ Tài liệu Khó)
 
@@ -37,11 +46,11 @@
 | `INSUFFICIENT_EVIDENCE` | 1 | 1 | 2 | 1 | 0 |
 | `VERIFICATION_FAILED` | 0 | 0 | 0 | 0 | 1 |
 
-### `cpu_min__hub` (Accuracy = 53.3%, Macro-F1 = 56.6%)
+### `cpu_min__hub` (Accuracy = 56.7%, Macro-F1 = 57.5%)
 
 | Expected \ Predicted | `SUPPORTED` | `CONTRADICTED` | `PARTIAL_EVIDENCE` | `INSUFFICIENT_EVIDENCE` | `VERIFICATION_FAILED` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `SUPPORTED` | 12 | 0 | 10 | 0 | 0 |
+| `SUPPORTED` | 13 | 0 | 9 | 0 | 0 |
 | `CONTRADICTED` | 0 | 1 | 0 | 0 | 0 |
 | `PARTIAL_EVIDENCE` | 0 | 0 | 1 | 0 | 0 |
 | `INSUFFICIENT_EVIDENCE` | 1 | 1 | 2 | 1 | 0 |
@@ -53,29 +62,29 @@
 
 | Danh mục | Số câu | Task Success | Strict Groundedness | Hallucination | 5-State Status Acc | p50 (s) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `abstention_trap` | 5 | 0.0% | 20.0% | 100.0% | 20.0% | 1.7476 |
-| `cross_doc_comparison` | 5 | 0.0% | 60.6% | 40.0% | 80.0% | 1.5953 |
-| `equation_and_derived` | 4 | 50.0% | 83.4% | 25.0% | 50.0% | 2.0019 |
-| `multi_hop_synthesis` | 6 | 50.0% | 90.5% | 0.0% | 50.0% | 1.9957 |
-| `single_hop_fact` | 6 | 66.7% | 86.8% | 16.7% | 50.0% | 9.3701 |
-| `verification_5state_probe` | 4 | 100.0% | 50.0% | 0.0% | 100.0% | 0.0978 |
+| `abstention_trap` | 5 | 20.0% | 20.0% | 80.0% | 20.0% | 1.4918 |
+| `cross_doc_comparison` | 5 | 0.0% | 85.0% | 20.0% | 80.0% | 0.8312 |
+| `equation_and_derived` | 4 | 50.0% | 100.0% | 25.0% | 50.0% | 1.5688 |
+| `multi_hop_synthesis` | 6 | 50.0% | 100.0% | 0.0% | 50.0% | 1.4827 |
+| `single_hop_fact` | 6 | 66.7% | 100.0% | 16.7% | 50.0% | 2.1035 |
+| `verification_5state_probe` | 4 | 100.0% | 50.0% | 0.0% | 100.0% | 0.081 |
 
 ### `cpu_min__hub` — Token Source: `estimated_offline` | Clean Primary: `30/30` (Fallback: `0`)
 
 | Danh mục | Số câu | Task Success | Strict Groundedness | Hallucination | 5-State Status Acc | p50 (s) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `abstention_trap` | 5 | 0.0% | 20.0% | 100.0% | 20.0% | 1.8168 |
-| `cross_doc_comparison` | 5 | 0.0% | 76.8% | 20.0% | 60.0% | 1.3824 |
-| `equation_and_derived` | 4 | 50.0% | 83.4% | 25.0% | 50.0% | 1.8154 |
-| `multi_hop_synthesis` | 6 | 50.0% | 84.2% | 0.0% | 50.0% | 1.8161 |
-| `single_hop_fact` | 6 | 66.7% | 86.8% | 16.7% | 50.0% | 2.0789 |
-| `verification_5state_probe` | 4 | 100.0% | 50.0% | 0.0% | 100.0% | 0.0866 |
+| `abstention_trap` | 5 | 20.0% | 20.0% | 80.0% | 20.0% | 1.4966 |
+| `cross_doc_comparison` | 5 | 0.0% | 85.0% | 20.0% | 80.0% | 0.8056 |
+| `equation_and_derived` | 4 | 50.0% | 100.0% | 25.0% | 50.0% | 1.4533 |
+| `multi_hop_synthesis` | 6 | 50.0% | 100.0% | 0.0% | 50.0% | 1.4621 |
+| `single_hop_fact` | 6 | 66.7% | 100.0% | 16.7% | 50.0% | 1.8433 |
+| `verification_5state_probe` | 4 | 100.0% | 50.0% | 0.0% | 100.0% | 0.0809 |
 
 ## 5. Đối chứng Chấm mù Theo Cặp (Blind Pairwise Scorecard)
 
 | Cặp so sánh | A thắng | B thắng | Hòa | Win-rate A (trừ hòa) | Cận dưới 95% Không thua (Clopper-Pearson) |
 | :--- | ---: | ---: | ---: | ---: | ---: |
-| `cpu_min__hub` vs `cpu_min__pipeline` | 2 | 1 | 27 | 66.7% | 85.1% |
+| `cpu_min__hub` vs `cpu_min__pipeline` | 0 | 0 | 30 | — | 90.5% |
 
 ## 6. Ranh giới Kết luận (Claim Boundary)
 
