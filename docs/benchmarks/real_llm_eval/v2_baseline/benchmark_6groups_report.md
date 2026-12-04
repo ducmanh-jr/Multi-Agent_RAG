@@ -6,21 +6,21 @@
 > - **Kiểm toán chống rò rỉ dữ liệu:** `disjoint=True` (đối chiếu 15 tài liệu & 204 câu hỏi cũ — 0 trùng lặp)
 > - **Điều kiện đo Latency & Multi-Doc:** `cache_regime=warm_no_cache` (`cache_prewarmed=True`, `scope=warm_cache_post_parse`) | `comparison_plan_for_multidoc=True`
 > - **Ngân sách & Chi phí toàn cục:** `\$0.0000` / cap `None` (`global_budget_stopped=False`)
-> - **Commit / Branch / Thời gian:** `16f2793f03` (`animotion-agent`) — 2026-12-04T12:10:57+00:00
+> - **Commit / Branch / Thời gian:** `eba2b00bb0` (`animotion-agent`) — 2026-12-04T12:50:32+00:00
 
 ## 1. Bảng Tổng hợp 6 Nhóm Chỉ số Theo Cấu hình (Toàn tập)
 
 | Cấu hình | 1. Retrieval (Recall@10 / DocCov) | 2. Extraction (Schema / Hard Suite) | 3. Grounding (Grounded / CitF1 / Halluc / 5-State F1) | 4. Reasoning (Task Success 95% CI / Derived Math) | 5. Abstention (Acc / Over-Refusal [21 nat.]) | 6. Latency & Cost (p50 / p95 / Tokens / USD / Handoff Eff.) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `cpu_min__pipeline` | 84.7% / 100.0% | 100.0% / 100.0% | 77.5% / 47.5% / 26.7% / 57.5% | 40.0% [26.7%, 51.7%] / 0.0% | 84.6% / 0.0% | 1.3718s / 1.9881s / 80,270 / \$0.0000 / 100.0% |
-| `cpu_min__hub` | 86.7% / 100.0% | 100.0% / 100.0% | 77.5% / 47.0% / 26.7% / 57.5% | 40.0% [26.7%, 51.7%] / 0.0% | 84.6% / 0.0% | 1.4244s / 2.0165s / 83,003 / \$0.0000 / 100.0% |
+| `cpu_min__pipeline` | 84.7% / 100.0% | 100.0% / 100.0% | 87.5% / 57.5% / 16.7% / 75.9% | 50.0% [33.3%, 64.5%] / 0.0% | 96.2% / 0.0% | 1.3188s / 2.6257s / 79,465 / \$0.0000 / 100.0% |
+| `cpu_min__hub` | 86.7% / 100.0% | 100.0% / 100.0% | 87.5% / 57.0% / 16.7% / 75.9% | 50.0% [33.3%, 64.5%] / 0.0% | 96.2% / 0.0% | 1.2902s / 2.1826s / 82,198 / \$0.0000 / 100.0% |
 
 ## 1b. Tách bạch Câu hỏi Tự nhiên vs Kiểm thử Contract 5 Trạng thái
 
 | Cấu hình | Tập Tự nhiên (Ans/Trap) | Natural Task Success (95% CI) | Natural Grounded / CitF1 / Halluc | Trap Refusal / Non-Leaky | Natural Over-Refusal (21 câu) | Contract Probes (4 câu) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| `cpu_min__pipeline` | 26 (21/5) | 30.8% [16.0%, 44.8%] | 81.7% / 47.2% / 30.8% | 20.0% / 20.0% | 0.0% | 100.0% (4 câu) |
-| `cpu_min__hub` | 26 (21/5) | 30.8% [16.0%, 44.8%] | 81.7% / 46.5% / 30.8% | 20.0% / 20.0% | 0.0% | 100.0% (4 câu) |
+| `cpu_min__pipeline` | 26 (21/5) | 42.3% [23.1%, 60.0%] | 93.3% / 58.7% / 19.2% | 80.0% / 80.0% | 0.0% | 100.0% (4 câu) |
+| `cpu_min__hub` | 26 (21/5) | 42.3% [23.1%, 60.0%] | 93.3% / 58.1% / 19.2% | 80.0% / 80.0% | 0.0% | 100.0% (4 câu) |
 
 ## 2. Nhóm 2 — Extraction Hard-PDF Benchmark (5 Họ Tài liệu Khó)
 
@@ -36,24 +36,24 @@
 
 ## 3. Nhóm 3 — Ma trận Nhầm lẫn 5 Trạng thái `VerificationStatus`
 
-### `cpu_min__pipeline` (Accuracy = 56.7%, Macro-F1 = 57.5%)
+### `cpu_min__pipeline` (Accuracy = 66.7%, Macro-F1 = 75.9%)
 
 | Expected \ Predicted | `SUPPORTED` | `CONTRADICTED` | `PARTIAL_EVIDENCE` | `INSUFFICIENT_EVIDENCE` | `VERIFICATION_FAILED` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | `SUPPORTED` | 13 | 0 | 9 | 0 | 0 |
 | `CONTRADICTED` | 0 | 1 | 0 | 0 | 0 |
 | `PARTIAL_EVIDENCE` | 0 | 0 | 1 | 0 | 0 |
-| `INSUFFICIENT_EVIDENCE` | 1 | 1 | 2 | 1 | 0 |
+| `INSUFFICIENT_EVIDENCE` | 1 | 0 | 0 | 4 | 0 |
 | `VERIFICATION_FAILED` | 0 | 0 | 0 | 0 | 1 |
 
-### `cpu_min__hub` (Accuracy = 56.7%, Macro-F1 = 57.5%)
+### `cpu_min__hub` (Accuracy = 66.7%, Macro-F1 = 75.9%)
 
 | Expected \ Predicted | `SUPPORTED` | `CONTRADICTED` | `PARTIAL_EVIDENCE` | `INSUFFICIENT_EVIDENCE` | `VERIFICATION_FAILED` |
 | :--- | ---: | ---: | ---: | ---: | ---: |
 | `SUPPORTED` | 13 | 0 | 9 | 0 | 0 |
 | `CONTRADICTED` | 0 | 1 | 0 | 0 | 0 |
 | `PARTIAL_EVIDENCE` | 0 | 0 | 1 | 0 | 0 |
-| `INSUFFICIENT_EVIDENCE` | 1 | 1 | 2 | 1 | 0 |
+| `INSUFFICIENT_EVIDENCE` | 1 | 0 | 0 | 4 | 0 |
 | `VERIFICATION_FAILED` | 0 | 0 | 0 | 0 | 1 |
 
 ## 4. Phân rã Theo Loại Câu hỏi & Đường chạy Sạch vs Fallback
@@ -62,23 +62,23 @@
 
 | Danh mục | Số câu | Task Success | Strict Groundedness | Hallucination | 5-State Status Acc | p50 (s) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `abstention_trap` | 5 | 20.0% | 20.0% | 80.0% | 20.0% | 1.5746 |
-| `cross_doc_comparison` | 5 | 0.0% | 85.0% | 20.0% | 80.0% | 0.8384 |
-| `equation_and_derived` | 4 | 0.0% | 100.0% | 50.0% | 50.0% | 1.4627 |
-| `multi_hop_synthesis` | 6 | 50.0% | 100.0% | 0.0% | 50.0% | 1.4539 |
-| `single_hop_fact` | 6 | 66.7% | 100.0% | 16.7% | 50.0% | 1.81 |
-| `verification_5state_probe` | 4 | 100.0% | 50.0% | 0.0% | 100.0% | 0.0816 |
+| `abstention_trap` | 5 | 80.0% | 80.0% | 20.0% | 80.0% | 0.2296 |
+| `cross_doc_comparison` | 5 | 0.0% | 85.0% | 20.0% | 80.0% | 0.8429 |
+| `equation_and_derived` | 4 | 0.0% | 100.0% | 50.0% | 50.0% | 1.6418 |
+| `multi_hop_synthesis` | 6 | 50.0% | 100.0% | 0.0% | 50.0% | 1.4622 |
+| `single_hop_fact` | 6 | 66.7% | 100.0% | 16.7% | 50.0% | 2.1368 |
+| `verification_5state_probe` | 4 | 100.0% | 50.0% | 0.0% | 100.0% | 0.0834 |
 
 ### `cpu_min__hub` — Token Source: `estimated_offline` | Clean Primary: `30/30` (Fallback: `0`)
 
 | Danh mục | Số câu | Task Success | Strict Groundedness | Hallucination | 5-State Status Acc | p50 (s) |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `abstention_trap` | 5 | 20.0% | 20.0% | 80.0% | 20.0% | 1.5259 |
-| `cross_doc_comparison` | 5 | 0.0% | 85.0% | 20.0% | 80.0% | 0.8234 |
-| `equation_and_derived` | 4 | 0.0% | 100.0% | 50.0% | 50.0% | 1.4617 |
-| `multi_hop_synthesis` | 6 | 50.0% | 100.0% | 0.0% | 50.0% | 1.4875 |
-| `single_hop_fact` | 6 | 66.7% | 100.0% | 16.7% | 50.0% | 1.813 |
-| `verification_5state_probe` | 4 | 100.0% | 50.0% | 0.0% | 100.0% | 0.0997 |
+| `abstention_trap` | 5 | 80.0% | 80.0% | 20.0% | 80.0% | 0.236 |
+| `cross_doc_comparison` | 5 | 0.0% | 85.0% | 20.0% | 80.0% | 0.8601 |
+| `equation_and_derived` | 4 | 0.0% | 100.0% | 50.0% | 50.0% | 1.6309 |
+| `multi_hop_synthesis` | 6 | 50.0% | 100.0% | 0.0% | 50.0% | 1.5131 |
+| `single_hop_fact` | 6 | 66.7% | 100.0% | 16.7% | 50.0% | 1.8687 |
+| `verification_5state_probe` | 4 | 100.0% | 50.0% | 0.0% | 100.0% | 0.0811 |
 
 ## 5. Đối chứng Chấm mù Theo Cặp (Blind Pairwise Scorecard)
 

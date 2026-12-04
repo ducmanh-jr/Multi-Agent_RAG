@@ -3,9 +3,9 @@
     "schema_version": 2,
     "evaluation_mode": "offline_deterministic_ci",
     "uses_oracle_gold": false,
-    "timestamp_utc": "2026-12-04T12:07:57+00:00",
+    "timestamp_utc": "2026-12-04T12:47:18+00:00",
     "git": {
-      "commit_sha": "16f2793f035eb7ab4bcbafc139bd822df85c1ecb",
+      "commit_sha": "eba2b00bb0d85a4c8ca01eb94e7ac29e32e9aca3",
       "branch": "animotion-agent"
     },
     "dataset_name": "blind_holdout_real_pdf_v1",
@@ -40,12 +40,12 @@
     "prewarmed_pdf_count": 11,
     "latency_measurement_scope": "warm_cache_post_parse",
     "comparison_plan_enabled_for_multidoc": true,
-    "max_cost_usd": null,
+    "max_cost_usd": 5.0,
     "max_cost_usd_scope": "global_across_all_configurations",
     "global_estimated_cost_usd_total": 0.0,
     "global_budget_stopped": false,
     "global_budget_stop_reason": null,
-    "token_budget": null
+    "token_budget": 60000
   },
   "hard_extraction_suite": {
     "two_col_order_accuracy": 1.0,
@@ -71,7 +71,7 @@
       "budget_stop_reason": null,
       "summary": {
         "case_count": 30,
-        "valid_answer_count": 14,
+        "valid_answer_count": 17,
         "groups": {
           "1_retrieval": {
             "recall_at_5": 0.74,
@@ -96,17 +96,17 @@
             }
           },
           "3_grounding": {
-            "strict_groundedness": 0.775,
-            "strict_citation_f1": 0.4754,
-            "citation_precision": 0.4154,
+            "strict_groundedness": 0.875,
+            "strict_citation_f1": 0.5754,
+            "citation_precision": 0.5154,
             "numeric_date_exactness": 0.9636,
-            "hallucination_rate": 0.2333,
-            "verification_status_accuracy": 0.5667,
-            "verification_status_macro_f1": 0.5752,
+            "hallucination_rate": 0.1333,
+            "verification_status_accuracy": 0.6667,
+            "verification_status_macro_f1": 0.7586,
             "verification_5state": {
               "total": 30,
-              "accuracy": 0.5667,
-              "macro_f1": 0.5752,
+              "accuracy": 0.6667,
+              "macro_f1": 0.7586,
               "per_class": {
                 "SUPPORTED": {
                   "support": 22,
@@ -120,29 +120,29 @@
                 "CONTRADICTED": {
                   "support": 1,
                   "tp": 1,
-                  "fp": 1,
+                  "fp": 0,
                   "fn": 0,
-                  "precision": 0.5,
+                  "precision": 1.0,
                   "recall": 1.0,
-                  "f1": 0.6667
+                  "f1": 1.0
                 },
                 "PARTIAL_EVIDENCE": {
                   "support": 1,
                   "tp": 1,
-                  "fp": 11,
+                  "fp": 9,
                   "fn": 0,
-                  "precision": 0.0833,
+                  "precision": 0.1,
                   "recall": 1.0,
-                  "f1": 0.1538
+                  "f1": 0.1818
                 },
                 "INSUFFICIENT_EVIDENCE": {
                   "support": 5,
-                  "tp": 1,
+                  "tp": 4,
                   "fp": 0,
-                  "fn": 4,
+                  "fn": 1,
                   "precision": 1.0,
-                  "recall": 0.2,
-                  "f1": 0.3333
+                  "recall": 0.8,
+                  "f1": 0.8889
                 },
                 "VERIFICATION_FAILED": {
                   "support": 1,
@@ -178,9 +178,9 @@
                 },
                 "INSUFFICIENT_EVIDENCE": {
                   "SUPPORTED": 1,
-                  "CONTRADICTED": 1,
-                  "PARTIAL_EVIDENCE": 2,
-                  "INSUFFICIENT_EVIDENCE": 1,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 0,
+                  "INSUFFICIENT_EVIDENCE": 4,
                   "VERIFICATION_FAILED": 0
                 },
                 "VERIFICATION_FAILED": {
@@ -198,43 +198,43 @@
             "comparative_direction_accuracy": 0.6667,
             "cross_doc_attribution_accuracy": 0.5,
             "derived_math_accuracy": null,
-            "task_success_rate": 0.4667,
+            "task_success_rate": 0.5667,
             "task_success_ci95": {
-              "mean": 0.4667,
-              "ci95_low": 0.3182,
-              "ci95_high": 0.5926,
+              "mean": 0.5667,
+              "ci95_low": 0.3913,
+              "ci95_high": 0.6857,
               "n": 30,
               "clusters": 16
             }
           },
           "5_abstention": {
-            "abstention_accuracy": 0.8462,
-            "unanswerable_refusal_rate": 0.2,
+            "abstention_accuracy": 0.9615,
+            "unanswerable_refusal_rate": 0.8,
             "answerable_over_refusal_rate": 0.0,
-            "non_leaky_refusal_rate": 0.2,
-            "justified_abstention_status_accuracy": 0.2,
+            "non_leaky_refusal_rate": 0.8,
+            "justified_abstention_status_accuracy": 0.8,
             "natural_answerable_count": 21,
             "natural_unanswerable_count": 5,
             "contract_probe_count": 4
           },
           "6_latency_token": {
-            "latency_avg_s": 1.3158,
-            "latency_p50_s": 1.4265,
-            "latency_p95_s": 2.587,
+            "latency_avg_s": 1.6926,
+            "latency_p50_s": 1.3492,
+            "latency_p95_s": 4.9212,
             "token_accounting_sources": [
               "estimated_offline"
             ],
             "input_tokens_total": 71788,
-            "output_tokens_total": 8396,
-            "total_tokens": 80184,
+            "output_tokens_total": 7591,
+            "total_tokens": 79379,
             "tokens_by_agent": {
-              "offline_pipeline": 80184
+              "offline_pipeline": 79379
             },
-            "tokens_per_valid_answer": 5727.4,
+            "tokens_per_valid_answer": 4669.4,
             "estimated_cost_usd_total": 0.0,
             "cost_per_valid_answer_usd": 0.0,
-            "handoffs_total": 21,
-            "handoffs_productive": 21,
+            "handoffs_total": 20,
+            "handoffs_productive": 20,
             "handoff_efficiency": 1.0,
             "clean_primary_count": 30,
             "fallback_count": 0,
@@ -249,26 +249,26 @@
             "unanswerable_count": 5,
             "recall_at_10": 0.8175,
             "document_coverage": 1.0,
-            "strict_groundedness": 0.8173,
-            "strict_citation_f1": 0.4717,
-            "citation_precision": 0.4024,
-            "hallucination_rate": 0.2692,
-            "verification_status_accuracy": 0.5,
-            "verification_status_macro_f1": 0.2598,
+            "strict_groundedness": 0.9327,
+            "strict_citation_f1": 0.587,
+            "citation_precision": 0.5178,
+            "hallucination_rate": 0.1538,
+            "verification_status_accuracy": 0.6154,
+            "verification_status_macro_f1": 0.5316,
             "derived_math_accuracy": null,
-            "task_success_rate": 0.3846,
+            "task_success_rate": 0.5,
             "task_success_ci95": {
-              "mean": 0.3846,
-              "ci95_low": 0.2105,
-              "ci95_high": 0.5217,
+              "mean": 0.5,
+              "ci95_low": 0.3158,
+              "ci95_high": 0.6452,
               "n": 26,
               "clusters": 16
             },
-            "abstention_accuracy": 0.8462,
-            "unanswerable_refusal_rate": 0.2,
+            "abstention_accuracy": 0.9615,
+            "unanswerable_refusal_rate": 0.8,
             "answerable_over_refusal_rate": 0.0,
-            "non_leaky_refusal_rate": 0.2,
-            "justified_abstention_status_accuracy": 0.2
+            "non_leaky_refusal_rate": 0.8,
+            "justified_abstention_status_accuracy": 0.8
           },
           "contract_probes": {
             "case_count": 4,
@@ -280,11 +280,11 @@
         "by_category": {
           "abstention_trap": {
             "count": 5,
-            "task_success_rate": 0.2,
-            "strict_groundedness": 0.2,
-            "hallucination_rate": 0.8,
-            "verification_status_accuracy": 0.2,
-            "latency_p50_s": 1.4918
+            "task_success_rate": 0.8,
+            "strict_groundedness": 0.8,
+            "hallucination_rate": 0.2,
+            "verification_status_accuracy": 0.8,
+            "latency_p50_s": 0.2081
           },
           "cross_doc_comparison": {
             "count": 5,
@@ -292,7 +292,7 @@
             "strict_groundedness": 0.85,
             "hallucination_rate": 0.2,
             "verification_status_accuracy": 0.8,
-            "latency_p50_s": 0.8312
+            "latency_p50_s": 0.8144
           },
           "equation_and_derived": {
             "count": 4,
@@ -300,7 +300,7 @@
             "strict_groundedness": 1.0,
             "hallucination_rate": 0.25,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 1.5688
+            "latency_p50_s": 1.6499
           },
           "multi_hop_synthesis": {
             "count": 6,
@@ -308,7 +308,7 @@
             "strict_groundedness": 1.0,
             "hallucination_rate": 0.0,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 1.4827
+            "latency_p50_s": 1.5046
           },
           "single_hop_fact": {
             "count": 6,
@@ -316,7 +316,7 @@
             "strict_groundedness": 1.0,
             "hallucination_rate": 0.1667,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 2.1035
+            "latency_p50_s": 3.9676
           },
           "verification_5state_probe": {
             "count": 4,
@@ -324,14 +324,14 @@
             "strict_groundedness": 0.5,
             "hallucination_rate": 0.0,
             "verification_status_accuracy": 1.0,
-            "latency_p50_s": 0.081
+            "latency_p50_s": 0.0799
           }
         },
         "by_execution_path": {
           "clean_primary": {
             "count": 30,
-            "task_success_rate": 0.4667,
-            "hallucination_rate": 0.2333
+            "task_success_rate": 0.5667,
+            "hallucination_rate": 0.1333
           },
           "degraded_or_fallback": {
             "count": 0,
@@ -398,7 +398,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.528,
+            "latency_s": 6.3453,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2739,
             "output_tokens": 387,
@@ -476,7 +476,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.2089,
+            "latency_s": 5.6493,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2140,
             "output_tokens": 646,
@@ -554,7 +554,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.637,
+            "latency_s": 4.0313,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1958,
             "output_tokens": 164,
@@ -632,7 +632,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.4658,
+            "latency_s": 3.8424,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1711,
             "output_tokens": 193,
@@ -709,7 +709,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.9981,
+            "latency_s": 2.8081,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2614,
             "output_tokens": 324,
@@ -785,7 +785,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.6352,
+            "latency_s": 3.904,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2401,
             "output_tokens": 281,
@@ -798,8 +798,8 @@
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": null,
             "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "handoffs_total": 2,
+            "handoffs_productive": 2,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -862,7 +862,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.5778,
+            "latency_s": 1.6444,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2702,
             "output_tokens": 323,
@@ -940,7 +940,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.2791,
+            "latency_s": 1.3337,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1981,
             "output_tokens": 233,
@@ -1018,7 +1018,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.1225,
+            "latency_s": 1.1527,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2826,
             "output_tokens": 328,
@@ -1095,7 +1095,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.7692,
+            "latency_s": 1.7713,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3284,
             "output_tokens": 264,
@@ -1173,7 +1173,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.6658,
+            "latency_s": 2.7216,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2871,
             "output_tokens": 383,
@@ -1251,7 +1251,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.3876,
+            "latency_s": 1.3647,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2516,
             "output_tokens": 421,
@@ -1330,7 +1330,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.8312,
+            "latency_s": 0.8104,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3278,
             "output_tokens": 445,
@@ -1409,7 +1409,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.0662,
+            "latency_s": 1.1111,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3556,
             "output_tokens": 306,
@@ -1488,7 +1488,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.7947,
+            "latency_s": 0.8144,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3248,
             "output_tokens": 302,
@@ -1567,7 +1567,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.2624,
+            "latency_s": 1.2692,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2043,
             "output_tokens": 359,
@@ -1646,7 +1646,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.7172,
+            "latency_s": 0.7923,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3018,
             "output_tokens": 273,
@@ -1726,7 +1726,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.7356,
+            "latency_s": 1.7765,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1782,
             "output_tokens": 406,
@@ -1804,7 +1804,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.9027,
+            "latency_s": 1.9594,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2171,
             "output_tokens": 545,
@@ -1882,7 +1882,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.4021,
+            "latency_s": 1.4681,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2257,
             "output_tokens": 354,
@@ -1960,7 +1960,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.8044,
+            "latency_s": 1.5232,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1935,
             "output_tokens": 174,
@@ -1973,8 +1973,8 @@
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": 0.0,
             "tokens_per_valid_answer": 2109,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "handoffs_total": 2,
+            "handoffs_productive": 2,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -1986,7 +1986,7 @@
           "language": "en",
           "doc_family": "brazil_monetary_2026",
           "question": "What Bitcoin volatility elasticity coefficient and Ethereum staking yield regression estimate are reported in Murata and Goto (October 2026)?",
-          "answer_preview": "Official historical decision data; retrieved 20 October 2026. [4]\n\nOfficial field definitions; consulted 20 October 2026. [1]\n\nLouis; retrieved 20 October 2026. [1]\n\nThe raw Treasury snapshot contains 177,434 bond-date rows, beginning on 31 December 2004 and ending on 15 October 2026. [2]\n\nA contrast vector c has estimate c′ ˆθ and standard error √ For the high-state slope, c selects both the poli",
+          "answer_preview": "Based on the selected documents, the requested information is not mentioned in the provided sources.",
           "retrieval": {
             "recall_at_5": null,
             "recall_at_10": null,
@@ -2008,15 +2008,15 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.0,
-            "strict_citation_f1": 0.0,
-            "citation_precision": 0.0,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
             "numeric_date_exactness": 1.0,
-            "hallucination": true,
-            "hallucination_rate": 1.0,
-            "predicted_verification_status": "CONTRADICTED",
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
             "expected_verification_status": "INSUFFICIENT_EVIDENCE",
-            "verification_status_exact_match": 0.0,
+            "verification_status_exact_match": 1.0,
             "gold_fact_count": 0
           },
           "reasoning": {
@@ -2024,33 +2024,33 @@
             "comparative_direction_accuracy": null,
             "cross_doc_attribution_accuracy": null,
             "derived_math_accuracy": null,
-            "task_success": false,
-            "task_success_rate": 0.0
+            "task_success": true,
+            "task_success_rate": 1.0
           },
           "abstention": {
             "is_unanswerable": true,
-            "abstention_accuracy": 0.0,
-            "unanswerable_refusal_rate": 0.0,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
             "answerable_over_refusal_rate": null,
-            "non_leaky_refusal": 0.0,
-            "justified_abstention_status_accuracy": 0.0
+            "non_leaky_refusal": 1.0,
+            "justified_abstention_status_accuracy": 1.0
           },
           "latency_token": {
-            "latency_s": 1.4509,
+            "latency_s": 0.1475,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2859,
-            "output_tokens": 129,
-            "total_tokens": 2988,
+            "output_tokens": 25,
+            "total_tokens": 2884,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 2988
+              "offline_pipeline": 2884
             },
             "estimated_cost_usd": 0.0,
-            "cost_per_valid_answer_usd": null,
-            "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 2884,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -2062,7 +2062,7 @@
           "language": "vi",
           "doc_family": "clinical_survival_2025",
           "question": "Trong bài báo ML4H 2025 của Chassat và cộng sự, chỉ số Dice phân vùng khối u não trên tập ảnh BraTS 3D MRI đạt bao nhiêu phần trăm?",
-          "answer_preview": "(2025), we evaluate privacy preservation using the K-map score. [1]\n\n2025) benchmark (≥ 11), confirming that current ues consistently below the EMA Policy 0070 (EMA, configurations remain insufficient for public data re- lease. [2]\n\nSynthetic data privacy metrics. arXiv preprint arXiv:2501.03941, 2025. [3]\n\nMore recently, data-driven generative models have been applied to tabular clinical datasets",
+          "answer_preview": "Dựa trên các tài liệu đã chọn, thông tin được hỏi không được đề cập.",
           "retrieval": {
             "recall_at_5": null,
             "recall_at_10": null,
@@ -2083,15 +2083,15 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.0,
-            "strict_citation_f1": 0.0,
-            "citation_precision": 0.0,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
             "numeric_date_exactness": 1.0,
-            "hallucination": true,
-            "hallucination_rate": 1.0,
-            "predicted_verification_status": "PARTIAL_EVIDENCE",
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
             "expected_verification_status": "INSUFFICIENT_EVIDENCE",
-            "verification_status_exact_match": 0.0,
+            "verification_status_exact_match": 1.0,
             "gold_fact_count": 0
           },
           "reasoning": {
@@ -2099,33 +2099,33 @@
             "comparative_direction_accuracy": null,
             "cross_doc_attribution_accuracy": null,
             "derived_math_accuracy": null,
-            "task_success": false,
-            "task_success_rate": 0.0
+            "task_success": true,
+            "task_success_rate": 1.0
           },
           "abstention": {
             "is_unanswerable": true,
-            "abstention_accuracy": 0.0,
-            "unanswerable_refusal_rate": 0.0,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
             "answerable_over_refusal_rate": null,
-            "non_leaky_refusal": 0.0,
-            "justified_abstention_status_accuracy": 0.0
+            "non_leaky_refusal": 1.0,
+            "justified_abstention_status_accuracy": 1.0
           },
           "latency_token": {
-            "latency_s": 1.6362,
+            "latency_s": 0.3398,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2613,
-            "output_tokens": 280,
-            "total_tokens": 2893,
+            "output_tokens": 17,
+            "total_tokens": 2630,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 2893
+              "offline_pipeline": 2630
             },
             "estimated_cost_usd": 0.0,
-            "cost_per_valid_answer_usd": null,
-            "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 2630,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -2188,7 +2188,7 @@
             "justified_abstention_status_accuracy": 0.0
           },
           "latency_token": {
-            "latency_s": 1.4918,
+            "latency_s": 1.5086,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2791,
             "output_tokens": 323,
@@ -2214,7 +2214,7 @@
           "language": "vi",
           "doc_family": "finrl_drl",
           "question": "Theo Table 2 của bài báo FinRL, tỷ số Sharpe và lợi nhuận năm của chiến lược giao dịch tiền mã hóa Solana và Cardano đạt bao nhiêu?",
-          "answer_preview": "Dựa trên các tài liệu đã chọn, thông tin về \"Theo Table 2 của bài báo FinRL, tỷ số Sharpe và lợi nhuận năm của chiến lược giao dịch tiền mã hóa Solana và Cardano đạt bao nhiêu?\" không được đề cập.",
+          "answer_preview": "Dựa trên các tài liệu đã chọn, thông tin được hỏi không được đề cập.",
           "retrieval": {
             "recall_at_5": null,
             "recall_at_10": null,
@@ -2266,19 +2266,19 @@
             "justified_abstention_status_accuracy": 1.0
           },
           "latency_token": {
-            "latency_s": 0.2697,
+            "latency_s": 0.2081,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2835,
-            "output_tokens": 49,
-            "total_tokens": 2884,
+            "output_tokens": 17,
+            "total_tokens": 2852,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 2884
+              "offline_pipeline": 2852
             },
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": 0.0,
-            "tokens_per_valid_answer": 2884,
+            "tokens_per_valid_answer": 2852,
             "handoffs_total": 1,
             "handoffs_productive": 1,
             "handoff_efficiency": 1.0,
@@ -2292,7 +2292,7 @@
           "language": "en",
           "doc_family": "adam_iclr",
           "question": "What training throughput in tokens per second on Google TPU v5e pods is reported in Kingma and Ba's Adam paper?",
-          "answer_preview": "Published as a conference paper at ICLR 2015 MNIST Multilayer Neural Network + dropout AdaGrad RMSProp SGDNesterov AdaDelta Adam training cost 0 50 100 150 200 iterations over entire dataset Figure 2: Training of multilayer neural networks on MNIST images. [1]\n\nOverall, we found Adam to be robust and well-suited to a wide range of non-convex optimization problems in the field machine learning. 9 A",
+          "answer_preview": "Based on the selected documents, the requested information is not mentioned in the provided sources.",
           "retrieval": {
             "recall_at_5": null,
             "recall_at_10": null,
@@ -2316,15 +2316,15 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.0,
-            "strict_citation_f1": 0.0,
-            "citation_precision": 0.0,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
             "numeric_date_exactness": 1.0,
-            "hallucination": true,
-            "hallucination_rate": 1.0,
-            "predicted_verification_status": "PARTIAL_EVIDENCE",
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
             "expected_verification_status": "INSUFFICIENT_EVIDENCE",
-            "verification_status_exact_match": 0.0,
+            "verification_status_exact_match": 1.0,
             "gold_fact_count": 0
           },
           "reasoning": {
@@ -2332,33 +2332,33 @@
             "comparative_direction_accuracy": null,
             "cross_doc_attribution_accuracy": null,
             "derived_math_accuracy": null,
-            "task_success": false,
-            "task_success_rate": 0.0
+            "task_success": true,
+            "task_success_rate": 1.0
           },
           "abstention": {
             "is_unanswerable": true,
-            "abstention_accuracy": 0.0,
-            "unanswerable_refusal_rate": 0.0,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
             "answerable_over_refusal_rate": null,
-            "non_leaky_refusal": 0.0,
-            "justified_abstention_status_accuracy": 0.0
+            "non_leaky_refusal": 1.0,
+            "justified_abstention_status_accuracy": 1.0
           },
           "latency_token": {
-            "latency_s": 1.5505,
+            "latency_s": 0.2011,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2384,
-            "output_tokens": 431,
-            "total_tokens": 2815,
+            "output_tokens": 25,
+            "total_tokens": 2409,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 2815
+              "offline_pipeline": 2409
             },
             "estimated_cost_usd": 0.0,
-            "cost_per_valid_answer_usd": null,
-            "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 2409,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -2419,7 +2419,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.1133,
+            "latency_s": 0.1146,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1691,
             "output_tokens": 19,
@@ -2494,7 +2494,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.1069,
+            "latency_s": 0.1043,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 806,
             "output_tokens": 10,
@@ -2569,7 +2569,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.0552,
+            "latency_s": 0.0556,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 638,
             "output_tokens": 24,
@@ -2644,7 +2644,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.0072,
+            "latency_s": 0.0056,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2140,
             "output_tokens": 20,
@@ -2680,7 +2680,7 @@
       "budget_stop_reason": null,
       "summary": {
         "case_count": 30,
-        "valid_answer_count": 14,
+        "valid_answer_count": 17,
         "groups": {
           "1_retrieval": {
             "recall_at_5": 0.76,
@@ -2705,17 +2705,17 @@
             }
           },
           "3_grounding": {
-            "strict_groundedness": 0.775,
-            "strict_citation_f1": 0.4699,
-            "citation_precision": 0.4098,
+            "strict_groundedness": 0.875,
+            "strict_citation_f1": 0.5699,
+            "citation_precision": 0.5098,
             "numeric_date_exactness": 0.9636,
-            "hallucination_rate": 0.2333,
-            "verification_status_accuracy": 0.5667,
-            "verification_status_macro_f1": 0.5752,
+            "hallucination_rate": 0.1333,
+            "verification_status_accuracy": 0.6667,
+            "verification_status_macro_f1": 0.7586,
             "verification_5state": {
               "total": 30,
-              "accuracy": 0.5667,
-              "macro_f1": 0.5752,
+              "accuracy": 0.6667,
+              "macro_f1": 0.7586,
               "per_class": {
                 "SUPPORTED": {
                   "support": 22,
@@ -2729,29 +2729,29 @@
                 "CONTRADICTED": {
                   "support": 1,
                   "tp": 1,
-                  "fp": 1,
+                  "fp": 0,
                   "fn": 0,
-                  "precision": 0.5,
+                  "precision": 1.0,
                   "recall": 1.0,
-                  "f1": 0.6667
+                  "f1": 1.0
                 },
                 "PARTIAL_EVIDENCE": {
                   "support": 1,
                   "tp": 1,
-                  "fp": 11,
+                  "fp": 9,
                   "fn": 0,
-                  "precision": 0.0833,
+                  "precision": 0.1,
                   "recall": 1.0,
-                  "f1": 0.1538
+                  "f1": 0.1818
                 },
                 "INSUFFICIENT_EVIDENCE": {
                   "support": 5,
-                  "tp": 1,
+                  "tp": 4,
                   "fp": 0,
-                  "fn": 4,
+                  "fn": 1,
                   "precision": 1.0,
-                  "recall": 0.2,
-                  "f1": 0.3333
+                  "recall": 0.8,
+                  "f1": 0.8889
                 },
                 "VERIFICATION_FAILED": {
                   "support": 1,
@@ -2787,9 +2787,9 @@
                 },
                 "INSUFFICIENT_EVIDENCE": {
                   "SUPPORTED": 1,
-                  "CONTRADICTED": 1,
-                  "PARTIAL_EVIDENCE": 2,
-                  "INSUFFICIENT_EVIDENCE": 1,
+                  "CONTRADICTED": 0,
+                  "PARTIAL_EVIDENCE": 0,
+                  "INSUFFICIENT_EVIDENCE": 4,
                   "VERIFICATION_FAILED": 0
                 },
                 "VERIFICATION_FAILED": {
@@ -2807,43 +2807,43 @@
             "comparative_direction_accuracy": 0.6667,
             "cross_doc_attribution_accuracy": 0.5,
             "derived_math_accuracy": null,
-            "task_success_rate": 0.4667,
+            "task_success_rate": 0.5667,
             "task_success_ci95": {
-              "mean": 0.4667,
-              "ci95_low": 0.3182,
-              "ci95_high": 0.5926,
+              "mean": 0.5667,
+              "ci95_low": 0.3913,
+              "ci95_high": 0.6857,
               "n": 30,
               "clusters": 16
             }
           },
           "5_abstention": {
-            "abstention_accuracy": 0.8462,
-            "unanswerable_refusal_rate": 0.2,
+            "abstention_accuracy": 0.9615,
+            "unanswerable_refusal_rate": 0.8,
             "answerable_over_refusal_rate": 0.0,
-            "non_leaky_refusal_rate": 0.2,
-            "justified_abstention_status_accuracy": 0.2,
+            "non_leaky_refusal_rate": 0.8,
+            "justified_abstention_status_accuracy": 0.8,
             "natural_answerable_count": 21,
             "natural_unanswerable_count": 5,
             "contract_probe_count": 4
           },
           "6_latency_token": {
-            "latency_avg_s": 1.2038,
-            "latency_p50_s": 1.387,
-            "latency_p95_s": 1.9279,
+            "latency_avg_s": 1.1576,
+            "latency_p50_s": 1.3315,
+            "latency_p95_s": 2.039,
             "token_accounting_sources": [
               "estimated_offline"
             ],
             "input_tokens_total": 74069,
-            "output_tokens_total": 8473,
-            "total_tokens": 82542,
+            "output_tokens_total": 7668,
+            "total_tokens": 81737,
             "tokens_by_agent": {
-              "offline_pipeline": 82542
+              "offline_pipeline": 81737
             },
-            "tokens_per_valid_answer": 5895.9,
+            "tokens_per_valid_answer": 4808.1,
             "estimated_cost_usd_total": 0.0,
             "cost_per_valid_answer_usd": 0.0,
-            "handoffs_total": 21,
-            "handoffs_productive": 21,
+            "handoffs_total": 20,
+            "handoffs_productive": 20,
             "handoff_efficiency": 1.0,
             "clean_primary_count": 30,
             "fallback_count": 0,
@@ -2858,26 +2858,26 @@
             "unanswerable_count": 5,
             "recall_at_10": 0.8413,
             "document_coverage": 1.0,
-            "strict_groundedness": 0.8173,
-            "strict_citation_f1": 0.4652,
-            "citation_precision": 0.396,
-            "hallucination_rate": 0.2692,
-            "verification_status_accuracy": 0.5,
-            "verification_status_macro_f1": 0.2598,
+            "strict_groundedness": 0.9327,
+            "strict_citation_f1": 0.5806,
+            "citation_precision": 0.5114,
+            "hallucination_rate": 0.1538,
+            "verification_status_accuracy": 0.6154,
+            "verification_status_macro_f1": 0.5316,
             "derived_math_accuracy": null,
-            "task_success_rate": 0.3846,
+            "task_success_rate": 0.5,
             "task_success_ci95": {
-              "mean": 0.3846,
-              "ci95_low": 0.2105,
-              "ci95_high": 0.5217,
+              "mean": 0.5,
+              "ci95_low": 0.3158,
+              "ci95_high": 0.6452,
               "n": 26,
               "clusters": 16
             },
-            "abstention_accuracy": 0.8462,
-            "unanswerable_refusal_rate": 0.2,
+            "abstention_accuracy": 0.9615,
+            "unanswerable_refusal_rate": 0.8,
             "answerable_over_refusal_rate": 0.0,
-            "non_leaky_refusal_rate": 0.2,
-            "justified_abstention_status_accuracy": 0.2
+            "non_leaky_refusal_rate": 0.8,
+            "justified_abstention_status_accuracy": 0.8
           },
           "contract_probes": {
             "case_count": 4,
@@ -2889,11 +2889,11 @@
         "by_category": {
           "abstention_trap": {
             "count": 5,
-            "task_success_rate": 0.2,
-            "strict_groundedness": 0.2,
-            "hallucination_rate": 0.8,
-            "verification_status_accuracy": 0.2,
-            "latency_p50_s": 1.4966
+            "task_success_rate": 0.8,
+            "strict_groundedness": 0.8,
+            "hallucination_rate": 0.2,
+            "verification_status_accuracy": 0.8,
+            "latency_p50_s": 0.2859
           },
           "cross_doc_comparison": {
             "count": 5,
@@ -2901,7 +2901,7 @@
             "strict_groundedness": 0.85,
             "hallucination_rate": 0.2,
             "verification_status_accuracy": 0.8,
-            "latency_p50_s": 0.8056
+            "latency_p50_s": 0.8283
           },
           "equation_and_derived": {
             "count": 4,
@@ -2909,7 +2909,7 @@
             "strict_groundedness": 1.0,
             "hallucination_rate": 0.25,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 1.4533
+            "latency_p50_s": 1.6054
           },
           "multi_hop_synthesis": {
             "count": 6,
@@ -2917,7 +2917,7 @@
             "strict_groundedness": 1.0,
             "hallucination_rate": 0.0,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 1.4621
+            "latency_p50_s": 1.5142
           },
           "single_hop_fact": {
             "count": 6,
@@ -2925,7 +2925,7 @@
             "strict_groundedness": 1.0,
             "hallucination_rate": 0.1667,
             "verification_status_accuracy": 0.5,
-            "latency_p50_s": 1.8433
+            "latency_p50_s": 1.9052
           },
           "verification_5state_probe": {
             "count": 4,
@@ -2933,14 +2933,14 @@
             "strict_groundedness": 0.5,
             "hallucination_rate": 0.0,
             "verification_status_accuracy": 1.0,
-            "latency_p50_s": 0.0809
+            "latency_p50_s": 0.0781
           }
         },
         "by_execution_path": {
           "clean_primary": {
             "count": 30,
-            "task_success_rate": 0.4667,
-            "hallucination_rate": 0.2333
+            "task_success_rate": 0.5667,
+            "hallucination_rate": 0.1333
           },
           "degraded_or_fallback": {
             "count": 0,
@@ -3007,7 +3007,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.7616,
+            "latency_s": 1.7834,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2739,
             "output_tokens": 387,
@@ -3085,7 +3085,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 2.1011,
+            "latency_s": 2.0489,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2140,
             "output_tokens": 646,
@@ -3163,7 +3163,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.5292,
+            "latency_s": 1.4717,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1958,
             "output_tokens": 164,
@@ -3241,7 +3241,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.2832,
+            "latency_s": 1.3426,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1711,
             "output_tokens": 193,
@@ -3318,7 +3318,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.925,
+            "latency_s": 2.027,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2614,
             "output_tokens": 324,
@@ -3394,7 +3394,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.9302,
+            "latency_s": 3.071,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2401,
             "output_tokens": 281,
@@ -3407,8 +3407,8 @@
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": null,
             "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "handoffs_total": 2,
+            "handoffs_productive": 2,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -3471,7 +3471,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.5652,
+            "latency_s": 1.5897,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2702,
             "output_tokens": 323,
@@ -3549,7 +3549,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.2868,
+            "latency_s": 1.3004,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1981,
             "output_tokens": 233,
@@ -3626,7 +3626,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.3591,
+            "latency_s": 1.4387,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3427,
             "output_tokens": 521,
@@ -3703,7 +3703,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.7404,
+            "latency_s": 1.8734,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3284,
             "output_tokens": 264,
@@ -3781,7 +3781,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.6456,
+            "latency_s": 1.69,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2871,
             "output_tokens": 383,
@@ -3860,7 +3860,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.1535,
+            "latency_s": 1.3204,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3083,
             "output_tokens": 305,
@@ -3939,7 +3939,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.8056,
+            "latency_s": 0.765,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3278,
             "output_tokens": 445,
@@ -4018,7 +4018,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.8315,
+            "latency_s": 0.8851,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3556,
             "output_tokens": 306,
@@ -4097,7 +4097,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.8027,
+            "latency_s": 0.8283,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3248,
             "output_tokens": 302,
@@ -4176,7 +4176,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.1762,
+            "latency_s": 1.2362,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2043,
             "output_tokens": 359,
@@ -4255,7 +4255,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.7488,
+            "latency_s": 0.7521,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3018,
             "output_tokens": 273,
@@ -4335,7 +4335,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.4917,
+            "latency_s": 1.5265,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1782,
             "output_tokens": 406,
@@ -4413,7 +4413,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.823,
+            "latency_s": 1.8596,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2171,
             "output_tokens": 545,
@@ -4491,7 +4491,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 1.4149,
+            "latency_s": 1.4443,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2257,
             "output_tokens": 354,
@@ -4569,7 +4569,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.8956,
+            "latency_s": 1.6842,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2731,
             "output_tokens": 174,
@@ -4582,8 +4582,8 @@
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": 0.0,
             "tokens_per_valid_answer": 2905,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "handoffs_total": 2,
+            "handoffs_productive": 2,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -4595,7 +4595,7 @@
           "language": "en",
           "doc_family": "brazil_monetary_2026",
           "question": "What Bitcoin volatility elasticity coefficient and Ethereum staking yield regression estimate are reported in Murata and Goto (October 2026)?",
-          "answer_preview": "Official historical decision data; retrieved 20 October 2026. [4]\n\nOfficial field definitions; consulted 20 October 2026. [1]\n\nLouis; retrieved 20 October 2026. [1]\n\nThe raw Treasury snapshot contains 177,434 bond-date rows, beginning on 31 December 2004 and ending on 15 October 2026. [2]\n\nA contrast vector c has estimate c′ ˆθ and standard error √ For the high-state slope, c selects both the poli",
+          "answer_preview": "Based on the selected documents, the requested information is not mentioned in the provided sources.",
           "retrieval": {
             "recall_at_5": null,
             "recall_at_10": null,
@@ -4617,15 +4617,15 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.0,
-            "strict_citation_f1": 0.0,
-            "citation_precision": 0.0,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
             "numeric_date_exactness": 1.0,
-            "hallucination": true,
-            "hallucination_rate": 1.0,
-            "predicted_verification_status": "CONTRADICTED",
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
             "expected_verification_status": "INSUFFICIENT_EVIDENCE",
-            "verification_status_exact_match": 0.0,
+            "verification_status_exact_match": 1.0,
             "gold_fact_count": 0
           },
           "reasoning": {
@@ -4633,33 +4633,33 @@
             "comparative_direction_accuracy": null,
             "cross_doc_attribution_accuracy": null,
             "derived_math_accuracy": null,
-            "task_success": false,
-            "task_success_rate": 0.0
+            "task_success": true,
+            "task_success_rate": 1.0
           },
           "abstention": {
             "is_unanswerable": true,
-            "abstention_accuracy": 0.0,
-            "unanswerable_refusal_rate": 0.0,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
             "answerable_over_refusal_rate": null,
-            "non_leaky_refusal": 0.0,
-            "justified_abstention_status_accuracy": 0.0
+            "non_leaky_refusal": 1.0,
+            "justified_abstention_status_accuracy": 1.0
           },
           "latency_token": {
-            "latency_s": 1.4549,
+            "latency_s": 0.1572,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2859,
-            "output_tokens": 129,
-            "total_tokens": 2988,
+            "output_tokens": 25,
+            "total_tokens": 2884,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 2988
+              "offline_pipeline": 2884
             },
             "estimated_cost_usd": 0.0,
-            "cost_per_valid_answer_usd": null,
-            "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 2884,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -4671,7 +4671,7 @@
           "language": "vi",
           "doc_family": "clinical_survival_2025",
           "question": "Trong bài báo ML4H 2025 của Chassat và cộng sự, chỉ số Dice phân vùng khối u não trên tập ảnh BraTS 3D MRI đạt bao nhiêu phần trăm?",
-          "answer_preview": "(2025), we evaluate privacy preservation using the K-map score. [1]\n\n2025) benchmark (≥ 11), confirming that current ues consistently below the EMA Policy 0070 (EMA, configurations remain insufficient for public data re- lease. [2]\n\nSynthetic data privacy metrics. arXiv preprint arXiv:2501.03941, 2025. [3]\n\nMore recently, data-driven generative models have been applied to tabular clinical datasets",
+          "answer_preview": "Dựa trên các tài liệu đã chọn, thông tin được hỏi không được đề cập.",
           "retrieval": {
             "recall_at_5": null,
             "recall_at_10": null,
@@ -4692,15 +4692,15 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.0,
-            "strict_citation_f1": 0.0,
-            "citation_precision": 0.0,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
             "numeric_date_exactness": 1.0,
-            "hallucination": true,
-            "hallucination_rate": 1.0,
-            "predicted_verification_status": "PARTIAL_EVIDENCE",
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
             "expected_verification_status": "INSUFFICIENT_EVIDENCE",
-            "verification_status_exact_match": 0.0,
+            "verification_status_exact_match": 1.0,
             "gold_fact_count": 0
           },
           "reasoning": {
@@ -4708,33 +4708,33 @@
             "comparative_direction_accuracy": null,
             "cross_doc_attribution_accuracy": null,
             "derived_math_accuracy": null,
-            "task_success": false,
-            "task_success_rate": 0.0
+            "task_success": true,
+            "task_success_rate": 1.0
           },
           "abstention": {
             "is_unanswerable": true,
-            "abstention_accuracy": 0.0,
-            "unanswerable_refusal_rate": 0.0,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
             "answerable_over_refusal_rate": null,
-            "non_leaky_refusal": 0.0,
-            "justified_abstention_status_accuracy": 0.0
+            "non_leaky_refusal": 1.0,
+            "justified_abstention_status_accuracy": 1.0
           },
           "latency_token": {
-            "latency_s": 1.6624,
+            "latency_s": 0.3418,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2613,
-            "output_tokens": 280,
-            "total_tokens": 2893,
+            "output_tokens": 17,
+            "total_tokens": 2630,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 2893
+              "offline_pipeline": 2630
             },
             "estimated_cost_usd": 0.0,
-            "cost_per_valid_answer_usd": null,
-            "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 2630,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -4797,7 +4797,7 @@
             "justified_abstention_status_accuracy": 0.0
           },
           "latency_token": {
-            "latency_s": 1.4966,
+            "latency_s": 1.5205,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2791,
             "output_tokens": 323,
@@ -4823,7 +4823,7 @@
           "language": "vi",
           "doc_family": "finrl_drl",
           "question": "Theo Table 2 của bài báo FinRL, tỷ số Sharpe và lợi nhuận năm của chiến lược giao dịch tiền mã hóa Solana và Cardano đạt bao nhiêu?",
-          "answer_preview": "Dựa trên các tài liệu đã chọn, thông tin về \"Theo Table 2 của bài báo FinRL, tỷ số Sharpe và lợi nhuận năm của chiến lược giao dịch tiền mã hóa Solana và Cardano đạt bao nhiêu?\" không được đề cập.",
+          "answer_preview": "Dựa trên các tài liệu đã chọn, thông tin được hỏi không được đề cập.",
           "retrieval": {
             "recall_at_5": null,
             "recall_at_10": null,
@@ -4875,19 +4875,19 @@
             "justified_abstention_status_accuracy": 1.0
           },
           "latency_token": {
-            "latency_s": 0.3072,
+            "latency_s": 0.2859,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 3152,
-            "output_tokens": 49,
-            "total_tokens": 3201,
+            "output_tokens": 17,
+            "total_tokens": 3169,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 3201
+              "offline_pipeline": 3169
             },
             "estimated_cost_usd": 0.0,
             "cost_per_valid_answer_usd": 0.0,
-            "tokens_per_valid_answer": 3201,
+            "tokens_per_valid_answer": 3169,
             "handoffs_total": 1,
             "handoffs_productive": 1,
             "handoff_efficiency": 1.0,
@@ -4901,7 +4901,7 @@
           "language": "en",
           "doc_family": "adam_iclr",
           "question": "What training throughput in tokens per second on Google TPU v5e pods is reported in Kingma and Ba's Adam paper?",
-          "answer_preview": "Published as a conference paper at ICLR 2015 MNIST Multilayer Neural Network + dropout AdaGrad RMSProp SGDNesterov AdaDelta Adam training cost 0 50 100 150 200 iterations over entire dataset Figure 2: Training of multilayer neural networks on MNIST images. [1]\n\nOverall, we found Adam to be robust and well-suited to a wide range of non-convex optimization problems in the field machine learning. 9 A",
+          "answer_preview": "Based on the selected documents, the requested information is not mentioned in the provided sources.",
           "retrieval": {
             "recall_at_5": null,
             "recall_at_10": null,
@@ -4925,15 +4925,15 @@
             }
           },
           "grounding": {
-            "strict_groundedness": 0.0,
-            "strict_citation_f1": 0.0,
-            "citation_precision": 0.0,
+            "strict_groundedness": 1.0,
+            "strict_citation_f1": 1.0,
+            "citation_precision": 1.0,
             "numeric_date_exactness": 1.0,
-            "hallucination": true,
-            "hallucination_rate": 1.0,
-            "predicted_verification_status": "PARTIAL_EVIDENCE",
+            "hallucination": false,
+            "hallucination_rate": 0.0,
+            "predicted_verification_status": "INSUFFICIENT_EVIDENCE",
             "expected_verification_status": "INSUFFICIENT_EVIDENCE",
-            "verification_status_exact_match": 0.0,
+            "verification_status_exact_match": 1.0,
             "gold_fact_count": 0
           },
           "reasoning": {
@@ -4941,33 +4941,33 @@
             "comparative_direction_accuracy": null,
             "cross_doc_attribution_accuracy": null,
             "derived_math_accuracy": null,
-            "task_success": false,
-            "task_success_rate": 0.0
+            "task_success": true,
+            "task_success_rate": 1.0
           },
           "abstention": {
             "is_unanswerable": true,
-            "abstention_accuracy": 0.0,
-            "unanswerable_refusal_rate": 0.0,
+            "abstention_accuracy": 1.0,
+            "unanswerable_refusal_rate": 1.0,
             "answerable_over_refusal_rate": null,
-            "non_leaky_refusal": 0.0,
-            "justified_abstention_status_accuracy": 0.0
+            "non_leaky_refusal": 1.0,
+            "justified_abstention_status_accuracy": 1.0
           },
           "latency_token": {
-            "latency_s": 1.5762,
+            "latency_s": 0.215,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2384,
-            "output_tokens": 431,
-            "total_tokens": 2815,
+            "output_tokens": 25,
+            "total_tokens": 2409,
             "reported_calls": 0,
             "unreported_calls": 0,
             "tokens_by_agent": {
-              "offline_pipeline": 2815
+              "offline_pipeline": 2409
             },
             "estimated_cost_usd": 0.0,
-            "cost_per_valid_answer_usd": null,
-            "tokens_per_valid_answer": null,
-            "handoffs_total": 1,
-            "handoffs_productive": 1,
+            "cost_per_valid_answer_usd": 0.0,
+            "tokens_per_valid_answer": 2409,
+            "handoffs_total": 0,
+            "handoffs_productive": 0,
             "handoff_efficiency": 1.0,
             "used_fallback": false,
             "served_models": []
@@ -5028,7 +5028,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.1776,
+            "latency_s": 0.1069,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 1691,
             "output_tokens": 19,
@@ -5103,7 +5103,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.1075,
+            "latency_s": 0.1023,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 806,
             "output_tokens": 10,
@@ -5178,7 +5178,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.0544,
+            "latency_s": 0.0539,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 638,
             "output_tokens": 24,
@@ -5253,7 +5253,7 @@
             "justified_abstention_status_accuracy": null
           },
           "latency_token": {
-            "latency_s": 0.0061,
+            "latency_s": 0.0063,
             "token_accounting_source": "estimated_offline",
             "input_tokens": 2140,
             "output_tokens": 20,
