@@ -7,6 +7,7 @@ from collections import Counter, defaultdict
 from typing import Any, Callable, Iterator
 
 from core.claim_semantics import (
+    _EXPLICIT_PCT_METRIC_TAG_RE,
     check_math_and_domain_consistency,
     check_sentence_entailment_guards,
     expand_unicode_scripts_preserving_role,
@@ -97,7 +98,13 @@ _ASYM_UNCERTAINTY_RE = re.compile(
     r"_\s*\{\s*[−-]\s*(\d+(?:[.,]\d+)?)\s*\}\s*\^\s*\{\s*\+?\s*(\d+(?:[.,]\d+)?)\s*\}"
     r")"
 )
-_SCRIPT_LITERAL_RE = re.compile(r"(?<=[A-Za-zΑ-Ωα-ω0-9\)\}])([\^_])\s*\{?\s*([−+-]?\d+)\s*\}?")
+_SCRIPT_LITERAL_RE = re.compile(
+    r"(?<=[A-Za-zΑ-Ωα-ω0-9\)\}])([\^_])\s*(?:\{\s*([−–+-]?)\s*(\d+)\s*\}|([−–+-]?)(\d+))"
+)
+_SCI_E_NOTATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])([−–+-]?\d+(?:\.\d+)?)[eE]([−–+-]\d{1,3})(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_.\-])(\d+(?:\.\d+)?)[eE](\d{1,2})(?![A-Za-z0-9_\-])"
+)
 _LOCATOR = re.compile(
     r"\[\d+\]|\b(?:trang|page|mục|section|hình|figure|fig\.?|table|tab\.?|bảng|"
     r"equation|eq\.?|formula|công\s+thức|phương\s+trình|biểu\s+thức)\s*\(?\d+(?:\.\d+)*\)?(?!\w)"
@@ -135,9 +142,60 @@ def _canonical_num_str(raw: str) -> str:
 
 
 _PDF_SCI_SOURCE_RE = re.compile(
-    r"(?<!\d)(\d+(?:[.,]\d+)?)\s*(?:\\cdot|\\times|[×·⋅*])\s*10(?:\s*\^\s*\{?\s*([+-]?\d{1,2})\s*\}?|(\d{1,2}))(?!\d)",
+    r"(?<![\d.])(\d+(?:[.,]\d+)?)\s*(?:\\cdot|\\times|[×·⋅*])\s*10"
+    r"(?:\s*\^\s*\{?\s*([−–+-]?\d{1,2})\s*\}?|\s*([−–+-]\d{1,2})|(\d{1,2}))(?!\d)",
     re.IGNORECASE,
 )
+# PDF-flattened bare negative powers of 10 (e.g. `ε = 10−8`, `< 10−9`, `1 −10−8`, `10-4`, `ε = 10-12`)
+# while strictly rejecting ISO dates (`2025-10-09`, `2021-10-11`), ranges (`pp. 10–18`, `10-20%`,
+# `10-15 epochs`), and spaced arithmetic subtraction (`10 − 8 = 2`).
+_PDF_BARE_POW10_UNICODE_MINUS_RE = re.compile(
+    r"(?<!\d\d\d\d−)(?<![\d.,/\-])10−([1-9]\d?)(?![\d%]|\.\d)"
+)
+_PDF_BARE_POW10_ASCII_SINGLE_RE = re.compile(
+    r"(?<![\d.,/\-])10-([1-9])(?![\d%/-]|\.\d)"
+)
+_PDF_BARE_POW10_MATH_CTX_RE = re.compile(
+    r"(?<=[=<>≤≥≈~∼∈(\[])\s*10\s*[−–-]([1-9]\d?)(?![\d%/-]|\.\d)"
+)
+
+
+def _canonical_script_token(role: str, sign: str, digits: str) -> str:
+    norm_sign = "-" if sign in ("-", "−", "–") else ""
+    norm_digits = str(int(digits)) if digits.isdigit() else digits
+    return f"{role}{norm_sign}{norm_digits}"
+
+
+def _expand_sci_e_notation(text: str) -> tuple[str, set[str]]:
+    """
+    Canonicalizes computer scientific notation (`1e-8`, `1e-08`, `2.5e-4`, `1E+6`) into base-10
+    power syntax (`10^{-8}`, `2.5 * 10^{-4}`, `10^{6}`) so e-notation and LaTeX powers of 10
+    verify bidirectionally while strictly preserving mantissa, exponent magnitude, and sign.
+    Also returns explicit unit-mantissa tokens (`'1'`) observed in source `1e...` forms.
+    """
+    explicit_unit_mantissas: set[str] = set()
+
+    def _repl(m: re.Match) -> str:
+        raw_m = (m.group(1) if m.group(1) is not None else m.group(3)) or ""
+        raw_e = (m.group(2) if m.group(2) is not None else m.group(4)) or ""
+        norm_m = raw_m.replace("−", "-").replace("–", "-")
+        norm_e = raw_e.replace("−", "-").replace("–", "-")
+        try:
+            exp_int = int(norm_e)
+        except ValueError:
+            return m.group(0)
+        try:
+            m_val = float(norm_m)
+        except ValueError:
+            m_val = None
+        if m_val is not None and math.isclose(m_val, 1.0, abs_tol=1e-12) and not norm_m.startswith("-"):
+            explicit_unit_mantissas.add("1")
+            return f" 10^{{{exp_int}}} "
+        if m_val is not None and math.isclose(m_val, -1.0, abs_tol=1e-12) and norm_m.startswith("-"):
+            return f" -10^{{{exp_int}}} "
+        return f" {norm_m} * 10^{{{exp_int}}} "
+
+    return _SCI_E_NOTATION_RE.sub(_repl, text), explicit_unit_mantissas
 
 # Standard Gregorian calendar month names (universal date notation for EN<->VI translation, e.g. "September 14" <-> "14 tháng 9")
 _UNAMBIGUOUS_MONTH_TO_NUM = {
@@ -271,8 +329,13 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
         return f" {val} +{hi} -{lo} "
 
     cleaned = _ASYM_UNCERTAINTY_RE.sub(_expand_asym, cleaned)
+    cleaned, e_unit_mantissas = _expand_sci_e_notation(cleaned)
     script_tokens = {
-        f"{m.group(1)}{m.group(2).replace('−', '-')}"
+        _canonical_script_token(
+            m.group(1),
+            m.group(2) if m.group(3) is not None else (m.group(4) or ""),
+            m.group(3) if m.group(3) is not None else (m.group(5) or ""),
+        )
         for m in _SCRIPT_LITERAL_RE.finditer(cleaned)
     }
     without_scripts = _SCRIPT_LITERAL_RE.sub(" ", cleaned)
@@ -283,6 +346,7 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
     for am in _ATTACHED_UNIT_NUM_RE.finditer(without_scripts):
         plain_tokens.add(_canonical_num_str(am.group(1)))
     if for_source:
+        plain_tokens |= e_unit_mantissas
         # Allow unsigned equivalent of explicit positive offsets (`+5` <-> `5`) while never dropping `-` signs
         for tok in list(plain_tokens):
             if tok.startswith("+") and len(tok) > 1:
@@ -297,12 +361,30 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
             plain_tokens.add(re.sub(r"[ \u00a0\u2009]+", "", sp_m.group(1)))
         for sm in _PDF_SCI_SOURCE_RE.finditer(cleaned):
             mantissa = sm.group(1).replace(",", ".")
-            exp = (sm.group(2) or sm.group(3) or "").lstrip("+")
-            if exp:
+            raw_exp = (sm.group(2) or sm.group(3) or sm.group(4) or "").replace("−", "-").replace("–", "-").lstrip("+")
+            if raw_exp:
+                try:
+                    exp = str(int(raw_exp))
+                except ValueError:
+                    exp = raw_exp
                 plain_tokens.add(mantissa)
                 plain_tokens.add("10")
                 plain_tokens.add(exp)
                 script_tokens.add(f"^{exp}")
+        # Recognize PDF-flattened bare negative powers of 10 (`ε = 10−8`, `< 10−9`, `1 −10−8`,
+        # `10-4`, `ε = 10-12`, `lr = 10 -2`) strictly after explicit scripts are stripped so
+        # `10_8` never matches `10^8`, and without matching dates (`2025-10-09`), ranges
+        # (`pp. 10–18`, `10-20%`, `10-15 epochs`), or spaced subtraction (`10 − 8 = 2`).
+        for bare_re in (
+            _PDF_BARE_POW10_UNICODE_MINUS_RE,
+            _PDF_BARE_POW10_ASCII_SINGLE_RE,
+            _PDF_BARE_POW10_MATH_CTX_RE,
+        ):
+            for bm in bare_re.finditer(without_scripts):
+                exp_neg = f"-{int(bm.group(1))}"
+                plain_tokens.add("10")
+                plain_tokens.add(exp_neg)
+                script_tokens.add(f"^{exp_neg}")
         for yr in re.findall(r"(?<=[A-Za-z])((?:19|20)\d{2})(?!\d)", cleaned):
             plain_tokens.add(yr)
         # Recognize alphanumeric-attached identifier/dataset digits (e.g. `CIFAR10` <-> `CIFAR-10`,
@@ -364,9 +446,10 @@ def _numeric_literals(text: str, *, for_source: bool = False) -> set[str]:
             o_num = _ORDINAL_MAP.get(om.group(1).lower())
             if o_num:
                 plain_tokens.add(o_num)
-        # When a structured table explicitly declares percentage columns (`Acc. (%)`, `(%)`, `in %`),
+        # When a structured table explicitly declares percentage columns or row metrics
+        # (`Acc. (%)`, `(%)`, `in %`, `(Pass@1-COT)`, `(Percentile)`, `(Resolved)`, `(Acc.)`),
         # allow bare cell numbers in [0, 100] to verify against claims written with explicit `%`.
-        if re.search(r"\(\s*%\s*\)|acc\.?\s*\(\s*%\s*\)|accuracy\s*\(\s*%\s*\)|in\s+%(?:\b|$)", cleaned, re.IGNORECASE):
+        if _EXPLICIT_PCT_METRIC_TAG_RE.search(cleaned):
             for tok in list(plain_tokens):
                 if not tok.endswith("%") and not tok.startswith("-") and re.match(r"^\d+(?:\.\d+)?$", tok):
                     if not re.match(r"^(?:19|20)\d{2}$", tok):
@@ -541,11 +624,17 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
                 loc_u = citation_location(src_u)
                 if loc_u:
                     table_pages.add(loc_u)
-                for ln in u_txt.splitlines()[:4]:
+                u_lines = u_txt.splitlines()
+                for ln_idx, ln in enumerate(u_lines[:4]):
                     if "|" in ln or re.match(r"^\s*(?:Table|Tab\.|Bảng)\s*[A-Z]?\d+", ln, re.IGNORECASE):
                         for tok in _numeric_literals(ln, for_source=True):
                             if re.match(r"^(?:19|20)\d{2}$", tok):
                                 quoted_values.add(tok)
+                        # Inherit hyphenated model identifier tags from the table header row only
+                        # (e.g., `OpenAI-o1-1217` -> `1217`, `GPT-4o-0513` -> `0513`) without leaking data cells.
+                        if ln_idx < 2 and "|" in ln:
+                            for model_tag in re.findall(r"(?<=[A-Za-z0-9]-)(\d{3,4})(?!\d)", ln):
+                                quoted_values.add(model_tag)
         if table_pages:
             for su in state.get("source_units") or []:
                 if not isinstance(su, dict):
@@ -657,7 +746,7 @@ def _verify_post_writer_prose(
 
     allowed_literals: set[str] = set()
     for txt in [*approved_claim_texts, *approved_quotes]:
-        allowed_literals |= _numeric_literals(txt)
+        allowed_literals |= _numeric_literals(txt, for_source=True)
 
     allowed_quantities = [
         q
