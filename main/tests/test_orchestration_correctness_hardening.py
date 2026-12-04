@@ -6508,6 +6508,7 @@ def test_wave14_sidecar_doc_resolution_figure_bbox_hydration_and_ui_resizer_cont
     assert out_figs[0]["pdfjs_region"]["normalized_bbox"][2] > 0.8
 
     # 3. Frontend HTML/CSS/JS contracts for draggable resizers, yellow highlight, and figure bounding frame
+    import re
     index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
     style_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
     app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
@@ -6564,6 +6565,7 @@ def test_wave15_ui_ux_p0_p1_p2_overhaul_and_formatting_polish():
     assert "Trong đó $A_i$" in report_md
 
     # 2. Frontend P0/P1/P2 contracts in index.html, style.css, app.js
+    import re
     index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
     style_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
     app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
@@ -7215,6 +7217,7 @@ def test_wave22_latex_academic_output_typography():
       - Keeps interactive pills/badges sharp in `--font-sans`.
       - Syncs `.PDF` print/export template in `app.js` with A4 LaTeX styling and Booktabs tables.
     """
+    import re
     index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
     style_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
     app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
@@ -7420,12 +7423,13 @@ def test_wave23_session_switch_auto_pdf_sync_and_caching():
            `viewDocumentInSidecar(..., { preserveTab: true, openIfCollapsed: false, pageNo })`),
            using off-DOM `DocumentFragment` + `syncSidecar: isLast, autoScroll: false`.
     """
+    import re
     app_py = (REPO_ROOT / "main" / "api" / "app.py").read_text(encoding="utf-8")
     app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
     index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
 
     assert '"Cache-Control": "private, max-age=3600"' in app_py
-    assert "app.js?v=20261202_wave2" in index_html
+    assert re.search(r"app\.js\?v=202612\d+_wave2[3-9]", index_html)
 
     assert "const sessionDetailCache = new Map();" in app_js
     assert "activeSessionAbortController" in app_js
@@ -7455,6 +7459,7 @@ def test_wave24_continuous_multipage_pdf_viewer_and_citation_only_navigation():
          instead of forcing a single cited page; clicking any citation in chat or `Trích Dẫn Đối Soát`
          smoothly scrolls to and highlights that exact page inside the full multi-page document.
     """
+    import re
     index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
     style_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "style.css").read_text(encoding="utf-8")
     app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
@@ -7462,7 +7467,7 @@ def test_wave24_continuous_multipage_pdf_viewer_and_citation_only_navigation():
     assert 'id="pdfPagesStack"' in index_html
     assert 'id="pdfPageWrapper"' in index_html
     assert 'id="pdfHighlightLayer"' in index_html
-    assert "app.js?v=20261202_wave24" in index_html
+    assert re.search(r"app\.js\?v=202612\d+_wave2[4-9]", index_html)
     assert "style.css?v=20261202_wave24" in index_html
 
     assert ".pdf-pages-stack" in style_css
@@ -7476,6 +7481,390 @@ def test_wave24_continuous_multipage_pdf_viewer_and_citation_only_navigation():
     assert "function updateVisiblePdfPageIndicator(" in app_js
     assert "new IntersectionObserver(" in app_js
     assert "pageNo: 1," in app_js
+
+
+def test_wave25_agent_motion_studio_and_pdf_overlay_contract():
+    """
+    Verifies Wave 25 dedicated `Điều phối Agent` (Agent Motion Studio) + Live PDF `Agent Overlay`:
+      1. Zero mock data (`ArXiv-2049` never present in production web assets).
+      2. Dedicated `#agentMotionView` screen with S-curve 6 stations + Circular Pulse `#amsHub`,
+         dynamic `#amsSvgLayer` (ResizeObserver), multiplayer `#amsCursorsLayer`, Right Inspector Drawer,
+         and Floating Playback Bar.
+      3. Two-way workspace navigation (`data-workspace-view="research"|"motion"`), per-answer
+         `Xem diễn hoạt` button, compact 5-stage live strip, and `#pdfAgentOverlayBtn` on `#pdfjsToolbar`.
+      4. `app.js` wires live polling sync, session replay sync, citation jump-back cursor, and
+         safe KaTeX/Booktabs progressive reveal for freshly completed answers only.
+    """
+    index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
+    motion_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "agent-motion.css").read_text(encoding="utf-8")
+    motion_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "agent-motion.js").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+
+    # Zero mock data guard
+    assert "ArXiv-2049" not in index_html
+    assert "ArXiv-2049" not in motion_js
+
+    # Asset wiring & DOM structure
+    import re
+    assert re.search(r"agent-motion\.css\?v=202612\d+_wave2[5-9]", index_html)
+    assert re.search(r"agent-motion\.js\?v=202612\d+_wave2[5-9]", index_html)
+    assert 'id="agentMotionView"' in index_html
+    assert 'data-workspace-view="research"' in index_html
+    assert 'data-workspace-view="motion"' in index_html
+    assert 'id="pdfAgentOverlayBtn"' in index_html
+    for elem_id in (
+        "amsStage",
+        "amsSvgLayer",
+        "amsCursorsLayer",
+        "amsHub",
+        "amsStation0",
+        "amsStation1",
+        "amsStation2",
+        "amsStation3",
+        "amsStation4",
+        "amsStation5",
+        "amsInspector",
+        "amsPlaybackBar",
+        "amsJumpPdfBtn",
+    ):
+        assert f'id="{elem_id}"' in index_html
+
+    # Scoped Material 3 Technical Research Studio CSS
+    assert "body.view-motion #agentMotionView" in motion_css
+    assert ".ams-cursor" in motion_css
+    assert ".pdf-agent-cursor" in motion_css
+    assert ".live-stage-strip" in motion_css
+    assert ".writer-live-reveal-bar" in motion_css
+
+    # Motion engine capabilities
+    assert "function compileRunToStoryboard(" in motion_js
+    assert "function resolveLiveStageIndex(" in motion_js
+    assert "function smoothScrollTo(" in motion_js
+    assert "new ResizeObserver(" in motion_js
+    assert "animateCursorBezier(" in motion_js
+    assert "createPdfAgentOverlay" in motion_js
+
+    # app.js integration hooks
+    assert "function switchWorkspaceView(" in app_js
+    assert "function openMotionStudioForRun(" in app_js
+    assert "function attachMotionPlaybackButton(" in app_js
+    assert "function updateLiveStageStrip(" in app_js
+    assert "agentMotionStudio.onLiveRunUpdate(" in app_js
+    assert "pdfAgentOverlay.onLiveRunUpdate(" in app_js
+    assert "pdfAgentOverlay.pointAtCitation(" in app_js
+    assert "animateLiveAnswerReveal(" in app_js
+
+
+def test_wave25_compile_run_to_storyboard_live_node_execution():
+    """
+    Executes `agent-motion.js` directly in Node.js against realistic multi-agent backend payloads:
+      - Parallel DAG retrieval (`branch_count: 3`), Vision Equation OCR, Figure Reading,
+        real `agent_handoff` arcs (`revise_rejected_claims`, `expand_retrieval`, `revise_draft`),
+        `citation_audit`, `publication_gate_applied`, and `provider_token_usage`.
+      - Live processing run appends an in-progress cursor step and tracks 5-stage index accurately.
+      - Empty/null run compiles to 0 steps (clean standby state, zero synthetic mock steps).
+    """
+    import json
+    import subprocess
+
+    script_path = (REPO_ROOT / "main" / "web" / "assets" / "js" / "agent-motion.js").as_posix()
+    node_code = f"""
+const mod = require({json.dumps(script_path)});
+
+// 1. Null run -> empty standby state (zero mock data)
+const emptySb = mod.compileRunToStoryboard(null);
+if (emptySb.steps.length !== 0 || emptySb.query !== "") {{
+  throw new Error("Expected empty storyboard for null run");
+}}
+
+// 2. Full real multi-agent run with parallel DAG + 3 handoff kinds + citation_audit + tokens
+const fullRun = {{
+  id: "run_wave25_real_test",
+  question: "So sánh cơ chế cập nhật bước học trong Adam và các siêu tham số mặc định",
+  status: "completed",
+  answer_status: "SUPPORTED",
+  verified_claims: [{{ claim: "Default alpha = 0.001" }}, {{ claim: "beta1 = 0.9, beta2 = 0.999" }}],
+  rejected_claims: [{{ claim: "Unverified extra claim" }}],
+  evidence_spans: [
+    {{
+      id: "ev_1",
+      doc_id: "doc_badc2de8_adam_optimizer_2014",
+      page_no: 2,
+      source_unit_id: "vis_eq_adam_optimizer_2014_p2_1",
+      quote: "Default hyperparameters: alpha=0.001, beta1=0.9, beta2=0.999"
+    }}
+  ],
+  reasoning_trace: [
+    {{ action: "run_manifest", configuration: {{ execution_mode: "hybrid" }} }},
+    {{ action: "provider_token_usage", input_tokens: 1200, output_tokens: 350, total_tokens: 1550 }},
+    {{
+      node: "supervisor_planner",
+      stage: "Thought",
+      action: "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 3 sub-queries",
+      intent: "Nghiên cứu khoa học chuyên sâu",
+      complexity: "MEDIUM",
+      sub_queries: ["Adam update rule", "Adam default hyperparameters", "Bias correction"]
+    }},
+    {{ action: "supervisor_hub_dispatched", next_role: "retrieval", next_node: "retrieval_node", reason: "initial_retrieval", round_index: 0 }},
+    {{ agent: "LiteratureScout", action: "bypass_discovery", details: "Using selected corpus PDF", duration_sec: 0.1 }},
+    {{ agent: "task_scheduler", action: "research_dag_executed", branch_count: 3, completed_branches: 3, round_index: 0, duration_sec: 1.4 }},
+    {{ agent: "reader", action: "vision_equation_reading", details: "Extracted Adam equations", duration_sec: 0.8 }},
+    {{ agent: "reader", action: "figure_reading", figures: [{{ page: 3, label: "Figure 1", caption: "Convergence curve" }}], duration_sec: 0.6 }},
+    {{ agent: "HybridSummarizerAgent", action: "Điều phối mô hình (gemini_primary) tổng hợp luận điểm & Inner Critic", duration_sec: 1.9 }},
+    {{ agent: "HybridFactCheckerAgent", action: "Đối soát sự thật (bge_nli) bảo vệ độ trung thực học thuật", duration_sec: 1.1 }},
+    {{ agent: "fact_checker", action: "agent_handoff", sender: "fact_checker", recipient: "summarizer", reason: "revise_rejected_claims", duration_sec: 0.2 }},
+    {{ agent: "summarizer", action: "agent_handoff_received", sender: "fact_checker", recipient: "summarizer", reason: "revise_rejected_claims" }},
+    {{ agent: "fact_checker", action: "agent_handoff", sender: "fact_checker", recipient: "retrieval", reason: "evidence_gap", duration_sec: 0.2 }},
+    {{ agent: "writer", action: "agent_handoff", sender: "writer", recipient: "summarizer", reason: "revise_draft", duration_sec: 0.2 }},
+    {{ agent: "HybridWriterAgent", action: "Ký duyệt báo cáo học thuật (Gemini_Cloud_Agentic)", duration_sec: 1.5 }},
+    {{ action: "citation_audit", citation_audit: {{ references: [{{ ref_id: 1, document_id: "adam_optimizer_2014", catalog_id: "doc_badc2de8", page: 2 }}] }} }},
+    {{ action: "publication_gate_applied", policy: "strict", allowed_claim_ids: ["c1", "c2"], blocked_claim_ids: ["c3"] }},
+    {{ action: "run_outcome", answer_status: "SUPPORTED" }}
+  ]
+}};
+
+const sb = mod.compileRunToStoryboard(fullRun);
+const parallelStep = sb.steps.find(s => s.station === "1" && s.parallelBranches === 3);
+const eqStep = sb.steps.find(s => s.station === "2" && s.isEquationOcr === true);
+const handoff43 = sb.steps.find(s => s.handoffKind === "revise_rejected_claims" && s.handoffFrom === "4" && s.handoffTo === "3");
+const handoff41 = sb.steps.find(s => s.handoffKind === "expand_retrieval" && s.handoffFrom === "4" && s.handoffTo === "1");
+const handoff53 = sb.steps.find(s => s.handoffKind === "revise_draft" && s.handoffFrom === "5" && s.handoffTo === "3");
+
+// 3. Live processing run -> trailing live step + stage progression
+const liveRun = {{
+  id: "run_wave25_live",
+  question: "Live test",
+  status: "processing",
+  reasoning_trace: [
+    {{ agent: "LiteratureScout", action: "bypass_discovery" }},
+    {{ agent: "reader", action: "vision_equation_reading" }}
+  ]
+}};
+const liveSb = mod.compileRunToStoryboard(liveRun);
+const stageReader = mod.resolveLiveStageIndex(liveRun);
+const stageDone = mod.resolveLiveStageIndex(fullRun);
+
+console.log(JSON.stringify({{
+  stepCount: sb.steps.length,
+  documents: sb.documents,
+  subQueriesCount: sb.subQueries.length,
+  supportCount: sb.supportCount,
+  rejectCount: sb.rejectCount,
+  totalTokens: sb.totalTokens,
+  handoffCounts: sb.handoffCounts,
+  hasParallel3: Boolean(parallelStep),
+  hasEqOcr: Boolean(eqStep),
+  hasHandoff43: Boolean(handoff43),
+  hasHandoff41: Boolean(handoff41),
+  hasHandoff53: Boolean(handoff53),
+  liveIsLive: liveSb.isLive,
+  liveTailInProgress: Boolean(liveSb.steps[liveSb.steps.length - 1]?.isLiveInProgress),
+  stageReaderIdx: stageReader.index,
+  stageDoneIdx: stageDone.index
+}}));
+"""
+    proc = subprocess.run(
+        ["node", "-e", node_code],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    out = json.loads(proc.stdout.strip())
+    assert out["stepCount"] >= 10
+    assert out["documents"] == ["adam_optimizer_2014.pdf"]
+    assert out["subQueriesCount"] == 3
+    assert out["supportCount"] == 2
+    assert out["rejectCount"] == 1
+    assert out["totalTokens"] == 1550
+    assert out["handoffCounts"] == {
+        "revise_rejected_claims": 1,
+        "revise_draft": 1,
+        "expand_retrieval": 1,
+    }
+    assert out["hasParallel3"] is True
+    assert out["hasEqOcr"] is True
+    assert out["hasHandoff43"] is True
+    assert out["hasHandoff41"] is True
+    assert out["hasHandoff53"] is True
+    assert out["liveIsLive"] is True
+    assert out["liveTailInProgress"] is True
+    assert out["stageReaderIdx"] == 2
+    assert out["stageDoneIdx"] == 5
+
+
+def test_wave26_academic_latex_typography_agent_naming_and_pdf_theatre():
+    """
+    Verifies Wave 26 editorial & cinema upgrades:
+      1. Academic LaTeX / Times New Roman serif typography (`STIX Two Text`, `'Times New Roman'`)
+         applied across Motion Studio & Theatre views.
+      2. Station labels upgraded from `Trạm 0..5` to scholarly `Agent ...` labels throughout `index.html`.
+      3. Dedicated 3rd tab `Diễn hoạt PDF` (`#agentTheatreView`) with 50/50 split continuous PDF.js
+         extraction choreography + 60fps DOM-tree character typewriter (`createDomTypewriter`) keeping
+         KaTeX & Booktabs intact.
+      4. Live Node.js check confirms duplicate PDF naming variants deduplicate cleanly to 1 entry.
+    """
+    import json
+    import subprocess
+
+    index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
+    motion_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "agent-motion.css").read_text(encoding="utf-8")
+    motion_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "agent-motion.js").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+
+    # 1. LaTeX / Times New Roman serif typography
+    assert "'STIX Two Text', 'Times New Roman'" in motion_css
+    assert "body.view-theatre #agentTheatreView" in motion_css
+    assert ".theatre-typing-caret" in motion_css
+    assert ".ams-cursor.flip-left" in motion_css
+
+    # 2. Agent naming (zero leftover `Trạm 0..5`)
+    for old_label in ("Trạm 0", "Trạm 1", "Trạm 2", "Trạm 3", "Trạm 4", "Trạm 5"):
+        assert old_label not in index_html
+    for agent_label in (
+        "Agent Điều Phối • Planner",
+        "Agent 0 &amp; 1 • Scout &amp; Retrieval",
+        "Agent 2 • Reader &amp; Vision",
+        "Agent 3 • Summarizer",
+        "Agent 4 • Fact-Checker",
+        "Agent 5 • Writer &amp; Audit",
+    ):
+        assert agent_label in index_html
+
+    # 3. 3rd Tab `Diễn hoạt PDF` Theatre contracts
+    assert 'data-workspace-view="theatre"' in index_html
+    assert 'id="agentTheatreView"' in index_html
+    assert 'id="theatrePdfStack"' in index_html
+    assert 'id="theatreTypewriterBody"' in index_html
+    assert "function createDomTypewriter(" in motion_js
+    assert "function createAgentTheatre(" in motion_js
+    assert "function extractCleanAnswerHtmlForTheatre(" in app_js
+    assert "async function loadPdfForTheatre(" in app_js
+
+    # 4. Live Node.js PDF filename deduplication check
+    script_path = (REPO_ROOT / "main" / "web" / "assets" / "js" / "agent-motion.js").as_posix()
+    node_code = f"""
+const mod = require({json.dumps(script_path)});
+const run = {{
+  id: "run_dedupe_test",
+  question: "Brazil monetary policy",
+  status: "completed",
+  evidence_spans: [
+    {{ doc_id: "doc_2e758702_brazil_monetary_inflation_2026", page_no: 7, quote: "Low spread 3.71" }}
+  ],
+  reasoning_trace: [
+    {{ action: "citation_audit", citation_audit: {{ references: [{{ document_id: "brazil_monetary_inflation_2026", page: 7 }}] }} }}
+  ]
+}};
+const sb = mod.compileRunToStoryboard(run, {{
+  documents: [{{ id: "doc_1", title: "Brazil Monetary Inflation 2026.pdf" }}]
+}});
+console.log(JSON.stringify({{ docs: sb.documents }}));
+"""
+    proc = subprocess.run(["node", "-e", node_code], capture_output=True, text=True, check=True)
+    out = json.loads(proc.stdout.strip())
+    assert len(out["docs"]) == 1
+
+
+def test_wave27_theatre_wave21_highlight_precision_and_multi_cursor():
+    """
+    Verifies Wave 27 precision & multi-agent collaboration upgrades in `Diễn hoạt PDF`:
+      1. Eliminates the ad-hoc `findRealQuoteRectOnPage` guesser and delegates 100% to `app.js`'s
+         Wave 21 exact PDF-coordinate highlight engine (`computeExactHighlightRectsForTheatre` +
+         `applyYellowHighlightOnTextLayer` + `computeOverlayRectFromDescriptor`).
+      2. Guarantees ZERO fabricated fallback extraction rectangles when Wave 21 finds no exact match.
+      3. Replaces the single sequential cursor with a shared multi-cursor `.theatre-cursors-layer`
+         supporting concurrent Bézier flight, horizontal per-line highlighter sweeping
+         (`.theatre-hl-ribbon` with `theatreRibbonSweep`), and live co-pilot verification.
+    """
+    motion_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "agent-motion.css").read_text(encoding="utf-8")
+    motion_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "agent-motion.js").read_text(encoding="utf-8")
+    app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
+
+    # 1. Old ad-hoc imprecise matcher removed; Wave 21 bridge wired
+    assert "function findRealQuoteRectOnPage(" not in motion_js
+    assert "function resolveEvidenceTargetsForTheatre(" in app_js
+    assert "function computeExactHighlightRectsForTheatre(" in app_js
+    assert "computeExactHighlightRects: computeExactHighlightRectsForTheatre" in app_js
+
+    # 2. Multi-cursor concurrent Bézier & Wave 21 line-by-line sweep engine + zero-drift scroll & inline-citation-badge parsing
+    assert "function ensureTheatreCursorsLayer(" in motion_js
+    assert "function moveTheatreCursor(" in motion_js
+    assert "function resyncAllTheatreCursors(" in motion_js
+    assert "async function extractAndSweepTarget(" in motion_js
+    assert "function markClusterVerified(" in motion_js
+    assert "theatre-hl-ribbon" in motion_js
+    assert "theatre-cursors-layer" in motion_js
+    assert 'cls.contains("inline-citation-badge")' in motion_js
+    assert "data-regions" in motion_js
+    assert "data-figure-box" in motion_js
+    assert "res instanceof Map" in app_js
+
+    # 3. CSS styles for per-line highlighter sweep + multiplayer co-pilot cursors
+    assert ".theatre-hl-ribbon" in motion_css
+    assert "@keyframes theatreRibbonSweep" in motion_css
+    assert ".theatre-cursors-layer" in motion_css
+    assert ".theatre-agent-cursor.is-copilot" in motion_css
+    assert ".theatre-agent-cursor.flip-left" in motion_css
+
+
+def test_wave29_theatre_multipage_overview_minimap_and_agent_camera_follow():
+    """
+    Verifies Wave 29 multi-agent spatial awareness upgrades in `Diễn hoạt PDF`:
+      1. `Cuộn dọc` <-> `Toàn cảnh` (2-column bird's-eye multi-page spread) layout toggle so
+         multiple independent agents operating on different pages are visible simultaneously.
+      2. Live Multi-Agent Presence & Camera-Follow Bar (`#theatreAgentBar`) showing active status
+         and real page number (`Tr.X`) for all 6 agents with click-to-follow camera lock.
+      3. Top & Bottom Off-Screen Agent Edge Indicators (`#theatreOffscreenTop` / `#theatreOffscreenBottom`)
+         and Vertical Document Minimap Rail (`#theatreMinimapRail` / `#theatreMinimapTrack`) showing
+         live colored Agent pins across pages `1..N`.
+      4. Scale-safe highlight repainting (`repaintActiveExtractionsAtCurrentScale`) and proportional
+         cursor anchor rescaling (`rescaleCursorAnchors`) across Overview/Detail & manual zoom changes.
+    """
+    index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
+    motion_css = (REPO_ROOT / "main" / "web" / "assets" / "css" / "agent-motion.css").read_text(encoding="utf-8")
+    motion_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "agent-motion.js").read_text(encoding="utf-8")
+
+    # 1. HTML controls, Agent Bar, Offscreen Trays, Minimap Rail & Wave 29 cache-buster
+    for token in (
+        'id="theatreLayoutDetailBtn"',
+        'id="theatreLayoutOverviewBtn"',
+        'id="theatreAgentBar"',
+        'id="theatreOffscreenTop"',
+        'id="theatreOffscreenBottom"',
+        'id="theatreMinimapRail"',
+        'id="theatreMinimapTrack"',
+        "v=20261203_wave29",
+    ):
+        assert token in index_html, f"Missing Wave 29 HTML token: {token}"
+
+    # 2. CSS Multi-page overview grid, Agent Bar, Offscreen Pills & Minimap Rail
+    for css_tok in (
+        ".theatre-layout-toggle",
+        ".theatre-agent-bar",
+        ".theatre-pdf-stack.is-overview-grid",
+        ".theatre-offscreen-tray",
+        ".theatre-offscreen-pill",
+        ".theatre-minimap-rail",
+        ".theatre-mm-page",
+        ".theatre-mm-pin",
+    ):
+        assert css_tok in motion_css, f"Missing Wave 29 CSS rule: {css_tok}"
+
+    # 3. JS Multi-page spatial awareness, independent concurrent loops & camera follow
+    for js_tok in (
+        "function renderMinimapStructure(",
+        "function refreshSpatialAwareness(",
+        "function updateAgentPresence(",
+        "function setFollowAgent(",
+        "function shouldCameraFollow(",
+        "function rescaleCursorAnchors(",
+        "async function repaintActiveExtractionsAtCurrentScale(",
+        "async function setPdfLayout(",
+    ):
+        assert js_tok in motion_js, f"Missing Wave 29 JS function: {js_tok}"
+
+
+
 
 
 

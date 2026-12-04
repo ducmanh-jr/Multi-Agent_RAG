@@ -171,6 +171,377 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   window.showResearchDeskToast = showToast;
 
+  // ==================== AGENT MOTION STUDIO & LIVE PDF OVERLAY (WAVE 25) ====================
+  let activeWorkspaceView = "research";
+  let pendingPdfCitationCursor = null;
+
+  function buildMotionSessionMeta(sessionObj = null, runObj = null) {
+    const docs = [];
+    const seen = new Set();
+    const pushDoc = (d) => {
+      if (!d || !d.id || seen.has(d.id)) return;
+      seen.add(d.id);
+      docs.push(d);
+    };
+    if (sessionObj && sessionObj.document_id) {
+      pushDoc(resolveTargetDocument(sessionObj.document_id));
+    }
+    if (runObj && Array.isArray(runObj.document_ids)) {
+      runObj.document_ids.forEach(id => pushDoc(resolveTargetDocument(id)));
+    }
+    if (state.checkedDocIds && state.checkedDocIds.size > 0) {
+      state.checkedDocIds.forEach(id => pushDoc(resolveTargetDocument(id)));
+    } else if (state.selectedDocId) {
+      pushDoc(resolveTargetDocument(state.selectedDocId));
+    }
+    return { documents: docs };
+  }
+
+  const pdfAgentOverlay = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.createPdfAgentOverlay === "function")
+    ? window.ResearchDeskMotion.createPdfAgentOverlay()
+    : null;
+
+  const agentMotionStudio = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.createAgentMotionStudio === "function")
+    ? window.ResearchDeskMotion.createAgentMotionStudio({
+        onJumpToPdfPage: ({ page, docId, quote, figureBox, agentLabel, color }) => {
+          pendingPdfCitationCursor = {
+            agentLabel: agentLabel || "Reader • Đối chiếu",
+            actionText: `Đối chiếu Trang ${page}`,
+            color: color || "#004ac6",
+          };
+          switchWorkspaceView("research");
+          jumpToPdfPage(page || 1, docId || null, quote || null, {
+            exactDocument: Boolean(docId),
+            figureBox: figureBox || null,
+          });
+        },
+        onRequestResearchView: () => switchWorkspaceView("research"),
+      })
+    : null;
+
+  function extractCleanAnswerHtmlForTheatre(data) {
+    if (!data || typeof data !== "object") return "";
+    const rawEvidence = data?.result?.evidence ?? data?.evidence ?? data?.evidence_spans;
+    const evidence = Array.isArray(rawEvidence) ? rawEvidence : [];
+    const figures = data?.result?.figures ?? data?.figures ?? [];
+    const citations = readCitationReferences(data, evidence, figures);
+    const singleDoc = isSingleDocumentMode(data, citations, evidence);
+    const report = (data.report || data.final_report || (data.result && data.result.report) || "").trim();
+    const rawClean = report.replace(/<!--\s*DUAL_REPORT_SPLIT\s*-->[\s\S]*$/i, "").trim();
+    let body = rawClean.replace(
+      /^(?:>\s*)?(?:\*\*)?(?:Độ\s+tin\s+cậy\s+thấp|Low\s+confidence)\.?(?:\*\*)?[^\n]*\s*\n+/i,
+      ""
+    ).trim();
+
+    let mainAnswer = "";
+    const sec1 = body.match(
+      /##\s*1\.\s*(?:Nội\s*dung\s*Trả\s*lời(?:\s*&\s*Luận\s*điểm\s*Đã\s*Xác\s*minh)?|Verified\s*Answer(?:\s*&\s*Key\s*Findings)?|Tóm\s*tắt\s*Tổng\s*quan|Executive\s*Summary)[^\n]*\n([\s\S]*?)(?=\n##\s*[2-9]\.|\n#\s+[A-ZÀ-ỸĐ0-9]|\n<!--|$)/i
+    );
+    const direct = body.match(/(?:>\s*\*\*Câu trả lời Trực tiếp:\*\*|###\s*Câu trả lời Trực tiếp)[\s\*]*([\s\S]*?)(?=\n---|##\s*1|$)/i);
+    if (sec1 && sec1[1].trim()) {
+      mainAnswer = sec1[1].trim();
+    } else if (direct && direct[1].trim()) {
+      mainAnswer = direct[1].trim();
+    } else if (body) {
+      mainAnswer = body
+        .replace(/^#\s+(?:Báo cáo Nghiên cứu|Research Report|Thông báo Hệ thống|System Notice)[^\n]*\n+/i, "")
+        .replace(/^>\s*\*\*(?:Trạng thái Thẩm định|Verification Status|Trạng thái|Status):\*\*[^\n]*\n+/im, "")
+        .replace(/^-{3,}\s*\n+/m, "")
+        .replace(/\n+(?:###?\s*(?:Nguồn trích dẫn PDF|PDF Evidence References|2\.\s*Danh mục Tài liệu Trích dẫn|2\.\s*Evidence References)[\s\S]*)$/i, "")
+        .trim();
+    }
+    if (!mainAnswer && data.answer) mainAnswer = String(data.answer).trim();
+    if (!mainAnswer && Array.isArray(data.verified_claims) && data.verified_claims.length > 0) {
+      mainAnswer = data.verified_claims.map((c, i) => `${i + 1}. ${c.claim || c.text || c.evidence}`).join("\n\n");
+    }
+    if (!mainAnswer) return "";
+    const displayAnswer = singleDoc ? stripSingleDocFilenameCitations(mainAnswer) : mainAnswer;
+    try {
+      return renderMarkdown(displayAnswer, citations, { singleDoc });
+    } catch (_) {
+      return `<p>${escapeHtml(displayAnswer)}</p>`;
+    }
+  }
+
+  async function loadPdfForTheatre(runData, sessionMeta) {
+    if (typeof window.pdfjsLib === "undefined") return null;
+    try {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = "assets/vendor/pdf.worker.min.js";
+      let targetDoc = null;
+      const candidates = [];
+      if (Array.isArray(sessionMeta?.documents)) {
+        sessionMeta.documents.forEach(d => { if (d && d.id) candidates.push(d.id); });
+      }
+      if (runData?.document_id) candidates.push(runData.document_id);
+      if (Array.isArray(runData?.document_ids)) runData.document_ids.forEach(id => candidates.push(id));
+      const traces = Array.isArray(runData?.reasoning_trace) ? runData.reasoning_trace : [];
+      for (const ev of traces) {
+        if (ev && ev.action === "citation_audit" && ev.citation_audit && Array.isArray(ev.citation_audit.references)) {
+          ev.citation_audit.references.forEach(r => {
+            if (r?.catalog_id) candidates.push(r.catalog_id);
+            if (r?.document_id) candidates.push(r.document_id);
+          });
+        }
+      }
+      const evs = runData?.evidence_spans || runData?.evidence || [];
+      if (Array.isArray(evs)) {
+        evs.forEach(e => {
+          if (e?.document_id) candidates.push(e.document_id);
+          if (e?.doc_id) candidates.push(e.doc_id);
+        });
+      }
+      if (state.selectedDocId) candidates.push(state.selectedDocId);
+
+      for (const c of candidates) {
+        const resolved = resolveTargetDocument(c);
+        if (resolved && resolved.id) {
+          targetDoc = resolved;
+          break;
+        }
+      }
+      if (!targetDoc) return null;
+      const url = `/api/documents/${encodeURIComponent(targetDoc.id)}/file`;
+      const pdfDoc = await getOrLoadPdfDocument(url);
+      return { pdfDoc, docName: targetDoc.title || targetDoc.name || "Tài liệu PDF gốc", docId: targetDoc.id };
+    } catch (err) {
+      console.warn("[Theatre] Failed to load PDF:", err);
+      return null;
+    }
+  }
+
+  function resolveEvidenceTargetsForTheatre(data) {
+    if (!data || typeof data !== "object") return [];
+    const rawEvidence = data?.result?.evidence ?? data?.evidence ?? data?.evidence_spans;
+    const evidence = Array.isArray(rawEvidence) ? rawEvidence : [];
+    const figures = data?.result?.figures ?? data?.figures ?? [];
+    let citationsMap = new Map();
+    try {
+      const res = readCitationReferences(data, evidence, figures);
+      if (res instanceof Map) citationsMap = res;
+    } catch (_) {
+      citationsMap = new Map();
+    }
+
+    const targets = [];
+    const seen = new Set();
+    const pushTarget = (item, kindHint = "", isCited = false) => {
+      if (!item || typeof item !== "object") return;
+      const page = parseInt(item.page ?? item.page_no ?? item.page_number, 10);
+      if (!Number.isSafeInteger(page) || page < 1) return;
+      const quote = String(item.quote || item.text || item.snippet || item.excerpt || item.caption || "").trim();
+      const regions = [];
+      if (Array.isArray(item.regions) && item.regions.length) {
+        regions.push(...item.regions);
+      } else if (item.pdfjs_region && typeof item.pdfjs_region === "object") {
+        regions.push({ page, ...item.pdfjs_region });
+      } else if (Array.isArray(item.bbox) && item.bbox.length >= 4) {
+        // Only treat compact bboxes (not full-page chunk boxes) as tie-breaking regions
+        const [bx0, by0, bx1, by1] = item.bbox.map(Number);
+        if ([bx0, by0, bx1, by1].every(Number.isFinite) && bx1 > bx0 && by1 > by0 && (by1 - by0) < 520) {
+          regions.push({ page, bbox: [bx0, by0, bx1, by1] });
+        }
+      }
+      const figureBox = item.figureBox || item.figure_box || (
+        (item.normalized_bbox || item.visual_bbox || item.bbox) && (kindHint === "figure" || item.figure_id || /^figure\s+\d/i.test(String(item.label || "")))
+          ? item
+          : null
+      );
+      const unitId = String(item.source_unit_id || item.unit_id || "");
+      const isEquation = unitId.startsWith("vis_eq_") || quote.includes("$$") || /\\(?:frac|sum|alpha|beta|theta|sigma|nabla|int)/i.test(quote);
+      const isFigure = Boolean(figureBox || kindHint === "figure" || item.figure_id || /^figure\s+\d/i.test(String(item.label || "")));
+      const key = `${page}:${quote.slice(0, 64)}:${isFigure ? "fig" : "txt"}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      targets.push({
+        page,
+        quote,
+        regions,
+        figureBox,
+        docId: item.catalog_id || item.document_id || item.documentId || item.doc_id || null,
+        label: item.label || item.ref_label || null,
+        isFigure,
+        isEquation,
+        isCited,
+      });
+    };
+
+    // 1. Highest priority: actually cited references from citation_audit / citation_references
+    for (const c of citationsMap.values()) {
+      if (c) pushTarget(c, c.figureBox ? "figure" : "citation", true);
+    }
+    // 2. Extracted figures
+    if (Array.isArray(figures)) figures.forEach(f => pushTarget(f, "figure", true));
+    // 3. Fallback evidence_spans (only used if no cited references exist or as secondary context)
+    evidence.forEach(e => pushTarget(e, "evidence", false));
+    return targets;
+  }
+
+  function computeExactHighlightRectsForTheatre({ slot, pageNo, quote = null, regions = [], figureBox = null, scale = 1.0 } = {}) {
+    if (!slot || !slot.viewport) {
+      return { ribbons: [], figureRect: null, clusterBounds: null };
+    }
+    const vp = slot.viewport;
+    const effScale = Number.isFinite(scale) && scale > 0 ? scale : 1.0;
+    const savedPage = currentPdfPage;
+    currentPdfPage = pageNo;
+
+    const ribbons = [];
+    let figureRect = null;
+
+    try {
+      if (quote && slot.textContent) {
+        const tmpTextLayer = document.createElement("div");
+        tmpTextLayer.style.setProperty("--scale-factor", String(effScale));
+        const tmpHighlightLayer = document.createElement("div");
+        applyYellowHighlightOnTextLayer(tmpTextLayer, quote, {
+          textContent: slot.textContent,
+          viewport: vp,
+          highlightLayer: tmpHighlightLayer,
+          regions: Array.isArray(regions) ? regions : [],
+          scale: effScale,
+        });
+        tmpHighlightLayer.querySelectorAll(".pdf-highlight-ribbon").forEach((el) => {
+          const left = parseFloat(el.style.left);
+          const top = parseFloat(el.style.top);
+          const width = parseFloat(el.style.width);
+          const height = parseFloat(el.style.height);
+          if ([left, top, width, height].every(Number.isFinite) && width > 2 && height > 2) {
+            ribbons.push({ left, top, width, height });
+          }
+        });
+      }
+
+      if (figureBox) {
+        const fr = computeOverlayRectFromDescriptor(figureBox, vp, effScale);
+        if (fr && fr.width > 4 && fr.height > 4) {
+          figureRect = fr;
+        }
+      }
+
+      if (ribbons.length === 0 && !figureRect && Array.isArray(regions) && regions.length > 0) {
+        for (const reg of regions) {
+          if (!reg || (reg.page && Number(reg.page) !== pageNo)) continue;
+          const rr = computeOverlayRectFromDescriptor(reg, vp, effScale);
+          if (rr && rr.width > 4 && rr.height > 4) {
+            ribbons.push(rr);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn("[Theatre] Wave 21 highlight matcher warning:", err);
+    } finally {
+      currentPdfPage = savedPage;
+    }
+
+    ribbons.sort((a, b) => (a.top - b.top) || (a.left - b.left));
+
+    let clusterBounds = null;
+    const allRects = figureRect ? [figureRect, ...ribbons] : ribbons;
+    if (allRects.length > 0) {
+      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+      for (const r of allRects) {
+        minX = Math.min(minX, r.left);
+        minY = Math.min(minY, r.top);
+        maxX = Math.max(maxX, r.left + r.width);
+        maxY = Math.max(maxY, r.top + r.height);
+      }
+      if (Number.isFinite(minX) && maxX > minX && maxY > minY) {
+        clusterBounds = { left: minX, top: minY, width: maxX - minX, height: maxY - minY };
+      }
+    }
+
+    return { ribbons, figureRect, clusterBounds };
+  }
+
+  const agentTheatre = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.createAgentTheatre === "function")
+    ? window.ResearchDeskMotion.createAgentTheatre({
+        loadPdfForRun: loadPdfForTheatre,
+        renderReportHtmlForRun: extractCleanAnswerHtmlForTheatre,
+        resolveEvidenceTargetsForRun: resolveEvidenceTargetsForTheatre,
+        computeExactHighlightRects: computeExactHighlightRectsForTheatre,
+        onRequestResearchView: () => switchWorkspaceView("research"),
+      })
+    : null;
+
+  function switchWorkspaceView(viewName = "research", { autoPlayIfReplay = false } = {}) {
+    const next = viewName === "motion" ? "motion" : (viewName === "theatre" ? "theatre" : "research");
+    activeWorkspaceView = next;
+    document.body.classList.toggle("view-motion", next === "motion");
+    document.body.classList.toggle("view-theatre", next === "theatre");
+    document.querySelectorAll("[data-workspace-view]").forEach((btn) => {
+      const isMatch = btn.dataset.workspaceView === next;
+      btn.classList.toggle("active", isMatch);
+      btn.setAttribute("aria-pressed", isMatch ? "true" : "false");
+    });
+    if (agentMotionStudio) {
+      agentMotionStudio.setVisible(next === "motion", { autoPlayIfReplay });
+    }
+    if (agentTheatre) {
+      agentTheatre.setVisible(next === "theatre");
+    }
+  }
+
+  function openMotionStudioForRun(runData) {
+    if (!agentMotionStudio || !runData) {
+      switchWorkspaceView("motion");
+      return;
+    }
+    const meta = buildMotionSessionMeta(null, runData);
+    agentMotionStudio.openRunReplay(runData, meta, { autoPlay: true });
+    if (agentTheatre) agentTheatre.openRun(runData, meta);
+    switchWorkspaceView("motion", { autoPlayIfReplay: true });
+  }
+
+  function attachMotionPlaybackButton(messageCard, runData) {
+    if (!messageCard || !runData) return;
+    messageCard._runData = runData;
+    const btn = messageCard.querySelector(".thinking-motion-btn");
+    if (!btn) return;
+    btn.style.display = "inline-flex";
+    if (!btn._motionBound) {
+      btn._motionBound = true;
+      btn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const latest = messageCard._runData || runData;
+        openMotionStudioForRun(latest);
+      });
+    }
+  }
+
+  function updateLiveStageStrip(messageCard, data, runIsDone = false) {
+    if (!messageCard) return;
+    const strip = messageCard.querySelector(".live-stage-strip");
+    if (!strip) return;
+    if (runIsDone) {
+      strip.style.display = "none";
+      return;
+    }
+    strip.style.display = "grid";
+    const info = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.resolveLiveStageIndex === "function")
+      ? window.ResearchDeskMotion.resolveLiveStageIndex(data)
+      : { index: 0 };
+    const pills = strip.querySelectorAll(".live-stage-pill");
+    pills.forEach((pill, idx) => {
+      pill.classList.toggle("is-active", idx === info.index);
+      pill.classList.toggle("is-done", idx < info.index);
+    });
+  }
+
+  document.querySelectorAll("[data-workspace-view]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      switchWorkspaceView(btn.dataset.workspaceView || "research");
+    });
+  });
+
+  const amsToggleSidebarBtn = document.getElementById("amsToggleSidebarBtn");
+  if (amsToggleSidebarBtn && toggleSidebarBtn) {
+    amsToggleSidebarBtn.addEventListener("click", () => toggleSidebarBtn.click());
+  }
+  const theatreToggleSidebarBtn = document.getElementById("theatreToggleSidebarBtn");
+  if (theatreToggleSidebarBtn && toggleSidebarBtn) {
+    theatreToggleSidebarBtn.addEventListener("click", () => toggleSidebarBtn.click());
+  }
+
   async function copyTextToClipboard(text) {
     const val = String(text || "");
     try {
@@ -818,6 +1189,19 @@ document.addEventListener("DOMContentLoaded", () => {
         state.activeRunId = lastRun.id;
         syncSessionDocumentsAndPdf(sessionMeta, lastRun);
       }
+      if (pdfAgentOverlay) {
+        pdfAgentOverlay.clearCursor();
+      }
+      if (agentMotionStudio) {
+        agentMotionStudio.setSessionRuns(runs, buildMotionSessionMeta(sessionMeta, lastRun), {
+          selectRunId: lastRun?.id || null,
+        });
+      }
+      if (agentTheatre) {
+        agentTheatre.setSessionRuns(runs, buildMotionSessionMeta(sessionMeta, lastRun), {
+          selectRunId: lastRun?.id || null,
+        });
+      }
 
       // Snap immediately to the latest message without sluggish 500ms smooth-scroll delay
       messageFeed.scrollTop = messageFeed.scrollHeight;
@@ -878,6 +1262,9 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     updateDocDeleteUI();
     renderActiveScopeBar();
+    if (agentMotionStudio) agentMotionStudio.reset();
+    if (agentTheatre) agentTheatre.reset();
+    if (pdfAgentOverlay) pdfAgentOverlay.clearCursor();
     if (chatHistoryList) {
       chatHistoryList.querySelectorAll(".history-item").forEach(el => el.classList.remove("active"));
     }
@@ -1610,6 +1997,13 @@ document.addEventListener("DOMContentLoaded", () => {
         localStorage.setItem("researchdesk_active_session", data.session_id);
       }
       setButtonState("running");
+      if (pdfAgentOverlay) pdfAgentOverlay.onLiveRunStart();
+      if (agentMotionStudio) {
+        agentMotionStudio.onLiveRunUpdate(
+          { id: data.id, question: text, status: "processing", document_ids: docIds, reasoning_trace: [] },
+          buildMotionSessionMeta(null, { document_ids: docIds })
+        );
+      }
       await loadChatHistory();
 
       pollRunStatus(data.id, messageCard, text, startTime, timerInterval);
@@ -1644,6 +2038,14 @@ document.addEventListener("DOMContentLoaded", () => {
         consecutiveErrors = 0;
 
         updateThinkingTraces(messageCard, data, startTime);
+        if (agentMotionStudio) {
+          agentMotionStudio.onLiveRunUpdate(data, buildMotionSessionMeta(null, data));
+        }
+        if (pdfAgentOverlay) {
+          pdfAgentOverlay.onLiveRunUpdate(data, {
+            ensurePageRendered: (p) => ensurePdfPageRendered(p, pdfRenderJobCounter),
+          });
+        }
 
         if (data.status === "completed") {
           isStopped = true;
@@ -1657,7 +2059,8 @@ document.addEventListener("DOMContentLoaded", () => {
             await loadDocuments();
           }
           if (state.activeSessionId) invalidateSessionCache(state.activeSessionId);
-          renderFinalAnswer(messageCard, data, query, finalElapsed);
+          if (agentTheatre) agentTheatre.openRun(data, buildMotionSessionMeta(null, data));
+          renderFinalAnswer(messageCard, data, query, finalElapsed, { animateReveal: true });
           await loadChatHistory();
           updateGeminiUsageBadge();
           setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
@@ -1755,11 +2158,24 @@ document.addEventListener("DOMContentLoaded", () => {
               <span class="thinking-task-sep">•</span>
               <span class="thinking-task-text live-task-text">${escapeHtml(initialTask)}</span>
             </div>
-            <div class="thinking-chevron-wrap">
-              <svg class="thinking-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
-                <polyline points="6 9 12 15 18 9"></polyline>
-              </svg>
+            <div class="thinking-header-right">
+              <button type="button" class="thinking-motion-btn" data-action="open-motion-studio" title="Mở màn hình Điều phối Agent để xem các con trỏ thực thi" style="display:none;">
+                <svg width="12" height="12" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+                <span>Xem diễn hoạt</span>
+              </button>
+              <div class="thinking-chevron-wrap">
+                <svg class="thinking-chevron" width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                  <polyline points="6 9 12 15 18 9"></polyline>
+                </svg>
+              </div>
             </div>
+          </div>
+          <div class="live-stage-strip" aria-label="Tiến độ 5 chặng điều phối trực tiếp">
+            <span class="live-stage-pill is-active">Agent 0–1 • Truy hồi</span>
+            <span class="live-stage-pill">Agent 2 • Đọc PDF</span>
+            <span class="live-stage-pill">Agent 3 • Tổng hợp</span>
+            <span class="live-stage-pill">Agent 4 • NLI</span>
+            <span class="live-stage-pill">Agent 5 • Biên soạn</span>
           </div>
           <div class="thinking-collapsible-wrapper">
             <div class="thinking-body thinking-traces-body">
@@ -2072,6 +2488,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     traceBox.innerHTML = html;
+    attachMotionPlaybackButton(messageCard, data);
+    updateLiveStageStrip(messageCard, data, runIsDone);
   }
 
   function stopAllThinkingSpinners() {
@@ -2630,6 +3048,11 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       container.appendChild(card);
+      attachMotionPlaybackButton(messageCard, data);
+      updateLiveStageStrip(messageCard, data, true);
+      if (options && options.animateReveal === true && window.ResearchDeskMotion && typeof window.ResearchDeskMotion.animateLiveAnswerReveal === "function") {
+        window.ResearchDeskMotion.animateLiveAnswerReveal(card.querySelector(".chatbot-answer-body"));
+      }
       if (autoScroll) {
         card.scrollIntoView({ behavior: "smooth", block: "nearest" });
       }
@@ -3694,14 +4117,42 @@ document.addEventListener("DOMContentLoaded", () => {
         ensurePdfPageRendered(targetPage - 1, myJobId);
       }
 
-      // Smoothly center the framed figure (priority) or first highlighted yellow ribbon in the scroll viewport
+      // Scroll ONLY #pdfjsContainer to highlight box/span (never shift outer header scroll)
       if (scrollTarget) {
         setTimeout(() => {
           if (myJobId !== pdfRenderJobCounter) return;
           try {
-            scrollTarget.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+            if (pdfjsContainer) {
+              const cRect = pdfjsContainer.getBoundingClientRect();
+              const tRect = scrollTarget.getBoundingClientRect();
+              const targetTop = pdfjsContainer.scrollTop + (tRect.top - cRect.top) - (pdfjsContainer.clientHeight / 2) + (tRect.height / 2);
+              pdfjsContainer.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+            } else {
+              scrollTarget.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+            }
           } catch (_) {}
+          if (pdfAgentOverlay) {
+            const cMeta = pendingPdfCitationCursor;
+            pendingPdfCitationCursor = null;
+            pdfAgentOverlay.pointAtCitation({
+              pageNo: targetPage,
+              scrollTarget,
+              agentLabel: cMeta?.agentLabel || "Reader • Trích dẫn",
+              actionText: cMeta?.actionText || `Đối chiếu Trang ${targetPage}`,
+              color: cMeta?.color || "#004ac6",
+            });
+          }
         }, 60);
+      } else if (hasCitationOverlay && pdfAgentOverlay) {
+        const cMeta = pendingPdfCitationCursor;
+        pendingPdfCitationCursor = null;
+        pdfAgentOverlay.pointAtCitation({
+          pageNo: targetPage,
+          scrollTarget: null,
+          agentLabel: cMeta?.agentLabel || "Reader • Trích dẫn",
+          actionText: cMeta?.actionText || `Đối chiếu Trang ${targetPage}`,
+          color: cMeta?.color || "#004ac6",
+        });
       }
 
       isPdfjsRendering = false;
@@ -5769,6 +6220,7 @@ document.addEventListener("DOMContentLoaded", () => {
     state.activeRunId = null;
     localStorage.removeItem("researchdesk_active_run");
     localStorage.removeItem("researchdesk_active_session");
+    switchWorkspaceView("research");
     resetToWelcomeScreen();
   }
 
