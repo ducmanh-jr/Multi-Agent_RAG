@@ -120,15 +120,30 @@
     initSnowHeights(w);
   }
 
-  function spawnEdgeDrop(x, y) {
+  function getOuterRockEdgeX(side, y, dockRect) {
+    const r = ROCK_RADIUS;
+    if (y < dockRect.top + r) {
+      const dy = Math.max(0, Math.min(r, dockRect.top + r - y));
+      const inset = r - Math.sqrt(Math.max(0, r * r - dy * dy));
+      return side === "left" ? dockRect.left + inset - 0.8 : dockRect.right - inset + 0.8;
+    }
+    if (y > dockRect.bottom - r) {
+      const dy = Math.max(0, Math.min(r, y - (dockRect.bottom - r)));
+      const inset = r - Math.sqrt(Math.max(0, r * r - dy * dy));
+      return side === "left" ? dockRect.left + inset - 0.8 : dockRect.right - inset + 0.8;
+    }
+    return side === "left" ? dockRect.left - 0.8 : dockRect.right + 0.8;
+  }
+
+  function spawnEdgeDrop(side, y, dockRect) {
     if (edgeDrops.length >= MAX_EDGE_DROPS) edgeDrops.shift();
     edgeDrops.push({
-      x,
+      side,
+      x: getOuterRockEdgeX(side, y, dockRect),
       y,
-      vx: (Math.random() - 0.5) * 0.08,
-      vy: 0.25 + Math.random() * 0.35,
-      r: 0.6 + Math.random() * 0.55,
-      alpha: 0.42 + Math.random() * 0.26,
+      vy: 0.28 + Math.random() * 0.28,
+      r: 0.6 + Math.random() * 0.5,
+      alpha: 0.45 + Math.random() * 0.25,
       life: 1.0,
     });
   }
@@ -173,15 +188,15 @@
       }
     }
 
-    // Gentle avalanche at the outer curved rock shoulders -> falls STRAIGHT DOWN OUTSIDE the box
-    const edgeLimit = 4.2;
-    for (let edgeIdx = 1; edgeIdx <= 3; edgeIdx++) {
+    // Only avalanche along the border once snow actually piles up high (> 8.5px) on the shoulders
+    const edgeLimit = 8.5;
+    for (let edgeIdx = 1; edgeIdx <= 4; edgeIdx++) {
       if (targetSnowHeights[edgeIdx] > edgeLimit) {
         const spill = (targetSnowHeights[edgeIdx] - edgeLimit) * 0.14;
         targetSnowHeights[edgeIdx] -= spill;
         changed = true;
-        if (Math.random() < 0.04) {
-          spawnEdgeDrop(dockRect.left - 2 - Math.random() * 4, dockRect.top + 8 + Math.random() * 8);
+        if (Math.random() < 0.035) {
+          spawnEdgeDrop("left", dockRect.top + 8 + Math.random() * 6, dockRect);
         }
       }
       const rIdx = n - 1 - edgeIdx;
@@ -189,8 +204,8 @@
         const spill = (targetSnowHeights[rIdx] - edgeLimit) * 0.14;
         targetSnowHeights[rIdx] -= spill;
         changed = true;
-        if (Math.random() < 0.04) {
-          spawnEdgeDrop(dockRect.right + 2 + Math.random() * 4, dockRect.top + 8 + Math.random() * 8);
+        if (Math.random() < 0.035) {
+          spawnEdgeDrop("right", dockRect.top + 8 + Math.random() * 6, dockRect);
         }
       }
     }
@@ -421,9 +436,8 @@
         if (pushIdx > 1 && pushIdx < targetSnowHeights.length - 2) {
           targetSnowHeights[pushIdx] = Math.min(maxCapAt[pushIdx] || 18, targetSnowHeights[pushIdx] + removed * 0.45);
         } else if (Math.random() < 0.12) {
-          // If swept past the left/right rock edge, drop straight down outside the rock
-          const dropX = pushDir < 0 ? dockRect.left - 3 : dockRect.right + 3;
-          spawnEdgeDrop(dropX, dockRect.top + 6);
+          // If swept past the left/right rock edge, hug and slide down the outer rock border
+          spawnEdgeDrop(pushDir < 0 ? "left" : "right", dockRect.top + 8, dockRect);
         }
       }
       capNeedsRedraw = true;
@@ -530,14 +544,16 @@
       }
     }
 
-    // Ultra-fine wisps falling straight down OUTSIDE the left/right rock shoulders
+    // Ultra-fine wisps hugging the exact rounded border contour on the way down
     for (let k = edgeDrops.length - 1; k >= 0; k--) {
       const d = edgeDrops[k];
-      d.vy = Math.min(1.1, d.vy + 0.02 * (dt * 60));
-      d.x += d.vx * (dt * 60);
+      d.vy = Math.min(1.0, d.vy + 0.018 * (dt * 60));
       d.y += d.vy * (dt * 60);
-      d.life -= dt * (d.y > dockRect.bottom - 10 ? 2.2 : 0.7);
-      if (d.life <= 0 || d.y > dockRect.bottom + 28) {
+      if (d.y <= dockRect.bottom - 6) {
+        d.x = getOuterRockEdgeX(d.side, d.y, dockRect);
+      }
+      d.life -= dt * (d.y > dockRect.bottom - 14 ? 2.4 : 0.45);
+      if (d.life <= 0 || d.y > dockRect.bottom + 20) {
         edgeDrops.splice(k, 1);
         continue;
       }
