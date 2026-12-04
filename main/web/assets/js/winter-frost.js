@@ -21,8 +21,8 @@
   const SNOW_LEVELS = {
     0: { label: "Tắt hiệu ứng tuyết", count: 0, speedMul: 0, gain: 0, vyBase: 0 },
     1: { label: "Tuyết rơi nhẹ (Mức 1)", count: 24, speedMul: 1.0, gain: 0.22, vyBase: 0.36 },
-    2: { label: "Tuyết rơi nhanh (Mức 2)", count: 56, speedMul: 1.85, gain: 0.48, vyBase: 0.68 },
-    3: { label: "Tuyết dày & nhanh (Mức 3)", count: 118, speedMul: 2.85, gain: 0.96, vyBase: 1.15 },
+    2: { label: "Tuyết rơi nhanh (Mức 2)", count: 68, speedMul: 1.85, gain: 0.48, vyBase: 0.68 },
+    3: { label: "Tuyết dày & nhanh (Mức 3)", count: 165, speedMul: 2.85, gain: 0.96, vyBase: 1.15 },
   };
 
   let rawSaved = localStorage.getItem(STORAGE_KEY);
@@ -339,7 +339,7 @@
     return {
       x: left + Math.random() * span,
       y: yStart,
-      r: 1.2 + Math.random() * (level === 3 ? 2.1 : 1.65),
+      r: 0.85 + Math.random() * 1.15,
       vy: (cfg.vyBase || 0.36) + Math.random() * (0.42 * (cfg.speedMul || 1)),
       vx: (Math.random() - 0.5) * 0.24 * (cfg.speedMul || 1),
       swayOffset: Math.random() * Math.PI * 2,
