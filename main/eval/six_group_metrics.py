@@ -30,6 +30,11 @@ from collections import Counter, defaultdict
 from typing import Any, Callable, Mapping, Sequence
 
 from core.citation_audit import get_citation_audit
+from core.confidence_calibration import (
+    DEFAULT_CONFIDENCE_CALIBRATOR,
+    compute_calibration_summary,
+    extract_unit_quality_features,
+)
 from core.schemas import (
     VerificationStatus,
     normalize_verification_status,
@@ -222,47 +227,110 @@ def score_retrieval_group(case: Mapping[str, Any], state: Mapping[str, Any]) -> 
 # =====================================================================
 
 def score_extraction_group(state: Mapping[str, Any]) -> dict[str, Any]:
-    """Audits Phase-3 EvidenceUnit schema completeness and extraction confidence on live run units."""
+    """Audits Phase-3 EvidenceUnit schema completeness and Phase-4b extraction confidence calibration (ECE/Brier)."""
     raw_units = list(state.get("source_units") or state.get("retrieved_docs") or [])
     if not raw_units:
         return {
             "unit_count": 0,
             "evidence_unit_schema_completeness": 0.0,
             "avg_extraction_confidence": 0.0,
+            "avg_calibrated_confidence": 0.0,
             "low_confidence_unit_rate": 0.0,
+            "extraction_ece": 0.0,
+            "extraction_brier_score": 0.0,
+            "calibrated_extraction_ece": 0.0,
+            "calibrated_extraction_brier_score": 0.0,
+            "overconfidence_gap": 0.0,
             "extraction_methods": {},
+            "calibration_pairs": [],
         }
+
+    # Check if any evidence spans linked to a unit failed provenance audit
+    failed_span_units: set[str] = set()
+    ev_store = (
+        (state.get("document_schema") or {}).get("evidence_store")
+        if isinstance(state.get("document_schema"), Mapping)
+        else None
+    )
+    if isinstance(ev_store, Mapping) and isinstance(ev_store.get("spans"), Mapping):
+        for sp in ev_store["spans"].values():
+            if isinstance(sp, Mapping) and sp.get("provenance_verified") is False:
+                uid_sp = str(sp.get("source_unit_id") or "").strip()
+                if uid_sp:
+                    failed_span_units.add(uid_sp)
 
     complete = 0
     confs: list[float] = []
+    cal_confs: list[float] = []
     low_conf = 0
     methods: Counter[str] = Counter()
+    raw_cal_samples: list[dict[str, Any]] = []
+    cal_cal_samples: list[dict[str, Any]] = []
+    compact_pairs: list[list[Any]] = []
+
     for raw in raw_units:
         if not isinstance(raw, Mapping):
             continue
         norm = normalize_evidence_unit(raw)
+        uid = str(norm.get("id") or "").strip()
         method = str(norm.get("extraction_method") or "unknown")
         conf = float(norm.get("confidence", 1.0))
+        cal_conf = DEFAULT_CONFIDENCE_CALIBRATOR.predict(
+            conf,
+            method,
+            text=str(norm.get("text") or ""),
+            bbox=norm.get("bbox"),
+            unit_type=str(norm.get("unit_type") or "text"),
+        )
         methods[method] += 1
         confs.append(conf)
+        cal_confs.append(cal_conf)
         if conf < 0.75:
             low_conf += 1
-        if (
+
+        schema_ok = bool(
             norm.get("extraction_method")
             and 0.0 <= conf <= 1.0
             and norm.get("context_hash")
             and norm.get("doc_id")
             and isinstance(norm.get("page_no"), int)
-        ):
+        )
+        if schema_ok:
             complete += 1
 
+        feats = extract_unit_quality_features(
+            str(norm.get("text") or ""),
+            extraction_method=method,
+            unit_type=str(norm.get("unit_type") or "text"),
+            bbox=norm.get("bbox"),
+        )
+        unit_correct = bool(
+            schema_ok
+            and feats["lexical_cleanliness"] >= 0.78
+            and feats["mojibake_ratio"] <= 0.05
+            and (method in {"plain_text", "figure_reference"} or feats["has_bbox"] >= 1.0)
+            and (uid not in failed_span_units)
+        )
+        raw_cal_samples.append({"confidence": conf, "correct": unit_correct, "extraction_method": method})
+        cal_cal_samples.append({"confidence": cal_conf, "correct": unit_correct, "extraction_method": method})
+        compact_pairs.append([round(conf, 4), round(cal_conf, 4), 1 if unit_correct else 0, method])
+
     total = max(len(confs), 1)
+    raw_cal_sum = compute_calibration_summary(raw_cal_samples, num_bins=10)
+    cal_cal_sum = compute_calibration_summary(cal_cal_samples, num_bins=10)
     return {
         "unit_count": len(confs),
         "evidence_unit_schema_completeness": round(complete / total, 4),
         "avg_extraction_confidence": round(sum(confs) / total, 4),
+        "avg_calibrated_confidence": round(sum(cal_confs) / total, 4),
         "low_confidence_unit_rate": round(low_conf / total, 4),
+        "extraction_ece": raw_cal_sum["ece"],
+        "extraction_brier_score": raw_cal_sum["brier_score"],
+        "calibrated_extraction_ece": cal_cal_sum["ece"],
+        "calibrated_extraction_brier_score": cal_cal_sum["brier_score"],
+        "overconfidence_gap": raw_cal_sum["overconfidence_gap"],
         "extraction_methods": dict(sorted(methods.items())),
+        "calibration_pairs": compact_pairs,
     }
 
 
@@ -914,11 +982,31 @@ def aggregate_six_group_records(
         "entity_numeric_coverage": _safe_mean([r["retrieval"]["entity_numeric_coverage"] for r in recs]),
     }
 
-    # Group 2 — Extraction
+    # Group 2 — Extraction (incl. pooled live EvidenceUnit ECE & Brier Score calibration)
+    pooled_raw_cal: list[dict[str, Any]] = []
+    pooled_cal_cal: list[dict[str, Any]] = []
+    for r in recs:
+        ext = r.get("extraction") or {}
+        for pair in ext.get("calibration_pairs") or []:
+            if isinstance(pair, (list, tuple)) and len(pair) >= 4:
+                pooled_raw_cal.append({"confidence": pair[0], "correct": bool(pair[2]), "extraction_method": pair[3]})
+                pooled_cal_cal.append({"confidence": pair[1], "correct": bool(pair[2]), "extraction_method": pair[3]})
+    pooled_raw_sum = compute_calibration_summary(pooled_raw_cal, num_bins=10)
+    pooled_cal_sum = compute_calibration_summary(pooled_cal_cal, num_bins=10)
+
     extraction_agg: dict[str, Any] = {
         "live_evidence_unit_schema_completeness": _safe_mean([r["extraction"]["evidence_unit_schema_completeness"] for r in recs]),
         "live_avg_extraction_confidence": _safe_mean([r["extraction"]["avg_extraction_confidence"] for r in recs]),
+        "live_avg_calibrated_confidence": _safe_mean([r["extraction"].get("avg_calibrated_confidence", r["extraction"]["avg_extraction_confidence"]) for r in recs]),
         "live_low_confidence_unit_rate": _safe_mean([r["extraction"]["low_confidence_unit_rate"] for r in recs]),
+        "live_calibration_unit_count": pooled_raw_sum["n"],
+        "live_extraction_ece": pooled_raw_sum["ece"],
+        "live_extraction_brier_score": pooled_raw_sum["brier_score"],
+        "live_calibrated_ece": pooled_cal_sum["ece"],
+        "live_calibrated_brier_score": pooled_cal_sum["brier_score"],
+        "live_overconfidence_gap": pooled_raw_sum["overconfidence_gap"],
+        "live_calibrated_overconfidence_gap": pooled_cal_sum["overconfidence_gap"],
+        "live_calibration_by_method": pooled_cal_sum["by_extraction_method"],
     }
     if isinstance(hard_extraction_suite, Mapping):
         extraction_agg["hard_pdf_fixture_suite"] = dict(hard_extraction_suite)

@@ -290,6 +290,19 @@ def normalize_evidence_unit(raw: Mapping[str, Any] | SourceUnit) -> dict[str, An
     return unit.to_dict()
 
 
+def calibrate_evidence_unit(
+    raw: Mapping[str, Any] | SourceUnit,
+    *,
+    calibrator: Any | None = None,
+) -> dict[str, Any]:
+    """Normalizes and applies Phase 4b Platt + quality-signal confidence calibration idempotently."""
+    from core.confidence_calibration import DEFAULT_CONFIDENCE_CALIBRATOR
+
+    norm = normalize_evidence_unit(raw)
+    cal = calibrator or DEFAULT_CONFIDENCE_CALIBRATOR
+    return cal.calibrate_unit(norm, inplace=False)
+
+
 class EvidenceSpan:
     """A verified quotation extracted by the Reader/Summarizer with offset tracking.
     Flexible constructor supporting unit_id, source_unit_id, quote, text, and optional id.

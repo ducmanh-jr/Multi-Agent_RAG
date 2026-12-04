@@ -551,8 +551,16 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
             g["4_reasoning"], g["5_abstention"], g["6_latency_token"],
         )
         hard_ext = g2.get("hard_pdf_fixture_suite")
+        _hard_metric_keys = (
+            "two_col_order_accuracy",
+            "multilevel_table_cell_recall",
+            "cross_page_stitch_accuracy",
+            "equation_recovery_rate",
+            "chart_and_diagram_accuracy",
+            "evidence_unit_schema_completeness",
+        )
         hard_str = (
-            f"{sum(v for k, v in hard_ext.items() if k != 'total_extracted_units') / 6.0 * 100:.1f}%"
+            f"{sum(float(hard_ext.get(k, 0.0)) for k in _hard_metric_keys) / 6.0 * 100:.1f}%"
             if isinstance(hard_ext, Mapping)
             else "—"
         )
@@ -592,13 +600,35 @@ def render_markdown_report(report: Mapping[str, Any]) -> str:
     if isinstance(hard_suite, Mapping):
         lines.extend([
             "",
-            "## 2. Nhóm 2 — Extraction Hard-PDF Benchmark (5 Họ Tài liệu Khó)",
+            "## 2. Nhóm 2 — Extraction Hard-PDF Benchmark & Calibration (ECE / Brier)",
             "",
             "| Chỉ số Extraction | Điểm |",
             "| :--- | ---: |",
         ])
         for k, v in hard_suite.items():
-            lines.append(f"| `{k}` | {v} |")
+            if k == "confidence_calibration" and isinstance(v, Mapping):
+                lines.append(f"| `calibration_raw_ece -> calibrated_ece` | {v.get('raw_ece')} → {v.get('calibrated_ece')} (Δ={v.get('ece_reduction')}) |")
+                lines.append(f"| `calibration_raw_brier -> calibrated_brier` | {v.get('raw_brier_score')} → {v.get('calibrated_brier_score')} (Δ={v.get('brier_reduction')}) |")
+                lines.append(f"| `calibration_samples` | {v.get('n_samples')} |")
+            else:
+                lines.append(f"| `{k}` | {v} |")
+
+        # Live EvidenceUnit Calibration table across evaluated configs
+        lines.extend([
+            "",
+            "### Hiệu chuẩn `EvidenceUnit.confidence` trên Tập Thực nghiệm (Live Units)",
+            "",
+            "| Cấu hình | Số Unit | Raw ECE → Calibrated ECE | Raw Brier → Calibrated Brier | Overconfidence Gap (Raw → Cal) |",
+            "| :--- | ---: | :---: | :---: | :---: |",
+        ])
+        for cid, cfg in configs.items():
+            g2 = cfg["summary"]["groups"]["2_extraction"]
+            lines.append(
+                f"| `{cid}` | {g2.get('live_calibration_unit_count', 0)} "
+                f"| {g2.get('live_extraction_ece', 0.0):.4f} → {g2.get('live_calibrated_ece', 0.0):.4f} "
+                f"| {g2.get('live_extraction_brier_score', 0.0):.4f} → {g2.get('live_calibrated_brier_score', 0.0):.4f} "
+                f"| {g2.get('live_overconfidence_gap', 0.0):+.4f} → {g2.get('live_calibrated_overconfidence_gap', 0.0):+.4f} |"
+            )
 
     # 5-State VerificationStatus Confusion Matrix per config
     lines.extend(["", "## 3. Nhóm 3 — Ma trận Nhầm lẫn 5 Trạng thái `VerificationStatus`"])
