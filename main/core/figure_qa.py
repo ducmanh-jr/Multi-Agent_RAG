@@ -672,14 +672,19 @@ def draft_visual_answer(state: AgentState, mode: str | None = None) -> dict:
             claims = [c for c in claims if not set(c.get("evidence_ids") or []).issubset(extra_span_ids)]
 
     final_answer = synthesized or "\n\n".join(blocks)
-    num_loop_m = re.search(r"(\s*[+,;]\s*\d+(?:[.,]\d+)?)\1{4,}", final_answer)
-    if num_loop_m:
-        prefix = final_answer[: num_loop_m.start()].rstrip()
-        if prefix.count("(") > prefix.count(")"):
-            last_open = prefix.rfind("(")
-            if last_open >= 10:
-                prefix = prefix[:last_open].rstrip()
-        final_answer = prefix
+    try:
+        from agents.agent3_summarizer.components.prose_style import sanitize_answer_prose
+
+        final_answer = sanitize_answer_prose(final_answer)
+    except Exception:
+        num_loop_m = re.search(r"(\s*[+,;]\s*\d+(?:[.,]\d+)?)\1{4,}", final_answer)
+        if num_loop_m:
+            prefix = final_answer[: num_loop_m.start()].rstrip()
+            if prefix.count("(") > prefix.count(")"):
+                last_open = prefix.rfind("(")
+                if last_open >= 10:
+                    prefix = prefix[:last_open].rstrip()
+            final_answer = prefix
     return {
         "answer": final_answer, "claims": claims, "evidence_spans": spans,
         "critic_action": "approve", "answer_status": "CLARIFICATION_NEEDED" if context["status"] == "ambiguous" else "FIGURE_RESPONSE",
@@ -896,10 +901,25 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
         figures = [f for f in figures if _illustrates_answer(f, spans, terms)][:1]
     if not figures:
         return result
-    attachments = [
-        {key: f[key] for key in ("figure_id", "source_path", "page_no", "caption", "label", "bbox", "caption_bbox") if key in f}
-        for f in figures
-    ]
+    drift_note = ""
+    try:
+        from utils.number_drift import detect_number_drift
+
+        drift = detect_number_drift(state.get("query", ""), state.get("evidence_spans") or [])
+        if drift.get("has_drift"):
+            src_n = ", ".join(drift.get("replaced_from_source") or [])
+            qry_n = ", ".join(drift.get("added_in_query") or [])
+            drift_note = f" (Lưu ý: số liệu trên hình gốc là {src_n}; lời giải bên dưới tính theo {qry_n}.)"
+    except Exception:
+        drift_note = ""
+
+    attachments = []
+    for f in figures:
+        item = {key: f[key] for key in ("figure_id", "source_path", "page_no", "caption", "label", "bbox", "caption_bbox") if key in f}
+        if drift_note:
+            base_cap = item.get("caption") or item.get("label") or "Hình minh họa từ tài liệu gốc"
+            item["caption"] = f"{base_cap}{drift_note}".strip()
+        attachments.append(item)
     return {**result, "reasoning_trace": [*(result.get("reasoning_trace") or []),
                                           {"node": "writer_node", "action": "answer_figures", "figures": attachments}]}
 

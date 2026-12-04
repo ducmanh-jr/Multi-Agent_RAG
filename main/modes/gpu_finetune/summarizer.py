@@ -309,6 +309,21 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
         context_str, included = pack_context_by_token_budget(ordered_units, max_tokens=3000)
         included_by_id = {u.get("id"): u for u in included if isinstance(u, dict) and u.get("id")}
 
+        drift_note = ""
+        try:
+            from utils.number_drift import detect_number_drift
+
+            drift_info = detect_number_drift(effective_q, included or ordered_units)
+            if drift_info.get("has_drift"):
+                src_nums = ", ".join(drift_info.get("replaced_from_source") or []) or "source values"
+                qry_nums = ", ".join(drift_info.get("added_in_query") or []) or "query values"
+                drift_note = (
+                    f"[NUMBER_DRIFT_NOTICE]: Source problem uses ({src_nums}) while user query uses ({qry_nums}). "
+                    "Acknowledge the numeric difference explicitly and solve using the user's values (you may use [SYMPY]...[/SYMPY])."
+                )
+        except Exception:
+            drift_note = ""
+
         current_answer = ""
         current_claims: list = []
         claims, refined_spans = [], []
@@ -329,7 +344,7 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                 if ans_lang == "en"
                 else "Viết 'answer' và toàn bộ 'claims' bằng tiếng Việt; chép nguyên văn 'evidence_spans[].quote' từ đoạn nguồn."
             )
-            feedback = "\n\n".join(part for part in (revision, last_critic_feedback) if part)
+            feedback = "\n\n".join(part for part in (revision, drift_note, last_critic_feedback) if part)
             gen_prompt = f"User Question: {effective_q}\nLanguage requirement: {lang_hint}\n\n"
             if feedback:
                 gen_prompt += f"[Previous Critic Feedback to Address]:\n{feedback}\n\n"
@@ -355,6 +370,18 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                     gen_status = raw_status
                 gen_out = SummarizerGeneratorOutput.from_dict(gen_dict, default_query=effective_q)
                 current_answer = gen_out.answer
+                try:
+                    from utils.sympy_solver import resolve_sympy_blocks
+
+                    current_answer, _sympy_results = resolve_sympy_blocks(current_answer)
+                except Exception:
+                    pass
+                try:
+                    from agents.agent3_summarizer.components.prose_style import sanitize_answer_prose
+
+                    current_answer = sanitize_answer_prose(current_answer)
+                except Exception:
+                    pass
                 current_claims = gen_out.claims
                 current_spans_raw = gen_out.evidence_spans
             except Exception as e:

@@ -104,6 +104,18 @@ YÊU CẦU TRẢ VỀ ĐÚNG ĐỊNH DẠNG JSON:
         claims = bind_summary_claims(raw_claims or [s["quote"] for s in evidence_spans], evidence_spans)
         if not claims:
             return self.cpu_engine.run(state)
+        try:
+            from utils.sympy_solver import resolve_sympy_blocks
+
+            answer, _sympy_results = resolve_sympy_blocks(answer)
+        except Exception:
+            pass
+        try:
+            from agents.agent3_summarizer.components.prose_style import sanitize_answer_prose
+
+            answer = sanitize_answer_prose(answer)
+        except Exception:
+            pass
         answer = ensure_inline_citations(answer, source_units, evidence_spans)
 
         trace = self.log_action(
