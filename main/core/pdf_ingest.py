@@ -145,13 +145,127 @@ foreach ($item in $engines) {
 """
 
 
+def _canonical_ocr_method(engine: str) -> str:
+    eng = str(engine or "").strip().lower()
+    if "tesseract" in eng:
+        return "ocr_tesseract"
+    if "win" in eng:
+        return "ocr_windows_winrt"
+    if "rapid" in eng:
+        return "ocr_rapidocr"
+    return "ocr_fallback"
+
+
+def calibrate_ocr_confidence(
+    text: str,
+    lines: list[dict[str, Any]] | None = None,
+    engine: str = "",
+    raw_scores: list[float] | None = None,
+) -> float:
+    """
+    Calibrates OCR extraction confidence in [0.0, 0.96] by combining real per-line engine
+    scores (when available, e.g. RapidOCR) with lexical cleanliness (ratio of valid
+    alphanumeric/Vietnamese/math characters vs garbled symbol noise) and text density.
+    """
+    clean = (text or "").strip()
+    if not clean:
+        return 0.0
+
+    non_ws = [ch for ch in clean if not ch.isspace()]
+    if not non_ws:
+        return 0.0
+
+    valid_char_re = re.compile(r"[A-Za-z0-9À-ỹ.,;:?!()%+\-*/=<>≤≥≠±×·'\"\[\]{}\\|/_@#&]", re.UNICODE)
+    valid_count = sum(1 for ch in non_ws if valid_char_re.match(ch))
+    char_ratio = valid_count / float(len(non_ws))
+
+    tokens = re.findall(r"\S+", clean)
+    sane_tokens = sum(
+        1 for tok in tokens
+        if re.search(r"[A-Za-z0-9À-ỹ]", tok) and (len(tok) <= 28 or "/" in tok or "_" in tok or "-" in tok)
+    )
+    tok_ratio = sane_tokens / float(max(len(tokens), 1))
+
+    # Penalize ultra-short 1-5 char fragments or heavily garbled OCR
+    density_factor = 1.0 if len(non_ws) >= 24 else (0.72 + 0.28 * (len(non_ws) / 24.0))
+    lexical_score = (0.60 * char_ratio + 0.40 * tok_ratio) * density_factor
+    if char_ratio < 0.65:
+        lexical_score *= 0.65
+
+    valid_raw = [
+        max(0.0, min(1.0, float(s)))
+        for s in (raw_scores or [])
+        if isinstance(s, (int, float)) and s == s
+    ]
+    if valid_raw:
+        engine_mean = sum(valid_raw) / float(len(valid_raw))
+        blended = 0.65 * engine_mean + 0.35 * lexical_score
+    else:
+        eng_l = str(engine or "").lower()
+        base = 0.90 if ("tesseract" in eng_l or "windows" in eng_l) else 0.84
+        blended = base * lexical_score
+
+    return round(max(0.15, min(0.96, blended)), 4)
+
+
+def _sort_ocr_lines_column_aware(lines: list[dict[str, Any]], page_width: float) -> list[dict[str, Any]]:
+    """Sorts OCR lines in 2-column band-aware order when a genuine 2-column scanned layout is detected."""
+    if len(lines) < 6 or page_width <= 0:
+        return lines
+    mid_x = page_width * 0.5
+    left_l: list[dict[str, Any]] = []
+    right_l: list[dict[str, Any]] = []
+    span_l: list[dict[str, Any]] = []
+    for ln in lines:
+        b = ln.get("bbox")
+        if not isinstance(b, (list, tuple)) or len(b) < 4:
+            span_l.append(ln)
+            continue
+        x0, y0, x1, y1 = float(b[0]), float(b[1]), float(b[2]), float(b[3])
+        if (x1 - x0) > page_width * 0.58 or (x0 < mid_x * 0.85 and x1 > mid_x * 1.15):
+            span_l.append(ln)
+        elif x1 <= mid_x * 1.06:
+            left_l.append(ln)
+        elif x0 >= mid_x * 0.94:
+            right_l.append(ln)
+        else:
+            span_l.append(ln)
+    if len(left_l) < 3 or len(right_l) < 3:
+        return lines
+    span_l.sort(key=lambda item: float((item.get("bbox") or [0, 0, 0, 0])[1]))
+    left_l.sort(key=lambda item: (float((item.get("bbox") or [0, 0, 0, 0])[1]), float((item.get("bbox") or [0, 0, 0, 0])[0])))
+    right_l.sort(key=lambda item: (float((item.get("bbox") or [0, 0, 0, 0])[1]), float((item.get("bbox") or [0, 0, 0, 0])[0])))
+    col_top = min(float(left_l[0]["bbox"][1]), float(right_l[0]["bbox"][1]))
+    col_bot = max(float(left_l[-1]["bbox"][3]), float(right_l[-1]["bbox"][3]))
+    headers = [s for s in span_l if float((s.get("bbox") or [0, 0, 0, 0])[3]) <= col_top + 10.0]
+    footers = [s for s in span_l if float((s.get("bbox") or [0, 0, 0, 0])[1]) >= col_bot - 10.0]
+    mids = [s for s in span_l if s not in headers and s not in footers]
+    if not mids:
+        return headers + left_l + right_l + footers
+    ordered = list(headers)
+    prev_y = -1e9
+    for mid in mids:
+        my0 = float((mid.get("bbox") or [0, 0, 0, 0])[1])
+        my1 = float((mid.get("bbox") or [0, 0, 0, 0])[3])
+        band_l = [l for l in left_l if prev_y <= float(l["bbox"][1]) < my0]
+        band_r = [r for r in right_l if prev_y <= float(r["bbox"][1]) < my0]
+        ordered.extend(band_l + band_r)
+        ordered.append(mid)
+        prev_y = my1
+    ordered.extend([l for l in left_l if float(l["bbox"][1]) >= prev_y])
+    ordered.extend([r for r in right_l if float(r["bbox"][1]) >= prev_y])
+    ordered.extend(footers)
+    return ordered
+
+
 def run_bilingual_ocr_on_png(png_bytes: bytes) -> dict[str, Any]:
     """
-    Runs local bilingual OCR (VI + EN) on PNG bytes, returning:
-      `{"engine": str, "text": str, "lines": [{"text": str, "bbox": [x0, y0, x1, y1]}], "width": int, "height": int}`
+    Runs local bilingual OCR (VI + EN) on PNG bytes with Tesseract -> Windows WinRT -> RapidOCR
+    fallback chain, returning:
+      `{"engine": str, "text": str, "lines": [...], "line_confidences": [...], "width": int, "height": int}`
     """
     if not png_bytes or not png_bytes.startswith(b"\x89PNG\r\n\x1a\n"):
-        return {"engine": "", "text": "", "lines": [], "width": 0, "height": 0}
+        return {"engine": "", "text": "", "lines": [], "line_confidences": [], "width": 0, "height": 0}
 
     width = int.from_bytes(png_bytes[16:20], "big")
     height = int.from_bytes(png_bytes[20:24], "big")
@@ -183,6 +297,7 @@ def run_bilingual_ocr_on_png(png_bytes: bytes) -> dict[str, Any]:
                         "engine": f"tesseract:{lang_arg}",
                         "text": "\n".join(l["text"] for l in lines)[:4000],
                         "lines": lines,
+                        "line_confidences": [],
                         "width": width,
                         "height": height,
                     }
@@ -220,13 +335,31 @@ def run_bilingual_ocr_on_png(png_bytes: bytes) -> dict[str, Any]:
                         "engine": "windows-ocr",
                         "text": "\n".join(l["text"] for l in lines)[:4000],
                         "lines": lines,
+                        "line_confidences": [],
                         "width": int(parsed.get("width") or width),
                         "height": int(parsed.get("height") or height),
                     }
         except Exception as exc:
             logger.debug("[PDFIngest] Windows OCR skipped: %s", exc)
 
-    return {"engine": "", "text": "", "lines": [], "width": width, "height": height}
+    # 3. RapidOCR ONNX fallback (cross-platform Linux/macOS/CI with real per-line bboxes & confidences)
+    try:
+        from core.figure_reader import _recognize_rapidocr_detailed
+
+        rapid = _recognize_rapidocr_detailed(png_bytes)
+        if rapid.get("text"):
+            return {
+                "engine": "rapidocr",
+                "text": str(rapid["text"])[:4000],
+                "lines": list(rapid.get("lines") or []),
+                "line_confidences": list(rapid.get("line_confidences") or []),
+                "width": int(rapid.get("width") or width),
+                "height": int(rapid.get("height") or height),
+            }
+    except Exception as exc:
+        logger.debug("[PDFIngest] RapidOCR fallback skipped: %s", exc)
+
+    return {"engine": "", "text": "", "lines": [], "line_confidences": [], "width": width, "height": height}
 
 
 def get_cached_page_ocr(doc_sha256: str, page_no: int) -> dict[str, Any] | None:
@@ -235,7 +368,7 @@ def get_cached_page_ocr(doc_sha256: str, page_no: int) -> dict[str, Any] | None:
 
 
 def ocr_pdf_page_if_needed(page: fitz.Page, *, doc_sha256: str, page_no: int) -> dict[str, Any]:
-    """Renders a scanned/image-only PDF page at ~180 DPI and runs cached bilingual OCR."""
+    """Renders a scanned/image-only PDF page at ~180 DPI and runs cached calibrated bilingual OCR."""
     cache_key = f"{doc_sha256}:p{page_no}"
     with _INGEST_LOCK:
         if cache_key in _SCAN_OCR_CACHE:
@@ -264,10 +397,23 @@ def ocr_pdf_page_if_needed(page: fitz.Page, *, doc_sha256: str, page_no: int) ->
             (float(b[3]) / px_h) * vis_rect.height,
         )
         unrot_box = (vis_box * derot) & unrot_bounds
-        mapped_lines.append({
+        entry_ln: dict[str, Any] = {
             "text": ln["text"],
             "bbox": [round(float(v), 2) for v in unrot_box],
-        })
+        }
+        if "confidence" in ln and ln["confidence"] is not None:
+            entry_ln["confidence"] = ln["confidence"]
+        mapped_lines.append(entry_ln)
+
+    # Sort OCR lines column-aware on 2-column scanned pages
+    if mapped_lines:
+        mapped_lines = _sort_ocr_lines_column_aware(mapped_lines, float(unrot_bounds.width))
+
+    ordered_text = (
+        "\n".join(l["text"] for l in mapped_lines)[:4000]
+        if mapped_lines
+        else str(ocr_res.get("text") or "")
+    )
 
     union_bbox = [round(float(v), 2) for v in unrot_bounds]
     if mapped_lines:
@@ -278,12 +424,24 @@ def ocr_pdf_page_if_needed(page: fitz.Page, *, doc_sha256: str, page_no: int) ->
         if ux1 > ux0 and uy1 > uy0:
             union_bbox = [round(ux0, 2), round(uy0, 2), round(ux1, 2), round(uy1, 2)]
 
+    raw_scores = list(ocr_res.get("line_confidences") or [])
+    if not raw_scores:
+        raw_scores = [l["confidence"] for l in mapped_lines if isinstance(l.get("confidence"), (int, float))]
+    engine_name = str(ocr_res.get("engine") or "")
+    calibrated_conf = calibrate_ocr_confidence(
+        ordered_text,
+        mapped_lines,
+        engine=engine_name,
+        raw_scores=raw_scores or None,
+    )
+
     out = {
-        "engine": ocr_res.get("engine", ""),
-        "text": ocr_res.get("text", ""),
+        "engine": engine_name,
+        "extraction_method": _canonical_ocr_method(engine_name),
+        "text": ordered_text,
         "lines": mapped_lines,
         "bbox": union_bbox,
-        "confidence": 0.9 if ocr_res.get("text") else 0.0,
+        "confidence": calibrated_conf,
     }
     with _INGEST_LOCK:
         if len(_SCAN_OCR_CACHE) >= _MAX_CACHE:
@@ -411,6 +569,31 @@ def extract_page_equations_2d(
         return []
 
     line_items.sort(key=lambda item: (round(item["bbox"][1], 1), item["bbox"][0]))
+
+    # Detect 2-column page layout so left-column & right-column equations at the same Y never bleed together
+    mid_x = page_w * 0.5
+    left_zone_cnt = sum(
+        1 for it in line_items
+        if (it["bbox"][2] - it["bbox"][0]) <= page_w * 0.56 and it["bbox"][2] <= mid_x + 12.0
+    )
+    right_zone_cnt = sum(
+        1 for it in line_items
+        if (it["bbox"][2] - it["bbox"][0]) <= page_w * 0.56 and it["bbox"][0] >= mid_x - 12.0
+    )
+    is_two_col = page_w > 0 and left_zone_cnt >= 3 and right_zone_cnt >= 3
+    for it in line_items:
+        bx0_i, _, bx1_i, _ = it["bbox"]
+        if not is_two_col:
+            it["col_zone"] = "span"
+        elif (bx1_i - bx0_i) > page_w * 0.56 or (bx0_i < mid_x * 0.85 and bx1_i > mid_x * 1.15):
+            it["col_zone"] = "span"
+        elif bx1_i <= mid_x + 12.0:
+            it["col_zone"] = "left"
+        elif bx0_i >= mid_x - 12.0:
+            it["col_zone"] = "right"
+        else:
+            it["col_zone"] = "span"
+
     raw_bars = _extract_horizontal_fraction_bars(page, derot)
     # Exclude booktabs / table horizontal rules: clusters of 2+ wide bars (>= 70pt) sharing aligned x0..x1.
     table_rule_idxs: set[int] = set()
@@ -438,10 +621,23 @@ def extract_page_equations_2d(
     for bx0, by0, bx1, by1 in bars:
         bar_w = bx1 - bx0
         bar_mid_y = 0.5 * (by0 + by1)
+        if not is_two_col:
+            bar_zone = "span"
+        elif bx1 <= mid_x + 12.0:
+            bar_zone = "left"
+        elif bx0 >= mid_x - 12.0:
+            bar_zone = "right"
+        else:
+            bar_zone = "span"
+
+        def _same_bar_zone(it_obj: dict[str, Any]) -> bool:
+            return (not is_two_col) or bar_zone == "span" or it_obj["col_zone"] == bar_zone
+
         top_min_gap = -4.5 if bar_w <= 80.0 else -2.0
         num_idxs = [
             idx for idx, it in enumerate(line_items)
             if idx not in consumed_indices
+            and _same_bar_zone(it)
             and top_min_gap <= (by0 - it["bbox"][3]) <= 18.0
             and _horizontal_overlap(it["bbox"][0], it["bbox"][2], bx0 - 4.0, bx1 + 4.0) >= 2.0
             and (it["bbox"][2] - it["bbox"][0]) <= bar_w + 40.0
@@ -449,6 +645,7 @@ def extract_page_equations_2d(
         den_idxs = [
             idx for idx, it in enumerate(line_items)
             if idx not in consumed_indices
+            and _same_bar_zone(it)
             and top_min_gap <= (it["bbox"][1] - by1) <= 18.0
             and _horizontal_overlap(it["bbox"][0], it["bbox"][2], bx0 - 4.0, bx1 + 4.0) >= 2.0
             and (it["bbox"][2] - it["bbox"][0]) <= bar_w + 40.0
@@ -459,10 +656,11 @@ def extract_page_equations_2d(
         band_y0 = min(line_items[i]["bbox"][1] for i in num_idxs) - 4.0
         band_y1 = max(line_items[i]["bbox"][3] for i in den_idxs) + 4.0
 
-        # Attach LHS (e.g. 'y =') to the left and RHS / equation tag '(1)' to the right on the same midline
+        # Attach LHS (e.g. 'y =') to the left and RHS / equation tag '(1)' to the right within the same column
         lhs_idxs = [
             idx for idx, it in enumerate(line_items)
             if idx not in consumed_indices
+            and _same_bar_zone(it)
             and idx not in num_idxs
             and idx not in den_idxs
             and it["bbox"][2] <= bx0 + 6.0
@@ -473,6 +671,7 @@ def extract_page_equations_2d(
         rhs_idxs = [
             idx for idx, it in enumerate(line_items)
             if idx not in consumed_indices
+            and _same_bar_zone(it)
             and idx not in num_idxs
             and idx not in den_idxs
             and it["bbox"][0] >= bx1 - 6.0
@@ -520,14 +719,23 @@ def extract_page_equations_2d(
         uy1 = max([by1] + [line_items[i]["bbox"][3] for i in all_frac_idxs])
         eq_bbox = [round(ux0, 2), round(uy0, 2), round(ux1, 2), round(uy1, 2)]
 
-        # Find adjacent variable definition / domain constraint sentences (immediately before/after band)
-        var_defs, dom_constraints, ctx_lines = _collect_equation_context(line_items, min(all_frac_idxs), max(all_frac_idxs), readable_eq)
+        # Find adjacent variable definition / domain constraint sentences within the same column
+        if is_two_col and bar_zone in {"left", "right"}:
+            col_indices = [k for k, it in enumerate(line_items) if it["col_zone"] == bar_zone]
+            col_items = [line_items[k] for k in col_indices]
+            local_pos = [col_indices.index(i) for i in all_frac_idxs if i in col_indices]
+            var_defs, dom_constraints, ctx_lines = _collect_equation_context(
+                col_items, min(local_pos), max(local_pos), readable_eq
+            ) if local_pos else ({}, [], [])
+        else:
+            var_defs, dom_constraints, ctx_lines = _collect_equation_context(line_items, min(all_frac_idxs), max(all_frac_idxs), readable_eq)
         consumed_indices.update(all_frac_idxs)
 
         body = " ".join(dict.fromkeys([readable_eq, f"LaTeX: ${latex_expr}$", *ctx_lines])).strip()
         sig = re.sub(r"\s+", "", latex_expr.lower())
         seen_sigs.add(sig)
         cid = f"{doc_title}_p{page_no}_eq{len(eq_chunks) + 1}"
+        eq_conf = 0.94 if eq_num else 0.90
         eq_chunks.append({
             "id": cid,
             "chunk_id": cid,
@@ -555,6 +763,8 @@ def extract_page_equations_2d(
                 "verified_fraction": bool(num_text and den_text),
             },
             "equation_metadata": {
+                "extraction_method": "equation_2d_vector",
+                "confidence": eq_conf,
                 "equation_number": eq_num,
                 "latex": latex_expr,
                 "numerator": num_text,
@@ -567,121 +777,145 @@ def extract_page_equations_2d(
             "source_path": resolved,
             "is_selected_pdf": True,
             "unit_type": "equation",
+            "extraction_method": "equation_2d_vector",
+            "confidence": eq_conf,
             "section_title": section_title,
         })
 
-    # --- Pass 2: Reconstruct 2D Display Equation Bands & Inline Equations ---
-    left_margin = min((it["bbox"][0] for it in line_items), default=72.0)
-    idx = 0
-    n_lines = len(line_items)
-    while idx < n_lines:
-        if idx in consumed_indices:
-            idx += 1
-            continue
-        it = line_items[idx]
-        txt = it["text"]
-        w_line = it["bbox"][2] - it["bbox"][0]
-        is_indented_display = (it["bbox"][0] >= left_margin + 22.0) and (w_line < page_w * 0.76)
-        looks_eq = _looks_like_equation_fragment(txt, is_indented=is_indented_display)
-        if not looks_eq:
-            idx += 1
-            continue
+    # --- Pass 2: Reconstruct 2D Display Equation Bands & Inline Equations (Column-Aware) ---
+    zone_groups: list[tuple[str, list[int]]] = (
+        [
+            ("span", [k for k, it in enumerate(line_items) if it["col_zone"] == "span"]),
+            ("left", [k for k, it in enumerate(line_items) if it["col_zone"] == "left"]),
+            ("right", [k for k, it in enumerate(line_items) if it["col_zone"] == "right"]),
+        ]
+        if is_two_col
+        else [("all", list(range(len(line_items))))]
+    )
 
-        # Cluster horizontally/vertically belonging fragments in the same display equation band
-        band_idxs = [idx]
-        band_x0, band_y0, band_x1, band_y1 = it["bbox"]
-        band_max_x = band_x1
-        base_size = it["size"]
-        j = idx + 1
-        while j < n_lines:
-            if j in consumed_indices:
-                j += 1
+    for zone_name, z_indices in zone_groups:
+        if not z_indices:
+            continue
+        zone_items = [line_items[k] for k in z_indices]
+        zone_w = (mid_x if zone_name in {"left", "right"} else page_w)
+        left_margin = min((it["bbox"][0] for it in zone_items), default=72.0)
+        z_idx = 0
+        n_z = len(z_indices)
+        while z_idx < n_z:
+            orig_idx = z_indices[z_idx]
+            if orig_idx in consumed_indices:
+                z_idx += 1
                 continue
-            cand = line_items[j]
-            cx0, cy0, cx1, cy1 = cand["bbox"]
-            cw = cx1 - cx0
-            ct = cand["text"]
-            v_gap = cy0 - band_y1
-            if v_gap > 14.0:
-                break
-            # Stop if `cand` is a full-width prose paragraph
-            if cw >= page_w * 0.74 and cx0 <= left_margin + 15.0 and not _EQ_NUM_TAG_RE.match(ct):
-                break
-            # Stop if `cand` starts a brand-new display equation back on the left with its own primary '=' / '←'
-            has_primary_rel = bool(re.search(r"[A-Za-zΑ-Ωα-ω0-9_)\]}]\s*(?:=|←|:=|≈)\s*", ct))
-            if (
-                v_gap >= 2.0
-                and cx0 < band_max_x - 55.0
-                and has_primary_rel
-                and not _EQ_NUM_TAG_RE.match(ct)
-            ):
-                break
-            # Accept into band if vertically overlapping OR subscript/limit (smaller font or short limit like t>=0) OR continuation to the right
-            is_sub_or_limit = (cand["size"] < base_size * 0.92) or (len(ct) <= 18 and any(c in ct for c in "≥≤=0123456789ijktnπ"))
-            is_right_continuation = cx0 >= band_x0 + 18.0
-            if v_gap <= 3.0 or is_sub_or_limit or is_right_continuation or _EQ_NUM_TAG_RE.match(ct):
-                band_idxs.append(j)
-                band_x0 = min(band_x0, cx0)
-                band_y0 = min(band_y0, cy0)
-                band_x1 = max(band_x1, cx1)
-                band_y1 = max(band_y1, cy1)
-                band_max_x = max(band_max_x, cx1)
-                j += 1
-            else:
-                break
+            it = line_items[orig_idx]
+            txt = it["text"]
+            w_line = it["bbox"][2] - it["bbox"][0]
+            is_indented_display = (it["bbox"][0] >= left_margin + 18.0) and (w_line < zone_w * 0.80)
+            looks_eq = _looks_like_equation_fragment(txt, is_indented=is_indented_display)
+            if not looks_eq:
+                z_idx += 1
+                continue
 
-        assembled_eq, latex_eq, eq_num, components = _assemble_band_equation(
-            [line_items[k] for k in band_idxs]
-        )
-        if _is_meaningful_equation(assembled_eq):
-            norm_sig = re.sub(r"\s+", "", assembled_eq.lower())
-            if norm_sig not in seen_sigs:
-                seen_sigs.add(norm_sig)
-                var_defs, dom_constraints, ctx_lines = _collect_equation_context(
-                    line_items, min(band_idxs), max(band_idxs), assembled_eq
-                )
-                body_parts = [assembled_eq, *ctx_lines]
-                body = " ".join(dict.fromkeys(p for p in body_parts if p)).strip()
-                eq_bbox = [round(band_x0, 2), round(band_y0, 2), round(band_x1, 2), round(band_y1, 2)]
-                cid = f"{doc_title}_p{page_no}_eq{len(eq_chunks) + 1}"
-                eq_chunks.append({
-                    "id": cid,
-                    "chunk_id": cid,
-                    "doc_id": doc_title,
-                    "document_sha256": doc_sha256,
-                    "title": doc_title,
-                    "page_no": page_no,
-                    "page": page_no,
-                    "page_rotation": rotation,
-                    "coordinate_space": "pdf_points_top_left",
-                    "extractor_version": EXTRACTOR_VERSION,
-                    "bbox": eq_bbox,
-                    "text": body,
-                    "raw_text": assembled_eq,
-                    "normalized_text": body,
-                    "content": body,
-                    "equation": assembled_eq,
-                    "latex": latex_eq,
-                    "equation_number": eq_num,
-                    "variable_definitions": var_defs,
-                    "domain_constraints": dom_constraints,
-                    "equation_components": components,
-                    "equation_metadata": {
-                        "equation_number": eq_num,
+            # Cluster horizontally/vertically belonging fragments within this column zone only
+            band_z_idxs = [z_idx]
+            band_x0, band_y0, band_x1, band_y1 = it["bbox"]
+            band_max_x = band_x1
+            base_size = it["size"]
+            j = z_idx + 1
+            while j < n_z:
+                cand_orig = z_indices[j]
+                if cand_orig in consumed_indices:
+                    j += 1
+                    continue
+                cand = line_items[cand_orig]
+                cx0, cy0, cx1, cy1 = cand["bbox"]
+                cw = cx1 - cx0
+                ct = cand["text"]
+                v_gap = cy0 - band_y1
+                if v_gap > 14.0:
+                    break
+                # Stop if `cand` is a full-column / full-width prose paragraph
+                if cw >= zone_w * 0.74 and cx0 <= left_margin + 15.0 and not _EQ_NUM_TAG_RE.match(ct):
+                    break
+                # Stop if `cand` starts a brand-new display equation back on the left with its own primary '=' / '←'
+                has_primary_rel = bool(re.search(r"[A-Za-zΑ-Ωα-ω0-9_)\]}]\s*(?:=|←|:=|≈)\s*", ct))
+                if (
+                    v_gap >= 2.0
+                    and cx0 < band_max_x - 55.0
+                    and has_primary_rel
+                    and not _EQ_NUM_TAG_RE.match(ct)
+                ):
+                    break
+                is_sub_or_limit = (cand["size"] < base_size * 0.92) or (len(ct) <= 18 and any(c in ct for c in "≥≤=0123456789ijktnπ"))
+                is_right_continuation = cx0 >= band_x0 + 18.0
+                if v_gap <= 3.0 or is_sub_or_limit or is_right_continuation or _EQ_NUM_TAG_RE.match(ct):
+                    band_z_idxs.append(j)
+                    band_x0 = min(band_x0, cx0)
+                    band_y0 = min(band_y0, cy0)
+                    band_x1 = max(band_x1, cx1)
+                    band_y1 = max(band_y1, cy1)
+                    band_max_x = max(band_max_x, cx1)
+                    j += 1
+                else:
+                    break
+
+            band_orig_idxs = [z_indices[k] for k in band_z_idxs]
+            assembled_eq, latex_eq, eq_num, components = _assemble_band_equation(
+                [line_items[k] for k in band_orig_idxs]
+            )
+            if _is_meaningful_equation(assembled_eq):
+                norm_sig = re.sub(r"\s+", "", assembled_eq.lower())
+                if norm_sig not in seen_sigs:
+                    seen_sigs.add(norm_sig)
+                    var_defs, dom_constraints, ctx_lines = _collect_equation_context(
+                        zone_items, min(band_z_idxs), max(band_z_idxs), assembled_eq
+                    )
+                    body_parts = [assembled_eq, *ctx_lines]
+                    body = " ".join(dict.fromkeys(p for p in body_parts if p)).strip()
+                    eq_bbox = [round(band_x0, 2), round(band_y0, 2), round(band_x1, 2), round(band_y1, 2)]
+                    cid = f"{doc_title}_p{page_no}_eq{len(eq_chunks) + 1}"
+                    eq_conf = 0.92 if eq_num else 0.86
+                    eq_chunks.append({
+                        "id": cid,
+                        "chunk_id": cid,
+                        "doc_id": doc_title,
+                        "document_sha256": doc_sha256,
+                        "title": doc_title,
+                        "page_no": page_no,
+                        "page": page_no,
+                        "page_rotation": rotation,
+                        "coordinate_space": "pdf_points_top_left",
+                        "extractor_version": EXTRACTOR_VERSION,
+                        "bbox": eq_bbox,
+                        "text": body,
+                        "raw_text": assembled_eq,
+                        "normalized_text": body,
+                        "content": body,
+                        "equation": assembled_eq,
                         "latex": latex_eq,
+                        "equation_number": eq_num,
                         "variable_definitions": var_defs,
                         "domain_constraints": dom_constraints,
-                        **components,
-                    },
-                    "sentences": [assembled_eq, *ctx_lines],
-                    "source_path": resolved,
-                    "is_selected_pdf": True,
-                    "unit_type": "equation",
-                    "section_title": section_title,
-                })
-                consumed_indices.update(band_idxs)
+                        "equation_components": components,
+                        "equation_metadata": {
+                            "extraction_method": "equation_2d_vector",
+                            "confidence": eq_conf,
+                            "equation_number": eq_num,
+                            "latex": latex_eq,
+                            "variable_definitions": var_defs,
+                            "domain_constraints": dom_constraints,
+                            **components,
+                        },
+                        "sentences": [assembled_eq, *ctx_lines],
+                        "source_path": resolved,
+                        "is_selected_pdf": True,
+                        "unit_type": "equation",
+                        "extraction_method": "equation_2d_vector",
+                        "confidence": eq_conf,
+                        "section_title": section_title,
+                    })
+                    consumed_indices.update(band_orig_idxs)
 
-        idx = max(idx + 1, j)
+            z_idx = max(z_idx + 1, j)
 
     return eq_chunks
 
@@ -979,18 +1213,16 @@ def _materialize_table_entries(
     return entries
 
 
-def _extract_page_table_entries_robust(
+def _extract_page_table_entries_tagged(
     page: fitz.Page,
     derot: fitz.Matrix | None = None,
-) -> list[tuple[list[float], list[list[str]]]]:
+) -> list[tuple[list[float], list[list[str]], str]]:
     """
-    Extracts `(bbox, cleaned_rows)` tables consistently across PyMuPDF 1.24-1.27 and
-    PyMuPDF 1.28+/2.0 (where ONNX `use_layout=True` can drop/alter compact or headerless
-    vector-bordered tables).
-
-    CRITICAL: PyMuPDF's `find_tables()` clears module-global `CHARS` on every call, so we
-    hold `_INGEST_LOCK` and materialize `tab.extract()` immediately after EACH pass before
-    running any second pass.
+    Extracts `(bbox, cleaned_rows, extraction_method)` tables consistently across PyMuPDF 1.24-1.27
+    and PyMuPDF 1.28+/2.0, tagging each table with its canonical extraction backend:
+      - `table_vector_grid` (classic lines-based vector grid)
+      - `table_booktabs` (LaTeX horizontal-rule booktabs with \\cmidrule support)
+      - `table_layout` (layout-assisted / borderless `find_tables()`)
     """
     if not hasattr(page, "find_tables"):
         return []
@@ -1090,15 +1322,17 @@ def _extract_page_table_entries_robust(
             layout_entries = []
 
     if not classic_entries and not booktabs_entries:
-        return layout_entries
+        return [(b, r, "table_layout") for b, r in layout_entries]
 
     # Prefer exact vector-grid tables first, then crisp booktabs horizontal-rule tables,
     # then append genuinely disjoint borderless/layout tables.
-    merged = list(classic_entries)
+    merged: list[tuple[list[float], list[list[str]], str]] = [
+        (b, r, "table_vector_grid") for b, r in classic_entries
+    ]
     existing_boxes = [entry[0] for entry in merged]
     existing_sigs = [_table_cell_signature(entry[1]) for entry in merged]
 
-    def _append_if_disjoint(candidates: list[tuple[list[float], list[list[str]]]]) -> None:
+    def _append_if_disjoint(candidates: list[tuple[list[float], list[list[str]]]], method_tag: str) -> None:
         for cb, crows in candidates:
             if any(_rect_overlap_ratio(cb, eb) >= 0.35 for eb in existing_boxes):
                 continue
@@ -1108,15 +1342,147 @@ def _extract_page_table_entries_robust(
                 for esig in existing_sigs
             ):
                 continue
-            merged.append((cb, crows))
+            merged.append((cb, crows, method_tag))
             existing_boxes.append(cb)
             existing_sigs.append(csig)
 
-    _append_if_disjoint(booktabs_entries)
-    _append_if_disjoint(layout_entries)
+    _append_if_disjoint(booktabs_entries, "table_booktabs")
+    _append_if_disjoint(layout_entries, "table_layout")
 
     merged.sort(key=lambda entry: (round(float(entry[0][1]), 1), float(entry[0][0])))
     return merged
+
+
+def _extract_page_table_entries_robust(
+    page: fitz.Page,
+    derot: fitz.Matrix | None = None,
+) -> list[tuple[list[float], list[list[str]]]]:
+    """Backwards-compatible wrapper returning `[(bbox, cleaned_rows), ...]`."""
+    return [(b, r) for b, r, _ in _extract_page_table_entries_tagged(page, derot)]
+
+
+_NUMERIC_CELL_RE = re.compile(
+    r"^[−+-]?\d+(?:[.,]\d+)?(?:\s*[±/]\s*\d+(?:[.,]\d+)?)?\s*(?:%|ms|s|sec|gb|mb|kb|x|k|m)?$",
+    re.IGNORECASE,
+)
+
+
+def _merge_multilevel_headers(
+    cleaned_rows: list[list[str]],
+    ncols: int,
+) -> tuple[list[str], list[str], list[list[str]], list[list[str]]]:
+    """
+    Merges 1 to 3 hierarchical header rows (handling both left-anchored `colspan >= 3`
+    and centered/right-anchored group headers without misassigning empty middle columns).
+    Returns `(merged_headers, col_units, header_levels, data_rows)`.
+    """
+    header_rows: list[list[str]] = [cleaned_rows[0]]
+    while len(header_rows) < 3 and len(cleaned_rows) > len(header_rows) + 1:
+        cand = cleaned_rows[len(header_rows)]
+        numeric_cells = sum(1 for c in cand[1:] if c and _NUMERIC_CELL_RE.match(c.strip()))
+        non_empty_data_cols = sum(1 for c in cand[1:] if c and c.strip())
+        if numeric_cells == 0 and non_empty_data_cols > 0:
+            header_rows.append(cand)
+        else:
+            break
+
+    norm_levels: list[list[str]] = [
+        [(hr[i] if i < len(hr) else "").strip() for i in range(ncols)]
+        for hr in header_rows
+    ]
+    num_levels = len(norm_levels)
+
+    # Propagate spanned group headers on every upper level (0 .. num_levels - 2)
+    propagated: list[list[str]] = [list(lv) for lv in norm_levels]
+    for lvl in range(num_levels - 1):
+        row = propagated[lvl]
+        lower_rows = norm_levels[lvl + 1 :]
+        # Exclude columns that are vertically-spanned row-label columns (either labeled at `lvl` with empty lower
+        # rows, OR already labeled at an upper level with empty cells from `lvl` downward, e.g. col 0 "Model")
+        row_label_cols = {
+            c for c in range(ncols)
+            if (row[c] and all(not lr[c] for lr in lower_rows))
+            or (not row[c] and all(not lr[c] for lr in lower_rows))
+        }
+        non_label_cols = [c for c in range(ncols) if c not in row_label_cols]
+        if not non_label_cols or not any(row[c] for c in non_label_cols):
+            continue
+        has_empty_group_slots = any(not row[c] for c in non_label_cols)
+        if not has_empty_group_slots:
+            continue
+
+        # Left-anchored colspan (standard HTML/PyMuPDF/booktabs): first non-label col is non-empty -> forward-fill left!
+        # Centered/right-anchored group headers: first non-label col is empty -> look right first, else left!
+        first_data_col = non_label_cols[0]
+        is_left_anchored = bool(row[first_data_col])
+
+        filled = list(row)
+        if is_left_anchored:
+            last_grp = ""
+            for c in non_label_cols:
+                if filled[c]:
+                    last_grp = filled[c]
+                elif last_grp and any(lr[c] for lr in lower_rows):
+                    filled[c] = last_grp
+        else:
+            for c in non_label_cols:
+                if filled[c] or not any(lr[c] for lr in lower_rows):
+                    continue
+                # Look right to nearest non-empty group label first (centered span), then left
+                nxt = next((row[j] for j in range(c + 1, ncols) if j not in row_label_cols and row[j]), "")
+                prv = next((filled[j] for j in range(c - 1, -1, -1) if j not in row_label_cols and filled[j]), "")
+                filled[c] = nxt or prv
+        propagated[lvl] = filled
+
+    merged_headers: list[str] = []
+    col_units: list[str] = []
+    for col_i in range(ncols):
+        parts: list[str] = []
+        for lvl in range(num_levels):
+            val = propagated[lvl][col_i].strip()
+            if val and val not in parts:
+                parts.append(val)
+        if len(parts) == 2 and num_levels == 2 and any(not c for c in norm_levels[0]):
+            col_name = f"{parts[0]} ({parts[1]})"
+        elif parts:
+            col_name = " / ".join(parts)
+        else:
+            col_name = f"Col_{col_i + 1}"
+        merged_headers.append(col_name)
+        u_match = _UNIT_IN_HEADER_RE.search(col_name)
+        col_units.append((u_match.group(1) or u_match.group(2) or "").strip() if u_match else "")
+
+    data_rows = cleaned_rows[num_levels:]
+    if not data_rows:
+        data_rows = cleaned_rows[1:]
+        merged_headers = [cleaned_rows[0][i] if i < len(cleaned_rows[0]) else f"Col_{i+1}" for i in range(ncols)]
+        norm_levels = [norm_levels[0]]
+    return merged_headers, col_units, norm_levels, data_rows
+
+
+def _compute_table_confidence(
+    method: str,
+    headers: list[str],
+    data_rows: list[list[str]],
+    *,
+    is_stitched: bool = False,
+) -> float:
+    base_map = {
+        "table_vector_grid": 0.96,
+        "table_booktabs": 0.93,
+        "table_pipe_markdown": 0.90,
+        "table_layout": 0.87,
+    }
+    base = base_map.get(method, 0.88)
+    total_cells = sum(len(r) for r in data_rows)
+    filled_cells = sum(1 for r in data_rows for c in r if str(c or "").strip())
+    fill_ratio = (filled_cells / float(total_cells)) if total_cells else 0.0
+    named_hdrs = sum(1 for h in headers if h and not h.startswith("Col_"))
+    hdr_ratio = (named_hdrs / float(max(len(headers), 1)))
+    score = base * (0.78 + 0.14 * fill_ratio + 0.08 * hdr_ratio)
+    if is_stitched:
+        score = min(score, base - 0.01)
+    return round(max(0.55, min(0.98, score)), 4)
 
 
 def extract_page_tables_sharded(
@@ -1131,18 +1497,20 @@ def extract_page_tables_sharded(
 ) -> list[dict[str, Any]]:
     """
     Extracts structured tables from `page`, capturing `(row_header, col_header, unit, value)`
-    cell metadata, unrotated `bbox`, `page_rotation`, and automatically splitting wide/long tables
+    cell metadata, multi-level headers (up to 3 tiers), `extraction_method`, calibrated `confidence`,
+    unrotated `bbox`, `page_rotation`, and automatically splitting wide/long tables
     into `<= max_tokens` (`<= 512` worker limit) row-group shards that **repeat column headers & units**.
     """
     if not hasattr(page, "find_tables"):
         return []
     derot = page.derotation_matrix
     rotation = int(page.rotation or 0)
-    raw_table_entries = _extract_page_table_entries_robust(page, derot)
+    tagged_entries = _extract_page_table_entries_tagged(page, derot)
 
-    if not raw_table_entries:
-        raw_table_entries = _extract_pipe_tables_from_page_blocks(page, derot)
-    if not raw_table_entries:
+    if not tagged_entries:
+        pipe_entries = _extract_pipe_tables_from_page_blocks(page, derot)
+        tagged_entries = [(b, r, "table_pipe_markdown") for b, r in pipe_entries]
+    if not tagged_entries:
         return []
 
     caption_blocks: list[tuple[float, float, float, float, str]] = []
@@ -1167,7 +1535,7 @@ def extract_page_tables_sharded(
         caption_blocks = []
 
     out_chunks: list[dict[str, Any]] = []
-    for idx, (bbox, cleaned_rows) in enumerate(raw_table_entries, start=1):
+    for idx, (bbox, cleaned_rows, table_method) in enumerate(tagged_entries, start=1):
         ncols = max((len(r) for r in cleaned_rows), default=0)
         if ncols < 2:
             continue
@@ -1193,54 +1561,12 @@ def extract_page_tables_sharded(
         if headerless_continuation:
             merged_headers = [f"Col_{col_i + 1}" for col_i in range(ncols)]
             col_units = ["" for _ in range(ncols)]
+            header_levels: list[list[str]] = []
             data_rows = list(cleaned_rows)
         else:
-            # Detect multi-row header / explicit unit row (e.g., Row 0 = Validation | Test, Row 1 = Acc (%) | F1 (%))
-            header_rows = [cleaned_rows[0]]
-            data_start = 1
-            if len(cleaned_rows) >= 3:
-                second = cleaned_rows[1]
-                numeric_cells_r1 = sum(1 for c in second[1:] if re.match(r"^[−+-]?\d+(?:[.,]\d+)?%?$", c))
-                if numeric_cells_r1 == 0 and any(c for c in second):
-                    header_rows.append(second)
-                    data_start = 2
+            merged_headers, col_units, header_levels, data_rows = _merge_multilevel_headers(cleaned_rows, ncols)
 
-            merged_headers = []
-            col_units = []
-            r0 = [(header_rows[0][i] if i < len(header_rows[0]) else "").strip() for i in range(ncols)]
-            r1 = [(header_rows[1][i] if len(header_rows) > 1 and i < len(header_rows[1]) else "").strip() for i in range(ncols)]
-            has_grouped_top_header = (
-                len(header_rows) == 2
-                and any(not cell for cell in r0)
-                and sum(1 for cell in r1 if cell and not re.match(r"^\d[\d\s.,]*$", cell)) >= max(2, ncols - 2)
-            )
-            for col_i in range(ncols):
-                if has_grouped_top_header:
-                    grp = r0[col_i]
-                    if not grp and col_i + 1 < ncols and r0[col_i + 1] and r1[col_i]:
-                        grp = r0[col_i + 1]
-                    elif not grp and col_i > 0 and r0[col_i - 1] and r1[col_i]:
-                        grp = r0[col_i - 1]
-                    sub = r1[col_i]
-                    if grp and sub and grp != sub:
-                        col_name = f"{grp} ({sub})"
-                    else:
-                        col_name = grp or sub or f"Col_{col_i + 1}"
-                else:
-                    h_parts = []
-                    for hr in header_rows:
-                        val = hr[col_i] if col_i < len(hr) else ""
-                        if val and val not in h_parts:
-                            h_parts.append(val)
-                    col_name = " / ".join(h_parts) if h_parts else f"Col_{col_i + 1}"
-                merged_headers.append(col_name)
-                u_match = _UNIT_IN_HEADER_RE.search(col_name)
-                col_units.append((u_match.group(1) or u_match.group(2) or "").strip() if u_match else "")
-
-            data_rows = cleaned_rows[data_start:]
-            if not data_rows:
-                data_rows = cleaned_rows[1:]
-                merged_headers = [cleaned_rows[0][i] if i < len(cleaned_rows[0]) else f"Col_{i+1}" for i in range(ncols)]
+        table_conf = _compute_table_confidence(table_method, merged_headers, data_rows, is_stitched=False)
 
         # Build structured cell bindings for deterministic verification
         structured_cells: list[dict[str, Any]] = []
@@ -1310,12 +1636,17 @@ def extract_page_tables_sharded(
                 "source_path": resolved,
                 "is_selected_pdf": True,
                 "unit_type": "table",
+                "extraction_method": table_method,
+                "confidence": table_conf,
                 "bbox": shard_bbox,
                 "section_title": section_title,
                 "table_metadata": {
                     "table_index_on_page": idx,
+                    "extraction_method": table_method,
+                    "confidence": table_conf,
                     "caption": matched_caption,
                     "headers": merged_headers,
+                    "header_levels": header_levels,
                     "units": col_units,
                     "has_own_header": not headerless_continuation,
                     "ncols": ncols,
@@ -1335,6 +1666,31 @@ def extract_page_tables_sharded(
 # =====================================================================
 # 4b. M2b Cross-Page Table Stitching & Diagram Node-Edge Extraction
 # =====================================================================
+
+def _headers_compatible(h1: list[str], h2: list[str]) -> bool:
+    """Checks whether two multi-level header lists represent the same logical table schema."""
+    if not h1 or not h2 or len(h1) != len(h2):
+        return False
+
+    def _norm(s: str) -> str:
+        return re.sub(r"[^a-z0-9à-ỹ%]+", " ", str(s or "").lower()).strip()
+
+    n1 = [_norm(x) for x in h1]
+    n2 = [_norm(x) for x in h2]
+    if n1 == n2:
+        return True
+    col_sims: list[float] = []
+    for a, b in zip(n1, n2):
+        ta = set(a.split())
+        tb = set(b.split())
+        if not ta and not tb:
+            col_sims.append(1.0)
+        elif not ta or not tb:
+            col_sims.append(0.0)
+        else:
+            col_sims.append(len(ta & tb) / float(len(ta | tb)))
+    return (sum(col_sims) / float(len(col_sims))) >= 0.78
+
 
 def _extract_table_number_tag(caption: str) -> str:
     m = _TABLE_CAPTION_RE.match((caption or "").strip())
@@ -1417,10 +1773,10 @@ def stitch_cross_page_tables(
         min_w = max(min(px1 - px0, cx1 - cx0), 1.0)
         horiz_aligned = (overlap_w / min_w) >= 0.65 or (abs(px0 - cx0) <= 50.0 and abs(px1 - cx1) <= 50.0)
 
-        # Header compatibility: either headerless continuation, explicit `continued`, or identical repeated headers
+        # Header compatibility: either headerless continuation, explicit `continued`, or compatible repeated headers
         repeated_same_headers = (
             pt["has_own_header"]
-            and [h.strip().lower() for h in pt["headers"]] == [h.strip().lower() for h in head["headers"]]
+            and _headers_compatible(pt["headers"], head["headers"])
         )
         header_continuation_signal = (not pt["has_own_header"]) or explicit_cont or repeated_same_headers
 
@@ -1461,9 +1817,13 @@ def stitch_cross_page_tables(
 
         # Multi-page stitched table!
         head = chain[0]
+        head_chunk = updated[head["chunk_positions"][0]]
+        head_tmeta = head_chunk.get("table_metadata") or {}
         canon_caption = head["caption"] or f"Table {logical_counter}"
         canon_headers = list(head["headers"])
+        canon_header_levels = list(head_tmeta.get("header_levels") or [])
         canon_units = list(head["units"])
+        canon_method = str(head_chunk.get("extraction_method") or head_tmeta.get("extraction_method") or "table_vector_grid")
         ncols = head["ncols"]
         spanned_pages = [seg["page_no"] for seg in chain]
         global_row_offset = 0
@@ -1519,6 +1879,8 @@ def stitch_cross_page_tables(
 
             pos_list = seg["chunk_positions"]
             base_template = dict(updated[pos_list[0]])
+            seg_method = str(base_template.get("extraction_method") or canon_method)
+            seg_conf = _compute_table_confidence(seg_method, canon_headers, seg_rows, is_stitched=True)
             seg_total_rows = max(len(seg_rows), 1)
             tab_h = max(seg_bbox[3] - seg_bbox[1], 10.0)
 
@@ -1551,6 +1913,8 @@ def stitch_cross_page_tables(
                     "normalized_text": body,
                     "content": body,
                     "sentences": [ln.strip() for ln in body.splitlines() if ln.strip()],
+                    "extraction_method": seg_method,
+                    "confidence": seg_conf,
                     "table_metadata": {
                         "logical_table_id": logical_id,
                         "is_cross_page": True,
@@ -1558,9 +1922,12 @@ def stitch_cross_page_tables(
                         "page_segment_index": seg_idx + 1,
                         "page_segment_count": len(chain),
                         "table_index_on_page": seg["table_index_on_page"],
+                        "extraction_method": seg_method,
+                        "confidence": seg_conf,
                         "caption": canon_caption,
                         "segment_caption": seg_caption,
                         "headers": canon_headers,
+                        "header_levels": canon_header_levels,
                         "units": canon_units,
                         "has_own_header": seg["has_own_header"],
                         "ncols": ncols,
@@ -1896,11 +2263,16 @@ def extract_page_diagrams_graph(
                 "source_path": resolved,
                 "is_selected_pdf": True,
                 "unit_type": "diagram",
+                "extraction_method": "diagram_vector_graph",
+                "confidence": 0.90,
                 "section_title": section_title,
                 "diagram_metadata": {
                     "diagram_id": cid,
                     "caption": caption,
                     "extraction_mode": "vector_2d",
+                    "extraction_source": "vector_2d",
+                    "extraction_method": "diagram_vector_graph",
+                    "confidence": 0.90,
                     "nodes": nodes,
                     "edges": edges,
                     "adjacency": adjacency,
@@ -2007,11 +2379,16 @@ def extract_page_diagrams_graph(
                     "source_path": resolved,
                     "is_selected_pdf": True,
                     "unit_type": "diagram",
+                    "extraction_method": "diagram_inline_arrows",
+                    "confidence": 0.84,
                     "section_title": section_title,
                     "diagram_metadata": {
                         "diagram_id": cid,
                         "caption": caption_line,
                         "extraction_mode": "inline_arrow_spec",
+                        "extraction_source": "inline_arrow_spec",
+                        "extraction_method": "diagram_inline_arrows",
+                        "confidence": 0.84,
                         "nodes": node_list,
                         "edges": inl_edges,
                         "adjacency": adjacency_inl,

@@ -297,8 +297,10 @@ def default_ocr_pdf_fallback(path: str, max_pages: int = 5) -> list[dict[str, An
                         "content": ocr_txt,
                         "source_path": str(path),
                         "unit_type": "ocr_scan",
+                        "extraction_method": str((ocr_info or {}).get("extraction_method") or "ocr_fallback"),
+                        "confidence": (ocr_info or {}).get("confidence", 0.80),
                         "ocr_engine": (ocr_info or {}).get("engine", "reader_ocr_fallback"),
-                        "ocr_confidence": (ocr_info or {}).get("confidence", 0.85),
+                        "ocr_confidence": (ocr_info or {}).get("confidence", 0.80),
                     })
     except Exception as exc:
         logger.debug("[ReaderPipeline] Page OCR fallback failed for '%s': %s", path, exc)
@@ -377,6 +379,55 @@ def build_coverage_report(
         "doc_statuses": list(doc_statuses or []),
         "matched_targets": matched_targets,
         "missing_targets": missing_targets,
+        "extraction_quality": build_extraction_quality_report(units_list),
+    }
+
+
+def build_extraction_quality_report(
+    units: Iterable[Any],
+    *,
+    low_confidence_threshold: float = 0.75,
+) -> dict[str, Any]:
+    """
+    Aggregates canonical Document Intelligence telemetry (`extraction_method`, `unit_type`,
+    calibrated `confidence`, and low-confidence unit IDs) uniformly across all 6 Reader modes.
+    """
+    by_type: dict[str, int] = {}
+    by_method: dict[str, int] = {}
+    confs: list[float] = []
+    low_conf_ids: list[str] = []
+    total = 0
+    for u in units or ():
+        if isinstance(u, SourceUnit):
+            uid = u.id
+            utype = str(u.unit_type or "text")
+            method = str(u.extraction_method or "native_text")
+            conf = float(u.confidence if u.confidence is not None else 1.0)
+        elif isinstance(u, Mapping):
+            uid = str(u.get("id") or "")
+            utype = str(u.get("unit_type") or "text")
+            method = str(u.get("extraction_method") or "native_text")
+            try:
+                conf = float(u.get("confidence", 1.0))
+            except (TypeError, ValueError):
+                conf = 1.0
+        else:
+            continue
+        total += 1
+        by_type[utype] = by_type.get(utype, 0) + 1
+        by_method[method] = by_method.get(method, 0) + 1
+        confs.append(conf)
+        if conf < low_confidence_threshold and uid:
+            low_conf_ids.append(uid)
+    return {
+        "total_units": total,
+        "by_unit_type": dict(sorted(by_type.items())),
+        "by_extraction_method": dict(sorted(by_method.items())),
+        "avg_confidence": round(sum(confs) / len(confs), 4) if confs else 0.0,
+        "min_confidence": round(min(confs), 4) if confs else 0.0,
+        "low_confidence_threshold": low_confidence_threshold,
+        "low_confidence_count": len(low_conf_ids),
+        "low_confidence_unit_ids": low_conf_ids,
     }
 
 
@@ -385,7 +436,7 @@ def merge_reader_document_schema(
     base_schema: dict[str, Any],
     coverage_report: dict[str, Any],
 ) -> dict[str, Any]:
-    """Preserves prior `document_schema` metadata (e.g. `retrieval_scope`) and merges Reader coverage."""
+    """Preserves prior `document_schema` metadata (e.g. `retrieval_scope`) and merges Reader coverage & extraction quality."""
     existing = dict(state.get("document_schema") or {}) if isinstance(state.get("document_schema"), Mapping) else {}
     existing.update(base_schema)
     existing["coverage_report"] = coverage_report
@@ -393,6 +444,8 @@ def merge_reader_document_schema(
     existing["evidence_coverage"] = coverage_report["evidence_coverage"]
     if coverage_report.get("doc_statuses"):
         existing["doc_statuses"] = coverage_report["doc_statuses"]
+    if isinstance(coverage_report.get("extraction_quality"), Mapping):
+        existing["extraction_quality"] = dict(coverage_report["extraction_quality"])
     return existing
 
 
@@ -488,11 +541,20 @@ def build_source_units_from_docs(
             k: doc[k]
             for k in (
                 "document_scope_id", "latex", "equation", "equation_number", "variable_definitions",
-                "domain_constraints", "equation_components", "table_metadata", "diagram_metadata",
+                "domain_constraints", "equation_components", "equation_metadata",
+                "table_metadata", "diagram_metadata", "chart_metadata",
                 "figure_id", "ocr_engine", "ocr_confidence",
             )
             if k in doc and doc[k] is not None
         }
+        if isinstance(doc.get("metadata"), Mapping):
+            for mk, mv in doc["metadata"].items():
+                if mv is not None and mk not in extra_meta:
+                    extra_meta[mk] = mv
+        raw_method = str(doc.get("extraction_method") or extra_meta.get("extraction_method") or "")
+        raw_conf = doc.get("confidence")
+        if raw_conf is None:
+            raw_conf = extra_meta.get("confidence")
         unit = SourceUnit(
             id=str(doc.get("id") or f"{doc_id}_p{page_no}_u{idx + 1}"),
             text=clean_text,
@@ -507,6 +569,8 @@ def build_source_units_from_docs(
             coordinate_space=str(doc.get("coordinate_space") or "pdf_points_top_left"),
             extractor_version=str(doc.get("extractor_version") or ""),
             source_path=doc.get("source_path"),
+            extraction_method=raw_method,
+            confidence=raw_conf,
             metadata=extra_meta,
         )
         if deduplicate:
@@ -641,7 +705,8 @@ def ingest_pdf_fallbacks(
                     k: ch[k]
                     for k in (
                         "document_scope_id", "latex", "equation", "equation_number", "variable_definitions",
-                        "domain_constraints", "equation_components", "table_metadata", "diagram_metadata",
+                        "domain_constraints", "equation_components", "equation_metadata",
+                        "table_metadata", "diagram_metadata", "chart_metadata",
                         "figure_id", "ocr_engine", "ocr_confidence",
                     )
                     if k in ch and ch[k] is not None
@@ -650,6 +715,14 @@ def ingest_pdf_fallbacks(
                 else dict(getattr(ch, "metadata", None) or {})
             )
             ch_sha = str(ch.get("document_sha256") if isinstance(ch, dict) else getattr(ch, "document_sha256", "")) or file_sha
+            fb_method = str(
+                (ch.get("extraction_method") if isinstance(ch, dict) else getattr(ch, "extraction_method", ""))
+                or fb_meta.get("extraction_method")
+                or ""
+            )
+            fb_conf = ch.get("confidence") if isinstance(ch, dict) else getattr(ch, "confidence", None)
+            if fb_conf is None:
+                fb_conf = fb_meta.get("confidence")
             unit = SourceUnit(
                 id=uid,
                 text=clean_text,
@@ -661,6 +734,8 @@ def ingest_pdf_fallbacks(
                 document_sha256=ch_sha,
                 page_rotation=int((ch.get("page_rotation") if isinstance(ch, dict) else getattr(ch, "page_rotation", 0)) or 0),
                 source_path=path_str,
+                extraction_method=fb_method,
+                confidence=fb_conf,
                 metadata=fb_meta,
             )
             if deduplicate:

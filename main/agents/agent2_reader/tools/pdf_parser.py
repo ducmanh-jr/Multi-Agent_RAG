@@ -33,8 +33,9 @@ def is_boilerplate(text: str) -> bool:
 
 def sort_blocks_column_aware(blocks: list[tuple], page_width: float) -> list[tuple]:
     """
-    Sorts PyMuPDF blocks according to standard scientific reading order.
-    Detects two-column layouts and orders left column top-to-bottom, then right column.
+    Sorts PyMuPDF blocks according to standard scientific band-aware 2-column reading order:
+    headers -> band_1(left col top-to-bottom, right col top-to-bottom) -> mid-page spanning block ->
+    band_2(left col, right col) -> ... -> footers.
     """
     if not blocks:
         return []
@@ -52,36 +53,49 @@ def sort_blocks_column_aware(blocks: list[tuple], page_width: float) -> list[tup
             continue
 
         width = x1 - x0
-        # If block spans across more than 75% of page (e.g. title or abstract), treat as full span
-        if width > (page_width * 0.75):
+        # Treat wide blocks spanning across center as full-span (titles, abstracts, mid-page tables/figures)
+        if width > (page_width * 0.62) or (x0 < x_mid * 0.85 and x1 > x_mid * 1.15):
             full_span_blocks.append(b)
         elif x1 <= (x_mid + 25):
             left_blocks.append(b)
         elif x0 >= (x_mid - 25):
             right_blocks.append(b)
         else:
-            # Slightly cross-center block
             if x0 < x_mid:
                 left_blocks.append(b)
             else:
                 right_blocks.append(b)
 
-    # Sort each group vertically by y0 (top to bottom)
-    left_blocks.sort(key=lambda b: b[1])
-    right_blocks.sort(key=lambda b: b[1])
-    full_span_blocks.sort(key=lambda b: b[1])
+    left_blocks.sort(key=lambda b: (b[1], b[0]))
+    right_blocks.sort(key=lambda b: (b[1], b[0]))
+    full_span_blocks.sort(key=lambda b: (b[1], b[0]))
 
-    # If two clear columns exist, interleave full-span titles then left column then right column
     if left_blocks and right_blocks:
-        # Blocks before columns (like Header/Title)
         min_col_y = min(left_blocks[0][1], right_blocks[0][1])
-        headers = [b for b in full_span_blocks if b[1] < min_col_y]
-        footers = [b for b in full_span_blocks if b[1] >= min_col_y]
-        return headers + left_blocks + right_blocks + footers
+        max_col_y = max(left_blocks[-1][3], right_blocks[-1][3])
+        headers = [b for b in full_span_blocks if b[3] <= min_col_y + 12.0]
+        footers = [b for b in full_span_blocks if b[1] >= max_col_y - 12.0]
+        mid_spans = [b for b in full_span_blocks if b not in headers and b not in footers]
+        if not mid_spans:
+            return headers + left_blocks + right_blocks + footers
+
+        ordered = list(headers)
+        prev_y = -1e9
+        for span_b in mid_spans:
+            sy0, sy1 = span_b[1], span_b[3]
+            band_left = [lb for lb in left_blocks if prev_y <= lb[1] < sy0]
+            band_right = [rb for rb in right_blocks if prev_y <= rb[1] < sy0]
+            ordered.extend(band_left + band_right)
+            ordered.append(span_b)
+            prev_y = sy1
+        ordered.extend([lb for lb in left_blocks if lb[1] >= prev_y])
+        ordered.extend([rb for rb in right_blocks if rb[1] >= prev_y])
+        ordered.extend(footers)
+        return ordered
 
     # Single column layout: sort purely by Y
     all_blocks = [b for b in blocks if len(b) > 4 and b[4].strip()]
-    all_blocks.sort(key=lambda b: b[1])
+    all_blocks.sort(key=lambda b: (b[1], b[0]))
     return all_blocks
 
 
@@ -115,6 +129,9 @@ def parse_pdf_document(file_path: str) -> tuple[dict[str, Any], list[SourceUnit]
                     doc_id=doc_id,
                     page_no=1,
                     character_offset=curr_offset,
+                    source_path=file_path,
+                    extraction_method="plain_text",
+                    confidence=1.0,
                 )
                 source_units.append(unit)
                 curr_offset += len(p) + 2
@@ -153,12 +170,20 @@ def parse_pdf_document(file_path: str) -> tuple[dict[str, Any], list[SourceUnit]
                 is_simple = len(raw_blocks) <= 15 and image_area_ratio < 0.1
                 layout_type = "simple" if is_simple else ("complex" if has_text_layer else "scanned_image")
 
+                # Detect whether page has a genuine 2-column layout
+                page_w = float(page.rect.width or 1.0)
+                mid_x = page_w * 0.5
+                left_cnt = sum(1 for b in raw_blocks if len(b) > 4 and str(b[4]).strip() and (b[2] - b[0]) <= page_w * 0.62 and b[2] <= mid_x + 25)
+                right_cnt = sum(1 for b in raw_blocks if len(b) > 4 and str(b[4]).strip() and (b[2] - b[0]) <= page_w * 0.62 and b[0] >= mid_x - 25)
+                is_two_col = left_cnt >= 2 and right_cnt >= 2
+
                 pages_meta.append({
                     "page_no": page_no,
                     "has_text_layer": has_text_layer,
                     "block_count": len(raw_blocks),
                     "image_area_ratio": image_area_ratio,
                     "layout_type": layout_type,
+                    "is_two_column": is_two_col,
                 })
 
                 if not has_text_layer:
@@ -182,6 +207,9 @@ def parse_pdf_document(file_path: str) -> tuple[dict[str, Any], list[SourceUnit]
                         page_no=page_no,
                         bbox=bbox,
                         character_offset=curr_offset,
+                        source_path=file_path,
+                        extraction_method="native_text_2col" if is_two_col else "native_text",
+                        confidence=0.96 if is_two_col else 0.98,
                     )
                     source_units.append(unit)
                     curr_offset += len(text) + 1
@@ -221,6 +249,9 @@ def parse_pdf_document(file_path: str) -> tuple[dict[str, Any], list[SourceUnit]
             doc_id=doc_id,
             page_no=1,
             character_offset=0,
+            source_path=file_path,
+            extraction_method="raw_text_fallback",
+            confidence=0.5,
         )
         source_units.append(unit)
         sections.append({"unit_id": unit.id, "category": "paragraph", "page_no": 1, "bbox": None})

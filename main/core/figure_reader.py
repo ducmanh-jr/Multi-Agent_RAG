@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+from typing import Any
 from urllib.parse import urlsplit
 
 import httpx
@@ -77,10 +78,11 @@ def _get_rapidocr():
         return _RAPIDOCR_ENGINE
 
 
-def _recognize_rapidocr(png: bytes) -> str:
+def _recognize_rapidocr_detailed(png: bytes) -> dict[str, Any]:
+    """Runs RapidOCR and preserves per-line bounding boxes, column-aware order, and real confidences."""
     engine = _get_rapidocr()
     if engine is None:
-        return ""
+        return {"engine": "", "text": "", "lines": [], "line_confidences": [], "width": 0, "height": 0}
     try:
         import io
         import numpy as np
@@ -88,39 +90,64 @@ def _recognize_rapidocr(png: bytes) -> str:
 
         with Image.open(io.BytesIO(png)) as img:
             rgb = img.convert("RGB")
-            w = rgb.width
+            w, h = rgb.width, rgb.height
             arr = np.array(rgb)
         result, _ = engine(arr)
     except Exception:
-        return ""
+        return {"engine": "", "text": "", "lines": [], "line_confidences": [], "width": 0, "height": 0}
     if not result:
-        return ""
+        return {"engine": "", "text": "", "lines": [], "line_confidences": [], "width": w, "height": h}
 
-    items = []
+    items: list[tuple[float, float, float, float, str, float]] = []
     for entry in result:
         if not entry or len(entry) < 2:
             continue
         box, txt = entry[0], str(entry[1] or "").strip()
         if not txt or not box:
             continue
+        try:
+            score = float(entry[2]) if len(entry) >= 3 and entry[2] is not None else 0.85
+        except (TypeError, ValueError):
+            score = 0.85
+        score = max(0.0, min(1.0, score))
         xs = [float(pt[0]) for pt in box]
         ys = [float(pt[1]) for pt in box]
-        items.append((min(xs), max(xs), min(ys), txt))
+        items.append((min(xs), min(ys), max(xs), max(ys), txt, score))
     if not items:
-        return ""
+        return {"engine": "", "text": "", "lines": [], "line_confidences": [], "width": w, "height": h}
 
-    left = [it for it in items if it[1] <= w * 0.54]
+    left = [it for it in items if it[2] <= w * 0.54]
     right = [it for it in items if it[0] >= w * 0.44 and it not in left]
     if len(left) >= 5 and len(right) >= 5:
         other = [it for it in items if it not in left and it not in right]
-        left.sort(key=lambda it: (round(it[2] / 12), it[0]))
-        right.sort(key=lambda it: (round(it[2] / 12), it[0]))
-        other.sort(key=lambda it: (round(it[2] / 12), it[0]))
+        left.sort(key=lambda it: (round(it[1] / 12), it[0]))
+        right.sort(key=lambda it: (round(it[1] / 12), it[0]))
+        other.sort(key=lambda it: (round(it[1] / 12), it[0]))
         ordered = left + right + other
     else:
-        items.sort(key=lambda it: (round(it[2] / 12), it[0]))
+        items.sort(key=lambda it: (round(it[1] / 12), it[0]))
         ordered = items
-    return "\n".join(it[3] for it in ordered).strip()
+
+    lines = [
+        {
+            "text": it[4],
+            "bbox": [round(it[0], 1), round(it[1], 1), round(it[2], 1), round(it[3], 1)],
+            "confidence": round(it[5], 4),
+        }
+        for it in ordered
+    ]
+    return {
+        "engine": "rapidocr",
+        "text": "\n".join(it[4] for it in ordered).strip(),
+        "lines": lines,
+        "line_confidences": [round(it[5], 4) for it in ordered],
+        "width": w,
+        "height": h,
+    }
+
+
+def _recognize_rapidocr(png: bytes) -> str:
+    return str(_recognize_rapidocr_detailed(png).get("text") or "").strip()
 
 
 _LATEXOCR_ENGINE = None
