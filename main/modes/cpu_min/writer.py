@@ -39,13 +39,25 @@ class CPUMinWriterAgent(BaseAgent):
             answer_status=state.get("answer_status"),
             evidence_spans=evidence_spans,
             answer_language=state.get("answer_language"),
+            verification_status=state.get("verification_status"),
+            verification_summary=state.get("verification_summary"),
+            evidence_gaps=state.get("evidence_gaps") or [],
+            unverified_claims=state.get("unverified_claims") or [],
         )
         report_data["engine"] = "CPU_Min_Extractive"
 
-        trace = self.log_action("cpu_min_report_written", {"length": len(final_report)})
+        trace = self.log_action(
+            "cpu_min_report_written",
+            {
+                "length": len(final_report),
+                "verification_status": report_data.get("verification_status"),
+            },
+        )
 
         return {
             "final_report": final_report,
             "written_report_data": report_data,
+            "verification_status": report_data.get("verification_status"),
+            "verification_summary": report_data.get("verification_summary") or {},
             "reasoning_trace": [trace],
         }

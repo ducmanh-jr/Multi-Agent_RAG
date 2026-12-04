@@ -1245,13 +1245,23 @@ def test_p1_langgraph_hub_checkpoint_resume_skips_committed_tasks_and_gates_writ
     assert {"ret_a", "ret_b", "ret_c"}.issubset((resumed_out.get("committed_task_commits") or {}).keys())
 
     # Writer Publication Gate through real LangGraph writer_node: blocks unverified claims before re-verification!
+    u_ok = {"id": "u_a", "doc_id": "p_a.pdf", "page_no": 1, "text": "A is 11."}
+    u_c = {"id": "u_c", "doc_id": "p_c.pdf", "page_no": 1, "text": "C is 33."}
+    sp_ok = {"id": "sp_a", "source_unit_id": "u_a", "doc_id": "p_a.pdf", "page_no": 1, "quote": "A is 11."}
+    sp_c = {"id": "sp_c", "source_unit_id": "u_c", "doc_id": "p_c.pdf", "page_no": 1, "quote": "C is 33."}
+
     g_writer = build_research_rag_graph("cpu_min", supervisor_mode="hub", start_at_node="writer_node", auto_scout=False)
     blocked_out = g_writer.invoke({
         "run_id": "run_resume_ckpt",
         "query": "Combine A, B, C",
         "answer": "Unverified C claim",
-        "claims": [{"id": "clm_ok", "text": "A is 11"}, {"id": "clm_unver", "text": "C is 999"}],
-        "verified_claims": [{"id": "clm_ok", "text": "A is 11"}],
+        "source_units": [u_ok],
+        "evidence_spans": [sp_ok],
+        "claims": [
+            {"id": "clm_ok", "text": "A is 11", "evidence_ids": ["sp_a"]},
+            {"id": "clm_unver", "text": "C is 999"},
+        ],
+        "verified_claims": [{"id": "clm_ok", "text": "A is 11", "evidence_ids": ["sp_a"]}],
         "rejected_claims": [],
         "fact_check_label": "not_enough_info",
         "verification_incomplete": True,
@@ -1265,8 +1275,16 @@ def test_p1_langgraph_hub_checkpoint_resume_skips_committed_tasks_and_gates_writ
         "run_id": "run_resume_ckpt",
         "query": "Combine A, B, C",
         "answer": "A is 11 and C is 33",
-        "claims": [{"id": "clm_ok", "text": "A is 11"}, {"id": "clm_c", "text": "C is 33"}],
-        "verified_claims": [{"id": "clm_ok", "text": "A is 11"}, {"id": "clm_c", "text": "C is 33"}],
+        "source_units": [u_ok, u_c],
+        "evidence_spans": [sp_ok, sp_c],
+        "claims": [
+            {"id": "clm_ok", "text": "A is 11", "evidence_ids": ["sp_a"]},
+            {"id": "clm_c", "text": "C is 33", "evidence_ids": ["sp_c"]},
+        ],
+        "verified_claims": [
+            {"id": "clm_ok", "text": "A is 11", "evidence_ids": ["sp_a"]},
+            {"id": "clm_c", "text": "C is 33", "evidence_ids": ["sp_c"]},
+        ],
         "rejected_claims": [],
         "fact_check_label": "support",
         "verification_incomplete": False,

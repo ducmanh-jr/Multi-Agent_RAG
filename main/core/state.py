@@ -13,7 +13,129 @@ from __future__ import annotations
 import hashlib
 import operator
 from dataclasses import asdict, dataclass, field
-from typing import Annotated, Any, Literal, Optional, TypedDict
+from typing import Annotated, Any, Literal, Mapping, Optional, TypedDict
+
+
+VALID_UNIT_TYPES = frozenset({
+    "text",
+    "table",
+    "equation",
+    "chart",
+    "diagram",
+    "figure",
+    "ocr_scan",
+})
+
+
+def clamp_confidence(value: Any, default: float = 1.0) -> float:
+    """Clamps an extraction/verification confidence score cleanly into [0.0, 1.0]."""
+    try:
+        if value is None or isinstance(value, bool):
+            return round(max(0.0, min(1.0, float(default))), 4)
+        num = float(value)
+        if num != num:  # NaN guard
+            return round(max(0.0, min(1.0, float(default))), 4)
+        return round(max(0.0, min(1.0, num)), 4)
+    except (TypeError, ValueError):
+        return round(max(0.0, min(1.0, float(default))), 4)
+
+
+def infer_extraction_method_and_confidence(
+    raw: Mapping[str, Any] | None = None,
+    *,
+    unit_type: str = "text",
+    metadata: Mapping[str, Any] | None = None,
+) -> tuple[str, float]:
+    """
+    Determines canonical `(extraction_method, confidence)` for an EvidenceUnit / SourceUnit
+    from explicit fields or typed extraction metadata without dropping caller overrides.
+    """
+    src = raw if isinstance(raw, Mapping) else {}
+    meta = metadata if isinstance(metadata, Mapping) else (
+        src.get("metadata") if isinstance(src.get("metadata"), Mapping) else {}
+    )
+    utype = str(src.get("unit_type") or unit_type or "text").strip().lower()
+
+    explicit_method = str(
+        src.get("extraction_method")
+        or meta.get("extraction_method")
+        or ""
+    ).strip()
+    explicit_conf = src.get("confidence")
+    if explicit_conf is None:
+        explicit_conf = meta.get("confidence")
+    if explicit_conf is None and utype == "ocr_scan":
+        explicit_conf = src.get("ocr_confidence") if src.get("ocr_confidence") is not None else meta.get("ocr_confidence")
+
+    if explicit_method:
+        method = explicit_method
+    elif utype == "ocr_scan":
+        ocr_eng = str(src.get("ocr_engine") or meta.get("ocr_engine") or "").strip().lower()
+        if "tesseract" in ocr_eng:
+            method = "ocr_tesseract"
+        elif "win" in ocr_eng:
+            method = "ocr_windows_winrt"
+        elif "rapid" in ocr_eng:
+            method = "ocr_rapidocr"
+        else:
+            method = "ocr_fallback"
+    elif utype == "table":
+        tmeta = src.get("table_metadata") or meta.get("table_metadata") or {}
+        t_backend = str(tmeta.get("extraction_method") or "").strip() if isinstance(tmeta, Mapping) else ""
+        method = t_backend or "table_vector_grid"
+    elif utype == "equation":
+        emeta = src.get("equation_metadata") or meta.get("equation_metadata") or {}
+        e_backend = str(emeta.get("extraction_method") or "").strip() if isinstance(emeta, Mapping) else ""
+        method = e_backend or ("equation_2d_vector" if (src.get("latex") or meta.get("latex")) else "equation_text_regex")
+    elif utype == "chart":
+        cmeta = src.get("chart_metadata") or meta.get("chart_metadata") or {}
+        vsrc = str(cmeta.get("value_source") or "").strip().lower() if isinstance(cmeta, Mapping) else ""
+        method = "chart_vector_axis_est" if vsrc == "axis_geometry" else "chart_vector_printed"
+    elif utype == "diagram":
+        dmeta = src.get("diagram_metadata") or meta.get("diagram_metadata") or {}
+        d_src = str(dmeta.get("extraction_source") or "").strip().lower() if isinstance(dmeta, Mapping) else ""
+        method = "diagram_inline_arrows" if "inline" in d_src else "diagram_vector_graph"
+    elif utype == "figure":
+        method = "figure_embedded_text"
+    else:
+        method = "native_text"
+
+    if explicit_conf is not None:
+        conf = clamp_confidence(explicit_conf, default=0.85)
+    else:
+        default_conf_map = {
+            "native_text": 0.98,
+            "native_text_2col": 0.96,
+            "plain_text": 1.0,
+            "table_vector_grid": 0.95,
+            "table_booktabs": 0.92,
+            "table_layoutlmv3": 0.92,
+            "table_pipe_markdown": 0.88,
+            "table_layout": 0.86,
+            "table_tool_fallback": 0.84,
+            "equation_2d_vector": 0.92,
+            "equation_text_regex": 0.82,
+            "equation_latex_ocr": 0.78,
+            "equation_ocr_regex": 0.72,
+            "chart_vector_printed": 0.90,
+            "chart_vector_axis_est": 0.72,
+            "diagram_vector_graph": 0.90,
+            "diagram_inline_arrows": 0.84,
+            "figure_caption": 0.95,
+            "figure_embedded_text": 0.90,
+            "figure_reference": 0.95,
+            "figure_ocr": 0.75,
+            "figure_vision": 0.82,
+            "figure_geometry": 0.80,
+            "ocr_tesseract": 0.82,
+            "ocr_windows_winrt": 0.82,
+            "ocr_rapidocr": 0.82,
+            "ocr_fallback": 0.75,
+            "raw_text_fallback": 0.50,
+        }
+        conf = clamp_confidence(default_conf_map.get(method, 0.90), default=0.90)
+
+    return method, conf
 
 
 def compute_context_hash(text: str, doc_id: str = "", page_no: int = 0) -> str:
@@ -30,7 +152,7 @@ def compute_content_hash(text: str) -> str:
 
 @dataclass
 class SourceUnit:
-    """Verbatim text unit extracted directly from a source document with multi-source & region provenance."""
+    """Canonical EvidenceUnit / SourceUnit with verbatim text, region bbox, provenance, extraction_method & confidence."""
     id: str
     text: str
     doc_id: str = "unknown"
@@ -45,9 +167,23 @@ class SourceUnit:
     coordinate_space: str = "pdf_points_top_left"
     extractor_version: str = ""
     source_path: Optional[str] = None
+    extraction_method: str = ""
+    confidence: Optional[float] = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):
+        inferred_method, inferred_conf = infer_extraction_method_and_confidence(
+            {
+                "unit_type": self.unit_type,
+                "extraction_method": self.extraction_method,
+                "confidence": self.confidence,
+            },
+            unit_type=self.unit_type,
+            metadata=self.metadata,
+        )
+        self.extraction_method = inferred_method
+        self.confidence = inferred_conf
+
         if not self.context_hash:
             self.context_hash = compute_context_hash(self.text, self.doc_id, self.page_no)
         primary = {
@@ -55,6 +191,8 @@ class SourceUnit:
             "page_no": self.page_no,
             "unit_id": self.id,
             "context_hash": self.context_hash,
+            "extraction_method": self.extraction_method,
+            "confidence": self.confidence,
         }
         if self.source_path:
             primary["source_path"] = self.source_path
@@ -83,6 +221,8 @@ class SourceUnit:
             "page_no": other.page_no,
             "unit_id": other.id,
             "context_hash": other.context_hash,
+            "extraction_method": other.extraction_method,
+            "confidence": other.confidence,
         }
         if other.source_path:
             fallback_entry["source_path"] = other.source_path
@@ -99,6 +239,68 @@ class SourceUnit:
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+# Canonical Document Intelligence alias for unified EvidenceUnit contracts
+EvidenceUnit = SourceUnit
+
+
+def normalize_evidence_unit(raw: Mapping[str, Any] | SourceUnit) -> dict[str, Any]:
+    """Normalizes any legacy chunk/SourceUnit dict into a canonical EvidenceUnit dict with extraction_method & confidence."""
+    if isinstance(raw, SourceUnit):
+        return raw.to_dict()
+    if not isinstance(raw, Mapping):
+        return SourceUnit(id="unit_unknown", text=str(raw or "")).to_dict()
+    text = str(raw.get("text") or raw.get("content") or "")
+    doc_id = str(raw.get("doc_id") or raw.get("title") or "unknown")
+    raw_page = raw.get("page_no") if raw.get("page_no") is not None else raw.get("page", 1)
+    try:
+        page_no = int(raw_page) if raw_page is not None and not isinstance(raw_page, bool) else 1
+    except (TypeError, ValueError):
+        page_no = 1
+    unit_type = str(raw.get("unit_type") or "text")
+    meta = dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {}
+    for k in (
+        "table_metadata", "equation_metadata", "diagram_metadata", "chart_metadata",
+        "figure_id", "ocr_engine", "ocr_confidence", "latex", "equation", "equation_number",
+        "variable_definitions", "domain_constraints", "equation_components", "document_scope_id",
+    ):
+        if k in raw and raw[k] is not None and k not in meta:
+            meta[k] = raw[k]
+    method, conf = infer_extraction_method_and_confidence(raw, unit_type=unit_type, metadata=meta)
+    unit = SourceUnit(
+        id=str(raw.get("id") or raw.get("chunk_id") or f"{doc_id}_p{page_no}_u1"),
+        text=text,
+        doc_id=doc_id,
+        page_no=page_no,
+        bbox=list(raw["bbox"]) if isinstance(raw.get("bbox"), (list, tuple)) else None,
+        character_offset=int(raw.get("character_offset") or raw.get("start_offset") or 0),
+        context_hash=str(raw.get("context_hash") or ""),
+        provenance=list(raw.get("provenance") or []),
+        unit_type=unit_type,
+        document_sha256=str(raw.get("document_sha256") or ""),
+        page_rotation=int(raw.get("page_rotation") or 0),
+        coordinate_space=str(raw.get("coordinate_space") or "pdf_points_top_left"),
+        extractor_version=str(raw.get("extractor_version") or ""),
+        source_path=raw.get("source_path"),
+        extraction_method=method,
+        confidence=conf,
+        metadata=meta,
+    )
+    return unit.to_dict()
+
+
+def calibrate_evidence_unit(
+    raw: Mapping[str, Any] | SourceUnit,
+    *,
+    calibrator: Any | None = None,
+) -> dict[str, Any]:
+    """Normalizes and applies Phase 4b Platt + quality-signal confidence calibration idempotently."""
+    from core.confidence_calibration import DEFAULT_CONFIDENCE_CALIBRATOR
+
+    norm = normalize_evidence_unit(raw)
+    cal = calibrator or DEFAULT_CONFIDENCE_CALIBRATOR
+    return cal.calibrate_unit(norm, inplace=False)
 
 
 class EvidenceSpan:
@@ -136,6 +338,13 @@ class EvidenceSpan:
         self.unit_type = str(kwargs.get("unit_type") or "text")
         self.document_sha256 = str(kwargs.get("document_sha256") or "")
         self.region_id = kwargs.get("region_id") or kwargs.get("cell_id")
+        self.extraction_method = str(kwargs.get("extraction_method") or "").strip()
+        raw_ec = kwargs.get("extraction_confidence")
+        if raw_ec is None and "confidence" in kwargs:
+            raw_ec = kwargs.get("confidence")
+        self.extraction_confidence: Optional[float] = (
+            clamp_confidence(raw_ec, default=1.0) if raw_ec is not None else None
+        )
 
     def to_dict(self) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -158,6 +367,10 @@ class EvidenceSpan:
             payload["document_sha256"] = self.document_sha256
         if self.region_id:
             payload["region_id"] = self.region_id
+        if self.extraction_method:
+            payload["extraction_method"] = self.extraction_method
+        if self.extraction_confidence is not None:
+            payload["extraction_confidence"] = self.extraction_confidence
         return payload
 
 
@@ -341,6 +554,17 @@ class AgentState(TypedDict, total=False):
     unverified_claims: list[dict[str, Any]]
     evidence_gaps: list[dict[str, Any]]
     fact_check_label: Literal["support", "contradict", "not_enough_info"]
+    verification_status: Optional[
+        Literal[
+            "SUPPORTED",
+            "CONTRADICTED",
+            "PARTIAL_EVIDENCE",
+            "INSUFFICIENT_EVIDENCE",
+            "VERIFICATION_FAILED",
+        ]
+    ]
+    verification_summary: dict[str, Any]
+    verification_error: Optional[str]
     statistical_audit: Optional[dict[str, Any]]
     code_verification: Optional[dict[str, Any]]
     verifier_model_family: str
@@ -363,6 +587,8 @@ class AgentState(TypedDict, total=False):
     disabled_agent_handoffs: list[str]
     handoff_budgets: dict[str, int]
     handoff_budget_limits: dict[str, int]
+    hub_token_budget: Optional[int]
+    token_usage: dict[str, int]
     dag_round_index: int
     draft_revision_needed: bool
     budget_exhausted: bool

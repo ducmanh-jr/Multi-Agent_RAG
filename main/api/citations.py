@@ -136,6 +136,9 @@ def pin_citation_provenance(
             "id": unit["id"], "text": text, "doc_id": doc_id, "page_no": page_no,
             "context_hash": digest, "character_offset": unit.get("character_offset"),
             "bbox": unit.get("bbox"),
+            "unit_type": unit.get("unit_type") or "text",
+            "extraction_method": unit.get("extraction_method") or "native_text",
+            "confidence": unit.get("confidence", 1.0),
         }
         path = unit.get("source_path")
         if isinstance(path, str) and path:
@@ -211,7 +214,7 @@ def format_run_evidence(spans: list[Any], references: list[dict[str, Any]]) -> l
                 bbox = _valid_bbox(span.get("bbox") or matched_ref.get("bbox"))
                 if bbox is not None:
                     regions = [{"page": page, "bbox": bbox}]
-        evidence.append({
+        ev_entry: dict[str, Any] = {
             "id": ev_id,
             "document_id": resolved_doc_id,
             "filename": doc_id,
@@ -222,5 +225,14 @@ def format_run_evidence(spans: list[Any], references: list[dict[str, Any]]) -> l
             "relevance": "Đoạn bằng chứng do hệ thống thu thập",
             "chunk_id": span.get("source_unit_id") or span.get("unit_id") or f"legacy_ch_{i}",
             "regions": regions,
-        })
+        }
+        if span.get("unit_type"):
+            ev_entry["unit_type"] = span["unit_type"]
+        if span.get("extraction_method"):
+            ev_entry["extraction_method"] = span["extraction_method"]
+        if span.get("extraction_confidence") is not None:
+            ev_entry["confidence"] = span["extraction_confidence"]
+        elif span.get("confidence") is not None:
+            ev_entry["confidence"] = span["confidence"]
+        evidence.append(ev_entry)
     return evidence

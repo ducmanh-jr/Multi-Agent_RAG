@@ -1429,15 +1429,23 @@ class CPUMinSummarizerAgent(BaseAgent):
                         re.IGNORECASE,
                     )
                 )
+                s_no_struct_nums = re.sub(
+                    r"\b(?:section|sec\.?|chapter|ch\.?|table|tab\.?|bảng|bang|figure|fig\.?|hình|hinh|page|trang|appendix|phần|mục)\s*[A-Z]?\d+(?:[.-]\d+)*\b",
+                    " ",
+                    s,
+                    flags=re.IGNORECASE,
+                )
+                has_metric_num = bool(re.search(r"\b\d+(?:[.,]\d+)?%?\b", s_no_struct_nums))
                 is_table_data_block = (
-                    bool(re.search(r"\b(?:Table|Tab\.?|Bảng|Bang)\s*[A-Z]?\d+(?:[.-]\d+)*\s*[:.\-–]", s, re.I))
-                    and len(re.findall(r"\b\d+(?:[.,]\d+)?%?\b", s)) >= 2
+                    not is_pure_table_cross_ref
+                    and bool(re.search(r"\b(?:Table|Tab\.?|Bảng|Bang)\s*[A-Z]?\d+(?:[.-]\d+)*\s*[:.\-–]", s, re.I))
+                    and bool(re.search(r"\b\d+(?:[.,]\d+)?%?\b", s_no_struct_nums))
                 )
                 if is_pipe_row and not has_num:
                     score -= 10
                 elif (is_pipe_row and has_num) or is_table_data_block:
                     score += 55 if (is_metric_or_table_q and (ent_hits >= 1 or tech_hits >= 1 or token_hits >= 2)) else 24
-                if is_metric_or_table_q and not has_num and not is_pipe_row and not is_table_data_block:
+                if is_metric_or_table_q and not has_metric_num and not is_pipe_row and not is_table_data_block:
                     score -= 14
                 if is_pure_table_cross_ref:
                     score -= 18

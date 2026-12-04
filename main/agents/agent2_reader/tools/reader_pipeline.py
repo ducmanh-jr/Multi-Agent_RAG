@@ -297,8 +297,10 @@ def default_ocr_pdf_fallback(path: str, max_pages: int = 5) -> list[dict[str, An
                         "content": ocr_txt,
                         "source_path": str(path),
                         "unit_type": "ocr_scan",
+                        "extraction_method": str((ocr_info or {}).get("extraction_method") or "ocr_fallback"),
+                        "confidence": (ocr_info or {}).get("confidence", 0.80),
                         "ocr_engine": (ocr_info or {}).get("engine", "reader_ocr_fallback"),
-                        "ocr_confidence": (ocr_info or {}).get("confidence", 0.85),
+                        "ocr_confidence": (ocr_info or {}).get("confidence", 0.80),
                     })
     except Exception as exc:
         logger.debug("[ReaderPipeline] Page OCR fallback failed for '%s': %s", path, exc)
@@ -377,6 +379,55 @@ def build_coverage_report(
         "doc_statuses": list(doc_statuses or []),
         "matched_targets": matched_targets,
         "missing_targets": missing_targets,
+        "extraction_quality": build_extraction_quality_report(units_list),
+    }
+
+
+def build_extraction_quality_report(
+    units: Iterable[Any],
+    *,
+    low_confidence_threshold: float = 0.75,
+) -> dict[str, Any]:
+    """
+    Aggregates canonical Document Intelligence telemetry (`extraction_method`, `unit_type`,
+    calibrated `confidence`, and low-confidence unit IDs) uniformly across all 6 Reader modes.
+    """
+    by_type: dict[str, int] = {}
+    by_method: dict[str, int] = {}
+    confs: list[float] = []
+    low_conf_ids: list[str] = []
+    total = 0
+    for u in units or ():
+        if isinstance(u, SourceUnit):
+            uid = u.id
+            utype = str(u.unit_type or "text")
+            method = str(u.extraction_method or "native_text")
+            conf = float(u.confidence if u.confidence is not None else 1.0)
+        elif isinstance(u, Mapping):
+            uid = str(u.get("id") or "")
+            utype = str(u.get("unit_type") or "text")
+            method = str(u.get("extraction_method") or "native_text")
+            try:
+                conf = float(u.get("confidence", 1.0))
+            except (TypeError, ValueError):
+                conf = 1.0
+        else:
+            continue
+        total += 1
+        by_type[utype] = by_type.get(utype, 0) + 1
+        by_method[method] = by_method.get(method, 0) + 1
+        confs.append(conf)
+        if conf < low_confidence_threshold and uid:
+            low_conf_ids.append(uid)
+    return {
+        "total_units": total,
+        "by_unit_type": dict(sorted(by_type.items())),
+        "by_extraction_method": dict(sorted(by_method.items())),
+        "avg_confidence": round(sum(confs) / len(confs), 4) if confs else 0.0,
+        "min_confidence": round(min(confs), 4) if confs else 0.0,
+        "low_confidence_threshold": low_confidence_threshold,
+        "low_confidence_count": len(low_conf_ids),
+        "low_confidence_unit_ids": low_conf_ids,
     }
 
 
@@ -385,7 +436,7 @@ def merge_reader_document_schema(
     base_schema: dict[str, Any],
     coverage_report: dict[str, Any],
 ) -> dict[str, Any]:
-    """Preserves prior `document_schema` metadata (e.g. `retrieval_scope`) and merges Reader coverage."""
+    """Preserves prior `document_schema` metadata (e.g. `retrieval_scope`) and merges Reader coverage & extraction quality."""
     existing = dict(state.get("document_schema") or {}) if isinstance(state.get("document_schema"), Mapping) else {}
     existing.update(base_schema)
     existing["coverage_report"] = coverage_report
@@ -393,6 +444,8 @@ def merge_reader_document_schema(
     existing["evidence_coverage"] = coverage_report["evidence_coverage"]
     if coverage_report.get("doc_statuses"):
         existing["doc_statuses"] = coverage_report["doc_statuses"]
+    if isinstance(coverage_report.get("extraction_quality"), Mapping):
+        existing["extraction_quality"] = dict(coverage_report["extraction_quality"])
     return existing
 
 
@@ -488,11 +541,20 @@ def build_source_units_from_docs(
             k: doc[k]
             for k in (
                 "document_scope_id", "latex", "equation", "equation_number", "variable_definitions",
-                "domain_constraints", "equation_components", "table_metadata", "diagram_metadata",
+                "domain_constraints", "equation_components", "equation_metadata",
+                "table_metadata", "diagram_metadata", "chart_metadata",
                 "figure_id", "ocr_engine", "ocr_confidence",
             )
             if k in doc and doc[k] is not None
         }
+        if isinstance(doc.get("metadata"), Mapping):
+            for mk, mv in doc["metadata"].items():
+                if mv is not None and mk not in extra_meta:
+                    extra_meta[mk] = mv
+        raw_method = str(doc.get("extraction_method") or extra_meta.get("extraction_method") or "")
+        raw_conf = doc.get("confidence")
+        if raw_conf is None:
+            raw_conf = extra_meta.get("confidence")
         unit = SourceUnit(
             id=str(doc.get("id") or f"{doc_id}_p{page_no}_u{idx + 1}"),
             text=clean_text,
@@ -507,6 +569,8 @@ def build_source_units_from_docs(
             coordinate_space=str(doc.get("coordinate_space") or "pdf_points_top_left"),
             extractor_version=str(doc.get("extractor_version") or ""),
             source_path=doc.get("source_path"),
+            extraction_method=raw_method,
+            confidence=raw_conf,
             metadata=extra_meta,
         )
         if deduplicate:
@@ -641,7 +705,8 @@ def ingest_pdf_fallbacks(
                     k: ch[k]
                     for k in (
                         "document_scope_id", "latex", "equation", "equation_number", "variable_definitions",
-                        "domain_constraints", "equation_components", "table_metadata", "diagram_metadata",
+                        "domain_constraints", "equation_components", "equation_metadata",
+                        "table_metadata", "diagram_metadata", "chart_metadata",
                         "figure_id", "ocr_engine", "ocr_confidence",
                     )
                     if k in ch and ch[k] is not None
@@ -650,6 +715,14 @@ def ingest_pdf_fallbacks(
                 else dict(getattr(ch, "metadata", None) or {})
             )
             ch_sha = str(ch.get("document_sha256") if isinstance(ch, dict) else getattr(ch, "document_sha256", "")) or file_sha
+            fb_method = str(
+                (ch.get("extraction_method") if isinstance(ch, dict) else getattr(ch, "extraction_method", ""))
+                or fb_meta.get("extraction_method")
+                or ""
+            )
+            fb_conf = ch.get("confidence") if isinstance(ch, dict) else getattr(ch, "confidence", None)
+            if fb_conf is None:
+                fb_conf = fb_meta.get("confidence")
             unit = SourceUnit(
                 id=uid,
                 text=clean_text,
@@ -661,6 +734,8 @@ def ingest_pdf_fallbacks(
                 document_sha256=ch_sha,
                 page_rotation=int((ch.get("page_rotation") if isinstance(ch, dict) else getattr(ch, "page_rotation", 0)) or 0),
                 source_path=path_str,
+                extraction_method=fb_method,
+                confidence=fb_conf,
                 metadata=fb_meta,
             )
             if deduplicate:
@@ -807,12 +882,113 @@ def _extract_table_query_requirements(query: str) -> dict[str, Any]:
     }
 
 
-def _table_region_matches_query(table_text: str, query: str) -> tuple[bool, list[str]]:
+def _canonical_unit_doc_key(unit: dict[str, Any]) -> str:
+    """Return a stable normalized document identifier for grouping units by source PDF."""
+    raw_path = str(unit.get("source_path") or "").strip()
+    if raw_path:
+        try:
+            return os.path.normcase(os.path.abspath(raw_path))
+        except Exception:
+            return raw_path.lower()
+    raw_doc = str(unit.get("doc_id") or "").strip()
+    return raw_doc.lower() if raw_doc else ""
+
+
+def _entity_in_context(entity: str, context_l: str) -> bool:
+    """Case-insensitive entity check tolerating hyphen/underscore/space filename variants."""
+    if not entity or not context_l:
+        return False
+    ent = entity.lower()
+    if ent in context_l:
+        return True
+    if "-" in ent:
+        if ent.replace("-", "_") in context_l or ent.replace("-", " ") in context_l:
+            return True
+    if "_" in ent:
+        if ent.replace("_", "-") in context_l or ent.replace("_", " ") in context_l:
+            return True
+    return False
+
+
+def _extract_doc_identity_context(unit_list: list[dict[str, Any]], target_doc_key: str) -> str:
+    """
+    Collect document-level identity markers (`doc_id`, normalized filename stem, and page-1 title line)
+    for `target_doc_key`. Intentionally excludes arbitrary body cross-reference sentences so a
+    single-document table missing a requested row entity still triggers recovery.
+    """
+    if not target_doc_key:
+        return ""
+    parts: list[str] = []
+    for unit in unit_list:
+        if _canonical_unit_doc_key(unit) != target_doc_key:
+            continue
+        doc_id = str(unit.get("doc_id") or "").strip()
+        if doc_id:
+            parts.append(doc_id)
+            stem = _normalized_stem(doc_id)
+            if stem:
+                parts.append(stem)
+        src_path = str(unit.get("source_path") or "").strip()
+        if src_path:
+            stem = _normalized_stem(src_path)
+            if stem:
+                parts.append(stem)
+        try:
+            page_no = int(unit.get("page_no") or 0)
+        except (TypeError, ValueError):
+            page_no = 0
+        if page_no == 1:
+            txt = str(unit.get("text") or unit.get("content") or "")
+            for ln in txt.splitlines():
+                clean_ln = ln.strip()
+                if not clean_ln:
+                    continue
+                low_ln = clean_ln.lower()
+                if not low_ln.startswith(("table ", "tab.", "bảng ", "bang ", "figure ", "fig.", "hình ", "section ")):
+                    parts.append(clean_ln[:200])
+                break
+    return " \n ".join(dict.fromkeys(p for p in parts if p)).lower()
+
+
+def _extract_other_docs_context(unit_list: list[dict[str, Any]], exclude_doc_key: str) -> str:
+    """Collect text and identity markers from OTHER documents in a multi-document comparison."""
+    parts: list[str] = []
+    for unit in unit_list:
+        u_key = _canonical_unit_doc_key(unit)
+        if not u_key or u_key == exclude_doc_key:
+            continue
+        doc_id = str(unit.get("doc_id") or "").strip()
+        if doc_id:
+            parts.append(doc_id)
+            stem = _normalized_stem(doc_id)
+            if stem:
+                parts.append(stem)
+        src_path = str(unit.get("source_path") or "").strip()
+        if src_path:
+            stem = _normalized_stem(src_path)
+            if stem:
+                parts.append(stem)
+        txt = str(unit.get("text") or unit.get("content") or "").strip()
+        if txt:
+            parts.append(txt)
+    return " \n ".join(parts).lower()
+
+
+def _table_region_matches_query(
+    table_text: str,
+    query: str,
+    *,
+    same_doc_context: str = "",
+    all_units_context: str = "",
+    multi_doc: bool = False,
+) -> tuple[bool, list[str]]:
     reqs = _extract_table_query_requirements(query)
     if not any(reqs.values()):
         return True, []
 
     txt_l = (table_text or "").lower()
+    same_doc_l = (same_doc_context or "").lower()
+    all_units_l = (all_units_context or "").lower()
     missing: list[str] = []
 
     for col in sorted(reqs["specific_columns"]):
@@ -828,8 +1004,13 @@ def _table_region_matches_query(table_text: str, query: str) -> tuple[bool, list
             missing.append(m_name)
 
     for ent in sorted(reqs["entities"]):
-        if ent not in txt_l:
-            missing.append(ent)
+        if _entity_in_context(ent, txt_l):
+            continue
+        if same_doc_l and _entity_in_context(ent, same_doc_l):
+            continue
+        if multi_doc and all_units_l and _entity_in_context(ent, all_units_l):
+            continue
+        missing.append(ent)
 
     for u in sorted(reqs["units"]):
         if u == "%":
@@ -853,6 +1034,14 @@ def inspect_table_completeness(
     covers the requested cells rather than being a same-numbered table with unrelated content
     or missing columns (e.g. `p50` present but `p99` absent).
 
+    Entity checks are document-context aware:
+      - An entity matching the paper's own `doc_id`/filename/page-1 title (e.g. `Borealis-RAG`
+        for `borealis_rag.pdf`'s Table 1) does not require repeating the paper title inside table cells.
+      - In multi-document comparisons (`>= 2` distinct PDFs in `units`), entities belonging to
+        and already covered by OTHER documents do not falsely fail the current document's table.
+      - Specific columns (`p99`, `p50`, ...), metric groups, and physical units are always
+        enforced strictly on the table region itself.
+
     Returns `(is_complete, missing_cell_requirements)`.
     """
     tid = str(table_id or "").strip()
@@ -861,11 +1050,15 @@ def inspect_table_completeness(
     ref_pat = re.compile(rf"\b(?:table|tab\.?|bảng|bang)\s*{re.escape(tid)}\b", re.IGNORECASE)
     caption_pat = re.compile(rf"\b(?:table|tab\.?|bảng|bang)\s*{re.escape(tid)}\s*[:.\-–]", re.IGNORECASE)
 
+    unit_list = [u for u in units if isinstance(u, dict)]
+    doc_keys = {k for k in (_canonical_unit_doc_key(u) for u in unit_list) if k}
+    multi_doc = len(doc_keys) >= 2
+    doc_identity_cache: dict[str, str] = {}
+    other_docs_cache: dict[str, str] = {}
+
     best_missing: list[str] | None = None
 
-    for unit in units:
-        if not isinstance(unit, dict):
-            continue
+    for unit in unit_list:
         txt = str(unit.get("text") or unit.get("content") or "")
         if not txt.strip():
             continue
@@ -907,7 +1100,24 @@ def inspect_table_completeness(
         if candidate_table_text is None:
             continue
 
-        ok, missing_parts = _table_region_matches_query(candidate_table_text, query)
+        u_doc_key = _canonical_unit_doc_key(unit)
+        if u_doc_key not in doc_identity_cache:
+            doc_identity_cache[u_doc_key] = _extract_doc_identity_context(unit_list, u_doc_key)
+        same_doc_ctx = doc_identity_cache[u_doc_key]
+
+        other_docs_ctx = ""
+        if multi_doc:
+            if u_doc_key not in other_docs_cache:
+                other_docs_cache[u_doc_key] = _extract_other_docs_context(unit_list, u_doc_key)
+            other_docs_ctx = other_docs_cache[u_doc_key]
+
+        ok, missing_parts = _table_region_matches_query(
+            candidate_table_text,
+            query,
+            same_doc_context=same_doc_ctx,
+            all_units_context=other_docs_ctx,
+            multi_doc=multi_doc,
+        )
         if ok:
             return True, []
         if best_missing is None or len(missing_parts) < len(best_missing):
@@ -1014,6 +1224,23 @@ def evaluate_reader_table_completeness(
     if query_hint:
         focused_queries.append(f"Table {primary_tid} {query_hint}")
 
+    primary_ref_pat = re.compile(rf"\b(?:table|tab\.?|bảng|bang)\s*{re.escape(primary_tid)}\b", re.IGNORECASE)
+    evidence_refs: list[str] = []
+    for unit in combined_units:
+        uid = str(unit.get("id") or "").strip()
+        if not uid or uid in evidence_refs:
+            continue
+        u_txt = str(unit.get("text") or unit.get("content") or "")
+        if primary_ref_pat.search(u_txt):
+            evidence_refs.append(uid)
+        if len(evidence_refs) >= 6:
+            break
+    if not evidence_refs:
+        for unit in combined_units[:4]:
+            uid = str(unit.get("id") or "").strip()
+            if uid and uid not in evidence_refs:
+                evidence_refs.append(uid)
+
     reason = (
         f"Referenced Table {primary_tid} lacks required cells ({', '.join(primary_missing)}) in currently read evidence"
         if primary_missing
@@ -1025,6 +1252,7 @@ def evaluate_reader_table_completeness(
         action="request_more_evidence",
         target_agent="retrieval",
         reason=reason,
+        evidence_refs=evidence_refs,
         suggested_queries=focused_queries,
         focus=[f"Table {primary_tid}", *(focused_queries[1:2])],
         round_index=retry_count,

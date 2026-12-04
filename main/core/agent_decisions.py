@@ -19,6 +19,7 @@ from core.coordination import (
     AgentDecision,
     _coerce_explicit_decision,
     _focus,
+    _is_zero_progress_revision_loop,
     _unread_chunks,
     fact_check_accepted,
     is_terminal_answer,
@@ -287,11 +288,17 @@ def decide_retrieval(
             if isinstance(e, str) and len(e.strip()) >= 4 and e.strip().lower() not in _GENERIC_ENTITY_SKIP
         ]
         if req_ents and len(missing_ents) == len(req_ents):
+            doc_refs = [
+                str(d.get("id") or d.get("chunk_id") or "").strip()
+                for d in docs[:6]
+                if isinstance(d, Mapping) and str(d.get("id") or d.get("chunk_id") or "").strip()
+            ]
             return AgentDecision(
                 source_agent="retrieval",
                 action="request_more_evidence",
                 target_agent="retrieval",
                 reason="low_entity_coverage_switch_strategy",
+                evidence_refs=doc_refs,
                 focus=_focus(missing_ents, query or "broad_search"),
                 parameters={
                     "strategy_hint": "broad_lexical_bilingual",
@@ -436,12 +443,18 @@ def decide_summarizer(
         issues.extend(values if isinstance(values, list) else [values])
     focus = _focus(issues, str(merged.get("query") or ""))
 
+    unit_refs = [
+        str(u.get("id") or "").strip()
+        for u in (merged.get("source_units") or [])[:6]
+        if isinstance(u, Mapping) and str(u.get("id") or "").strip()
+    ]
     if action == "rewrite" and merged.get("source_units"):
         return AgentDecision(
             source_agent="summarizer",
             action="revise_draft",
             target_agent="summarizer",
             reason="revise_draft",
+            evidence_refs=unit_refs,
             focus=focus,
             round_index=round_idx,
             status="needs_followup",
@@ -478,6 +491,7 @@ def decide_summarizer(
         action="request_more_evidence",
         target_agent="retrieval",
         reason="missing_evidence",
+        evidence_refs=unit_refs,
         focus=focus,
         round_index=round_idx,
         status="needs_followup",
@@ -524,6 +538,37 @@ def _extract_specific_gap_queries(
     return _focus(queries, fallback_query)
 
 
+def _extract_claim_and_gap_evidence_refs(
+    rejected_claims: list[Any],
+    evidence_gaps: list[Any],
+    source_units: list[Any] | None = None,
+) -> tuple[str, ...]:
+    """Collect explicit claim, evidence, and gap reference IDs for Fact-Checker AgentDecisions."""
+    refs: list[str] = []
+
+    def _add(val: Any) -> None:
+        s = str(val or "").strip()
+        if s and s not in refs and len(refs) < 8:
+            refs.append(s)
+
+    for item in rejected_claims or []:
+        if isinstance(item, Mapping):
+            _add(item.get("claim_id") or item.get("id"))
+            for key in ("evidence_ids", "contradicting_evidence"):
+                vals = item.get(key)
+                if isinstance(vals, (list, tuple)):
+                    for v in vals:
+                        _add(v)
+    for gap in evidence_gaps or []:
+        if isinstance(gap, Mapping):
+            _add(gap.get("target_doc_id") or gap.get("source_path") or gap.get("missing_aspect"))
+    if not refs and source_units:
+        for u in source_units[:4]:
+            if isinstance(u, Mapping):
+                _add(u.get("id"))
+    return tuple(refs)
+
+
 def decide_fact_checker(
     state: Mapping[str, Any],
     update: Mapping[str, Any],
@@ -532,6 +577,8 @@ def decide_fact_checker(
     """
     Fact-Checker autonomously decides next action with claim-specific / gap-specific targets:
       - Verified -> proceed to Writer.
+      - Zero-progress repeated contradiction (`round_idx >= 1`, 0 verified claims, prior revision
+        with no new evidence, no unread chunks/gaps) -> escalate_or_finalize immediately.
       - Contradiction or partial rejection with source_units -> revise_rejected_claims (Summarizer).
       - Missing evidence -> unread chunks (Reader) -> targeted search (Retrieval) -> Scout -> Escalate.
     """
@@ -568,6 +615,11 @@ def decide_fact_checker(
 
     label = str(merged.get("fact_check_label") or "").lower()
     rejected = merged.get("rejected_claims") or []
+    gaps = merged.get("evidence_gaps") or []
+    unread = _unread_chunks(merged)
+    claim_gap_refs = _extract_claim_and_gap_evidence_refs(
+        rejected, gaps, merged.get("source_units") or []
+    )
     contradicted = label in {"contradict", "contradicted", "refuted"} or any(
         str(item.get("status", "")).lower() in {"contradict", "contradicted", "refuted"}
         for item in rejected
@@ -576,19 +628,38 @@ def decide_fact_checker(
 
     if merged.get("source_units") and (contradicted or (rejected and merged.get("verified_claims"))):
         focus = _extract_specific_claim_issues(rejected, query)
+        if (
+            round_idx >= 1
+            and not merged.get("verified_claims")
+            and rejected
+            and not unread
+            and not gaps
+            and _is_zero_progress_revision_loop(merged)
+        ):
+            return AgentDecision(
+                source_agent="fact_checker",
+                action="escalate_or_finalize",
+                target_agent=None,
+                reason="zero_progress_contradiction_escalation",
+                evidence_refs=claim_gap_refs,
+                focus=focus,
+                round_index=round_idx,
+                status="insufficient_evidence",
+                task_id=tid,
+            )
         return AgentDecision(
             source_agent="fact_checker",
             action="revise_rejected_claims",
             target_agent="summarizer",
             reason="revise_rejected_claims",
+            evidence_refs=claim_gap_refs,
             focus=focus,
             round_index=round_idx,
             status="needs_followup",
             task_id=tid,
         )
 
-    gap_focus = _extract_specific_gap_queries(merged.get("evidence_gaps") or [], rejected, query)
-    unread = _unread_chunks(merged)
+    gap_focus = _extract_specific_gap_queries(gaps, rejected, query)
     if unread:
         return AgentDecision(
             source_agent="fact_checker",
@@ -609,6 +680,7 @@ def decide_fact_checker(
                 action="discover_additional_literature",
                 target_agent="scout",
                 reason="discover_additional_literature",
+                evidence_refs=claim_gap_refs,
                 focus=gap_focus,
                 round_index=round_idx,
                 status="insufficient_evidence",
@@ -619,6 +691,7 @@ def decide_fact_checker(
             action="escalate_or_finalize",
             target_agent=None,
             reason="no_new_evidence_in_corpus",
+            evidence_refs=claim_gap_refs,
             focus=gap_focus,
             round_index=round_idx,
             status="insufficient_evidence",
@@ -630,6 +703,7 @@ def decide_fact_checker(
         action="request_more_evidence",
         target_agent="retrieval",
         reason="missing_evidence",
+        evidence_refs=claim_gap_refs,
         focus=gap_focus,
         round_index=round_idx,
         status="needs_followup",
@@ -657,9 +731,17 @@ def decide_writer(
     tid = _task_id(task)
     merged = {**state, **update}
     answer_status = str(merged.get("answer_status") or "").strip().upper()
-    confidence = str(merged.get("confidence") or "").strip().lower()
+    incoming_confidence = str(state.get("confidence") or "").strip().lower()
+    verif_status = str(update.get("verification_status") or state.get("verification_status") or "").strip().upper()
+    doc_schema = merged.get("document_schema") if isinstance(merged.get("document_schema"), dict) else {}
+    gate_meta = doc_schema.get("publication_gate") if isinstance(doc_schema.get("publication_gate"), dict) else {}
+    is_escalated = bool(gate_meta.get("is_escalation")) or incoming_confidence == "low"
 
-    if answer_status in _WRITER_TERMINAL_STATUSES or confidence == "low":
+    if (
+        answer_status in _WRITER_TERMINAL_STATUSES
+        or is_escalated
+        or verif_status == "VERIFICATION_FAILED"
+    ):
         return AgentDecision(
             source_agent="writer",
             action="proceed",
@@ -715,6 +797,7 @@ def decide_writer(
                     action="request_verification",
                     target_agent="fact_checker",
                     reason="citation_audit_requires_verification",
+                    evidence_refs=failed_ids[:8],
                     focus=focus,
                     round_index=round_idx,
                     status="needs_followup",
@@ -725,6 +808,7 @@ def decide_writer(
                 action="revise_draft",
                 target_agent="summarizer",
                 reason="citation_audit_failed",
+                evidence_refs=failed_ids[:8],
                 focus=focus,
                 round_index=round_idx,
                 status="needs_followup",

@@ -11,17 +11,17 @@
 
 | Architecture | Evidence Recall | Doc Coverage | Citation Precision | Claim Verif Acc | Hallucination Rate | Task Success Rate | Handoff Efficiency | Latency avg / p95 (ms) | Est. Tokens |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1. Single-Agent Basic | 92.5% | 95.8% | 80.0% | 76.2% | 20.0% | **65.0%** | 100.0% (0/0) | 63.6 / 127.4 | 9413 |
-| 2. Single-Agent + Verification | 92.5% | 95.8% | 100.0% | 96.2% | 0.0% | **85.0%** | 100.0% (0/0) | 43.9 / 76.0 | 17359 |
-| 3. Multi-Agent Pipeline (+ Same Audit) | 96.7% | 96.7% | 100.0% | 98.3% | 0.0% | **90.0%** | 100.0% (0/0) | 361.6 / 465.4 | 27726 |
-| 4. Multi-Agent Hub-and-Spoke (Research V2) | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | **100.0%** | 71.4% (5/7) | 543.4 / 999.8 | 41732 |
+| 1. Single-Agent Basic | 91.2% | 92.9% | 80.0% | 75.6% | 20.0% | **55.0%** | 100.0% (0/0) | 17.5 / 26.8 | 9585 |
+| 2. Single-Agent + Verification | 91.2% | 92.9% | 100.0% | 95.6% | 0.0% | **75.0%** | 100.0% (0/0) | 13.9 / 22.2 | 17669 |
+| 3. Multi-Agent Pipeline (+ Same Audit) | 96.2% | 97.5% | 100.0% | 98.1% | 0.0% | **95.0%** | 100.0% (0/0) | 90.1 / 106.5 | 26643 |
+| 4. Multi-Agent Hub-and-Spoke (Research V2) | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | **100.0%** | 100.0% (4/4) | 99.7 / 142.4 | 33815 |
 
 ## Per-Category Task Success & Document Coverage
 
 | Category | Single Basic | Single + Verif | MA Pipeline | MA Hub (V2) |
 | :--- | :---: | :---: | :---: | :---: |
 | `single_doc_metric_formula` | 100% (cov 100%) | 100% (cov 100%) | 100% (cov 100%) | **100%** (cov 100%) |
-| `multi_doc_synthesis` | 67% (cov 94%) | 67% (cov 94%) | 83% (cov 97%) | **100%** (cov 100%) |
+| `multi_doc_synthesis` | 33% (cov 85%) | 33% (cov 85%) | 100% (cov 100%) | **100%** (cov 100%) |
 | `gap_table_recovery` | 100% (cov 100%) | 100% (cov 100%) | 100% (cov 100%) | **100%** (cov 100%) |
 | `unanswerable_trap` | 0% (cov 100%) | 100% (cov 100%) | 100% (cov 100%) | **100%** (cov 100%) |
 | `identity_partial_failure` | 50% (cov 75%) | 50% (cov 75%) | 50% (cov 75%) | **100%** (cov 100%) |
@@ -30,12 +30,12 @@
 
 | Agent Role | Estimated Tokens |
 | :--- | :---: |
-| `fact_checker` | 5694 |
-| `reader` | 7616 |
-| `retrieval` | 14604 |
-| `summarizer` | 6095 |
-| `supervisor` | 3292 |
-| `writer` | 4431 |
+| `fact_checker` | 5288 |
+| `reader` | 6604 |
+| `retrieval` | 8770 |
+| `summarizer` | 5676 |
+| `supervisor` | 3170 |
+| `writer` | 4307 |
 
 ## Key Findings & Honest Limitations
 

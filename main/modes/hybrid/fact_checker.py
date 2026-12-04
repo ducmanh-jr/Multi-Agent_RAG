@@ -12,6 +12,7 @@ from typing import Any
 
 from core.base_agent import BaseAgent
 from core.provider_router import is_cross_family_verifier, provider_router
+from core.schemas import resolve_verification_status
 from core.state import AgentState
 from core.verifier import review_abstention
 from modes.cpu_max.fact_checker import CPUMaxFactCheckerAgent
@@ -81,6 +82,27 @@ class HybridFactCheckerAgent(BaseAgent):
             out = self._cpu_max_fc.run_in_mode(state, "cpu_max")
             selected_verifier = "deterministic_emergency"
 
+        if not out.get("verification_status"):
+            v_claims = out.get("verified_claims") or []
+            r_claims = out.get("rejected_claims") or []
+            v_status, v_summary = resolve_verification_status(
+                supported_count=len(v_claims),
+                contradicted_count=sum(
+                    1 for r in r_claims
+                    if isinstance(r, dict) and str(r.get("status") or "").lower() in {"contradict", "contradicted", "refuted"}
+                ),
+                insufficient_count=sum(
+                    1 for r in r_claims
+                    if isinstance(r, dict) and str(r.get("status") or "").lower() not in {"contradict", "contradicted", "refuted"}
+                ),
+                evidence_gap_count=len(out.get("evidence_gaps") or []),
+                fact_check_label=out.get("fact_check_label"),
+                answer_status=state.get("answer_status"),
+                critic_action=state.get("critic_action"),
+            )
+            out["verification_status"] = v_status.value
+            out["verification_summary"] = v_summary
+
         ver_family = str(out.get("verifier_model_family") or selected_verifier)
         tools_used = [selected_verifier, "deterministic_numeric_math_guard"]
         out["tools_used"] = tools_used
@@ -91,6 +113,7 @@ class HybridFactCheckerAgent(BaseAgent):
                 "verifier_model_family": ver_family,
                 "tools_used": tools_used,
                 "fact_check_label": out.get("fact_check_label", "support"),
+                "verification_status": out.get("verification_status"),
                 "verified_count": len(out.get("verified_claims", [])),
                 "rejected_count": len(out.get("rejected_claims", [])),
             },

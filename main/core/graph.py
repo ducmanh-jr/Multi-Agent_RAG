@@ -69,7 +69,15 @@ from core.task_scheduler import (
     resolve_parallel_policy,
     run_in_thread_cancellable,
 )
-from core.schemas import RouterPlanOutput, VerificationResult, canonical_claim_id
+from core.schemas import (
+    RouterPlanOutput,
+    VerificationResult,
+    VerificationStatus,
+    canonical_claim_id,
+    is_pre_research_control_status,
+    legacy_confidence_from_status,
+    resolve_verification_status,
+)
 from core.state import AgentState
 from core.supervisor import supervisor_planner
 from core.supervisor_hub import route_from_supervisor_hub, supervisor_hub_step
@@ -398,6 +406,20 @@ def escalation_node(state: AgentState) -> dict[str, Any]:
     return _write_escalated_report(state, _get_fallback_agents()["writer"].run)
 
 
+def _banner_key_for_verification_status(status: str | None) -> str:
+    """Maps canonical 5-state `VerificationStatus` to its localized status banner key."""
+    key = str(status or "").strip().upper()
+    if key == VerificationStatus.VERIFICATION_FAILED.value:
+        return "VERIFICATION_FAILED_BANNER"
+    if key == VerificationStatus.CONTRADICTED.value:
+        return "CONTRADICTED_BANNER"
+    if key == VerificationStatus.PARTIAL_EVIDENCE.value:
+        return "PARTIAL_EVIDENCE_BANNER"
+    if key == VerificationStatus.INSUFFICIENT_EVIDENCE.value:
+        return "INSUFFICIENT_EVIDENCE_BANNER"
+    return "LOW_CONFIDENCE_BANNER"
+
+
 def apply_publication_gate(
     state: AgentState,
     *,
@@ -471,6 +493,36 @@ def apply_publication_gate(
             if policy == "strict":
                 gated["answer"] = ""
 
+    v_status, v_summary = resolve_verification_status(
+        supported_count=len(filtered_verified),
+        contradicted_count=len(vr.contradicted_claim_ids),
+        insufficient_count=len(vr.insufficient_claim_ids),
+        unverified_count=len(vr.unverified_claim_ids),
+        audit_dropped_count=len(vr.audit_dropped_claim_ids),
+        evidence_gap_count=len(state.get("evidence_gaps") or []),
+        fact_check_label=vr.fact_check_label,
+        answer_status=state.get("answer_status"),
+        processing_status=state.get("processing_status"),
+        verification_complete=not verification_incomplete,
+        budget_exhausted=budget_exhausted,
+        is_escalation=is_escalation,
+        critic_action=state.get("critic_action"),
+        audit_failed=vr.audit_failed,
+        verification_error=vr.verification_error,
+        abstention_justified=vr.abstention_justified,
+        extraction_caveats=vr.extraction_caveats,
+        nli_degraded_to_deterministic=bool((vr.verification_summary or {}).get("nli_degraded_to_deterministic")),
+    )
+    if is_pre_research_control_status(gated.get("answer_status")):
+        gated["verification_status"] = None
+    else:
+        gated["verification_status"] = v_status.value
+    gated["verification_summary"] = v_summary
+    gated["confidence"] = legacy_confidence_from_status(v_status)
+
+    vr.verification_status = v_status.value
+    vr.verification_summary = v_summary
+
     gate_audit = {
         "node": "PublicationGate",
         "action": "publication_gate_applied",
@@ -478,11 +530,14 @@ def apply_publication_gate(
         "is_escalation": is_escalation,
         "allowed_claim_ids": [canonical_claim_id(c, idx) for idx, c in enumerate(filtered_verified)],
         "blocked_claim_ids": blocked_claim_ids,
+        "contradicted_claim_ids": list(vr.contradicted_claim_ids),
+        "insufficient_claim_ids": list(vr.insufficient_claim_ids),
         "blocked_unverified_draft": blocked_unverified_draft,
         "verification_complete": vr.verification_complete,
         "verification_incomplete": verification_incomplete,
         "budget_exhausted": budget_exhausted,
         "research_completed": research_completed,
+        "verification_status": gated["verification_status"],
         "reason": vr.reason,
     }
     doc_schema["verification_result"] = vr.to_dict()
@@ -511,12 +566,34 @@ def _write_with_citation_audit_fail_closed(
             if lang == "en"
             else "Không thể hoàn thành việc kiểm chứng nguồn trích dẫn. Báo cáo chưa được xác minh."
         )
+        banner = localized_status_message(
+            "VERIFICATION_FAILED_BANNER",
+            language=lang,
+            query=str(state.get("query") or ""),
+        )
+        v_status, v_summary = resolve_verification_status(
+            supported_count=0,
+            contradicted_count=0,
+            insufficient_count=0,
+            unverified_count=len(state.get("verified_claims") or state.get("claims") or []),
+            evidence_gap_count=len(state.get("evidence_gaps") or []),
+            fact_check_label=state.get("fact_check_label"),
+            answer_status="VERIFICATION_FAILED",
+            processing_status="VERIFICATION_FAILED",
+            verification_complete=False,
+            budget_exhausted=bool(state.get("budget_exhausted")),
+            audit_failed=True,
+            verification_error=str(exc),
+        )
         return (
             {
                 "processing_status": "VERIFICATION_FAILED",
                 "answer_status": "VERIFICATION_FAILED",
+                "verification_status": v_status.value,
+                "verification_summary": v_summary,
+                "verification_error": str(exc),
                 "confidence": "low",
-                "final_report": msg,
+                "final_report": f"{banner}\n\n{msg}",
                 "answer": msg,
                 "error_message": str(exc),
                 "verification_incomplete": True,
@@ -526,6 +603,7 @@ def _write_with_citation_audit_fail_closed(
                         "node": "CitationAudit",
                         "action": "citation_audit_failed_closed",
                         "status": "VERIFICATION_FAILED",
+                        "verification_status": v_status.value,
                         "error": str(exc),
                     }
                 ],
@@ -545,19 +623,50 @@ def _write_escalated_report(
     def write_or_warn(writer_state: AgentState) -> dict[str, Any]:
         try:
             return write(writer_state)
-        except Exception:
+        except Exception as exc:
             lang = writer_state.get("answer_language") or "vi"
             answer = (
                 "Unable to compile a source-audited report."
                 if lang == "en"
                 else "Chưa thể xuất báo cáo đã đối chiếu với nguồn."
             )
+            v_st, v_sum = resolve_verification_status(
+                supported_count=0,
+                verification_complete=False,
+                is_escalation=True,
+                verification_error=str(exc),
+                answer_status="VERIFICATION_FAILED",
+                processing_status="VERIFICATION_FAILED",
+            )
             return {
                 "final_report": answer,
-                "reasoning_trace": [{"node": "EscalationNode", "action": "escalate_with_warning"}],
+                "answer": answer,
+                "answer_status": "VERIFICATION_FAILED",
+                "verification_status": v_st.value,
+                "verification_summary": v_sum,
+                "verification_error": str(exc),
+                "reasoning_trace": [
+                    {
+                        "node": "EscalationNode",
+                        "action": "escalate_with_warning",
+                        "verification_status": v_st.value,
+                        "error": str(exc),
+                    }
+                ],
             }
 
     result, audit_failed = _write_with_citation_audit_fail_closed(state_copy, write_or_warn)
+    final_v_status = (
+        VerificationStatus.VERIFICATION_FAILED.value
+        if audit_failed
+        else (result.get("verification_status") or gated_state.get("verification_status") or VerificationStatus.INSUFFICIENT_EVIDENCE.value)
+    )
+    if final_v_status == VerificationStatus.SUPPORTED.value:
+        final_v_status = VerificationStatus.PARTIAL_EVIDENCE.value
+    result["verification_status"] = final_v_status
+    if isinstance(result.get("verification_summary"), dict):
+        result["verification_summary"]["status"] = final_v_status
+        result["verification_summary"]["legacy_confidence"] = "low"
     result["confidence"] = "low"
     result["budget_exhausted"] = bool(gate_audit["budget_exhausted"])
     result["verification_incomplete"] = bool(gate_audit["verification_incomplete"] or audit_failed)
@@ -566,16 +675,25 @@ def _write_escalated_report(
         **(gated_state.get("document_schema") or {}),
         **(result.get("document_schema") or {}),
     }
-    banner = localized_status_message(
-        "LOW_CONFIDENCE_BANNER",
-        language=str(state.get("answer_language") or ""),
-        query=str(state.get("query") or ""),
-    )
-    result["final_report"] = f"{banner}\n\n" + (result.get("final_report") or "")
+    if not audit_failed:
+        banner_key = _banner_key_for_verification_status(final_v_status)
+        banner = localized_status_message(
+            banner_key,
+            language=str(state.get("answer_language") or ""),
+            query=str(state.get("query") or ""),
+        )
+        existing_report = str(result.get("final_report") or "")
+        if not existing_report.startswith(banner):
+            result["final_report"] = f"{banner}\n\n" + existing_report
     result["reasoning_trace"] = [
         *(result.get("reasoning_trace") or []),
         gate_audit,
-        {"node": "EscalationNode", "action": "unresolved_review", "retry_count": state.get("retry_count", 0)},
+        {
+            "node": "EscalationNode",
+            "action": "unresolved_review",
+            "retry_count": state.get("retry_count", 0),
+            "verification_status": final_v_status,
+        },
     ]
     return result
 
@@ -583,10 +701,17 @@ def _write_escalated_report(
 def writer_node(state: AgentState) -> dict[str, Any]:
     gated_state, gate_audit = apply_publication_gate(state, is_escalation=False)
     res, audit_failed = _write_with_citation_audit_fail_closed(gated_state, _get_fallback_agents()["writer"].run)
+    final_v_status = (
+        VerificationStatus.VERIFICATION_FAILED.value
+        if audit_failed
+        else (res.get("verification_status") or gated_state.get("verification_status"))
+    )
+    if not is_pre_research_control_status(res.get("answer_status") or gated_state.get("answer_status")):
+        res["verification_status"] = final_v_status or VerificationStatus.INSUFFICIENT_EVIDENCE.value
     if audit_failed or gate_audit["verification_incomplete"]:
         res["confidence"] = "low"
-    elif "confidence" not in res:
-        res["confidence"] = "high" if gated_state.get("verified_claims") else "low"
+    else:
+        res["confidence"] = legacy_confidence_from_status(res.get("verification_status"))
     res["budget_exhausted"] = bool(gate_audit["budget_exhausted"])
     res["verification_incomplete"] = bool(gate_audit["verification_incomplete"] or audit_failed)
     res["research_completed"] = False if audit_failed else bool(gate_audit["research_completed"])
@@ -1471,6 +1596,11 @@ def build_research_rag_graph(
             schema = dict(update.get("document_schema") or state.get("document_schema") or {})
             store = EvidenceStore.from_state(reviewed_snapshot)
             schema["evidence_store"] = store.to_dict()
+            vr_fc = VerificationResult.from_state({**reviewed_snapshot, "document_schema": schema})
+            if not update.get("verification_status"):
+                update["verification_status"] = vr_fc.verification_status
+            if not update.get("verification_summary"):
+                update["verification_summary"] = vr_fc.verification_summary
             if isinstance(schema.get("research_dag"), dict):
                 if fact_check_accepted(reviewed_snapshot):
                     verify_outcome = "PASSED"
@@ -1490,11 +1620,12 @@ def build_research_rag_graph(
                     review_outcome=verify_outcome,
                     metadata_update={
                         "fact_check_label": reviewed_snapshot.get("fact_check_label"),
+                        "verification_status": update.get("verification_status") or vr_fc.verification_status,
                         "verified_count": len(reviewed_snapshot.get("verified_claims") or []),
                         "rejected_count": len(reviewed_snapshot.get("rejected_claims") or []),
                     },
                 )
-            schema["verification_result"] = VerificationResult.from_state(reviewed_snapshot).to_dict()
+            schema["verification_result"] = vr_fc.to_dict()
             update["document_schema"] = schema
 
         # Every specialist computes its own mandatory `AgentDecision` via `decide_for_role`.
@@ -1621,7 +1752,10 @@ def build_research_rag_graph(
                 "write",
                 TaskStatus.COMPLETED,
                 round_index=write_round,
-                metadata_update={"confidence": result.get("confidence")},
+                metadata_update={
+                    "confidence": result.get("confidence"),
+                    "verification_status": result.get("verification_status"),
+                },
             )
             result = {**result, "document_schema": schema}
         return result
@@ -1648,11 +1782,26 @@ def build_research_rag_graph(
             cited = {location[0] for ref in references if (location := citation_location(ref))}
             if not cited.issuperset(comparison["required_sources"]):
                 inc = incomplete_comparison("missing_audited_source")
+                inc.setdefault("verification_status", VerificationStatus.INSUFFICIENT_EVIDENCE.value)
+                inc.setdefault("confidence", "low")
                 return _attach_protocol_envelope("writer", state, inc, task)
+        final_v_status = result.get("verification_status") or gated_state.get("verification_status")
+        if (
+            (state.get("critic_action") == "lower_confidence" or gate_audit["verification_incomplete"])
+            and final_v_status == VerificationStatus.SUPPORTED.value
+        ):
+            final_v_status = VerificationStatus.PARTIAL_EVIDENCE.value
+        if not is_pre_research_control_status(result.get("answer_status") or gated_state.get("answer_status")):
+            result["verification_status"] = final_v_status or VerificationStatus.INSUFFICIENT_EVIDENCE.value
+            if isinstance(result.get("verification_summary"), dict):
+                result["verification_summary"]["status"] = result["verification_status"]
+                result["verification_summary"]["legacy_confidence"] = legacy_confidence_from_status(
+                    result["verification_status"]
+                )
         if state.get("critic_action") == "lower_confidence" or gate_audit["verification_incomplete"]:
             result["confidence"] = "low"
         else:
-            result.setdefault("confidence", "high" if gated_state.get("verified_claims") else "low")
+            result["confidence"] = legacy_confidence_from_status(result.get("verification_status"))
 
         writer_decision = decide_for_role("writer", state, result, task.to_dict() if task else None)
         if use_inline_handoff:
@@ -2117,6 +2266,7 @@ def build_research_rag_graph(
             path_by_task=path_by_task or None,
         )
 
+        scoped_ctx = exec_batch.scoped_context_stats or {}
         batch_trace = {
             "agent": "task_scheduler",
             "action": "supervisor_parallel_batch_completed",
@@ -2134,6 +2284,14 @@ def build_research_rag_graph(
             "task_ids": child_task_ids,
             "child_task_ids": child_task_ids,
             "merged_docs_count": len(merged_docs),
+            "scoped_context_stats": {
+                "tasks_scoped": int(scoped_ctx.get("tasks_scoped", 0)),
+                "avg_base_keys": scoped_ctx.get("avg_base_keys", 0.0),
+                "avg_scoped_keys": scoped_ctx.get("avg_scoped_keys", 0.0),
+                "avg_base_bytes": scoped_ctx.get("avg_base_bytes", 0),
+                "avg_scoped_bytes": scoped_ctx.get("avg_scoped_bytes", 0),
+                "avg_byte_reduction_ratio": scoped_ctx.get("avg_byte_reduction_ratio", 0.0),
+            },
             "round_index": round_idx,
         }
         canonical_dag_trace: dict[str, Any] = (

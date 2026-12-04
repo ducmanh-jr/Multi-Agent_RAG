@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 from core.base_agent import BaseAgent
+from core.schemas import collect_extraction_caveats, resolve_verification_status
 from core.state import AgentState, EvidenceGap
 from core.verifier import review_abstention, review_claims
 from agents.agent4_fact_checker.components.claim_extractor import ClaimExtractor
@@ -39,13 +40,24 @@ class CPUMaxFactCheckerAgent(BaseAgent):
         self.logger.info(f"[CPU Max FactChecker] Verifying claims (Retry: {retry_count})")
 
         if not answer or not answer.strip():
-            trace = self.log_action("fact_check_aborted", {"reason": "Empty answer"})
+            v_status, v_summary = resolve_verification_status(
+                supported_count=0,
+                evidence_gap_count=1,
+                fact_check_label="not_enough_info",
+                answer_status=state.get("answer_status"),
+            )
+            trace = self.log_action(
+                "fact_check_aborted",
+                {"reason": "Empty answer", "verification_status": v_status.value},
+            )
             return {
                 "claims": [],
                 "verified_claims": [],
                 "rejected_claims": [],
                 "evidence_gaps": [EvidenceGap(missing_aspect="Nội dung trống", suggested_query=query).to_dict()],
                 "fact_check_label": "not_enough_info",
+                "verification_status": v_status.value,
+                "verification_summary": v_summary,
                 "reasoning_trace": [trace],
             }
 
@@ -53,7 +65,14 @@ class CPUMaxFactCheckerAgent(BaseAgent):
             result = review_claims(state)
             result["verifier_model_family"] = "cpu_max_deterministic_nli"
             result.setdefault("reasoning_trace", []).append(
-                self.log_action("cpu_max_fact_check_completed", {"label": result["fact_check_label"]}))
+                self.log_action(
+                    "cpu_max_fact_check_completed",
+                    {
+                        "label": result["fact_check_label"],
+                        "verification_status": result.get("verification_status"),
+                    },
+                )
+            )
             return result
         refusal = review_abstention(state)
         if refusal is not None:
@@ -129,12 +148,27 @@ class CPUMaxFactCheckerAgent(BaseAgent):
         if "contradict" in statuses:
             consensus_label = "contradict"
 
+        contradicted_cnt = sum(1 for r in rejected_claims if str(r.get("status") or "").lower() == "contradict")
+        insufficient_cnt = len(rejected_claims) - contradicted_cnt
+        caveats = collect_extraction_caveats(verified_claims, source_units or retrieved_docs, evidence_spans)
+        v_status, v_summary = resolve_verification_status(
+            supported_count=len(verified_claims),
+            contradicted_count=contradicted_cnt,
+            insufficient_count=insufficient_cnt,
+            evidence_gap_count=len(evidence_gaps),
+            fact_check_label=consensus_label,
+            answer_status=state.get("answer_status"),
+            critic_action=state.get("critic_action"),
+            extraction_caveats=caveats,
+        )
+
         trace = self.log_action(
             "cpu_max_fact_check_completed",
             {
                 "verified_count": len(verified_claims),
                 "rejected_count": len(rejected_claims),
                 "consensus_label": consensus_label,
+                "verification_status": v_status.value,
             },
         )
 
@@ -143,5 +177,7 @@ class CPUMaxFactCheckerAgent(BaseAgent):
             "rejected_claims": rejected_claims,
             "evidence_gaps": evidence_gaps,
             "fact_check_label": consensus_label,
+            "verification_status": v_status.value,
+            "verification_summary": v_summary,
             "reasoning_trace": [trace],
         }

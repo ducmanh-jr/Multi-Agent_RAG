@@ -181,6 +181,18 @@ class Settings(_AgentModeSettings):
     GPU_FINETUNE_RERANK_KEEP_PREFIX: int = field(
         default_factory=lambda: int(os.getenv("GPU_FINETUNE_RERANK_KEEP_PREFIX", "0"))
     )
+    GPU_MAX_DENSE_ENABLED: bool = field(
+        default_factory=lambda: os.getenv("GPU_MAX_DENSE_ENABLED", "true").strip().lower() == "true"
+    )
+    GPU_MAX_RERANK_ENABLED: bool = field(
+        default_factory=lambda: os.getenv("GPU_MAX_RERANK_ENABLED", "true").strip().lower() == "true"
+    )
+    GPU_MAX_RERANK_KEEP_PREFIX: int = field(
+        default_factory=lambda: int(os.getenv("GPU_MAX_RERANK_KEEP_PREFIX", "3"))
+    )
+    CPU_MAX_DENSE_ENABLED: bool = field(
+        default_factory=lambda: os.getenv("CPU_MAX_DENSE_ENABLED", "false").strip().lower() == "true"
+    )
     HYBRID_DENSE_ENABLED: bool = field(
         default_factory=lambda: os.getenv("HYBRID_DENSE_ENABLED", "true").strip().lower() == "true"
     )
@@ -215,6 +227,14 @@ class Settings(_AgentModeSettings):
     MAX_FACTCHECK_CALLS: int = int(os.getenv("MAX_FACTCHECK_CALLS", "120"))
     MAX_RETRIEVED_CHUNKS: int = int(os.getenv("MAX_RETRIEVED_CHUNKS", "10"))
     TOP_K_RERANK: int = int(os.getenv("TOP_K_RERANK", "5"))
+    HUB_TOKEN_BUDGET: int | None = field(
+        default_factory=lambda: (
+            int(os.getenv("HUB_TOKEN_BUDGET", "").strip())
+            if os.getenv("HUB_TOKEN_BUDGET", "").strip().isdigit()
+            and int(os.getenv("HUB_TOKEN_BUDGET", "").strip()) > 0
+            else None
+        )
+    )
 
     # Data & Storage Paths
     BASE_DIR: str = field(default_factory=lambda: os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))

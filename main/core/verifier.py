@@ -24,6 +24,7 @@ import unicodedata
 from typing import Any, Optional, Callable
 
 from core.claim_semantics import (
+    _EXPLICIT_PCT_METRIC_TAG_RE,
     check_diagram_graph_consistency,
     check_math_and_domain_consistency,
     check_sentence_entailment_guards,
@@ -34,7 +35,12 @@ from core.claim_semantics import (
     strip_refuted_contrastive_clause,
     verify_derived_claim,
 )
-from core.schemas import SummarizerCriticOutput
+from core.schemas import (
+    SummarizerCriticOutput,
+    VerificationStatus,
+    collect_extraction_caveats,
+    resolve_verification_status,
+)
 from core.state import AtomicClaim, ClaimCheckResult, EvidenceGap, EvidenceSpan, compute_context_hash
 from utils.bilingual import expand_bilingual_tokens
 from utils.domain_guard import check_out_of_domain
@@ -345,7 +351,7 @@ def _extract_header_unit(header_text: str) -> str:
 
 
 _PCT_METRIC_HEADER_RE = re.compile(
-    r"(?:acc(?:uracy|\.)?|top-[15]|pass@\d+|exact\s*match|\bem\b|\bf1\b|precision|recall|"
+    r"(?:acc(?:uracy|\.)?|top-[15]|pass@\d+|cons@\d+|resolved|percentile|exact\s*match|\bem\b|\bf1\b|precision|recall|"
     r"error\s*rate|\berr\.?|win\s*rate|success\s*rate|\brate\b|\bauc\b|\bauroc\b|\bmap\b|\biou\b|\bdice\b)",
     re.IGNORECASE,
 )
@@ -387,6 +393,15 @@ def _entity_matches_text(ent: str, target_lower: str) -> bool:
         search_targets.append(joined_hyphen)
 
     variants = [ent_l]
+    # Allow hyphen <-> space equivalence in multi-part model/benchmark identifiers
+    # (e.g. `OpenAI-o1-1217` <-> `OpenAI o1-1217` / `OpenAI o1 1217`, `DeepSeek-R1` <-> `DeepSeek R1`)
+    # while preserving every character, version, and digit identically.
+    if "-" in ent_l and len(ent_l) >= 4:
+        first_sp = ent_l.replace("-", " ", 1)
+        all_sp = ent_l.replace("-", " ")
+        for sp_v in (first_sp, all_sp):
+            if sp_v not in variants:
+                variants.append(sp_v)
     # Symmetrical optional hyphen/space before trailing digits (domain-agnostic):
     # `CIFAR-10` <-> `CIFAR10` <-> `CIFAR 10`, `ChestX-ray14` <-> `ChestX-ray 14`, `S&P-500` <-> `S&P500`.
     m_hyph_num = re.match(r"^([a-z][a-z0-9&._-]{1,}?)-(\d+)$", ent_l)
@@ -537,9 +552,23 @@ def _split_claim_into_atomic_clauses(claim_text: str) -> list[str]:
     if not raw:
         return []
     parts = [p.strip(" ,;") for p in _CLAIM_PAIR_SPLIT_RE.split(raw) if len(p.strip(" ,;")) >= 4]
+    # Preserve paired subject phrases like "giữa TD3 và DJIA ... (1.38 - 0.48)":
+    # never strand a leading numberless subject prefix away from its first numeric clause.
+    merged: list[str] = []
+    pending_prefix: list[str] = []
+    for part in parts:
+        if not extract_numbers_and_years(part) and not merged:
+            pending_prefix.append(part)
+        elif pending_prefix:
+            merged.append(" ".join([*pending_prefix, part]))
+            pending_prefix.clear()
+        else:
+            merged.append(part)
+    if pending_prefix:
+        merged.append(" ".join(pending_prefix))
     # Further split comma-separated numeric lists like "180 ms for QuakePulse, 14.6 ms for FuseMLIR"
     refined: list[str] = []
-    for part in parts:
+    for part in merged:
         comma_subs = [s.strip() for s in re.split(r",\s+", part) if len(s.strip()) >= 4]
         if len(comma_subs) >= 2 and sum(1 for s in comma_subs if extract_numbers_and_years(s)) >= 2:
             refined.extend(comma_subs)
@@ -848,7 +877,13 @@ def _split_evidence_segments(evidence_text: str) -> list[tuple[str, bool, str]]:
         remain recognized as valid column scopes for every row in that table.
       - Prose lines are split into sentences and contrastive clauses (`;`, `, whereas`, `, while`, `, trong khi`, `, còn`).
     """
-    lines = (evidence_text or "").splitlines()
+    raw_ev = evidence_text or ""
+    if "| |" in raw_ev and re.search(r"\|\s*:?-{2,}:?\s*\|", raw_ev):
+        # Restore row boundaries in single-line flattened Markdown pipe tables
+        # (e.g. `Table 2: ... | H1 | H2 | | --- | --- | | R1 | V1 |`).
+        raw_ev = re.sub(r"\s*\|\s+\|\s*", " |\n| ", raw_ev)
+        raw_ev = re.sub(r"(?<!\n)(?<!\|)\s+\|\s*(?=[^|\n]+\|[^|\n]+\|)", "\n| ", raw_ev, count=1)
+    lines = raw_ev.splitlines()
     segments: list[tuple[str, bool, str]] = []
     prose_buf: list[str] = []
 
@@ -1049,6 +1084,15 @@ def _entity_in_table_header(ent: str, header_text: str) -> bool:
     tokens = re.findall(r"[a-z0-9à-ỹ]+", hdr_l)
     if ent_l in tokens:
         return True
+    # Multi-line stacked academic table column headers (e.g. `OpenAI\n...\no1-1217` for `OpenAI-o1-1217`,
+    # `Claude-3.5-\nSonnet-1022`, `GPT-4o\n0513`, `DeepSeek\nR1`): require ALL hyphen-separated parts
+    # to appear as whole tokens inside the table header text.
+    if "-" in ent_l:
+        parts = [p.strip() for p in ent_l.split("-") if p.strip()]
+        if len(parts) >= 2 and all(
+            re.search(rf"(?<![a-z0-9]){re.escape(p)}(?![a-z0-9])", hdr_l) for p in parts
+        ):
+            return True
     for col in header_text.strip("|").split("|"):
         if _col_header_matches_claim(col, ent_l):
             return True
@@ -1112,13 +1156,14 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
     #     when their multi-word expansion appears in the evidence (`signal-to-noise ratio` -> `snr`,
     #     `false alarm rate` -> `far`, `intersection over union` -> `iou`).
     initialism_map: dict[str, str] = {}
-    for m_init in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,3})\b", claim_text or ""):
+    for m_init in re.finditer(r"\b([A-Z][a-z]{2,}(?:[\s-]+[A-Z][a-z]{2,}){1,3})\b", claim_text or ""):
         phrase_str = m_init.group(1)
         if _ENTITY_ROLE_PREFIX_RE.match(phrase_str):
             continue
-        words_p = phrase_str.split()
+        words_p = re.split(r"[\s-]+", phrase_str)
         acronym = "".join(w[0].lower() for w in words_p)
         if 2 <= len(acronym) <= 4 and re.search(rf"(?<![a-z0-9]){re.escape(acronym)}(?![a-z0-9])", ev_lower):
+            initialism_map[phrase_str.lower()] = acronym
             for w in words_p:
                 initialism_map[w.lower()] = acronym
 
@@ -1181,7 +1226,7 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
         if ent.lower() not in initialism_map and ent.lower().rstrip(".") not in _METRIC_ENTITY_SKIP
     ]
     all_subjects_missing = bool(non_metric_entities) and all(ent in missing for ent in non_metric_entities)
-    if (len(missing) == len(entities) or all_subjects_missing) and not explicit_pair_missing and not missing_benchmark_entities:
+    if all_subjects_missing and not explicit_pair_missing and not missing_benchmark_entities:
         # Academic tables universally label the paper's own method row `Ours` / `Proposed`
         # instead of repeating the model's acronym (e.g., `Ours (Lsimple)` in DDPM Table 1).
         # Defer to NLI only when a table row carrying the claimed number(s) explicitly uses `Ours`/`Proposed`.
@@ -1202,7 +1247,7 @@ def check_entity_value_binding(claim_text: str, evidence_text: str) -> tuple[boo
             all_subjects_missing = False
             if len(missing) == len(entities):
                 missing = []
-    if explicit_pair_missing or missing_benchmark_entities or len(missing) == len(entities) or all_subjects_missing:
+    if explicit_pair_missing or missing_benchmark_entities or all_subjects_missing:
         return False, explicit_pair_missing or missing_benchmark_entities or [e for e in non_metric_entities if e in missing] or missing
 
     # Table-level row/column/unit guard when evidence contains a Markdown pipe table
@@ -1616,8 +1661,13 @@ def _extract_markdown_table_cell_units(ctx_text: str) -> list[tuple[str, str, in
 
 
 _PDF_FLATTENED_SCI_RE = re.compile(
-    r"(?<!\d)(\d+(?:[.,]\d+)?)\s*(?:\\cdot|\\times|[×·⋅*])\s*10(?:\s*\^\s*\{?\s*([+-]?\d{1,2})\s*\}?|(\d{1,2}))(?!\d)",
+    r"(?<![\d.])(\d+(?:[.,]\d+)?)\s*(?:\\cdot|\\times|[×·⋅*])\s*10"
+    r"(?:\s*\^\s*\{?\s*([−–+-]?\d{1,2})\s*\}?|\s*([−–+-]\d{1,2})|(\d{1,2}))(?!\d)",
     re.IGNORECASE,
+)
+_SCI_E_NOTATION_CTX_RE = re.compile(
+    r"(?<![A-Za-z0-9_.])([−–+-]?\d+(?:\.\d+)?)[eE]([−–+-]\d{1,3})(?![A-Za-z0-9_])"
+    r"|(?<![A-Za-z0-9_.\-])(\d+(?:\.\d+)?)[eE](\d{1,2})(?![A-Za-z0-9_\-])"
 )
 
 
@@ -1674,16 +1724,39 @@ def _extract_context_matches(full_context_text: str) -> list[tuple[str, str, int
     for sp_m in _SPACE_THOUSANDS_RE.finditer(ctx):
         compact = re.sub(r"[ \u00a0\u2009]+", "", sp_m.group(1))
         out.append((compact, "", sp_m.start()))
-    # Support PDF-flattened scientific notation (e.g., `2.3 · 1019` <-> `2.3 * 10^19`, `3.8×109` <-> `3.8 * 10^9`)
+    # Support PDF-flattened scientific notation (e.g., `2.3 · 1019`, `1.0 × 10−21`, `5 × 10−5`)
     # strictly when preceded by a mantissa + explicit multiplication operator so bare integers like `1019` never match.
     for sm in _PDF_FLATTENED_SCI_RE.finditer(ctx):
         mantissa = sm.group(1).replace(",", ".")
-        exp = (sm.group(2) or sm.group(3) or "").lstrip("+")
-        if exp:
+        raw_exp = (sm.group(2) or sm.group(3) or sm.group(4) or "").replace("−", "-").replace("–", "-").lstrip("+")
+        if raw_exp:
+            try:
+                exp = str(int(raw_exp))
+            except ValueError:
+                exp = raw_exp
             pos = sm.start()
             out.append((mantissa, "", pos))
             out.append(("10", "", pos))
             out.append((exp, "", pos))
+            if exp.startswith("-"):
+                out.append((exp[1:], "", pos))
+    # Support e-notation (`1e-4`, `1e-08`, `2.5e-4`, `1e+6`) matching LaTeX powers of 10 (`10^{-4}`, `2.5 * 10^{-4}`)
+    for em in _SCI_E_NOTATION_CTX_RE.finditer(ctx):
+        raw_m = (em.group(1) if em.group(1) is not None else em.group(3)) or ""
+        raw_e = (em.group(2) if em.group(2) is not None else em.group(4)) or ""
+        mantissa = raw_m.replace("−", "-").replace("–", "-").lstrip("+")
+        norm_e = raw_e.replace("−", "-").replace("–", "-").lstrip("+")
+        if mantissa and norm_e:
+            try:
+                exp = str(int(norm_e))
+            except ValueError:
+                exp = norm_e
+            pos = em.start()
+            out.append((mantissa.lstrip("-"), "", pos))
+            out.append(("10", "", pos))
+            out.append((exp, "", pos))
+            if exp.startswith("-"):
+                out.append((exp[1:], "", pos))
     out.extend(_extract_markdown_table_cell_units(ctx))
     for wm in _WORD_NUM_PATTERN.finditer(ctx):
         digit = _WORD_TO_DIGIT_MAP.get(wm.group(1).lower())
@@ -1746,12 +1819,7 @@ def check_numerical_and_date_consistency(claim_text: str, full_context_text: str
     dates_passed = True
     numerical_passed = True
 
-    ctx_has_explicit_pct_table_header = bool(
-        re.search(
-            r"\(\s*%\s*\)|acc\.?\s*\(\s*%\s*\)|accuracy\s*\(\s*%\s*\)|in\s+%(?:\b|$)|percentage\s*\(\s*%\s*\)",
-            ctx_lower,
-        )
-    )
+    ctx_has_explicit_pct_table_header = bool(_EXPLICIT_PCT_METRIC_TAG_RE.search(ctx_text))
 
     for norm_num, claim_unit, claim_pos in claim_items:
         candidates = [
@@ -2153,6 +2221,25 @@ def _result(
     return result
 
 
+def _strip_verified_derived_values(claim_text: str, computed_values: list[float]) -> str:
+    """Removes already-verified computed difference values (e.g. `0.3`, `0.7`) before entity-value binding
+    so a computed difference cannot collide with an unrelated chart axis tick (`0.2 0.3 ... 0.7`) while
+    keeping all grounded source operands strictly bound to their entities."""
+    out = claim_text or ""
+    for cv in computed_values or []:
+        def _drop_match(m: re.Match, target: float = float(cv)) -> str:
+            raw = m.group(1).replace("−", "-").replace(",", ".")
+            try:
+                if math.isclose(abs(float(raw)), abs(target), abs_tol=max(0.05, abs(target) * 1e-3)):
+                    return " "
+            except ValueError:
+                pass
+            return m.group(0)
+
+        out = re.sub(r"(?<![A-Za-z0-9_.])([−+-]?\d+(?:[.,]\d+)?)(?:\s*(?:điểm\s+phần\s+trăm|percentage\s+points?|pp\b))?", _drop_match, out, flags=re.IGNORECASE)
+    return out
+
+
 def _local_check(claim: dict[str, Any], units: list[dict[str, Any]]) -> dict[str, Any]:
     text = claim["text"]
     units_by_id = {u.get("id"): u for u in units if isinstance(u, dict) and u.get("id")}
@@ -2190,19 +2277,27 @@ def _local_check(claim: dict[str, Any], units: list[dict[str, Any]]) -> dict[str
         else (infer_and_bind_derived_claim(text, bound_units) or infer_and_bind_derived_claim(text, units))
     )
     if isinstance(inferred_deriv, dict):
-        d_res = verify_derived_claim(text, inferred_deriv, bound_units)
+        d_src_pool = bound_units
+        d_res = verify_derived_claim(text, inferred_deriv, d_src_pool)
         if not d_res.get("passed") and len(units) > len(bound_units):
-            d_res = verify_derived_claim(text, inferred_deriv, units)
+            d_src_pool = units
+            d_res = verify_derived_claim(text, inferred_deriv, d_src_pool)
         if d_res.get("passed"):
-            ev_ids = d_res.get("used_source_ids") or bound_ids or ([bound_units[0]["id"]] if bound_units and bound_units[0].get("id") else [])
-            return _result(
-                claim,
-                "SUPPORT",
-                f"Đã kiểm chứng tất định phép tính suy ra ({d_res.get('computed_value')} {d_res.get('expected_unit')}).",
-                evidence_ids=ev_ids,
-                claim_type="derived_claim",
-                derivation=inferred_deriv,
-            )
+            evb_deriv_ok = True
+            if str(inferred_deriv.get("op") or "").lower() == "multi_diff":
+                d_pool_txt = "\n".join(str(u.get("text") or u.get("content") or "") for u in d_src_pool if isinstance(u, dict))
+                evb_claim = _strip_verified_derived_values(text, d_res.get("computed_values") or [])
+                evb_deriv_ok, _ = check_entity_value_binding(evb_claim, d_pool_txt)
+            if evb_deriv_ok:
+                ev_ids = d_res.get("used_source_ids") or bound_ids or ([bound_units[0]["id"]] if bound_units and bound_units[0].get("id") else [])
+                return _result(
+                    claim,
+                    "SUPPORT",
+                    f"Đã kiểm chứng tất định phép tính suy ra ({d_res.get('computed_value')} {d_res.get('expected_unit')}).",
+                    evidence_ids=ev_ids,
+                    claim_type="derived_claim",
+                    derivation=inferred_deriv,
+                )
         if isinstance(explicit_deriv, dict) or str(d_res.get("reason", "")).startswith(
             ("derived_unit_mismatch", "split_mismatch", "directed_relation_reversed", "derived_value_missing_in_claim")
         ):
@@ -2333,11 +2428,36 @@ def review_abstention(state):
     )
     reason = ("Không tìm thấy chủ đề trong các đoạn nguồn đã truy xuất." if justified
               else "Chưa xác nhận được việc thiếu thông tin. Cần đối chiếu thêm đoạn nguồn.")
-    return {"fact_check_label": "support" if justified else "not_enough_info",
-            "verified_claims": [], "rejected_claims": [] if justified else [
-                _result({"id": "refusal", "text": state.get("answer") or query}, "NOT_ENOUGH_INFO", reason)],
-            "evidence_gaps": [] if justified else [EvidenceGap(missing_aspect=reason, suggested_query=query).to_dict()],
-            "reasoning_trace": [{"agent": "fact_checker", "action": "reviewed_abstention", "reason": reason}]}
+    rejected_list = [] if justified else [
+        _result({"id": "refusal", "text": state.get("answer") or query}, "NOT_ENOUGH_INFO", reason)
+    ]
+    gaps_list = [] if justified else [EvidenceGap(missing_aspect=reason, suggested_query=query).to_dict()]
+    v_status, v_summary = resolve_verification_status(
+        supported_count=0,
+        contradicted_count=0,
+        insufficient_count=len(rejected_list),
+        evidence_gap_count=len(gaps_list),
+        fact_check_label="support" if justified else "not_enough_info",
+        answer_status=state.get("answer_status") or "NOT_FOUND_IN_DOCUMENT",
+        abstention_justified=justified,
+    )
+    return {
+        "fact_check_label": "support" if justified else "not_enough_info",
+        "verification_status": v_status.value,
+        "verification_summary": v_summary,
+        "verified_claims": [],
+        "rejected_claims": rejected_list,
+        "evidence_gaps": gaps_list,
+        "reasoning_trace": [
+            {
+                "agent": "fact_checker",
+                "action": "reviewed_abstention",
+                "reason": reason,
+                "justified": justified,
+                "verification_status": v_status.value,
+            }
+        ],
+    }
 
 
 NLI_INSTRUCTION = (
@@ -2386,7 +2506,7 @@ def _is_cross_lingual_or_symbolic_math(claim: str, evidence: str) -> bool:
 
 
 _BOOKTABS_NUM_CELL_RE = re.compile(
-    r"^\s*[≤≥<>±~−\-]?\d+(?:[.,]\d+)?(?:\s*[±]\s*\d+(?:[.,]\d+)?)?(?:\s*%)?(?:\s*\([^)]{1,24}\))?\s*$"
+    r"^\s*[≤≥<>±~−\-]?\d+(?:[.,]\d+)?(?:/\d+(?:[.,]\d+)?)*(?:\s*[±]\s*\d+(?:[.,]\d+)?)?(?:\s*%)?(?:\s*\([^)]{1,24}\))?\s*$"
 )
 
 
@@ -2965,6 +3085,45 @@ def _extract_sentence_focused_premise(
 
 def review_claims(state, reviewer: Optional[Callable] = None):
     """Evaluate every claim once. A malformed provider verdict cannot certify a claim."""
+    try:
+        return _review_claims_impl(state, reviewer=reviewer)
+    except Exception as exc:
+        logger.error("[Verifier] Fail-closed verification error: %s", exc)
+        err_msg = f"{type(exc).__name__}: {exc}"
+        raw_claims = list(state.get("claims") or []) if isinstance(state, dict) else []
+        v_status, v_summary = resolve_verification_status(
+            supported_count=0,
+            contradicted_count=0,
+            insufficient_count=0,
+            unverified_count=len(raw_claims),
+            evidence_gap_count=0,
+            fact_check_label="not_enough_info",
+            answer_status="VERIFICATION_FAILED",
+            processing_status="VERIFICATION_FAILED",
+            verification_complete=False,
+            verification_error=err_msg,
+        )
+        return {
+            "fact_check_label": "not_enough_info",
+            "verification_status": v_status.value,
+            "verification_summary": v_summary,
+            "verification_error": err_msg,
+            "verified_claims": [],
+            "rejected_claims": [],
+            "unverified_claims": raw_claims,
+            "evidence_gaps": [],
+            "reasoning_trace": [
+                {
+                    "agent": "fact_checker",
+                    "action": "verification_failed_closed",
+                    "verification_status": v_status.value,
+                    "error": err_msg,
+                }
+            ],
+        }
+
+
+def _review_claims_impl(state, reviewer: Optional[Callable] = None):
     abstention = review_abstention(state)
     if abstention is not None:
         return abstention
@@ -2977,6 +3136,7 @@ def review_claims(state, reviewer: Optional[Callable] = None):
     raw_spans = [s for s in state.get("evidence_spans") or [] if isinstance(s, dict)]
     synthesized_spans: list[dict[str, Any]] = []
     synth_covered_units: set[str] = set()
+    nli_degraded = False
     valid_span_objs = {
         s.get("id"): s
         for s in raw_spans
@@ -3053,6 +3213,7 @@ def review_claims(state, reviewer: Optional[Callable] = None):
                 if not isinstance(rows, list):
                     rows = []
             except Exception as exc:
+                nli_degraded = True
                 logger.warning("NLI service unavailable (%s); using source text.", type(exc).__name__)
         for claim, unit in zip(batch, premises):
             if unit is None:
@@ -3093,22 +3254,30 @@ def review_claims(state, reviewer: Optional[Callable] = None):
                     )
                 )
                 if isinstance(inferred_deriv, dict):
-                    d_res = verify_derived_claim(claim["text"], inferred_deriv, [unit] if unit else units)
+                    d_src_pool = [unit] if unit else units
+                    d_res = verify_derived_claim(claim["text"], inferred_deriv, d_src_pool)
                     if not d_res.get("passed") and len(units) > 1:
-                        d_res = verify_derived_claim(claim["text"], inferred_deriv, units)
+                        d_src_pool = units
+                        d_res = verify_derived_claim(claim["text"], inferred_deriv, d_src_pool)
                     if d_res.get("passed"):
-                        ev_ids_d = d_res.get("used_source_ids") or ([unit["id"]] if unit and unit.get("id") else [])
-                        checked = _result(
-                            claim,
-                            "SUPPORT",
-                            f"Đã kiểm chứng tất định phép tính suy ra ({d_res.get('computed_value')} {d_res.get('expected_unit')}).",
-                            unit,
-                            evidence_ids=ev_ids_d,
-                            claim_type="derived_claim",
-                            derivation=inferred_deriv,
-                        )
-                        verified.append(checked)
-                        continue
+                        evb_deriv_ok = True
+                        if str(inferred_deriv.get("op") or "").lower() == "multi_diff":
+                            d_pool_txt = "\n".join(str(u.get("text") or u.get("content") or "") for u in d_src_pool if isinstance(u, dict))
+                            evb_claim = _strip_verified_derived_values(claim["text"], d_res.get("computed_values") or [])
+                            evb_deriv_ok, _ = check_entity_value_binding(evb_claim, d_pool_txt)
+                        if evb_deriv_ok:
+                            ev_ids_d = d_res.get("used_source_ids") or ([unit["id"]] if unit and unit.get("id") else [])
+                            checked = _result(
+                                claim,
+                                "SUPPORT",
+                                f"Đã kiểm chứng tất định phép tính suy ra ({d_res.get('computed_value')} {d_res.get('expected_unit')}).",
+                                unit,
+                                evidence_ids=ev_ids_d,
+                                claim_type="derived_claim",
+                                derivation=inferred_deriv,
+                            )
+                            verified.append(checked)
+                            continue
                     if isinstance(explicit_deriv, dict):
                         checked = _result(
                             claim,
@@ -3299,17 +3468,36 @@ def review_claims(state, reviewer: Optional[Callable] = None):
             else:
                 rejected.append(checked)
                 gaps.append(EvidenceGap(missing_aspect=claim["text"], suggested_query=state.get("query") or claim["text"]).to_dict())
+    contradicted_cnt = sum(1 for r in rejected if str(r.get("status") or "").upper() == "CONTRADICT")
+    insufficient_cnt = len(rejected) - contradicted_cnt
     label = "support" if verified and not rejected else "not_enough_info"
-    if any(r["status"] == "CONTRADICT" for r in rejected):
+    if contradicted_cnt > 0:
         label = "contradict"
+    all_spans = [*raw_spans, *synthesized_spans]
+    caveats = collect_extraction_caveats(verified, units, all_spans)
+    v_status, v_summary = resolve_verification_status(
+        supported_count=len(verified),
+        contradicted_count=contradicted_cnt,
+        insufficient_count=insufficient_cnt,
+        unverified_count=0,
+        evidence_gap_count=len(gaps),
+        fact_check_label=label,
+        answer_status=state.get("answer_status"),
+        critic_action=state.get("critic_action"),
+        verification_complete=True,
+        extraction_caveats=caveats,
+        nli_degraded_to_deterministic=nli_degraded,
+    )
     out_res: dict[str, Any] = {
         "fact_check_label": label,
+        "verification_status": v_status.value,
+        "verification_summary": v_summary,
         "verified_claims": verified,
         "rejected_claims": rejected,
         "evidence_gaps": gaps,
     }
     if synthesized_spans:
-        out_res["evidence_spans"] = [*raw_spans, *synthesized_spans]
+        out_res["evidence_spans"] = all_spans
     return out_res
 
 

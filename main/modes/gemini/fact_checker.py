@@ -37,6 +37,10 @@ class GeminiFactCheckerAgent(BaseAgent):
         result["verifier_model_family"] = "gemini_flash"
         result["tools_used"] = ["gemini_batch_nli", "deterministic_numeric_math_guard"]
         result.setdefault("reasoning_trace", []).append(
-            self.log_action("gemini_fact_check_completed", {"label": result["fact_check_label"],
-                            "verified_count": len(result["verified_claims"]), "rejected_count": len(result["rejected_claims"])}))
+            self.log_action("gemini_fact_check_completed", {
+                "label": result["fact_check_label"],
+                "verification_status": result.get("verification_status"),
+                "verified_count": len(result["verified_claims"]),
+                "rejected_count": len(result["rejected_claims"]),
+            }))
         return result

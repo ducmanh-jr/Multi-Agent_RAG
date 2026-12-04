@@ -1183,6 +1183,15 @@ async def _execute(
             await asyncio.sleep(remaining_delay)
 
 
+def _serialize_checkpoint_output(value: Any) -> tuple[bool, Any]:
+    """Return `(is_json_safe, detached_json_copy)` so checkpoint snapshots never fail on arbitrary objects."""
+    try:
+        encoded = json.dumps(value, ensure_ascii=False)
+        return True, json.loads(encoded)
+    except (TypeError, ValueError, OverflowError):
+        return False, None
+
+
 class TaskScheduler:
     """Own the task state for one plan and pass dependency outcomes to its executor."""
 
@@ -1219,6 +1228,103 @@ class TaskScheduler:
     @property
     def tasks(self) -> Mapping[str, ResearchTask]:
         return self._plan.tasks
+
+    def snapshot_checkpoint(self) -> dict[str, Any]:
+        """Export a JSON-safe checkpoint of the `ResearchPlan` and terminal task outcomes."""
+        plan_ckpt = self._plan.to_checkpoint()
+        outcomes_payload: dict[str, dict[str, Any]] = {}
+        for task_id, outcome in list(self._outcomes.items()):
+            serializable, safe_output = _serialize_checkpoint_output(outcome.output)
+            entry: dict[str, Any] = {
+                "status": outcome.status.value,
+                "attempts": int(outcome.attempts),
+                "blocked_by": list(outcome.blocked_by),
+                "output_serializable": serializable,
+            }
+            if serializable:
+                entry["output"] = safe_output
+            if outcome.error is not None:
+                entry["error_type"] = type(outcome.error).__name__
+                entry["error_message"] = str(outcome.error)
+            outcomes_payload[task_id] = entry
+        return {
+            "version": 1,
+            "max_concurrency": self._max_concurrency,
+            "run_timeout_seconds": self._run_timeout,
+            "plan": plan_ckpt,
+            "outcomes": outcomes_payload,
+        }
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        checkpoint: Mapping[str, Any],
+        *,
+        max_concurrency: int | None = None,
+        task_policies: Mapping[str, TaskPolicy] | None = None,
+        run_timeout_seconds: float | None = None,
+        concurrency_limiter: ConcurrencyLimiter | None = None,
+        restored_outputs: Mapping[str, Any] | None = None,
+        reset_running_to_pending: bool = True,
+    ) -> "TaskScheduler":
+        """
+        Restore a `TaskScheduler` from `snapshot_checkpoint()` (or a `ResearchPlan.to_checkpoint()`).
+        Terminal tasks keep their restored `TaskOutcome` (skipping re-execution and exposing their
+        outputs to downstream dependents), while interrupted `RUNNING` tasks reset to `PENDING`
+        when `reset_running_to_pending=True`.
+        """
+        if not isinstance(checkpoint, Mapping):
+            raise ValueError("Scheduler checkpoint must be a mapping.")
+        raw_plan = checkpoint.get("plan")
+        plan_payload = raw_plan if isinstance(raw_plan, Mapping) else checkpoint
+        plan = ResearchPlan.from_checkpoint(
+            plan_payload,
+            reset_running_to_pending=reset_running_to_pending,
+        )
+        eff_concurrency = (
+            max_concurrency
+            if max_concurrency is not None
+            else (checkpoint.get("max_concurrency") if checkpoint.get("max_concurrency") is not None else 1)
+        )
+        eff_timeout = (
+            run_timeout_seconds
+            if run_timeout_seconds is not None
+            else checkpoint.get("run_timeout_seconds")
+        )
+        scheduler = cls(
+            plan.tasks.values(),
+            max_concurrency=eff_concurrency,
+            task_policies=task_policies,
+            run_timeout_seconds=eff_timeout,
+            concurrency_limiter=concurrency_limiter,
+        )
+        raw_outcomes = checkpoint.get("outcomes") if isinstance(checkpoint.get("outcomes"), Mapping) else {}
+        ext_outputs = restored_outputs if isinstance(restored_outputs, Mapping) else {}
+        for task in scheduler.tasks.values():
+            if not task.status.is_terminal:
+                continue
+            entry = raw_outcomes.get(task.id) if isinstance(raw_outcomes.get(task.id), Mapping) else {}
+            attempts = max(0, int(entry.get("attempts") or 0))
+            blocked_by = tuple(str(b) for b in (entry.get("blocked_by") or ()) if str(b).strip())
+            if task.id in ext_outputs:
+                output = ext_outputs[task.id]
+            elif entry.get("output_serializable"):
+                output = entry.get("output")
+            else:
+                output = None
+            error: Exception | None = None
+            if task.status == TaskStatus.FAILED and (entry.get("error_message") or entry.get("error_type")):
+                err_type = str(entry.get("error_type") or "RuntimeError")
+                err_msg = str(entry.get("error_message") or "Restored task failure")
+                error = RuntimeError(f"{err_type}: {err_msg}")
+            scheduler._outcomes[task.id] = TaskOutcome(
+                task.status,
+                output=output,
+                error=error,
+                blocked_by=blocked_by,
+                attempts=attempts,
+            )
+        return scheduler
 
     def _record(self, task_id: str, outcome: TaskOutcome) -> None:
         self._plan.transition(task_id, outcome.status)

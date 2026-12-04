@@ -11,6 +11,28 @@ import re
 from collections import Counter
 from typing import Any
 
+from utils.logger import logger
+
+
+_COMPOUND_TOKEN_RE = re.compile(
+    r"(?:[a-zA-ZÀ-ỹ0-9][a-zA-ZÀ-ỹ0-9_]*(?:-[a-zA-ZÀ-ỹ0-9_]+)+"
+    r"|\d+(?:[.,]\d+)+%?"
+    r"|\d+%"
+    r"|\d+(?:\.\d+)?e[+-]?\d+"
+    r"|[a-zA-Z_][a-zA-Z0-9_]*=[a-zA-Z0-9._-]+)",
+    re.IGNORECASE,
+)
+
+_BM25_STOP_WORDS = frozenset({
+    "là", "gì", "và", "của", "cho", "với", "như", "thế", "nào", "được", "khi",
+    "ở", "đâu", "các", "những", "này", "đó", "ra", "vào", "từ", "về", "trong",
+    "để", "có", "hãy", "biết", "ai", "mấy",
+    "the", "and", "for", "with", "from", "that", "this", "what", "which", "where",
+    "when", "who", "how", "are", "was", "were", "have", "has", "had", "into",
+    "about", "does", "did", "can", "will", "would", "should", "could", "of", "to",
+    "in", "on", "at", "by", "is", "be", "an", "or", "as",
+})
+
 
 class SimpleBM25:
     """Okapi BM25 implementation for lexical document retrieval."""
@@ -25,11 +47,22 @@ class SimpleBM25:
         self.idf: dict[str, float] = {}
 
     def tokenize(self, text: str) -> list[str]:
-        """Case-insensitive word tokenizer supporting alphanumeric & unicode with NFC normalization."""
+        """Case-insensitive tokenizer preserving both word tokens and compound entity/numeric tokens."""
         if not text:
             return []
         norm_text = unicodedata.normalize("NFC", str(text).lower())
-        return re.findall(r"\w+", norm_text)
+        base_tokens = re.findall(r"\w+", norm_text)
+        compound_tokens: list[str] = []
+        for match in _COMPOUND_TOKEN_RE.finditer(norm_text):
+            tok = match.group(0)
+            compound_tokens.append(tok)
+            if tok.endswith("%") and len(tok) > 1:
+                compound_tokens.append(tok[:-1])
+            if "=" in tok:
+                _, rhs = tok.split("=", 1)
+                if len(rhs) >= 2:
+                    compound_tokens.append(rhs)
+        return base_tokens + compound_tokens
 
     def fit(self, docs: list[dict[str, Any]]):
         """Index a list of documents where each doc has at least 'text' and 'id'."""
@@ -68,12 +101,7 @@ class SimpleBM25:
             return []
 
         q_tokens = self.tokenize(query)
-        stop_words = {
-            "là", "gì", "và", "của", "cho", "với", "như", "thế", "nào", "được", "khi",
-            "ở", "đâu", "các", "những", "này", "đó", "ra", "vào", "từ", "về", "trong",
-            "để", "có", "hãy", "biết", "ai", "mấy"
-        }
-        content_q_tokens = [t for t in q_tokens if len(t) > 1 and t.lower() not in stop_words]
+        content_q_tokens = [t for t in q_tokens if len(t) > 1 and t.lower() not in _BM25_STOP_WORDS]
         if content_q_tokens:
             q_tokens = content_q_tokens
         try:

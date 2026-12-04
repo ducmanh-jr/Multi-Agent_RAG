@@ -6,6 +6,7 @@ and accent-aware boundary checking to achieve 100% precision on in-domain vs out
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import unicodedata
@@ -418,6 +419,42 @@ def extract_directed_language_pairs(text: str) -> list[tuple[str, str]]:
     return list(dict.fromkeys(pair for _, pair in found))
 
 
+_GREEK_ASCII_TO_CHARCLASS: dict[str, str] = {
+    "alpha": "[αΑ]",
+    "beta": "[βΒ]",
+    "gamma": "[γΓ]",
+    "delta": "[δΔ]",
+    "epsilon": "[εϵΕ]",
+    "eps": "[εϵΕ]",
+    "zeta": "[ζΖ]",
+    "eta": "[ηΗ]",
+    "theta": "[θϑΘ]",
+    "iota": "[ιΙ]",
+    "kappa": "[κϰΚ]",
+    "lambda": "[λΛ]",
+    "mu": "[μµΜ]",
+    "nu": "[νΝ]",
+    "xi": "[ξΞ]",
+    "pi": "[πϖΠ]",
+    "rho": "[ρϱΡ]",
+    "sigma": "[σςΣ]",
+    "tau": "[τΤ]",
+    "upsilon": "[υΥ]",
+    "phi": "[φϕΦ]",
+    "chi": "[χΧ]",
+    "psi": "[ψΨ]",
+    "omega": "[ωΩ]",
+}
+_GREEK_SUB_DIGIT_MAP: dict[str, str] = {
+    "0": "₀", "1": "₁", "2": "₂", "3": "₃", "4": "₄",
+    "5": "₅", "6": "₆", "7": "₇", "8": "₈", "9": "₉",
+}
+_GREEK_SUBSCRIPT_TERM_RE = re.compile(
+    r"^(" + "|".join(sorted(_GREEK_ASCII_TO_CHARCLASS.keys(), key=len, reverse=True)) + r")_?([0-9]+)$",
+    re.IGNORECASE,
+)
+
+
 def _matches_controlled_tech_term(
     term: str,
     source_units: list[dict[str, Any]],
@@ -433,7 +470,8 @@ def _matches_controlled_tech_term(
       2. Canonical directed language pair match (e.g. `EN-JA` when doc has `English-to-Japanese`).
       3. Strict English inflectional stem match ONLY for plain Title-Case alphabetic words >= 5 chars
          (e.g. `Scaled` <-> `scaling`/`scale`), never acronyms or CamelCase identifiers.
-      4. Mathematical dot-product synonym (`Dot-Product` <-> `Q K^T` / `dot product` / `inner product`).
+      4. Mathematical dot-product synonym (`Dot-Product` <-> `Q K^T` / `dot product` / `inner product`)
+         and ASCII Greek subscript transliteration (`beta1` <-> `β1` / `β_1` / `β₁`).
     """
     if _has_phrase_in_sources_or_docs(term, source_units, doc_l, doc_unaccent, query_has_accents):
         return True
@@ -446,6 +484,16 @@ def _matches_controlled_tech_term(
     if tl in {"dot-product", "dot_product"}:
         dot_pat = re.compile(r"\b(?:dot[\s-]*product|inner[\s-]*product)\b|q\s*k\s*\^\s*t|q\s*[·⋅]\s*k", re.IGNORECASE)
         if any(dot_pat.search(txt) for txt in all_lower):
+            return True
+    m_greek = _GREEK_SUBSCRIPT_TERM_RE.fullmatch(tl)
+    if m_greek:
+        g_name, g_idx = m_greek.group(1), m_greek.group(2)
+        g_cls = _GREEK_ASCII_TO_CHARCLASS[g_name]
+        sub_unicode = "".join(_GREEK_SUB_DIGIT_MAP.get(ch, ch) for ch in g_idx)
+        greek_pat = re.compile(
+            rf"{g_cls}(?:\s*_?\s*\{{?\s*{re.escape(g_idx)}\s*\}}?|{re.escape(sub_unicode)})(?!\d)"
+        )
+        if any(greek_pat.search(txt) for txt in all_lower):
             return True
     if term.isalpha() and len(term) >= 5 and term[0].isupper() and term[1:].islower():
         stems: set[str] = set()
@@ -507,6 +555,23 @@ def _matches_loanword_in_doc(
     return False
 
 
+def _extract_initialism_covered_words(clean_q: str, all_doc_lower: list[str]) -> set[str]:
+    """
+    Domain-agnostic multi-word initialism resolution (e.g., `Sharpe Ratio` -> `SR`,
+    `Dice Similarity Coefficient` -> `DSC`, `Inception Score` -> `IS`): zero wordlist!
+    """
+    covered: set[str] = set()
+    for m_init in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,3})\b", clean_q):
+        words_p = m_init.group(1).split()
+        acronym = "".join(w[0].lower() for w in words_p)
+        if 2 <= len(acronym) <= 4 and any(
+            re.search(rf"(?<![a-z0-9]){re.escape(acronym)}(?![a-z0-9])", dl)
+            for dl in all_doc_lower
+        ):
+            covered.update(w.lower() for w in words_p)
+    return covered
+
+
 def _check_cross_lingual_target_absence(
     clean_q: str,
     foreign_terms: list[str],
@@ -553,17 +618,7 @@ def _check_cross_lingual_target_absence(
 
     # 2. For Vietnamese queries over English docs, verify embedded scientific/chemical loanwords
     if query_is_vietnamese and not doc_is_vietnamese:
-        # Domain-agnostic multi-word initialism resolution (e.g., `Sharpe Ratio` -> `SR`,
-        # `Dice Similarity Coefficient` -> `DSC`, `Inception Score` -> `IS`): zero wordlist!
-        initialism_covered: set[str] = set()
-        for m_init in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,3})\b", clean_q):
-            words_p = m_init.group(1).split()
-            acronym = "".join(w[0].lower() for w in words_p)
-            if 2 <= len(acronym) <= 4 and any(
-                re.search(rf"(?<![a-z0-9]){re.escape(acronym)}(?![a-z0-9])", dl)
-                for dl in all_doc_lower
-            ):
-                initialism_covered.update(w.lower() for w in words_p)
+        initialism_covered = _extract_initialism_covered_words(clean_q, all_doc_lower)
 
         for term in foreign_terms:
             if not _is_non_vietnamese_loanword(term):
@@ -639,7 +694,8 @@ def _has_phrase_in_sources_or_docs(
 
     # 3. Check full document text from cached chunks belonging ONLY to active source_units
     for full_txt in _iter_active_cached_doc_texts(source_units):
-        if _has_phrase(phrase, full_txt, strip_accents(full_txt), query_has_accents):
+        full_unaccent = "" if query_has_accents else strip_accents(full_txt)
+        if _has_phrase(phrase, full_txt, full_unaccent, query_has_accents):
             return True
 
     return False
@@ -777,22 +833,57 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
         sentence_initials.add(words_in_q[0].strip("(\"'`“"))
     is_cross_lingual = query_is_vietnamese != doc_is_vietnamese
     tech_named = []
+    seen_tech_lower: set[str] = set()
     for t in foreign_terms:
         has_upper_or_digit = any(c.isupper() or c.isdigit() for c in t)
+        # Letter-first alphanumeric hardware/model/version codes (e.g. `v5e`, `h100`, `a100`, `gpt4o`)
+        # excluding pure digit-first quantities (`200K`, `7B`, `3D`) and common words.
+        is_letter_alphanum_code = (
+            t[0].isalpha()
+            and any(c.isdigit() for c in t)
+            and bool(re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{2,}", t))
+        )
+        qualified = False
         if t in sentence_initials:
-            # Sentence-initial capitalization: only count as named tech if acronym, camelCase or identifier
-            if t.isupper() or '_' in t or any(c.isupper() for c in t[1:]) or ('-' in t and (not is_cross_lingual or any(c.isupper() or c.isdigit() for c in t[1:]))):
-                tech_named.append(t)
-        elif t[0].isupper() or any(c.isupper() for c in t[1:]) or '_' in t or ('-' in t and (not is_cross_lingual or has_upper_or_digit)):
+            # Sentence-initial capitalization: only count as named tech if acronym, camelCase, alphanum code, or identifier
+            if (
+                t.isupper()
+                or "_" in t
+                or any(c.isupper() for c in t[1:])
+                or is_letter_alphanum_code
+                or ("-" in t and (not is_cross_lingual or any(c.isupper() or c.isdigit() for c in t[1:])))
+            ):
+                qualified = True
+        elif (
+            t[0].isupper()
+            or any(c.isupper() for c in t[1:])
+            or "_" in t
+            or is_letter_alphanum_code
+            or ("-" in t and (not is_cross_lingual or has_upper_or_digit))
+        ):
+            qualified = True
+        if qualified and t.lower() not in seen_tech_lower:
+            seen_tech_lower.add(t.lower())
             tech_named.append(t)
     if tech_named:
+        initialism_covered_tech = _extract_initialism_covered_words(
+            clean_q, [doc_l, *_iter_active_cached_doc_texts(source_units, lowercase=True)]
+        )
         missing_tech = [
             t for t in tech_named
-            if not _matches_controlled_tech_term(
+            if t.lower() not in initialism_covered_tech
+            and not _matches_controlled_tech_term(
                 t, source_units, doc_l, doc_unaccent, query_has_accents, matched_lang_pairs
             )
         ]
-        min_missing = len(tech_named) if is_cross_lingual else max(1, int(len(tech_named) * 0.5))
+        if is_cross_lingual:
+            min_missing = (
+                len(tech_named)
+                if len(tech_named) <= 2
+                else max(2, math.ceil(len(tech_named) * 0.5))
+            )
+        else:
+            min_missing = max(1, int(len(tech_named) * 0.5))
         if len(missing_tech) >= min_missing:
             # Named technical identifiers asked in query are absent from document
             return True, f"foreign_term_absent: {missing_tech}"
@@ -858,18 +949,18 @@ def build_out_of_domain_response(
     lang = normalize_language_code(answer_language) or detect_language(clean_q, default="vi")
     if lang == "en":
         no_doc_msg = (
-            f"Based on the selected documents in the system, information about \"{clean_q}\" "
-            f"**is not mentioned in the provided sources**.\n\n"
-            f"Please ask questions grounded in the selected documents or upload relevant papers for analysis."
+            "Based on the selected documents in the system, the requested information "
+            "**is not mentioned in the provided sources**.\n\n"
+            "Please ask questions grounded in the selected documents or upload relevant papers for analysis."
         )
-        claim_txt = f"The selected documents do not mention '{clean_q}'."
+        claim_txt = "The selected documents do not mention the requested information."
     else:
         no_doc_msg = (
-            f"Dựa trên các bài báo/tài liệu hiện có trong hệ thống, thông tin về \"{clean_q}\" "
-            f"**hoàn toàn không được đề cập**.\n\n"
-            f"Vui lòng hỏi các câu hỏi liên quan đến nội dung tài liệu được cung cấp hoặc tải thêm tài liệu liên quan lên hệ thống để phân tích."
+            "Dựa trên các bài báo/tài liệu hiện có trong hệ thống, thông tin được hỏi "
+            "**hoàn toàn không được đề cập**.\n\n"
+            "Vui lòng hỏi các câu hỏi liên quan đến nội dung tài liệu được cung cấp hoặc tải thêm tài liệu liên quan lên hệ thống để phân tích."
         )
-        claim_txt = f"Tài liệu hiện có hoàn toàn không đề cập đến '{clean_q}'."
+        claim_txt = "Tài liệu hiện có hoàn toàn không đề cập đến thông tin được hỏi."
     return {
         "answer": no_doc_msg,
         "claims": [{"id": "claim_1", "text": claim_txt, "unit_id": None}],

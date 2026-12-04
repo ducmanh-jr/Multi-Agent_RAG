@@ -16,7 +16,12 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
-from core.state import compute_content_hash, compute_context_hash
+from core.schemas import resolve_verification_status
+from core.state import (
+    compute_content_hash,
+    compute_context_hash,
+    infer_extraction_method_and_confidence,
+)
 from core.verifier import verify_evidence_span_provenance
 
 
@@ -58,6 +63,11 @@ class EvidenceStore:
                         "context_hash": ctx_hash,
                     }
                 ]
+            unit_type = str(raw.get("unit_type") or "text")
+            raw_meta = dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {}
+            ext_method, ext_conf = infer_extraction_method_and_confidence(
+                raw, unit_type=unit_type, metadata=raw_meta
+            )
             record: dict[str, Any] = {
                 "id": uid,
                 "doc_id": doc_id,
@@ -66,7 +76,9 @@ class EvidenceStore:
                 "bbox": raw.get("bbox"),
                 "page_rotation": int(raw.get("page_rotation") or 0),
                 "coordinate_space": str(raw.get("coordinate_space") or "pdf_points_top_left"),
-                "unit_type": str(raw.get("unit_type") or "text"),
+                "unit_type": unit_type,
+                "extraction_method": ext_method,
+                "confidence": ext_conf,
                 "extractor_version": str(raw.get("extractor_version") or ""),
                 "section": str(raw.get("section") or ""),
                 "doi": str(raw.get("doi") or ""),
@@ -76,7 +88,7 @@ class EvidenceStore:
                 "provenance": raw_prov,
                 "text": full_text,
                 "text_preview": full_text[:240],
-                "metadata": dict(raw.get("metadata") or {}),
+                "metadata": raw_meta,
             }
             if uid not in self.sources:
                 self.sources[uid] = record
@@ -254,6 +266,9 @@ class EvidenceStore:
                     "source_unit_found": unit is not None,
                     "doc_id": doc_id,
                     "page_no": page_no,
+                    "unit_type": (unit.get("unit_type") if unit else None) or span.get("unit_type", "text"),
+                    "extraction_method": (unit.get("extraction_method") if unit else None) or "unknown",
+                    "confidence": float(unit.get("confidence", 1.0)) if unit else 1.0,
                     "context_hash": (unit.get("context_hash") if unit else None) or span.get("context_hash", ""),
                     "content_hash": unit.get("content_hash", "") if unit else "",
                     "doi": unit.get("doi", "") if unit else "",
@@ -270,6 +285,9 @@ class EvidenceStore:
                     "source_unit_found": True,
                     "doc_id": unit.get("doc_id", "unknown"),
                     "page_no": int(unit.get("page_no") or 1),
+                    "unit_type": unit.get("unit_type", "text"),
+                    "extraction_method": unit.get("extraction_method", "native_text"),
+                    "confidence": float(unit.get("confidence", 1.0)),
                     "context_hash": unit.get("context_hash", ""),
                     "content_hash": unit.get("content_hash", ""),
                     "doi": unit.get("doi", ""),
@@ -286,6 +304,9 @@ class EvidenceStore:
                     "source_unit_found": False,
                     "doc_id": "",
                     "page_no": 0,
+                    "unit_type": "unknown",
+                    "extraction_method": "unknown",
+                    "confidence": 0.0,
                     "context_hash": "",
                     "content_hash": "",
                     "doi": "",
@@ -389,6 +410,10 @@ class EvidenceStore:
     def summary(self) -> dict[str, Any]:
         verified_count = sum(1 for c in self.claims if c.get("status") == "SUPPORT")
         contradict_count = len(self.contradictions)
+        unverified_count = sum(1 for c in self.claims if c.get("status") == "UNVERIFIED")
+        insufficient_count = sum(
+            1 for c in self.claims if c.get("status") not in {"SUPPORT", "CONTRADICT", "UNVERIFIED"}
+        )
         unsupported_count = sum(1 for c in self.claims if c.get("status") != "SUPPORT")
         verified_spans = sum(1 for s in self.spans.values() if s.get("provenance_verified"))
         unverified_spans = sum(
@@ -404,6 +429,14 @@ class EvidenceStore:
         lineage = self.build_claim_lineage()
         lineage_complete_count = sum(1 for item in lineage if item["lineage_complete"])
         total_spans = len(self.spans)
+        v_status, _ = resolve_verification_status(
+            supported_count=verified_count,
+            contradicted_count=contradict_count,
+            insufficient_count=insufficient_count,
+            unverified_count=unverified_count,
+            evidence_gap_count=len(self.gaps),
+            verification_complete=(unverified_count == 0),
+        )
         return {
             "source_count": len(self.sources),
             "unique_documents": sorted({s["doc_id"] for s in self.sources.values() if s.get("doc_id")}),
@@ -414,16 +447,51 @@ class EvidenceStore:
             "provenance_pass_rate": round(verified_spans / total_spans, 4) if total_spans > 0 else 0.0,
             "claim_count": len(self.claims),
             "verified_claim_count": verified_count,
+            "supported_claim_count": verified_count,
             "unsupported_claim_count": unsupported_count,
             "contradiction_count": contradict_count,
+            "contradicted_claim_count": contradict_count,
+            "insufficient_claim_count": insufficient_count,
+            "unverified_claim_count": unverified_count,
+            "verification_status": v_status.value,
             "lineage_complete_claim_count": lineage_complete_count,
             "gap_count": len(self.gaps),
+        }
+
+    def extraction_quality_summary(self, *, low_confidence_threshold: float = 0.75) -> dict[str, Any]:
+        """Summarizes extraction_method, unit_type, and calibrated confidence across all stored EvidenceUnits."""
+        by_type: dict[str, int] = defaultdict(int)
+        by_method: dict[str, int] = defaultdict(int)
+        confs: list[float] = []
+        low_conf_ids: list[str] = []
+        for uid, unit in self.sources.items():
+            utype = str(unit.get("unit_type") or "text")
+            method = str(unit.get("extraction_method") or "native_text")
+            try:
+                conf = float(unit.get("confidence", 1.0))
+            except (TypeError, ValueError):
+                conf = 1.0
+            by_type[utype] += 1
+            by_method[method] += 1
+            confs.append(conf)
+            if conf < low_confidence_threshold:
+                low_conf_ids.append(uid)
+        return {
+            "total_units": len(self.sources),
+            "by_unit_type": dict(sorted(by_type.items())),
+            "by_extraction_method": dict(sorted(by_method.items())),
+            "avg_confidence": round(sum(confs) / len(confs), 4) if confs else 0.0,
+            "min_confidence": round(min(confs), 4) if confs else 0.0,
+            "low_confidence_threshold": low_confidence_threshold,
+            "low_confidence_count": len(low_conf_ids),
+            "low_confidence_unit_ids": low_conf_ids,
         }
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "summary": self.summary(),
             "source_quality": self.audit_source_quality(),
+            "extraction_quality": self.extraction_quality_summary(),
             "sources": list(self.sources.values()),
             "spans": list(self.spans.values()),
             "claims": list(self.claims),

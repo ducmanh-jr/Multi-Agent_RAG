@@ -244,6 +244,10 @@ class GeminiWriterAgent(BaseAgent):
             statistical_audit=state.get("statistical_audit"),
             code_verification=state.get("code_verification"),
             answer_language=state.get("answer_language"),
+            verification_status=state.get("verification_status"),
+            verification_summary=state.get("verification_summary"),
+            evidence_gaps=state.get("evidence_gaps") or [],
+            unverified_claims=state.get("unverified_claims") or [],
         )
 
         table_md = self._compile_verified_table_if_requested(
@@ -264,6 +268,10 @@ class GeminiWriterAgent(BaseAgent):
                 code_verification=state.get("code_verification"),
                 answer_language=state.get("answer_language"),
                 verified_table_md=table_md,
+                verification_status=state.get("verification_status"),
+                verification_summary=state.get("verification_summary"),
+                evidence_gaps=state.get("evidence_gaps") or [],
+                unverified_claims=state.get("unverified_claims") or [],
             )
 
         report_data["engine"] = "Gemini_Cloud_Agentic"
@@ -278,11 +286,14 @@ class GeminiWriterAgent(BaseAgent):
                 "verified_claims_count": len(report_data.get("verified_claims") or []),
                 "synthesized_with_llm": False,
                 "ordered_with_llm": ordered_with_llm,
+                "verification_status": report_data.get("verification_status"),
             },
         )
 
         return {
             "final_report": final_report,
             "written_report_data": report_data,
+            "verification_status": report_data.get("verification_status"),
+            "verification_summary": report_data.get("verification_summary") or {},
             "reasoning_trace": [trace],
         }

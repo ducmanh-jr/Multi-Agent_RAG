@@ -16,6 +16,10 @@ class CPUMinFactCheckerAgent(BaseAgent):
         result["verifier_model_family"] = "deterministic_guard"
         result["tools_used"] = ["deterministic_numeric_math_guard", "verbatim_quote_verifier"]
         result.setdefault("reasoning_trace", []).append(
-            self.log_action("cpu_min_fact_check_completed", {"label": result["fact_check_label"],
-                            "verified_count": len(result["verified_claims"]), "rejected_count": len(result["rejected_claims"])}))
+            self.log_action("cpu_min_fact_check_completed", {
+                "label": result["fact_check_label"],
+                "verification_status": result.get("verification_status"),
+                "verified_count": len(result["verified_claims"]),
+                "rejected_count": len(result["rejected_claims"]),
+            }))
         return result

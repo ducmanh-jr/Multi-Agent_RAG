@@ -239,6 +239,7 @@ def _strip_citations_and_locators(text: str) -> str:
         " ",
         cleaned,
     )
+    cleaned = re.sub(r"\b\d{4}\.\d{4,5}(?:v\d+)?\b", " ", cleaned)
     return cleaned
 
 

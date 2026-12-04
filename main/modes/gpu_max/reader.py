@@ -20,6 +20,7 @@ from agents.agent2_reader.tools.reader_pipeline import (
     merge_reader_document_schema,
 )
 from core.base_agent import BaseAgent
+from core.pdf_ingest import is_parser_error_text
 from core.state import AgentState, SourceUnit
 from core.tools import extract_table_or_equations_tool, load_or_parse_selected_pdf
 
@@ -62,14 +63,22 @@ class GPUMaxReaderAgent(BaseAgent):
                         table_md = extract_table_or_equations_tool(p_path, p_no)
                     except Exception:
                         table_md = ""
-                    if table_md and ("Bảng" in table_md and "|" in table_md):
+                    if (
+                        table_md
+                        and not is_parser_error_text(table_md)
+                        and "|" in table_md
+                        and ("Bảng" in table_md or "Table" in table_md or "|---" in table_md or "| ---" in table_md)
+                    ):
                         unit = SourceUnit(
                             id=f"{doc_id}_p{p_no}_table",
                             text=table_md,
                             doc_id=doc_id,
                             page_no=p_no,
                             character_offset=curr_offset,
+                            unit_type="table",
                             source_path=str(p_path),
+                            extraction_method="table_tool_fallback",
+                            confidence=0.84,
                         )
                         if merge_or_append_unit(unit, by_hash, ordered_units):
                             merged_dups += 1

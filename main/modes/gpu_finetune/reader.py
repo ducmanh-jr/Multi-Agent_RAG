@@ -83,6 +83,7 @@ class GPUFinetuneReaderAgent(BaseAgent):
 
         # 2. LayoutLMv3 / 2D Document Layout Analysis (sends real page/crop PNGs and never injects parser errors!)
         extracted_tables: list[tuple[int, str, list[float] | None]] = []
+        extracted_table_methods: list[tuple[str, float]] = []
         primary_pdf = pdf_path or (pdf_paths[0] if pdf_paths else None)
         if primary_pdf and os.path.exists(primary_pdf):
             if self.settings.REMOTE_INFERENCE_URL:
@@ -137,6 +138,7 @@ class GPUFinetuneReaderAgent(BaseAgent):
                                 and not is_parser_error_text(table)
                             ):
                                 extracted_tables.append((page, table.strip(), tbbox))
+                                extracted_table_methods.append(("table_layoutlmv3", float(entry.get("confidence", 0.92))))
                         document_schema = layout_data.get("document_schema", {})
                         if isinstance(layout_data.get("regions"), list):
                             document_schema["layout_regions"] = layout_data["regions"]
@@ -149,6 +151,7 @@ class GPUFinetuneReaderAgent(BaseAgent):
                     tbl = extract_table_or_equations_tool(primary_pdf, p)
                     if tbl and not is_parser_error_text(tbl):
                         extracted_tables.append((p, tbl.strip(), None))
+                        extracted_table_methods.append(("table_tool_fallback", 0.84))
 
         # 3. Augment source units with extracted tables (strictly excluding parser failure messages)
         canonical_primary_doc_id = ""
@@ -165,6 +168,11 @@ class GPUFinetuneReaderAgent(BaseAgent):
         for t_idx, (page, tbl_str, tbbox) in enumerate(extracted_tables[:2]):
             if is_parser_error_text(tbl_str):
                 continue
+            t_method, t_conf = (
+                extracted_table_methods[t_idx]
+                if t_idx < len(extracted_table_methods)
+                else ("table_layoutlmv3", 0.92)
+            )
             t_unit = SourceUnit(
                 id=f"table_layoutlmv3_{t_idx + 1}",
                 text=tbl_str,
@@ -174,6 +182,8 @@ class GPUFinetuneReaderAgent(BaseAgent):
                 character_offset=curr_offset,
                 unit_type="table",
                 source_path=primary_pdf,
+                extraction_method=t_method,
+                confidence=t_conf,
             )
             curr_offset += len(t_unit.text) + 1
             if merge_or_append_unit(t_unit, by_hash, ordered_units):

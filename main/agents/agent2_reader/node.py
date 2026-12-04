@@ -50,7 +50,12 @@ class ReaderAgent(BaseAgent):
                     text=text,
                     doc_id=doc_id,
                     page_no=page_no,
+                    bbox=doc.get("bbox"),
                     character_offset=curr_offset,
+                    unit_type=str(doc.get("unit_type") or "text"),
+                    source_path=doc.get("source_path"),
+                    extraction_method=str(doc.get("extraction_method") or ""),
+                    confidence=doc.get("confidence"),
                 )
                 source_units.append(unit.to_dict())
                 curr_offset += len(text) + 1

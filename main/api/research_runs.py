@@ -3,6 +3,7 @@
 import asyncio
 import hashlib
 import inspect
+import os
 import time
 import uuid
 from contextlib import aclosing
@@ -24,6 +25,12 @@ from core.comparison_plan import (
 )
 from core.config import RunConfig
 from core.graph import build_research_rag_graph, resolve_next_node_after_checkpoint
+from core.schemas import (
+    VerificationStatus,
+    is_pre_research_control_status,
+    normalize_verification_status,
+    resolve_verification_status,
+)
 from core.supervisor import supervisor_planner
 from core.task_scheduler import ParallelPolicy, ScheduleTimeoutError, resolve_parallel_policy, should_enable_parallel_dispatch
 from core.token_usage import RunTokenLedger, capture_token_usage
@@ -88,6 +95,9 @@ CHECKPOINT_STATE_KEYS = (
     "rejected_claims",
     "evidence_gaps",
     "fact_check_label",
+    "verification_status",
+    "verification_summary",
+    "verification_error",
     "generator_model_family",
     "verifier_model_family",
     "answer_status",
@@ -161,6 +171,78 @@ def run_answer_status(record: dict[str, Any]) -> str | None:
     return None
 
 
+def run_verification_summary(record: dict[str, Any]) -> dict[str, Any]:
+    """Extracts persisted verification_summary from a run record, falling back to deterministic synthesis."""
+    if not isinstance(record, dict):
+        return {}
+    traces = [ev for ev in (record.get("reasoning_trace") or []) if isinstance(ev, dict)]
+    for event in reversed(traces):
+        if event.get("action") == "run_outcome" and isinstance(event.get("verification_summary"), dict):
+            return dict(event["verification_summary"])
+
+    ans_status = run_answer_status(record)
+    if is_pre_research_control_status(ans_status):
+        return {}
+
+    v_claims = list(record.get("verified_claims") or [])
+    r_claims = list(record.get("rejected_claims") or [])
+    contradicted_cnt = sum(
+        1 for r in r_claims
+        if isinstance(r, dict) and str(r.get("status") or "").strip().lower() in {"contradict", "contradicted", "refuted"}
+    )
+    insufficient_cnt = len(r_claims) - contradicted_cnt
+    run_status = str(record.get("status") or "").strip().lower()
+    audit_failed = any(ev.get("action") == "citation_audit_failed_closed" for ev in traces)
+    unresolved = any(ev.get("action") == "unresolved_review" for ev in traces)
+    audit_dropped = 0
+    for ev in reversed(traces):
+        if ev.get("action") == "citation_audit" and isinstance(ev.get("citation_audit"), dict):
+            audit_dropped = len(ev["citation_audit"].get("audit_dropped_claim_ids") or [])
+            break
+
+    _, summary = resolve_verification_status(
+        supported_count=len(v_claims),
+        contradicted_count=contradicted_cnt,
+        insufficient_count=insufficient_cnt,
+        audit_dropped_count=audit_dropped,
+        answer_status=ans_status,
+        processing_status="VERIFICATION_FAILED" if (audit_failed or run_status == "failed") else None,
+        verification_complete=not (audit_failed or run_status == "failed"),
+        is_escalation=unresolved,
+        audit_failed=audit_failed,
+        verification_error=record.get("error") if run_status == "failed" else None,
+    )
+    return summary
+
+
+def run_verification_status(record: dict[str, Any]) -> str | None:
+    """Returns canonical 5-state `VerificationStatus` for a persisted run record (or None for pre-research waits)."""
+    if not isinstance(record, dict):
+        return None
+    traces = [ev for ev in (record.get("reasoning_trace") or []) if isinstance(ev, dict)]
+    for event in reversed(traces):
+        if event.get("action") == "run_outcome":
+            if "verification_status" in event:
+                raw = event.get("verification_status")
+                if raw is None:
+                    return None
+                norm = normalize_verification_status(raw)
+                return norm.value if norm else str(raw)
+    ans_status = run_answer_status(record)
+    if is_pre_research_control_status(ans_status):
+        return None
+    for event in reversed(traces):
+        if event.get("action") == "citation_audit" and isinstance(event.get("citation_audit"), dict):
+            raw = event["citation_audit"].get("verification_status")
+            norm = normalize_verification_status(raw)
+            if norm is not None:
+                return norm.value
+    if str(record.get("status") or "").strip().lower() in {"queued", "processing", "pending", "cancelled"}:
+        return None
+    summary = run_verification_summary(record)
+    return summary.get("status")
+
+
 @dataclass(frozen=True)
 class ResearchRequest:
     query: str
@@ -212,6 +294,272 @@ class ResearchRun:
         return await asyncio.shield(self.task)
 
 
+def _node_to_live_role(node_name: str) -> str:
+    low = str(node_name or "").strip().lower()
+    if "supervisor" in low:
+        return "supervisor"
+    if "scout" in low or "planner" in low:
+        return "scout"
+    if "parallel" in low or "retrieval" in low:
+        return "retrieval"
+    if "reader" in low:
+        return "reader"
+    if "summarizer" in low:
+        return "summarizer"
+    if "fact" in low or "verify" in low:
+        return "fact_checker"
+    if "writer" in low or "escalation" in low or "comparison_review" in low:
+        return "writer"
+    return "supervisor"
+
+
+def _match_source_catalog_id(raw_doc: Any, sources: list[dict[str, Any]]) -> str | None:
+    cand = str(raw_doc or "").strip()
+    if not cand:
+        return sources[0]["id"] if len(sources) == 1 else None
+    cand_low = cand.lower()
+    cand_base = os.path.basename(cand).lower()
+    cand_stem = os.path.splitext(cand_base)[0]
+    for src in sources:
+        sid = str(src.get("id") or "")
+        sname = str(src.get("name") or "")
+        spath = str(src.get("path") or "")
+        for v in (sid, sname, spath, os.path.basename(spath), os.path.splitext(os.path.basename(spath))[0]):
+            if v and v.lower() in {cand_low, cand_base, cand_stem}:
+                return sid or None
+    return sources[0]["id"] if len(sources) == 1 else None
+
+
+def _extract_live_pdf_targets(
+    state: dict[str, Any],
+    output: dict[str, Any],
+    sources: list[dict[str, Any]],
+    *,
+    role: str,
+    limit: int = 8,
+) -> list[dict[str, Any]]:
+    """Extracts compact real-time PDF target coordinates & quotes from the latest agent step."""
+    pool: list[tuple[dict[str, Any], bool]] = []
+    if role in {"summarizer", "fact_checker", "writer"}:
+        for sp in (output.get("evidence_spans") or state.get("evidence_spans") or []):
+            if isinstance(sp, dict):
+                pool.append((sp, True))
+    if role in {"reader", "summarizer", "fact_checker", "writer"}:
+        for u in (output.get("source_units") or state.get("source_units") or []):
+            if isinstance(u, dict):
+                pool.append((u, False))
+    for d in (output.get("retrieved_docs") or state.get("retrieved_docs") or []):
+        if isinstance(d, dict):
+            pool.append((d, False))
+
+    targets: list[dict[str, Any]] = []
+    seen: set[tuple[int, str, str]] = set()
+    for item, is_cited in pool:
+        raw_p = item.get("page_no") if item.get("page_no") is not None else item.get("page")
+        try:
+            page = int(raw_p)
+        except (TypeError, ValueError):
+            continue
+        if page < 1:
+            continue
+        quote = " ".join(str(item.get("quote") or item.get("text") or item.get("content") or "").split())[:200]
+        doc_ref = item.get("source_path") or item.get("doc_id") or item.get("document_id") or item.get("title") or ""
+        cat_id = _match_source_catalog_id(doc_ref, sources)
+        sig = (page, str(cat_id or doc_ref), quote[:48])
+        if sig in seen:
+            continue
+        seen.add(sig)
+        raw_bbox = item.get("bbox")
+        bbox = None
+        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4:
+            try:
+                nums = [round(float(raw_bbox[i]), 2) for i in range(4)]
+                if nums[2] > nums[0] and nums[3] > nums[1]:
+                    bbox = nums
+            except (TypeError, ValueError):
+                bbox = None
+        targets.append({
+            "page": page,
+            "doc_id": str(item.get("doc_id") or item.get("document_id") or os.path.basename(str(doc_ref)) or ""),
+            "catalog_id": cat_id,
+            "quote": quote,
+            "bbox": bbox,
+            "unit_type": str(item.get("unit_type") or "text"),
+            "extraction_method": str(item.get("extraction_method") or ""),
+            "role": role,
+            "is_cited": is_cited,
+        })
+        if len(targets) >= limit:
+            break
+    return targets
+
+
+def _infer_next_active_dispatch(
+    node: str,
+    output: dict[str, Any],
+    state: dict[str, Any],
+    sources: list[dict[str, Any]],
+) -> tuple[list[str], list[dict[str, Any]]]:
+    """Predicts the specialist role(s) executing immediately next so UI reflects live work during long LLM/GPU calls."""
+    pending = output.get("pending_tasks")
+    if isinstance(pending, list) and pending:
+        roles: list[str] = []
+        tasks_out: list[dict[str, Any]] = []
+        for t in pending[:6]:
+            if not isinstance(t, dict):
+                continue
+            r = str(t.get("role") or "retrieval").strip().lower()
+            if r not in roles:
+                roles.append(r)
+            meta = t.get("metadata") if isinstance(t.get("metadata"), dict) else {}
+            tdoc = str(meta.get("target_doc_id") or meta.get("target_pdf") or "").strip()
+            tasks_out.append({
+                "task_id": str(t.get("task_id") or ""),
+                "role": r,
+                "objective": str(t.get("objective") or "")[:120],
+                "target_doc": os.path.basename(tdoc) if tdoc else "",
+                "catalog_id": _match_source_catalog_id(tdoc, sources) if tdoc else None,
+                "target_query": str(meta.get("target_query") or "")[:120],
+            })
+        if roles:
+            return roles, tasks_out
+
+    dec = output.get("agent_decision") if isinstance(output.get("agent_decision"), dict) else None
+    if dec and dec.get("target_agent"):
+        tgt = str(dec["target_agent"]).strip().lower()
+        if tgt in {"scout", "retrieval", "reader", "summarizer", "fact_checker", "writer"}:
+            return [tgt], []
+
+    role = _node_to_live_role(node)
+    if role == "scout":
+        return ["retrieval"], []
+    if role == "retrieval":
+        return ["reader"], []
+    if role == "reader":
+        return ["summarizer"], []
+    if role == "summarizer":
+        return ["fact_checker"], []
+    if role == "fact_checker":
+        if output.get("evidence_gaps") and str(output.get("fact_check_label") or "").lower() != "support":
+            return ["retrieval"], []
+        return ["writer"], []
+    if role == "writer":
+        return [], []
+    return ["retrieval"], []
+
+
+def _build_live_step_snapshot(
+    node: str,
+    output: dict[str, Any],
+    state: dict[str, Any],
+    sources: list[dict[str, Any]],
+    *,
+    step: int,
+    elapsed: float,
+) -> dict[str, Any]:
+    role = _node_to_live_role(node)
+    targets = _extract_live_pdf_targets(state, output, sources, role=role, limit=8)
+    next_roles, dispatched_tasks = _infer_next_active_dispatch(node, output, state, sources)
+    executed_roles: list[str] = []
+    for ev in output.get("reasoning_trace") or []:
+        if isinstance(ev, dict) and isinstance(ev.get("executed_roles"), list):
+            for r in ev["executed_roles"]:
+                rs = str(r).strip().lower()
+                if rs and rs not in executed_roles:
+                    executed_roles.append(rs)
+    active_roles = executed_roles or ([role] if role != "supervisor" else (next_roles or ["supervisor"]))
+    pages = sorted({t["page"] for t in targets if isinstance(t.get("page"), int)})
+    v_claims = state.get("verified_claims") or []
+    r_claims = state.get("rejected_claims") or []
+    return {
+        "step": int(step),
+        "node": str(node),
+        "role": role,
+        "active_roles": active_roles,
+        "next_active_roles": next_roles,
+        "dispatched_tasks": dispatched_tasks,
+        "round_index": int(state.get("retry_count") or 0),
+        "duration_sec": elapsed,
+        "timestamp": round(time.time(), 3),
+        "pages": pages,
+        "targets": targets,
+        "stats": {
+            "retrieved_count": len(state.get("retrieved_docs") or []),
+            "source_units_count": len(state.get("source_units") or []),
+            "claims_count": len(state.get("claims") or []),
+            "support_count": len(v_claims),
+            "reject_count": len(r_claims),
+            "gap_count": len(state.get("evidence_gaps") or []),
+            "fact_check_label": state.get("fact_check_label"),
+        },
+    }
+
+
+def _compact_snapshot_for_trace(snap: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "step": snap["step"],
+        "node": snap["node"],
+        "role": snap["role"],
+        "active_roles": snap["active_roles"],
+        "next_active_roles": snap["next_active_roles"],
+        "dispatched_tasks": snap["dispatched_tasks"][:4],
+        "round_index": snap["round_index"],
+        "pages": snap["pages"][:6],
+        "targets": snap["targets"][:6],
+        "stats": snap["stats"],
+    }
+
+
+def _build_initial_live_progress(
+    run_id: str,
+    query: str,
+    sources: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "run_id": run_id,
+        "status": "processing",
+        "step": 0,
+        "round_index": 0,
+        "active_node": "planner_node",
+        "active_roles": ["scout"],
+        "next_active_roles": ["scout", "retrieval"],
+        "dispatched_tasks": [],
+        "pages": [1],
+        "targets": [],
+        "stats": {
+            "retrieved_count": 0,
+            "source_units_count": 0,
+            "claims_count": 0,
+            "support_count": 0,
+            "reject_count": 0,
+            "gap_count": 0,
+            "fact_check_label": None,
+        },
+        "documents": [
+            {"id": s.get("id"), "name": s.get("name")}
+            for s in sources
+            if isinstance(s, dict)
+        ],
+        "events": [
+            {
+                "step": 0,
+                "node": "planner_node",
+                "role": "scout",
+                "active_roles": ["scout"],
+                "next_active_roles": ["retrieval"],
+                "round_index": 0,
+                "pages": [1],
+                "duration_sec": 0.0,
+                "timestamp": round(time.time(), 3),
+                "label": f"Đang phân tích câu hỏi & định tuyến tài liệu...",
+                "dispatched_tasks": [],
+                "targets": [],
+            }
+        ],
+        "updated_at": round(time.time(), 3),
+    }
+
+
 @dataclass(frozen=True)
 class _ComparisonExecution:
     budget: ComparisonBudget
@@ -223,6 +571,20 @@ class ResearchRunService:
         self.tasks: dict[str, asyncio.Task[ResearchResult]] = {}
         self._comparisons: dict[str, _ComparisonExecution] = {}
         self._token_ledgers: dict[str, RunTokenLedger] = {}
+        self._live_progress: dict[str, dict[str, Any]] = {}
+
+    def get_live_progress(self, run_id: str) -> dict[str, Any] | None:
+        snap = self._live_progress.get(run_id)
+        return deepcopy(snap) if isinstance(snap, dict) else None
+
+    def _record_live_progress(self, run_id: str, snapshot: dict[str, Any]) -> None:
+        self._live_progress[run_id] = snapshot
+        if len(self._live_progress) > 48:
+            for old_id in list(self._live_progress.keys()):
+                if old_id != run_id and old_id not in self.tasks:
+                    self._live_progress.pop(old_id, None)
+                    if len(self._live_progress) <= 32:
+                        break
 
     async def cancel(self, run_id: str) -> str | None:
         status = await asyncio.to_thread(db.cancel_run, run_id)
@@ -477,6 +839,7 @@ class ResearchRunService:
             capture_token_usage(request.token_budget) as ledger,
         ):
             self._token_ledgers[record["id"]] = ledger
+            self._record_live_progress(record["id"], _build_initial_live_progress(record["id"], request.query, sources))
             task = asyncio.create_task(self._execute(record["id"], request, sources, traces, steps, execution, ledger))
         self.tasks[record["id"]] = task
         return ResearchRun(record, task, steps)
@@ -678,6 +1041,43 @@ class ResearchRunService:
                                 state["reasoning_trace"] = list(cumulative_graph_trace)
                                 state["agent_messages"] = list(cumulative_agent_messages)
                                 step_counter += 1
+                                live_snap = _build_live_step_snapshot(
+                                    node, output, state, sources, step=step_counter, elapsed=elapsed
+                                )
+                                if node_traces:
+                                    node_traces[-1]["live_pdf_snapshot"] = _compact_snapshot_for_trace(live_snap)
+                                prev_lp = self._live_progress.get(run_id) or _build_initial_live_progress(run_id, request.query, sources)
+                                prev_events = list(prev_lp.get("events") or [])
+                                prev_events.append({
+                                    "step": live_snap["step"],
+                                    "node": live_snap["node"],
+                                    "role": live_snap["role"],
+                                    "active_roles": live_snap["active_roles"],
+                                    "next_active_roles": live_snap["next_active_roles"],
+                                    "dispatched_tasks": live_snap["dispatched_tasks"],
+                                    "round_index": live_snap["round_index"],
+                                    "pages": live_snap["pages"],
+                                    "duration_sec": live_snap["duration_sec"],
+                                    "timestamp": live_snap["timestamp"],
+                                    "targets": live_snap["targets"][:4],
+                                    "stats": live_snap["stats"],
+                                })
+                                self._record_live_progress(run_id, {
+                                    "run_id": run_id,
+                                    "status": "processing",
+                                    "step": live_snap["step"],
+                                    "round_index": live_snap["round_index"],
+                                    "active_node": live_snap["node"],
+                                    "active_roles": live_snap["active_roles"],
+                                    "next_active_roles": live_snap["next_active_roles"],
+                                    "dispatched_tasks": live_snap["dispatched_tasks"],
+                                    "pages": live_snap["pages"] or prev_lp.get("pages") or [1],
+                                    "targets": live_snap["targets"] or prev_lp.get("targets") or [],
+                                    "stats": live_snap["stats"],
+                                    "documents": [{"id": s.get("id"), "name": s.get("name")} for s in sources if isinstance(s, dict)],
+                                    "events": prev_events[-36:],
+                                    "updated_at": live_snap["timestamp"],
+                                })
                                 schema_snap = state.get("document_schema") or {}
                                 checkpoint_state = {
                                     key: state.get(key)
@@ -728,13 +1128,57 @@ class ResearchRunService:
                         spans = []
                         traces = [event for event in traces if event.get("action") not in {"citation_audit", "answer_figures"}]
                         traces.extend(refusal["reasoning_trace"])
-                if state.get("answer_status"):
-                    traces.append({"action": "run_outcome", "answer_status": state["answer_status"]})
+                final_ans_status = state.get("answer_status")
+                if is_pre_research_control_status(final_ans_status):
+                    final_v_status = None
+                    final_v_summary = {}
+                else:
+                    raw_vs = state.get("verification_status")
+                    raw_vsum = state.get("verification_summary") if isinstance(state.get("verification_summary"), dict) else None
+                    if raw_vs and raw_vsum:
+                        final_v_status = str(raw_vs)
+                        final_v_summary = dict(raw_vsum)
+                    else:
+                        v_claims_s = list(state.get("verified_claims") or [])
+                        r_claims_s = list(state.get("rejected_claims") or [])
+                        c_cnt = sum(
+                            1 for r in r_claims_s
+                            if isinstance(r, dict) and str(r.get("status") or "").strip().lower() in {"contradict", "contradicted", "refuted"}
+                        )
+                        v_st_enum, final_v_summary = resolve_verification_status(
+                            supported_count=len(v_claims_s),
+                            contradicted_count=c_cnt,
+                            insufficient_count=len(r_claims_s) - c_cnt,
+                            evidence_gap_count=len(state.get("evidence_gaps") or []),
+                            fact_check_label=state.get("fact_check_label"),
+                            answer_status=final_ans_status,
+                            processing_status=state.get("processing_status"),
+                            verification_complete=not bool(state.get("verification_incomplete")),
+                            budget_exhausted=bool(state.get("budget_exhausted")),
+                            critic_action=state.get("critic_action"),
+                            verification_error=state.get("verification_error"),
+                        )
+                        final_v_status = v_st_enum.value
+                outcome_event: dict[str, Any] = {
+                    "action": "run_outcome",
+                    "verification_status": final_v_status,
+                    "verification_summary": final_v_summary,
+                }
+                if final_ans_status:
+                    outcome_event["answer_status"] = final_ans_status
+                traces.append(outcome_event)
             accepted = await asyncio.to_thread(
                 db.update_run_result, run_id, status="completed", final_report=state.get("final_report") or "",
                 verified_claims=state.get("verified_claims"), rejected_claims=state.get("rejected_claims"),
                 evidence_spans=spans, reasoning_trace=traces, deadline_at=deadline_at,
             )
+            if run_id in self._live_progress:
+                done_lp = dict(self._live_progress[run_id])
+                done_lp["status"] = "completed"
+                done_lp["active_roles"] = ["writer"]
+                done_lp["next_active_roles"] = []
+                done_lp["updated_at"] = round(time.time(), 3)
+                self._record_live_progress(run_id, done_lp)
             if not accepted and deadline_at is not None and time.monotonic() >= deadline_at:
                 raise ScheduleTimeoutError("Comparison run timed out.")
         except asyncio.CancelledError:
@@ -749,7 +1193,19 @@ class ResearchRunService:
                     event for event in traces
                     if event.get("action") not in {"citation_audit", "answer_figures", "run_outcome"}
                 ]
-                traces.append({"action": "run_outcome", "answer_status": budget_stop})
+                v_fail_st, v_fail_sum = resolve_verification_status(
+                    answer_status=budget_stop,
+                    processing_status="VERIFICATION_FAILED",
+                    verification_complete=False,
+                    budget_exhausted=True,
+                    verification_error=budget_stop,
+                )
+                traces.append({
+                    "action": "run_outcome",
+                    "answer_status": budget_stop,
+                    "verification_status": v_fail_st.value,
+                    "verification_summary": v_fail_sum,
+                })
                 error = budget_stop
             elif execution and (timeout.expired() or isinstance(exc, ScheduleTimeoutError)):
                 execution.budget.stopped.set()
@@ -757,11 +1213,34 @@ class ResearchRunService:
                     event for event in traces
                     if event.get("action") not in {"citation_audit", "answer_figures", "run_outcome"}
                 ]
-                traces.append({"action": "run_outcome", "answer_status": "TIMED_OUT"})
+                v_fail_st, v_fail_sum = resolve_verification_status(
+                    answer_status="TIMED_OUT",
+                    processing_status="VERIFICATION_FAILED",
+                    verification_complete=False,
+                    verification_error="Comparison run timed out.",
+                )
+                traces.append({
+                    "action": "run_outcome",
+                    "answer_status": "TIMED_OUT",
+                    "verification_status": v_fail_st.value,
+                    "verification_summary": v_fail_sum,
+                })
                 error = "Comparison run timed out."
             else:
                 logger.exception("Research run %s failed", run_id)
                 error = str(exc) or type(exc).__name__
+                v_fail_st, v_fail_sum = resolve_verification_status(
+                    answer_status="VERIFICATION_FAILED",
+                    processing_status="VERIFICATION_FAILED",
+                    verification_complete=False,
+                    verification_error=error,
+                )
+                traces.append({
+                    "action": "run_outcome",
+                    "answer_status": "VERIFICATION_FAILED",
+                    "verification_status": v_fail_st.value,
+                    "verification_summary": v_fail_sum,
+                })
             await asyncio.to_thread(
                 db.update_run_result, run_id, status="failed", reasoning_trace=traces, error=error,
             )

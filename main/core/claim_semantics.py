@@ -240,7 +240,9 @@ _MASK_NON_NEGATION_RE = re.compile(
     r"\b(?:"
     r"không\s+(?:khí|gian|hàng|lực|phận|độ|chỉ|những)|chân\s+không|"
     r"(?:tổng\s+)?bằng\s+không|"
-    r"(?:tiến\s+(?:về|tới)|hội\s+tụ\s+về|về|gần|tại|lớn\s+hơn|nhỏ\s+hơn)\s+không|"
+    r"(?:tiến\s+(?:về|tới)|hội\s+tụ\s+về|về(?:\s+phía)?|gần|tại|lớn\s+hơn|nhỏ\s+hơn)\s+không|"
+    r"(?:vector|vectơ|véc-?tơ|ma\s+trận|số|mốc|gốc|tọa\s+độ)\s+không"
+    r"(?!\s+(?:có|chứa|được|cần|phải|thể|đổi|đạt|giữ|ổn|bền|đúng|bằng|tồn|hội|tăng|giảm|vượt|nhỏ|lớn|khác|cho\s+phép|hỗ\s+trợ|phụ\s+thuộc))|"
     r"(?:hay|hoặc)\s+không|"
     r"not\s+only|non-?zero|khác\s+0|"
     r"(?:khi|nếu|nhánh|trường\s+hợp|if|when|on|branch)\s+['\"`]?(?:no|false|sai|không|khong|fail|invalid|reject)"
@@ -259,6 +261,20 @@ _CONTRASTIVE_REFUTATION_RE = re.compile(
     r"instead\s+of|"
     r"(?:,\s*|;\s*)not(?=\s+(?:a|an|the|\d|[A-Z]))"
     r")\s+(.+)$",
+    re.IGNORECASE,
+)
+
+_NEGATED_THRESHOLD_REFUTATION_RE = re.compile(
+    r"(?:,\s*|;\s*|\s+(?:và|nhưng|nên|and|but)\s+)"
+    r"(?:không\s+(?:đạt(?:\s+(?:mức|ngưỡng))?|vượt(?:\s+quá)?|đáp\s+ứng)|"
+    r"(?:does|do|did)\s+not\s+(?:reach|meet|achieve|exceed)|"
+    r"fails?\s+to\s+(?:reach|meet|achieve|exceed))"
+    r"\s+(.+)$",
+    re.IGNORECASE,
+)
+_THRESHOLD_REFUTATION_CUE_RE = re.compile(
+    r"(?:ý\s+nghĩa(?:\s+thống\s+kê)?|ngưỡng|mức|p[- ]?value|\bp\s*[<≤]|"
+    r"\bsignifican(?:ce|t)\b|\bthreshold\b|\balpha\b|α)",
     re.IGNORECASE,
 )
 
@@ -330,21 +346,50 @@ def _refuted_targets_absent_from_source(refuted_fragment: str, source_text: str)
 def strip_refuted_contrastive_clause(claim_text: str, source_text: str) -> str:
     """
     For contrastive false-premise refutations (`"U-Net đạt 0.7756, không phải 98.5%"`,
-    `"Uses CNNs, rather than Self-Attention"`), returns the affirmed positive clause ONLY when
-    the refuted target is demonstrably absent from `source_text`. Otherwise returns `claim_text`
-    untouched so deceptive claims (`"achieved 92%, not 85%"` when source says `85%`) still fail.
+    `"Uses CNNs, rather than Self-Attention"`) or verified negated threshold tails
+    (`"p-value là 0.1018, không đạt mức ý nghĩa thống kê p < 0.01"`), returns the affirmed
+    positive clause ONLY when the refuted target is demonstrably absent from `source_text`
+    (and for threshold tails, mathematically consistent with the observed value). Otherwise
+    returns `claim_text` untouched so deceptive claims still fail.
     """
     if not claim_text or not source_text:
         return claim_text or ""
     m = _CONTRASTIVE_REFUTATION_RE.search(claim_text)
-    if not m:
-        return claim_text
-    positive_part = claim_text[: m.start()].strip(" ,;:")
-    refuted_part = m.group(1).strip(" .!?;:")
-    if len(positive_part) < 12 or not refuted_part:
-        return claim_text
-    if _refuted_targets_absent_from_source(refuted_part, source_text):
-        return positive_part
+    if m:
+        positive_part = claim_text[: m.start()].strip(" ,;:")
+        refuted_part = m.group(1).strip(" .!?;:")
+        if len(positive_part) >= 12 and refuted_part and _refuted_targets_absent_from_source(refuted_part, source_text):
+            return positive_part
+
+    m_thr = _NEGATED_THRESHOLD_REFUTATION_RE.search(claim_text)
+    if m_thr:
+        positive_part = claim_text[: m_thr.start()].strip(" ,;:")
+        refuted_part = m_thr.group(1).strip(" .!?;:")
+        if (
+            len(positive_part) >= 16
+            and refuted_part
+            and _THRESHOLD_REFUTATION_CUE_RE.search(refuted_part)
+            and _refuted_targets_absent_from_source(refuted_part, source_text)
+        ):
+            thr_nums = [float(n.replace(",", ".")) for n in re.findall(r"\b\d+(?:[.,]\d+)?\b", refuted_part)]
+            if len(thr_nums) == 1:
+                thr_val = thr_nums[0]
+                is_p_thr = bool(re.search(r"(?:p[- ]?value|\bp\s*[<≤]|ý\s+nghĩa|significan|alpha|α)", refuted_part, re.I))
+                if is_p_thr:
+                    obs_ps = [
+                        float(pm.group(1).replace(",", "."))
+                        for pm in re.finditer(
+                            r"(?:p[- ]?values?\s*(?:là|of|=|:)?|wild\s+p\s*(?:=|:)?)\s*(0[.,]\d+)",
+                            positive_part + "\n" + source_text,
+                            re.I,
+                        )
+                    ]
+                    if obs_ps and any(p_val >= thr_val for p_val in obs_ps) and all(p_val >= thr_val for p_val in obs_ps[:1]):
+                        return positive_part
+                else:
+                    pos_nums = [float(n.replace(",", ".")) for n in re.findall(r"\b\d+(?:[.,]\d+)?\b", positive_part)]
+                    if pos_nums and pos_nums[-1] < thr_val:
+                        return positive_part
     return claim_text
 
 _NEGATION_CUE_RE = re.compile(
@@ -630,7 +675,10 @@ def check_sentence_entailment_guards(
         if not has_aligned_polarity_sent:
             instab_claim = bool(
                 re.search(
-                    r"(?:không\s+(?:ổn\s+định|bền\s+vững|nhất\s+quán)|\b(?:unstable|not\s+(?:stable|robust|consistent))\b)",
+                    r"(?:không\s+(?:ổn\s+định|bền\s+vững|nhất\s+quán|"
+                    r"(?:giữ(?:\s+nguyên)?|duy\s+trì)\s+(?:dấu|chiều|hướng|tính\s+ổn\s+định))|"
+                    r"\b(?:unstable|not\s+(?:stable|robust|consistent)|"
+                    r"(?:does|do|did)\s+not\s+(?:preserve|maintain|keep|retain)\s+(?:the\s+)?(?:sign|direction|stability))\b)",
                     effective_claim,
                     re.I,
                 )
@@ -1018,14 +1066,221 @@ def _infer_ratio_derivation(
     return None
 
 
+_EXPLICIT_PCT_METRIC_TAG_RE = re.compile(
+    r"\(\s*(?:%|pass@\d+(?:[-/][a-z0-9]+)?|cons@\d+|acc(?:uracy|\.)?|resolved|percentile|"
+    r"exact\s*match|em|top-[15]|win\s*rate|success\s*rate)\s*\)"
+    r"|acc\.?\s*\(\s*%\s*\)|accuracy\s*\(\s*%\s*\)|in\s+%(?:\b|$)|percentage\s*\(\s*%\s*\)",
+    re.IGNORECASE,
+)
+
+_GROUNDED_DIFF_CUE_RE = re.compile(
+    r"(?:\b(?:chênh\s+lệch|khoảng\s+cách|cao\s+hơn|thấp\s+hơn|vượt(?:\s+trội|\s+qua)?|nhỉnh\s+hơn|"
+    r"ít\s+hơn|nhiều\s+hơn|tăng\s+thêm|giảm|điểm\s+phần\s+trăm|hiệu\s+số|so\s+với|"
+    r"difference|gap|margin|higher|lower|outperforms?|exceeds?|surpasses?|beats?|"
+    r"underperforms?|lags?|percentage\s+points?|pp|more\s+than|less\s+than|fewer\s+than|above|below)\b|"
+    r"\d+(?:[.,]\d+)?%?\s*[−-]\s*\d+(?:[.,]\d+)?%?)",
+    re.IGNORECASE,
+)
+
+_SELF_GREATER_CUE_RE = re.compile(
+    r"(?:vượt(?:\s+trội|\s+qua)?|cao\s+hơn|nhỉnh\s+hơn|lớn\s+hơn|"
+    r"\boutperforms?\b|\bexceeds?\b|\bsurpasses?\b|\bhigher\s+than\b|\bgreater\s+than\b)",
+    re.IGNORECASE,
+)
+_SELF_LESS_CUE_RE = re.compile(
+    r"(?:thấp\s+hơn|nhỏ\s+hơn|ít\s+hơn|kém\s+hơn|"
+    r"\bunderperforms?\b|\blags?\s+behind\b|\blower\s+than\b|\bless\s+than\b|\bfewer\s+than\b)",
+    re.IGNORECASE,
+)
+
+
+def _quantity_grounded_in_source(
+    val: float,
+    unit: str,
+    src_qs: Sequence[tuple[float, str, str]],
+    *,
+    src_has_pct_metric: bool,
+) -> bool:
+    for sv, su, sraw in src_qs:
+        if not math.isclose(val, sv, abs_tol=1e-4):
+            continue
+        if unit:
+            if su == unit:
+                return True
+            if (
+                unit == "%"
+                and not su
+                and src_has_pct_metric
+                and 0.0 <= sv <= 100.0
+                and not re.match(r"^(?:19|20)\d{2}$", sraw.lstrip("+-"))
+            ):
+                return True
+        else:
+            if su != "%":
+                return True
+    return False
+
+
+_GENUINE_DATASET_SPLITS = frozenset({"train", "validation", "test", "holdout"})
+
+
+def _operands_have_conflicting_splits(
+    a_val: float,
+    b_val: float,
+    bindings: Sequence[Mapping[str, Any]],
+) -> bool:
+    a_splits = {
+        _normalize_split_name(str(b.get("split") or ""))
+        for b in bindings
+        if b.get("split") and math.isclose(float(b["value"]), a_val, abs_tol=1e-4)
+    } & _GENUINE_DATASET_SPLITS
+    b_splits = {
+        _normalize_split_name(str(b.get("split") or ""))
+        for b in bindings
+        if b.get("split") and math.isclose(float(b["value"]), b_val, abs_tol=1e-4)
+    } & _GENUINE_DATASET_SPLITS
+    if a_splits and b_splits and not (a_splits & b_splits):
+        return True
+    return False
+
+
+def _has_self_contradictory_numeric_direction(
+    claim_text: str,
+    grounded_pairs: Sequence[tuple[float, float]],
+) -> bool:
+    """Blocks claims that state both source values in reverse comparative direction (e.g. `143.7, thấp hơn OpenAI-o1-1217 (đạt 141.0)`)."""
+    if has_clause_negation(claim_text) or not grounded_pairs:
+        return False
+    pair_sets = [{round(a, 4), round(b, 4)} for a, b in grounded_pairs]
+
+    def _window_nums(frag: str) -> list[float]:
+        return [qv for qv, _, _ in extract_structured_quantities(frag)]
+
+    for cue_re, expect_greater in ((_SELF_GREATER_CUE_RE, True), (_SELF_LESS_CUE_RE, False)):
+        for m in cue_re.finditer(claim_text):
+            before_frag = claim_text[max(0, m.start() - 50) : m.start()]
+            after_frag = claim_text[m.end() : min(len(claim_text), m.end() + 70)]
+            # Keep within the same sentence boundary (never split decimal points like 143.7)
+            before_frag = re.split(r"(?<!\d)\.(?!\d)|[!?\n]", before_frag)[-1]
+            after_frag = re.split(r"(?<!\d)\.(?!\d)|[!?\n]", after_frag)[0]
+            b_nums = _window_nums(before_frag)
+            a_nums = _window_nums(after_frag)
+            for v1 in b_nums:
+                for v2 in a_nums:
+                    if {round(v1, 4), round(v2, 4)} in pair_sets:
+                        if expect_greater and v1 < v2 - 1e-6:
+                            return True
+                        if not expect_greater and v1 > v2 + 1e-6:
+                            return True
+    return False
+
+
+def _infer_grounded_difference_derivation(
+    claim_text: str,
+    sources: Sequence[Mapping[str, Any]],
+) -> Optional[dict[str, Any]]:
+    """
+    Deterministically infers one or more subtraction differences (`multi_diff`) when `claim_text`
+    explicitly cites both grounded same-unit operands from `sources` and computes their difference(s)
+    (e.g., `143.7 vs 141.0 -> +2.7`, `2061 vs 2029 -> 32`, `1.38 - 0.48 = 0.90` and `1.03 - 0.48 = 0.55`,
+    or `21.40% - 10.61% = 10.79 pp` and `17.61% - 10.61% = 7.00 pp`).
+    Strictly enforces:
+      - `%` operands MUST yield `pp` (`điểm phần trăm`), NEVER bare `%`.
+      - Non-`%` operands MUST yield the exact same unit (`""` for scores/ratings/ratios, `ms`, etc.).
+      - Every non-source number in `claim_text` MUST be accounted for (zero tolerance for fabricated numbers).
+      - Conflicting train/validation/test splits and reversed comparative directions are rejected.
+    """
+    if not _GROUNDED_DIFF_CUE_RE.search(claim_text or ""):
+        return None
+    claim_qs = extract_structured_quantities(claim_text)
+    if len(claim_qs) < 3:
+        return None
+
+    all_src_text = "\n".join(
+        str(src.get("quote") or src.get("text") or src.get("content") or "")
+        for src in sources
+        if isinstance(src, Mapping)
+    )
+    src_qs = extract_structured_quantities(all_src_text)
+    if len(src_qs) < 2:
+        return None
+    src_has_pct_metric = bool(_EXPLICIT_PCT_METRIC_TAG_RE.search(all_src_text))
+
+    grounded_ops: list[tuple[float, str]] = []
+    derived_cands: list[tuple[float, str, str]] = []
+    for qv, qu, qraw in claim_qs:
+        if _quantity_grounded_in_source(qv, qu, src_qs, src_has_pct_metric=src_has_pct_metric):
+            grounded_ops.append((qv, qu))
+        else:
+            derived_cands.append((qv, qu, qraw))
+
+    if len(grounded_ops) < 2 or not (1 <= len(derived_cands) <= 4):
+        return None
+
+    bindings = extract_entity_quantity_bindings(all_src_text)
+    matched_derivs: list[dict[str, Any]] = []
+    matched_pairs: list[tuple[float, float]] = []
+
+    for tv, tu, _ in derived_cands:
+        found_sub: dict[str, Any] | None = None
+        for i in range(len(grounded_ops)):
+            for j in range(len(grounded_ops)):
+                if i == j:
+                    continue
+                a_val, a_u = grounded_ops[i]
+                b_val, b_u = grounded_ops[j]
+                if a_u != b_u or a_val <= b_val or math.isclose(a_val, b_val, abs_tol=1e-9):
+                    continue
+                if _operands_have_conflicting_splits(a_val, b_val, bindings):
+                    continue
+                req_unit = "pp" if a_u == "%" else a_u
+                if tu != req_unit:
+                    continue
+                diff = a_val - b_val
+                tol = max(0.05, abs(diff) * 1e-3)
+                if math.isclose(diff, abs(tv), abs_tol=tol):
+                    found_sub = {
+                        "op": "diff_pp" if a_u == "%" else "sub",
+                        "operands": [
+                            {"value": a_val, "unit": a_u},
+                            {"value": b_val, "unit": b_u},
+                        ],
+                        "expected_unit": req_unit,
+                        "computed": round(diff, 4),
+                        "tolerance": tol,
+                    }
+                    matched_pairs.append((a_val, b_val))
+                    break
+            if found_sub is not None:
+                break
+        if found_sub is None:
+            return None
+        matched_derivs.append(found_sub)
+
+    if _has_self_contradictory_numeric_direction(claim_text, matched_pairs):
+        return None
+
+    used_sids = [
+        str(src.get("id") or src.get("source_unit_id") or src.get("unit_id") or "")
+        for src in sources
+        if isinstance(src, Mapping) and (src.get("id") or src.get("source_unit_id") or src.get("unit_id"))
+    ]
+    return {
+        "op": "multi_diff",
+        "derivations": matched_derivs,
+        "used_source_ids": list(dict.fromkeys(used_sids)),
+    }
+
+
 def infer_and_bind_derived_claim(
     claim_text: str,
     sources: Sequence[Mapping[str, Any]],
 ) -> Optional[dict[str, Any]]:
     """
     Attempts to bind an implicit comparative difference, relative-change, or multiplicative ratio claim
-    (e.g., `"B cao hơn A 11 điểm phần trăm"`, `"giảm 37,288 lần từ 175,255.8M xuống 4.7M"`) into a
-    formal `derivation` specification so it can be deterministically verified.
+    (e.g., `"B cao hơn A 11 điểm phần trăm"`, `"giảm 37,288 lần từ 175,255.8M xuống 4.7M"`,
+    `"143.7 vs 141.0 (+2.7 điểm)"`, `"10.79 pp và 7.00 pp"`) into a formal `derivation` specification
+    so it can be deterministically verified.
     """
     if not claim_text or not sources:
         return None
@@ -1033,81 +1288,83 @@ def infer_and_bind_derived_claim(
     if ratio_spec is not None:
         return ratio_spec
     pairs = extract_directed_entity_pairs(claim_text)
-    if not pairs:
-        return None
     quantities = extract_structured_quantities(claim_text)
-    if not quantities:
-        return None
+    if pairs and quantities:
+        hi_key, lo_key = pairs[0]
+        all_bindings: list[dict[str, Any]] = []
+        for src in sources:
+            if not isinstance(src, Mapping):
+                continue
+            sid = str(src.get("id") or src.get("source_unit_id") or src.get("unit_id") or "")
+            txt = str(src.get("quote") or src.get("text") or src.get("content") or "")
+            all_bindings.extend(extract_entity_quantity_bindings(txt, source_id=sid))
 
-    hi_key, lo_key = pairs[0]
-    all_bindings: list[dict[str, Any]] = []
-    for src in sources:
-        if not isinstance(src, Mapping):
-            continue
-        sid = str(src.get("id") or src.get("source_unit_id") or src.get("unit_id") or "")
-        txt = str(src.get("quote") or src.get("text") or src.get("content") or "")
-        all_bindings.extend(extract_entity_quantity_bindings(txt, source_id=sid))
+        hi_matches = [b for b in all_bindings if b["entity_key"] == hi_key]
+        lo_matches = [b for b in all_bindings if b["entity_key"] == lo_key]
+        if hi_matches and lo_matches:
+            # Prefer operand pair matching claim's explicit split first, otherwise sharing the same split
+            preferred_split = _normalize_split_name(claim_text)
+            chosen_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+            if preferred_split:
+                for hm in hi_matches:
+                    for lm in lo_matches:
+                        if hm["split"] == preferred_split and lm["split"] == preferred_split and hm["unit"] == lm["unit"]:
+                            chosen_pair = (hm, lm)
+                            break
+                    if chosen_pair:
+                        break
+            if chosen_pair is None:
+                for hm in hi_matches:
+                    for lm in lo_matches:
+                        if hm["split"] == lm["split"] and hm["unit"] == lm["unit"]:
+                            chosen_pair = (hm, lm)
+                            break
+                    if chosen_pair:
+                        break
+            if chosen_pair is None:
+                chosen_pair = (hi_matches[0], lo_matches[0])
 
-    hi_matches = [b for b in all_bindings if b["entity_key"] == hi_key]
-    lo_matches = [b for b in all_bindings if b["entity_key"] == lo_key]
-    if not hi_matches or not lo_matches:
-        return None
+            op_hi, op_lo = chosen_pair
+            is_rel_pct = bool(
+                re.search(r"\b(?:tăng\s+tương\s+đối|phần\s+trăm\s+tương\s+đối|relative\s+(?:increase|change|gain|improvement))\b", claim_text, re.I)
+            )
+            if any(u == "pp" for _, u, _ in quantities):
+                op_name = "diff_pp"
+            elif is_rel_pct and op_hi["unit"] == "%" and op_lo["unit"] == "%":
+                op_name = "rel_change_pct"
+            elif op_hi["unit"] == "%" and op_lo["unit"] == "%":
+                # Default subtraction of two percentage metrics requires percentage points ('pp'), NOT bare '%'
+                op_name = "diff_pp"
+            else:
+                op_name = "sub"
 
-    # Prefer operand pair matching claim's explicit split first, otherwise sharing the same split
-    preferred_split = _normalize_split_name(claim_text)
-    chosen_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
-    if preferred_split:
-        for hm in hi_matches:
-            for lm in lo_matches:
-                if hm["split"] == preferred_split and lm["split"] == preferred_split and hm["unit"] == lm["unit"]:
-                    chosen_pair = (hm, lm)
-                    break
-            if chosen_pair:
-                break
-    if chosen_pair is None:
-        for hm in hi_matches:
-            for lm in lo_matches:
-                if hm["split"] == lm["split"] and hm["unit"] == lm["unit"]:
-                    chosen_pair = (hm, lm)
-                    break
-            if chosen_pair:
-                break
-    if chosen_pair is None:
-        chosen_pair = (hi_matches[0], lo_matches[0])
+            single_spec = {
+                "op": op_name,
+                "operands": [
+                    {
+                        "entity": op_hi["entity"],
+                        "split": op_hi["split"],
+                        "value": op_hi["value"],
+                        "unit": op_hi["unit"],
+                        "evidence_id": op_hi["source_id"],
+                    },
+                    {
+                        "entity": op_lo["entity"],
+                        "split": op_lo["split"],
+                        "value": op_lo["value"],
+                        "unit": op_lo["unit"],
+                        "evidence_id": op_lo["source_id"],
+                    },
+                ],
+            }
+            # If the claim carries multiple derived differences (e.g. 2 scenarios in 1 sentence),
+            # try multi_diff before returning a single-pair spec that would flag the 2nd diff as extra.
+            multi_spec = _infer_grounded_difference_derivation(claim_text, sources)
+            if multi_spec is not None and len(multi_spec.get("derivations") or []) > 1:
+                return multi_spec
+            return single_spec
 
-    op_hi, op_lo = chosen_pair
-    is_rel_pct = bool(
-        re.search(r"\b(?:tăng\s+tương\s+đối|phần\s+trăm\s+tương\s+đối|relative\s+(?:increase|change|gain|improvement))\b", claim_text, re.I)
-    )
-    if any(u == "pp" for _, u, _ in quantities):
-        op_name = "diff_pp"
-    elif is_rel_pct and op_hi["unit"] == "%" and op_lo["unit"] == "%":
-        op_name = "rel_change_pct"
-    elif op_hi["unit"] == "%" and op_lo["unit"] == "%":
-        # Default subtraction of two percentage metrics requires percentage points ('pp'), NOT bare '%'
-        op_name = "diff_pp"
-    else:
-        op_name = "sub"
-
-    return {
-        "op": op_name,
-        "operands": [
-            {
-                "entity": op_hi["entity"],
-                "split": op_hi["split"],
-                "value": op_hi["value"],
-                "unit": op_hi["unit"],
-                "evidence_id": op_hi["source_id"],
-            },
-            {
-                "entity": op_lo["entity"],
-                "split": op_lo["split"],
-                "value": op_lo["value"],
-                "unit": op_lo["unit"],
-                "evidence_id": op_lo["source_id"],
-            },
-        ],
-    }
+    return _infer_grounded_difference_derivation(claim_text, sources)
 
 
 def verify_derived_claim(
@@ -1130,10 +1387,101 @@ def verify_derived_claim(
     allow_cross_split = bool(derivation.get("allow_cross_split", False))
     tolerance = float(derivation.get("tolerance", 0.05))
 
-    if len(operands) < 2 and op != "mean":
-        return {"passed": False, "reason": "insufficient_operands"}
     if not sources:
         return {"passed": False, "reason": "no_sources_for_derivation"}
+
+    if op == "multi_diff":
+        sub_derivs = [d for d in (derivation.get("derivations") or []) if isinstance(d, Mapping)]
+        if not sub_derivs or len(sub_derivs) > 4:
+            return {"passed": False, "reason": "invalid_multi_diff_spec"}
+        all_text_m = "\n".join(
+            str(src.get("quote") or src.get("text") or src.get("content") or "")
+            for src in sources
+            if isinstance(src, Mapping)
+        )
+        if not all_text_m.strip():
+            return {"passed": False, "reason": "empty_source_text"}
+        sem_ok_m, _, sem_reason_m = check_sentence_entailment_guards(claim_text, all_text_m)
+        if not sem_ok_m:
+            return {"passed": False, "reason": f"semantic_guard_failed:{sem_reason_m}"}
+        math_ok_m, math_reason_m = check_math_and_domain_consistency(claim_text, all_text_m)
+        if not math_ok_m:
+            return {"passed": False, "reason": f"math_guard_failed:{math_reason_m}"}
+
+        src_qs_m = extract_structured_quantities(all_text_m)
+        src_has_pct_m = bool(_EXPLICIT_PCT_METRIC_TAG_RE.search(all_text_m))
+        bindings_m = extract_entity_quantity_bindings(all_text_m)
+
+        verified_targets: list[tuple[float, str, float]] = []
+        grounded_pairs_m: list[tuple[float, float]] = []
+        for sub in sub_derivs:
+            sub_ops = [o for o in (sub.get("operands") or []) if isinstance(o, Mapping)]
+            if len(sub_ops) != 2:
+                return {"passed": False, "reason": "invalid_multi_diff_operands"}
+            try:
+                v0 = float(sub_ops[0]["value"])
+                v1 = float(sub_ops[1]["value"])
+            except (KeyError, TypeError, ValueError):
+                return {"passed": False, "reason": "invalid_operand_value"}
+            u0 = canonicalize_unit_strict(sub_ops[0].get("unit"))
+            u1 = canonicalize_unit_strict(sub_ops[1].get("unit"))
+            if u0 != u1:
+                return {"passed": False, "reason": f"incompatible_units:{[u0, u1]}"}
+            if not _quantity_grounded_in_source(v0, u0, src_qs_m, src_has_pct_metric=src_has_pct_m):
+                return {"passed": False, "reason": f"operand_value_missing:{v0}{u0}"}
+            if not _quantity_grounded_in_source(v1, u1, src_qs_m, src_has_pct_metric=src_has_pct_m):
+                return {"passed": False, "reason": f"operand_value_missing:{v1}{u1}"}
+            if not allow_cross_split and _operands_have_conflicting_splits(v0, v1, bindings_m):
+                return {"passed": False, "reason": "split_mismatch"}
+            sub_comp = abs(v0 - v1)
+            sub_unit = "pp" if u0 == "%" else u0
+            sub_tol = float(sub.get("tolerance", max(0.05, sub_comp * 1e-3)))
+            verified_targets.append((sub_comp, sub_unit, sub_tol))
+            grounded_pairs_m.append((v0, v1))
+
+        if _has_self_contradictory_numeric_direction(claim_text, grounded_pairs_m):
+            return {"passed": False, "reason": "directed_relation_reversed"}
+
+        matched_flags = [False] * len(verified_targets)
+        for qv, qu, raw_str in extract_structured_quantities(claim_text):
+            if _quantity_grounded_in_source(qv, qu, src_qs_m, src_has_pct_metric=src_has_pct_m):
+                continue
+            hit_idx = -1
+            for t_idx, (t_val, t_unit, t_tol) in enumerate(verified_targets):
+                if math.isclose(abs(qv), t_val, abs_tol=t_tol):
+                    if qu != t_unit:
+                        return {"passed": False, "reason": f"derived_unit_mismatch:{qu or 'none'}_expected_{t_unit}"}
+                    hit_idx = t_idx
+                    break
+            if hit_idx < 0:
+                return {"passed": False, "reason": f"ungrounded_extra_number:{raw_str}{qu}"}
+            matched_flags[hit_idx] = True
+
+        if not all(matched_flags):
+            return {"passed": False, "reason": "derived_value_missing_in_claim"}
+
+        used_sids_m = [
+            str(sid)
+            for sid in (derivation.get("used_source_ids") or [])
+            if isinstance(sid, str) and sid
+        ]
+        if not used_sids_m:
+            used_sids_m = [
+                str(src.get("id") or src.get("source_unit_id") or src.get("unit_id") or "")
+                for src in sources
+                if isinstance(src, Mapping) and (src.get("id") or src.get("source_unit_id") or src.get("unit_id"))
+            ]
+        return {
+            "passed": True,
+            "reason": "verified_multi_diff_derived_claim",
+            "computed_value": round(verified_targets[0][0], 4),
+            "computed_values": [round(t[0], 4) for t in verified_targets],
+            "expected_unit": verified_targets[0][1],
+            "used_source_ids": list(dict.fromkeys(used_sids_m)),
+        }
+
+    if len(operands) < 2 and op != "mean":
+        return {"passed": False, "reason": "insufficient_operands"}
 
     splits = {str(item.get("split") or "").strip().lower() for item in operands if item.get("split")}
     if len(splits) > 1 and not allow_cross_split:

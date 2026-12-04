@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from typing import Any
 from core.base_agent import BaseAgent
+from core.schemas import legacy_confidence_from_status
 from core.state import AgentState
 from agents.agent5_writer.components.report_builder import build_academic_report
 
@@ -50,7 +51,14 @@ class WriterAgent(BaseAgent):
             statistical_audit=statistical_audit,
             code_verification=code_verification,
             answer_language=state.get("answer_language"),
+            verification_status=state.get("verification_status"),
+            verification_summary=state.get("verification_summary"),
+            evidence_gaps=state.get("evidence_gaps") or [],
+            unverified_claims=state.get("unverified_claims") or [],
         )
+
+        v_status = report_data.get("verification_status")
+        v_summary = report_data.get("verification_summary") or {}
 
         trace = self.log_action(
             "report_generation_completed",
@@ -58,13 +66,16 @@ class WriterAgent(BaseAgent):
                 "report_length": len(final_report),
                 "verified_claims_count": len(verified_claims),
                 "rejected_claims_count": len(rejected_claims),
+                "verification_status": v_status,
             },
         )
 
-        confidence = "high" if verified_claims else ("medium" if not rejected_claims else "low")
+        confidence = legacy_confidence_from_status(v_status)
         return {
             "final_report": final_report,
             "written_report_data": report_data,
+            "verification_status": v_status,
+            "verification_summary": v_summary,
             "confidence": confidence,
             "reasoning_trace": [trace],
         }

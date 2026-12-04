@@ -229,7 +229,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const report = (data.report || data.final_report || (data.result && data.result.report) || "").trim();
     const rawClean = report.replace(/<!--\s*DUAL_REPORT_SPLIT\s*-->[\s\S]*$/i, "").trim();
     let body = rawClean.replace(
-      /^(?:>\s*)?(?:\*\*)?(?:Độ\s+tin\s+cậy\s+thấp|Low\s+confidence)\.?(?:\*\*)?[^\n]*\s*\n+/i,
+      /^(?:>\s*)?(?:\*\*)?(?:Độ\s+tin\s+cậy\s+thấp|Low\s+confidence|Mâu\s+thuẫn\s+với\s+nguồn|Contradicted|Bằng\s+chứng\s+một\s+phần|Partial\s+Evidence|Chưa\s+đủ\s+bằng\s+chứng|Insufficient\s+Evidence|Kiểm\s+chứng\s+thất\s+bại|Verification\s+Failed)\.?(?:\*\*)?[^\n]*\s*\n+/i,
       ""
     ).trim();
 
@@ -1998,11 +1998,13 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       setButtonState("running");
       if (pdfAgentOverlay) pdfAgentOverlay.onLiveRunStart();
+      const liveRunStub = { id: data.id, question: text, status: "processing", document_ids: docIds, reasoning_trace: [] };
+      const liveMeta = buildMotionSessionMeta(null, { document_ids: docIds });
       if (agentMotionStudio) {
-        agentMotionStudio.onLiveRunUpdate(
-          { id: data.id, question: text, status: "processing", document_ids: docIds, reasoning_trace: [] },
-          buildMotionSessionMeta(null, { document_ids: docIds })
-        );
+        agentMotionStudio.onLiveRunUpdate(liveRunStub, liveMeta);
+      }
+      if (agentTheatre && typeof agentTheatre.onLiveRunStart === "function") {
+        agentTheatre.onLiveRunStart(liveRunStub, liveMeta);
       }
       await loadChatHistory();
 
@@ -2038,8 +2040,12 @@ document.addEventListener("DOMContentLoaded", () => {
         consecutiveErrors = 0;
 
         updateThinkingTraces(messageCard, data, startTime);
+        const pollMeta = buildMotionSessionMeta(null, data);
         if (agentMotionStudio) {
-          agentMotionStudio.onLiveRunUpdate(data, buildMotionSessionMeta(null, data));
+          agentMotionStudio.onLiveRunUpdate(data, pollMeta);
+        }
+        if (agentTheatre && typeof agentTheatre.onLiveRunUpdate === "function" && data.status !== "completed" && data.status !== "failed" && data.status !== "cancelled") {
+          agentTheatre.onLiveRunUpdate(data, pollMeta);
         }
         if (pdfAgentOverlay) {
           pdfAgentOverlay.onLiveRunUpdate(data, {
@@ -2059,7 +2065,13 @@ document.addEventListener("DOMContentLoaded", () => {
             await loadDocuments();
           }
           if (state.activeSessionId) invalidateSessionCache(state.activeSessionId);
-          if (agentTheatre) agentTheatre.openRun(data, buildMotionSessionMeta(null, data));
+          if (agentTheatre) {
+            if (typeof agentTheatre.onLiveRunUpdate === "function") {
+              agentTheatre.onLiveRunUpdate(data, buildMotionSessionMeta(null, data));
+            } else {
+              agentTheatre.openRun(data, buildMotionSessionMeta(null, data));
+            }
+          }
           renderFinalAnswer(messageCard, data, query, finalElapsed, { animateReveal: true });
           await loadChatHistory();
           updateGeminiUsageBadge();
@@ -2072,6 +2084,9 @@ document.addEventListener("DOMContentLoaded", () => {
           clearActivePolling();
           activeMessageCard = null;
           updateThinkingTraces(messageCard, data, startTime, true);
+          if (agentTheatre && typeof agentTheatre.onLiveRunUpdate === "function") {
+            agentTheatre.onLiveRunUpdate(data, pollMeta);
+          }
           const errMsg = data.status === "cancelled"
             ? "Đã dừng quá trình thực thi theo yêu cầu người dùng."
             : (data.error || "Quá trình nghiên cứu và đối soát tài liệu thất bại.");
@@ -2730,11 +2745,11 @@ document.addEventListener("DOMContentLoaded", () => {
       // 1. Extract the clean conversational AI answer (never dump raw dual-report chrome, repeated titles, or audit ledger)
       const rawReportClean = (report || "").replace(/<!--\s*DUAL_REPORT_SPLIT\s*-->[\s\S]*$/i, "").trim();
 
-      // Detect leading low-confidence notice & verification status for a sleek top callout banner
+      // Detect leading verification/confidence notice & 5-state verification status for a sleek top callout banner
       let confidenceNotice = "";
       let reportWithoutNotice = rawReportClean;
       const confMatch = reportWithoutNotice.match(
-        /^(?:>\s*)?(?:\*\*)?(?:Độ\s+tin\s+cậy\s+thấp|Low\s+confidence)\.?(?:\*\*)?[^\n]*\s*\n+/i
+        /^(?:>\s*)?(?:\*\*)?(?:Độ\s+tin\s+cậy\s+thấp|Low\s+confidence|Mâu\s+thuẫn\s+với\s+nguồn|Contradicted|Bằng\s+chứng\s+một\s+phần|Partial\s+Evidence|Chưa\s+đủ\s+bằng\s+chứng|Insufficient\s+Evidence|Kiểm\s+chứng\s+thất\s+bại|Verification\s+Failed)\.?(?:\*\*)?[^\n]*\s*\n+/i
       );
       if (confMatch) {
         confidenceNotice = confMatch[0].replace(/^>\s*/, "").replace(/\*\*/g, "").trim();
@@ -2743,7 +2758,8 @@ document.addEventListener("DOMContentLoaded", () => {
       const statusMatch = reportWithoutNotice.match(
         />\s*\*\*(?:Trạng thái Thẩm định|Verification Status):\*\*\s*\[`?([A-Z_]+)`?\]/i
       );
-      const reportStatusCode = (statusMatch ? statusMatch[1] : ((data && data.answer_status) || "")).toUpperCase();
+      const explicitVerifStatus = String((data && (data.verification_status || (data.result && data.result.verification_status))) || "").toUpperCase();
+      const reportStatusCode = (explicitVerifStatus || (statusMatch ? statusMatch[1] : ((data && data.answer_status) || ""))).toUpperCase();
 
       let mainAnswer = "";
       const sec1Match = reportWithoutNotice.match(
@@ -2790,8 +2806,24 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       let statusCalloutHtml = "";
-      if (confidenceNotice || reportStatusCode === "INSUFFICIENT_EVIDENCE" || reportStatusCode === "NOT_FOUND_IN_DOCUMENT") {
-        const calloutText = confidenceNotice || "Bằng chứng trong tài liệu hiện tại chưa đủ để xác nhận toàn bộ câu trả lời.";
+      if (reportStatusCode === "CONTRADICTED" || reportStatusCode === "VERIFICATION_FAILED") {
+        const defaultDanger = reportStatusCode === "CONTRADICTED"
+          ? "Mâu thuẫn với nguồn: Một hoặc nhiều nhận định trong bản nháp mâu thuẫn với tài liệu gốc và đã bị loại khỏi kết quả xác minh."
+          : "Kiểm chứng thất bại: Hệ thống không thể hoàn tất quá trình kiểm chứng hoặc đối chiếu trích dẫn.";
+        const calloutText = confidenceNotice || defaultDanger;
+        statusCalloutHtml = `
+          <div class="chat-status-callout callout-danger">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0; margin-top:1px;">
+              <circle cx="12" cy="12" r="10"></circle><line x1="15" y1="9" x2="9" y2="15"></line><line x1="9" y1="9" x2="15" y2="15"></line>
+            </svg>
+            <span>${escapeHtml(calloutText)}</span>
+          </div>
+        `;
+      } else if (confidenceNotice || reportStatusCode === "PARTIAL_EVIDENCE" || reportStatusCode === "INSUFFICIENT_EVIDENCE" || reportStatusCode === "NOT_FOUND_IN_DOCUMENT") {
+        const defaultWarn = reportStatusCode === "PARTIAL_EVIDENCE"
+          ? "Bằng chứng một phần: Một phần nội dung đã được xác minh kèm trích dẫn nguồn, nhưng vẫn còn khía cạnh chưa đủ bằng chứng."
+          : "Bằng chứng trong tài liệu hiện tại chưa đủ để xác nhận toàn bộ câu trả lời.";
+        const calloutText = confidenceNotice || defaultWarn;
         statusCalloutHtml = `
           <div class="chat-status-callout callout-warn">
             <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0; margin-top:1px;">
@@ -7605,7 +7637,10 @@ document.addEventListener("DOMContentLoaded", () => {
       .replace(/(?:<code class="mono-code">)?\[SUPPORT\s*-\s*XÁC\s*MINH\](?:<\/code>)?/gi, '<span class="status-pill status-pill-ok">✓ Đã xác minh</span>')
       .replace(/(?:<code class="mono-code">)?\[PASS\s*-\s*VERIFIED\](?:<\/code>)?/gi, '<span class="status-pill status-pill-ok">✓ Pass</span>')
       .replace(/(?:<code class="mono-code">)?\[TRÍCH\s*DẪN\s*NGUYÊN\s*VĂN\](?:<\/code>)?/gi, '<span class="status-pill status-pill-info">Trích dẫn gốc</span>')
-      .replace(/\[<code class="mono-code">(?:ANSWERED_DIRECT_QUOTE|ANSWERED)<\/code>\]/gi, '<span class="status-pill status-pill-ok">✓ Đã xác minh</span>')
+      .replace(/\[<code class="mono-code">(?:SUPPORTED|ANSWERED_DIRECT_QUOTE|ANSWERED)<\/code>\]/gi, '<span class="status-pill status-pill-ok">✓ Đã xác minh</span>')
+      .replace(/\[<code class="mono-code">PARTIAL_EVIDENCE<\/code>\]/gi, '<span class="status-pill status-pill-partial">◐ Bằng chứng một phần</span>')
+      .replace(/\[<code class="mono-code">CONTRADICTED<\/code>\]/gi, '<span class="status-pill status-pill-danger">✕ Mâu thuẫn nguồn</span>')
+      .replace(/\[<code class="mono-code">VERIFICATION_FAILED<\/code>\]/gi, '<span class="status-pill status-pill-danger">⚠ Kiểm chứng thất bại</span>')
       .replace(/\[<code class="mono-code">(?:INSUFFICIENT_EVIDENCE|NOT_FOUND_IN_DOCUMENT)<\/code>\]/gi, '<span class="status-pill status-pill-warn">Chưa đủ bằng chứng</span>')
       .replace(/\[<code class="mono-code">CLARIFICATION_NEEDED<\/code>\]/gi, '<span class="status-pill status-pill-info">Cần làm rõ</span>');
 

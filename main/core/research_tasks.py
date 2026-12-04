@@ -6,6 +6,7 @@ from enum import StrEnum
 from graphlib import CycleError, TopologicalSorter
 from threading import Lock
 from types import MappingProxyType
+from typing import Any
 
 
 class TaskStatus(StrEnum):
@@ -128,3 +129,76 @@ class ResearchPlan:
             updated = replace(task, status=target)
             self._tasks[task_id] = updated
             return updated
+
+    def effective_status(self, task_id: str) -> str:
+        """Return READY/WAITING/BLOCKED for PENDING tasks, or the lifecycle TaskStatus value otherwise."""
+        with self._lock:
+            task = self._tasks[task_id]
+            if task.status == TaskStatus.PENDING:
+                return self._check_dependencies(task).status.value
+            return task.status.value
+
+    def ready_task_ids(self) -> tuple[str, ...]:
+        """Return IDs of PENDING tasks whose dependencies are currently READY, in plan order."""
+        with self._lock:
+            return tuple(
+                task.id
+                for task in self._tasks.values()
+                if task.status == TaskStatus.PENDING
+                and self._check_dependencies(task).status == DependencyStatus.READY
+            )
+
+    def to_checkpoint(self) -> dict[str, Any]:
+        """Serialize the DAG and lifecycle/effective states into a JSON-safe checkpoint dict."""
+        with self._lock:
+            return {
+                "version": 1,
+                "tasks": [
+                    {
+                        "id": task.id,
+                        "depends_on_success": list(task.depends_on_success),
+                        "depends_on_terminal": list(task.depends_on_terminal),
+                        "status": task.status.value,
+                        "effective_state": (
+                            self._check_dependencies(task).status.value
+                            if task.status == TaskStatus.PENDING
+                            else task.status.value
+                        ),
+                    }
+                    for task in self._tasks.values()
+                ],
+            }
+
+    @classmethod
+    def from_checkpoint(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        reset_running_to_pending: bool = True,
+    ) -> "ResearchPlan":
+        """
+        Restore a validated `ResearchPlan` from a `to_checkpoint()` payload.
+        When `reset_running_to_pending=True` (default), interrupted `RUNNING` tasks are safely
+        reset to `PENDING` for re-execution while all terminal states remain preserved.
+        """
+        if not isinstance(payload, Mapping):
+            raise ValueError("Checkpoint payload must be a mapping.")
+        raw_tasks = payload.get("tasks")
+        if isinstance(raw_tasks, (str, bytes)) or not isinstance(raw_tasks, Iterable):
+            raise ValueError("Checkpoint payload must contain a 'tasks' iterable.")
+        reconstructed: list[ResearchTask] = []
+        for entry in raw_tasks:
+            if not isinstance(entry, Mapping):
+                raise ValueError("Each checkpoint task entry must be a mapping.")
+            status = TaskStatus(entry.get("status", TaskStatus.PENDING.value))
+            if reset_running_to_pending and status == TaskStatus.RUNNING:
+                status = TaskStatus.PENDING
+            reconstructed.append(
+                ResearchTask(
+                    id=entry.get("id", ""),
+                    depends_on_success=tuple(entry.get("depends_on_success") or ()),
+                    depends_on_terminal=tuple(entry.get("depends_on_terminal") or ()),
+                    status=status,
+                )
+            )
+        return cls(reconstructed)
