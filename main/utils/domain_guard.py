@@ -555,6 +555,23 @@ def _matches_loanword_in_doc(
     return False
 
 
+def _extract_initialism_covered_words(clean_q: str, all_doc_lower: list[str]) -> set[str]:
+    """
+    Domain-agnostic multi-word initialism resolution (e.g., `Sharpe Ratio` -> `SR`,
+    `Dice Similarity Coefficient` -> `DSC`, `Inception Score` -> `IS`): zero wordlist!
+    """
+    covered: set[str] = set()
+    for m_init in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,3})\b", clean_q):
+        words_p = m_init.group(1).split()
+        acronym = "".join(w[0].lower() for w in words_p)
+        if 2 <= len(acronym) <= 4 and any(
+            re.search(rf"(?<![a-z0-9]){re.escape(acronym)}(?![a-z0-9])", dl)
+            for dl in all_doc_lower
+        ):
+            covered.update(w.lower() for w in words_p)
+    return covered
+
+
 def _check_cross_lingual_target_absence(
     clean_q: str,
     foreign_terms: list[str],
@@ -601,17 +618,7 @@ def _check_cross_lingual_target_absence(
 
     # 2. For Vietnamese queries over English docs, verify embedded scientific/chemical loanwords
     if query_is_vietnamese and not doc_is_vietnamese:
-        # Domain-agnostic multi-word initialism resolution (e.g., `Sharpe Ratio` -> `SR`,
-        # `Dice Similarity Coefficient` -> `DSC`, `Inception Score` -> `IS`): zero wordlist!
-        initialism_covered: set[str] = set()
-        for m_init in re.finditer(r"\b([A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,}){1,3})\b", clean_q):
-            words_p = m_init.group(1).split()
-            acronym = "".join(w[0].lower() for w in words_p)
-            if 2 <= len(acronym) <= 4 and any(
-                re.search(rf"(?<![a-z0-9]){re.escape(acronym)}(?![a-z0-9])", dl)
-                for dl in all_doc_lower
-            ):
-                initialism_covered.update(w.lower() for w in words_p)
+        initialism_covered = _extract_initialism_covered_words(clean_q, all_doc_lower)
 
         for term in foreign_terms:
             if not _is_non_vietnamese_loanword(term):
@@ -859,9 +866,13 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
             seen_tech_lower.add(t.lower())
             tech_named.append(t)
     if tech_named:
+        initialism_covered_tech = _extract_initialism_covered_words(
+            clean_q, [doc_l, *_iter_active_cached_doc_texts(source_units, lowercase=True)]
+        )
         missing_tech = [
             t for t in tech_named
-            if not _matches_controlled_tech_term(
+            if t.lower() not in initialism_covered_tech
+            and not _matches_controlled_tech_term(
                 t, source_units, doc_l, doc_unaccent, query_has_accents, matched_lang_pairs
             )
         ]

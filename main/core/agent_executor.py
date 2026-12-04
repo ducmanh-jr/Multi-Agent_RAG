@@ -18,6 +18,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
+import os
 import threading
 import time
 from typing import Any
@@ -266,6 +267,225 @@ class AgentExecutionBatchResult:
     terminal_role: str | None = None
     terminal_task_id: str | None = None
     terminal_output: dict[str, Any] = field(default_factory=dict)
+    scoped_context_stats: dict[str, Any] = field(default_factory=dict)
+
+
+# =====================================================================
+# Phase 4a: Role-Scoped Task Context Isolation
+# =====================================================================
+
+# Heavyweight orchestration/audit/output ledgers that MUST NEVER leak into specialist task inputs.
+ORCHESTRATION_STRIP_KEYS: frozenset[str] = frozenset({
+    "committed_task_commits",
+    "agent_messages",
+    "reasoning_trace",
+    "task_proposals",
+    "last_result",
+    "final_report",
+    "written_report_data",
+    "thinking_trace",
+    "handoff_budgets",
+    "handoff_budget_limits",
+    "token_usage",
+    "hub_token_budget",
+    "disabled_agent_handoffs",
+    "planner_llm_fn",
+})
+
+# Lightweight identity, query, language, and control scalars safe for every specialist role.
+COMMON_TASK_STATE_KEYS: frozenset[str] = frozenset({
+    "run_id",
+    "source_run_id",
+    "query",
+    "question",
+    "resolved_query",
+    "query_with_context",
+    "query_language",
+    "answer_language",
+    "source_language",
+    "intent",
+    "complexity",
+    "required_entities",
+    "inherited_entities",
+    "is_numeric_query",
+    "is_comparative_query",
+    "retry_count",
+    "dag_round_index",
+    "max_reflection_loops",
+    "supervisor_mode",
+    "publication_policy",
+    "processing_status",
+})
+
+# Explicit minimal per-role working-set allowlists (audited across all 6 modes + core helpers).
+ROLE_SCOPED_STATE_KEYS: dict[str, frozenset[str]] = {
+    "scout": frozenset({
+        "pdf_path",
+        "pdf_paths",
+        "document_scope",
+        "allow_scout_handoff",
+        "perspectives",
+    }),
+    "retrieval": frozenset({
+        "pdf_path",
+        "pdf_paths",
+        "sub_queries",
+        "seen_chunks",
+        "evidence_gaps",
+        "top_k",
+        "alpha",
+        "retrieval_strategy",
+        "document_scope",
+        "document_schema",
+        "enable_retrieval_strategy_switch",
+        "no_new_evidence",
+        "perspectives",
+    }),
+    "reader": frozenset({
+        "pdf_path",
+        "pdf_paths",
+        "sub_queries",
+        "retrieved_docs",
+        "source_units",
+        "document_scope",
+        "document_schema",
+        "enable_reader_handoff",
+        "no_new_evidence",
+    }),
+    "summarizer": frozenset({
+        "pdf_path",
+        "pdf_paths",
+        "sub_queries",
+        "source_units",
+        "document_schema",
+        "critic_feedback",
+        "chat_history",
+        "perspectives",
+    }),
+    "fact_checker": frozenset({
+        "pdf_path",
+        "pdf_paths",
+        "source_units",
+        "retrieved_docs",
+        "seen_chunks",
+        "answer",
+        "answer_status",
+        "claims",
+        "evidence_spans",
+        "critic_action",
+        "critic_feedback",
+        "generator_model_family",
+        "document_schema",
+        "factcheck_calls",
+        "budget_exhausted",
+        "verification_incomplete",
+    }),
+    "writer": frozenset({
+        "pdf_path",
+        "pdf_paths",
+        "source_units",
+        "retrieved_docs",
+        "answer",
+        "short_answer",
+        "answer_status",
+        "claims",
+        "evidence_spans",
+        "verified_claims",
+        "rejected_claims",
+        "unverified_claims",
+        "evidence_gaps",
+        "fact_check_label",
+        "verification_status",
+        "verification_summary",
+        "verification_error",
+        "verification_incomplete",
+        "budget_exhausted",
+        "research_completed",
+        "critic_action",
+        "confidence",
+        "statistical_audit",
+        "code_verification",
+        "generator_model_family",
+        "verifier_model_family",
+        "document_schema",
+    }),
+}
+
+# Heavy nested sub-keys inside `document_schema` stripped per role so serialized ledgers don't bloat tasks.
+ROLE_STRIPPED_SCHEMA_KEYS: dict[str, frozenset[str]] = {
+    "retrieval": frozenset({"evidence_store", "verification_result", "publication_gate", "research_dag"}),
+    "reader": frozenset({"evidence_store", "verification_result", "publication_gate", "research_dag"}),
+    "summarizer": frozenset({"evidence_store", "verification_result", "publication_gate", "research_dag"}),
+    "fact_checker": frozenset({"evidence_store", "publication_gate", "research_dag"}),
+    "writer": frozenset({"evidence_store", "research_dag"}),
+}
+
+
+def _sanitize_document_schema(raw_schema: Any, role: str) -> dict[str, Any]:
+    """Returns a shallow sanitized copy of `document_schema` without heavy sub-ledgers unneeded by `role`."""
+    if not isinstance(raw_schema, Mapping):
+        return {}
+    stripped = ROLE_STRIPPED_SCHEMA_KEYS.get(role, frozenset({"evidence_store"}))
+    return {k: v for k, v in raw_schema.items() if k not in stripped}
+
+
+def _doc_matches_target(doc: Any, target_doc: str) -> bool:
+    """Checks whether a chunk/unit dict belongs to `target_doc` by path, doc_id, or normalized basename."""
+    if not isinstance(doc, Mapping) or not target_doc:
+        return False
+    t_norm = os.path.normcase(os.path.abspath(target_doc)) if os.path.sep in target_doc or "/" in target_doc else target_doc.strip().lower()
+    t_base = os.path.basename(target_doc).strip().lower()
+    t_stem = os.path.splitext(t_base)[0]
+    for field_name in ("source_path", "pdf_path", "doc_id", "document_id", "title"):
+        val = str(doc.get(field_name) or "").strip()
+        if not val:
+            continue
+        v_low = val.lower()
+        v_base = os.path.basename(val).strip().lower()
+        v_stem = os.path.splitext(v_base)[0]
+        if v_low == target_doc.strip().lower() or v_base == t_base or (t_stem and v_stem == t_stem):
+            return True
+        if os.path.sep in val or "/" in val:
+            if os.path.normcase(os.path.abspath(val)) == t_norm:
+                return True
+    return False
+
+
+def _estimate_payload_bytes(payload: Mapping[str, Any]) -> int:
+    """Deterministic UTF-8 JSON byte-size estimate for scoped-context reduction telemetry."""
+    try:
+        return len(json.dumps(payload, ensure_ascii=False, default=str).encode("utf-8"))
+    except Exception:
+        return len(str(payload).encode("utf-8", errors="ignore"))
+
+
+def _summarize_scoped_context_stats(per_task: Mapping[str, Mapping[str, Any]]) -> dict[str, Any]:
+    if not per_task:
+        return {
+            "tasks_scoped": 0,
+            "avg_base_keys": 0.0,
+            "avg_scoped_keys": 0.0,
+            "avg_base_bytes": 0,
+            "avg_scoped_bytes": 0,
+            "avg_byte_reduction_ratio": 0.0,
+            "per_task": {},
+        }
+    items = list(per_task.values())
+    n = float(len(items))
+    avg_base_keys = round(sum(float(x.get("base_keys", 0)) for x in items) / n, 2)
+    avg_scoped_keys = round(sum(float(x.get("scoped_keys", 0)) for x in items) / n, 2)
+    avg_base_bytes = int(round(sum(int(x.get("base_bytes", 0)) for x in items) / n))
+    avg_scoped_bytes = int(round(sum(int(x.get("scoped_bytes", 0)) for x in items) / n))
+    avg_red = round(sum(float(x.get("byte_reduction_ratio", 0.0)) for x in items) / n, 4)
+    return {
+        "tasks_scoped": len(items),
+        "avg_base_keys": avg_base_keys,
+        "avg_scoped_keys": avg_scoped_keys,
+        "avg_base_bytes": avg_base_bytes,
+        "avg_scoped_bytes": avg_scoped_bytes,
+        "avg_byte_reduction_ratio": avg_red,
+        "per_task": {k: dict(v) for k, v in per_task.items()},
+    }
 
 
 def _compute_task_depths(tasks: Iterable[AgentTask]) -> dict[str, int]:
@@ -452,20 +672,58 @@ class AgentTaskExecutor:
 
     @staticmethod
     def _build_task_state(task: AgentTask, base_state: Mapping[str, Any]) -> dict[str, Any]:
+        """
+        Builds a role-scoped task input payload from `base_state` (Phase 4a):
+          - Strips heavyweight orchestration/history ledgers (`ORCHESTRATION_STRIP_KEYS`) from every role.
+          - For canonical specialist roles (`scout`, `retrieval`, `reader`, `summarizer`,
+            `fact_checker`, `writer`), forwards ONLY `COMMON_TASK_STATE_KEYS | ROLE_SCOPED_STATE_KEYS[role]`
+            (plus any explicit `task.metadata["extra_state_keys"]`), and sanitizes `document_schema`
+            by removing heavy serialized sub-ledgers unneeded by that role.
+          - Applies per-task `target_doc_id` / `target_pdf` scoping (including narrowing `retrieved_docs`
+            on per-doc `reader` tasks when matching chunks exist) and `target_query` / `focus` overrides.
+        """
+        role = str(task.role or "").strip().lower()
         meta = task.metadata or {}
-        scoped: dict[str, Any] = {
-            **dict(base_state),
-            "pending_tasks": [task.to_dict()],
-        }
+        raw_extra = meta.get("extra_state_keys")
+        extra_keys: set[str] = (
+            {str(k).strip() for k in raw_extra if isinstance(k, str) and k.strip()}
+            if isinstance(raw_extra, (list, tuple, set, frozenset))
+            else set()
+        )
+
+        role_allow = ROLE_SCOPED_STATE_KEYS.get(role)
+        scoped: dict[str, Any] = {}
+        if role_allow is not None:
+            allowed_keys = (COMMON_TASK_STATE_KEYS | role_allow | extra_keys) - ORCHESTRATION_STRIP_KEYS
+            for k in allowed_keys:
+                if k not in base_state:
+                    continue
+                if k == "document_schema":
+                    scoped[k] = _sanitize_document_schema(base_state[k], role)
+                else:
+                    scoped[k] = base_state[k]
+        else:
+            # Unknown / custom specialist role: still isolate orchestration ledgers cleanly.
+            for k, v in base_state.items():
+                if k in ORCHESTRATION_STRIP_KEYS and k not in extra_keys:
+                    continue
+                scoped[k] = _sanitize_document_schema(v, role) if k == "document_schema" else v
+
+        scoped["pending_tasks"] = [task.to_dict()]
+
         target_doc = str(meta.get("target_doc_id") or meta.get("target_pdf") or "").strip()
         if target_doc:
             scoped["pdf_path"] = target_doc
             scoped["pdf_paths"] = [target_doc]
+            if role == "reader" and isinstance(scoped.get("retrieved_docs"), list):
+                matched_docs = [d for d in scoped["retrieved_docs"] if _doc_matches_target(d, target_doc)]
+                if matched_docs:
+                    scoped["retrieved_docs"] = matched_docs
         target_query = str(meta.get("target_query") or "").strip()
         if target_query:
             scoped["query"] = target_query
             scoped["sub_queries"] = [target_query]
-        elif task.focus and task.role == "retrieval":
+        elif task.focus and role == "retrieval":
             scoped["sub_queries"] = list(task.focus)
         return scoped
 
@@ -513,6 +771,7 @@ class AgentTaskExecutor:
         commit_lock = threading.Lock()
         live_outputs: dict[str, dict[str, Any]] = {}
         executed_ids: list[str] = []
+        scoped_stats_by_task: dict[str, dict[str, Any]] = {}
 
         # Rehydrate outputs from already-committed tasks so downstream tasks & merge see prior evidence without re-running
         for tid in adapted.skipped_committed_ids:
@@ -566,6 +825,19 @@ class AgentTaskExecutor:
                 effective_base = dict(state)
 
             task_state = self._build_task_state(atask, effective_base)
+            base_bytes = _estimate_payload_bytes(effective_base)
+            scoped_bytes = _estimate_payload_bytes(task_state)
+            reduction = round(max(0.0, (base_bytes - scoped_bytes) / float(base_bytes)), 4) if base_bytes > 0 else 0.0
+            with commit_lock:
+                scoped_stats_by_task[atask.task_id] = {
+                    "role": atask.role,
+                    "base_keys": len(effective_base),
+                    "scoped_keys": len(task_state),
+                    "stripped_keys": max(0, len(set(effective_base.keys()) - set(task_state.keys()))),
+                    "base_bytes": base_bytes,
+                    "scoped_bytes": scoped_bytes,
+                    "byte_reduction_ratio": reduction,
+                }
             raise_if_task_cancelled(f"agent_executor:{atask.task_id}")
             raw_out = await run_in_thread_cancellable(runner, task_state)
             raise_if_task_cancelled(f"agent_executor_validate:{atask.task_id}")
@@ -705,6 +977,9 @@ class AgentTaskExecutor:
             batch_result.terminal_role = deepest.role
             batch_result.terminal_task_id = deepest.task_id
 
+        scoped_summary = _summarize_scoped_context_stats(scoped_stats_by_task)
+        batch_result.scoped_context_stats = scoped_summary
+
         merged_update: dict[str, Any] = {
             **role_merged,
             "committed_task_commits": dict(commit_store),
@@ -721,6 +996,14 @@ class AgentTaskExecutor:
                     "expired_deadline_ids": list(adapted.expired_deadline_ids),
                     "failed_task_ids": list(batch_result.failed_task_ids),
                     "total_committed": len(commit_store),
+                    "scoped_context_stats": {
+                        "tasks_scoped": scoped_summary["tasks_scoped"],
+                        "avg_base_keys": scoped_summary["avg_base_keys"],
+                        "avg_scoped_keys": scoped_summary["avg_scoped_keys"],
+                        "avg_base_bytes": scoped_summary["avg_base_bytes"],
+                        "avg_scoped_bytes": scoped_summary["avg_scoped_bytes"],
+                        "avg_byte_reduction_ratio": scoped_summary["avg_byte_reduction_ratio"],
+                    },
                 },
             ],
         }

@@ -2266,6 +2266,7 @@ def build_research_rag_graph(
             path_by_task=path_by_task or None,
         )
 
+        scoped_ctx = exec_batch.scoped_context_stats or {}
         batch_trace = {
             "agent": "task_scheduler",
             "action": "supervisor_parallel_batch_completed",
@@ -2283,6 +2284,14 @@ def build_research_rag_graph(
             "task_ids": child_task_ids,
             "child_task_ids": child_task_ids,
             "merged_docs_count": len(merged_docs),
+            "scoped_context_stats": {
+                "tasks_scoped": int(scoped_ctx.get("tasks_scoped", 0)),
+                "avg_base_keys": scoped_ctx.get("avg_base_keys", 0.0),
+                "avg_scoped_keys": scoped_ctx.get("avg_scoped_keys", 0.0),
+                "avg_base_bytes": scoped_ctx.get("avg_base_bytes", 0),
+                "avg_scoped_bytes": scoped_ctx.get("avg_scoped_bytes", 0),
+                "avg_byte_reduction_ratio": scoped_ctx.get("avg_byte_reduction_ratio", 0.0),
+            },
             "round_index": round_idx,
         }
         canonical_dag_trace: dict[str, Any] = (
