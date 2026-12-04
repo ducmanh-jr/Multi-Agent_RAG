@@ -14,7 +14,7 @@
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js" crossorigin="anonymous"></script>
-  <link rel="stylesheet" href="assets/css/style.css?v=20261204_v22">
+  <link rel="stylesheet" href="assets/css/style.css?v=20261204_v23">
 </head>
 <body>
   <!-- Antigravity Interactive Background Canvas -->
@@ -159,7 +159,7 @@
       
       <!-- Top-Right Floating Panel Controls (Khối điều khiển bố cục góc cao bên phải) -->
       <div class="canvas-top-right-bar" id="canvasTopRightBar">
-        <button class="layout-toggle-btn active" id="winterFrostToggleBtn" title="Bật/Tắt hiệu ứng tuyết rơi &amp; sương đóng băng">
+        <button class="layout-toggle-btn active" id="winterFrostToggleBtn" title="Tuyết nhẹ (1) -> Vừa (2) -> Dày nhanh (3) -> Tắt">
           <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <line x1="12" y1="2" x2="12" y2="22"></line>
             <path d="M17 5l-5 4-5-4"></path>
@@ -168,6 +168,7 @@
             <path d="M5 7l4 5-4 5"></path>
             <path d="M19 7l-4 5 4 5"></path>
           </svg>
+          <span class="winter-level-badge" id="winterLevelBadge">1</span>
         </button>
         <a class="layout-toggle-btn" href="/web/log/" target="_blank" rel="noopener noreferrer" title="Mở Terminal Log Hệ Thống (/web/log/)">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -591,7 +592,7 @@
   </div>
 
   <script src="assets/js/antigravity-bg.js?v=20261107_v1"></script>
-  <script src="assets/js/winter-frost.js?v=20261204_v22"></script>
+  <script src="assets/js/winter-frost.js?v=20261204_v24"></script>
   <script src="assets/vendor/pdf.min.js"></script>
   <script src="assets/js/app.js?v=20261203_v19"></script>
 </body>

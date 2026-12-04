@@ -1011,6 +1011,32 @@ body.winter-frost-off .input-dock-mono {
   box-shadow: 0 4px 20px -2px rgba(0, 0, 0, 0.04), 0 2px 6px -1px rgba(0, 0, 0, 0.02);
 }
 
+#winterFrostToggleBtn {
+  position: relative;
+}
+
+.winter-level-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 14px;
+  height: 14px;
+  padding: 0 3px;
+  border-radius: 999px;
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 9px;
+  font-weight: 700;
+  line-height: 14px;
+  text-align: center;
+  pointer-events: none;
+  box-shadow: 0 1px 3px rgba(37, 99, 235, 0.4);
+}
+
+body.winter-frost-off .winter-level-badge {
+  display: none;
+}
+
 .input-dock-mono:focus-within {
   border-color: transparent;
   box-shadow: 0 0 0 1.5px var(--bg-dark), 0 8px 32px rgba(0, 0, 0, 0.06);

@@ -1,31 +1,45 @@
 /**
  * Antigravity Winter Frost & Snowfall Effect for MaX2 Input Dock
- * - Organic rolling snowdrift mounds along the top edge of .input-dock-mono
- * - Uniform soft pale-ice-blue palette matching falling snow particles
- * - Slow, gentle accumulation: each melted snowflake raises its local mound imperceptibly
- * - Crisp localized corner frost crystals & micro ice speckles inside .input-dock-mono
+ * - 4-state cycle button: 1 (Light) -> 2 (Faster) -> 3 (Heavy Blizzard) -> 0 (Off)
+ * - Organic rolling snowdrifts with 1D avalanche relaxation & side spill-off clumps
+ * - Interactive mouse snow-plow: moving cursor across the ridge sweeps snow sideways/down & clears it
+ * - Zero impact on pointer/keyboard events (pointer-events: none)
  */
 (function () {
-  const STORAGE_KEY = "researchdesk_winter_frost";
+  const STORAGE_KEY = "researchdesk_winter_frost_level";
   const snowCanvas = document.getElementById("winter-snow-canvas");
   const snowCapCanvas = document.getElementById("winterSnowCap");
   const frostCanvas = document.getElementById("winterFrostCrystals");
   const toggleBtn = document.getElementById("winterFrostToggleBtn");
+  const levelBadge = document.getElementById("winterLevelBadge");
   const dockEl = document.querySelector(".input-dock-mono");
 
   if (!snowCanvas || !snowCapCanvas || !frostCanvas || !dockEl) return;
 
   const prefersReduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  let enabled = localStorage.getItem(STORAGE_KEY) !== "0";
+
+  const SNOW_LEVELS = {
+    0: { label: "Tắt hiệu ứng tuyết", count: 0, speedMul: 0, gain: 0, vyBase: 0 },
+    1: { label: "Tuyết rơi nhẹ (Mức 1)", count: 24, speedMul: 1.0, gain: 0.22, vyBase: 0.36 },
+    2: { label: "Tuyết rơi nhanh (Mức 2)", count: 56, speedMul: 1.85, gain: 0.48, vyBase: 0.68 },
+    3: { label: "Tuyết dày & nhanh (Mức 3)", count: 118, speedMul: 2.85, gain: 0.96, vyBase: 1.15 },
+  };
+
+  let rawSaved = localStorage.getItem(STORAGE_KEY);
+  let level = rawSaved !== null && ["0", "1", "2", "3"].includes(rawSaved) ? parseInt(rawSaved, 10) : 1;
   let rafId = null;
 
   const STEP_PX = 6;
-  const MAX_MOUND_HEIGHT = 18.5;
+  const MAX_MOUND_HEIGHT = 20.0;
   let snowCapWidth = 0;
   let snowCapHeight = 24;
   let snowHeights = [];
   let targetSnowHeights = [];
   let capNeedsRedraw = true;
+
+  // Tumbling snow clumps from edge avalanches or mouse snow-plow
+  const spillClumps = [];
+  const MAX_SPILL_CLUMPS = 90;
 
   function mulberry32(seed) {
     let a = seed >>> 0;
@@ -44,15 +58,13 @@
     const nextTargets = new Array(count);
     for (let i = 0; i < count; i++) {
       const x = i * STEP_PX;
-      const edgeT = Math.min(x / 34, (w - x) / 34, 1);
-      // Organic rolling hills (varied wavelengths, never flat-clipped)
+      const edgeT = Math.min(x / 32, (w - x) / 32, 1);
       const hill =
         Math.sin(x * 0.022 + 0.5) * 1.15 +
         Math.sin(x * 0.058 + 1.9) * 0.85 +
         Math.sin(x * 0.135 + 0.3) * 0.45 +
         (rand() - 0.5) * 0.45;
       const baseH = Math.max(1.2, (3.2 + hill) * edgeT);
-      // Preserve accumulated growth on resize if lengths match closely
       if (targetSnowHeights.length > 2) {
         const oldIdx = Math.min(targetSnowHeights.length - 1, Math.round((i / (count - 1)) * (targetSnowHeights.length - 1)));
         nextTargets[i] = Math.max(baseH, targetSnowHeights[oldIdx]);
@@ -79,24 +91,96 @@
     initSnowHeights(w);
   }
 
+  function spawnSpillClump(x, y, vx, vy, r) {
+    if (spillClumps.length >= MAX_SPILL_CLUMPS) spillClumps.shift();
+    spillClumps.push({
+      x,
+      y,
+      vx,
+      vy,
+      r: r || (0.65 + Math.random() * 0.65),
+      alpha: 0.38 + Math.random() * 0.28,
+      life: 1.0,
+    });
+  }
+
   function addSnowDepositAt(clientX, dockRect) {
     if (!snowHeights.length || snowCapWidth <= 0) return;
+    const cfg = SNOW_LEVELS[level] || SNOW_LEVELS[1];
     const capLeft = dockRect.left + 16;
     const relX = Math.max(0, Math.min(snowCapWidth, clientX - capLeft));
     const centerIdx = Math.round(relX / STEP_PX);
-    // Gentle Gaussian spread across neighbors so mounds rise smoothly & organically
     const radius = 5;
-    const peakGain = 0.24;
+    const peakGain = cfg.gain;
     for (let d = -radius; d <= radius; d++) {
       const idx = centerIdx + d;
-      if (idx <= 1 || idx >= targetSnowHeights.length - 2) continue;
+      if (idx <= 0 || idx >= targetSnowHeights.length - 1) continue;
       const x = idx * STEP_PX;
-      const edgeT = Math.min(x / 34, (snowCapWidth - x) / 34, 1);
+      const edgeT = Math.min(x / 28, (snowCapWidth - x) / 28, 1);
       const weight = Math.exp(-(d * d) / (2 * 2.2 * 2.2));
-      const nextVal = targetSnowHeights[idx] + peakGain * weight * edgeT;
-      targetSnowHeights[idx] = Math.min(MAX_MOUND_HEIGHT * edgeT, nextVal);
+      const nextVal = targetSnowHeights[idx] + peakGain * weight * Math.max(0.25, edgeT);
+      targetSnowHeights[idx] = Math.min(MAX_MOUND_HEIGHT, nextVal);
     }
     capNeedsRedraw = true;
+  }
+
+  // Cellular 1D avalanche relaxation + side spill-off when full
+  function relaxAvalanches(dockRect) {
+    const n = targetSnowHeights.length;
+    if (n < 6) return;
+    const slopeLimit = 1.05;
+    let changed = false;
+
+    for (let i = 1; i < n - 1; i++) {
+      const diffRight = targetSnowHeights[i] - targetSnowHeights[i + 1];
+      if (diffRight > slopeLimit) {
+        const flow = (diffRight - slopeLimit) * 0.22;
+        targetSnowHeights[i] -= flow;
+        targetSnowHeights[i + 1] += flow;
+        changed = true;
+      } else if (diffRight < -slopeLimit) {
+        const flow = (-diffRight - slopeLimit) * 0.22;
+        targetSnowHeights[i + 1] -= flow;
+        targetSnowHeights[i] += flow;
+        changed = true;
+      }
+    }
+
+    // Gentle, sparse slide-off at the left & right rounded edges only when snow actually builds up
+    const edgeLimit = 5.5;
+    for (let edgeIdx = 0; edgeIdx <= 2; edgeIdx++) {
+      if (targetSnowHeights[edgeIdx] > edgeLimit) {
+        const spill = (targetSnowHeights[edgeIdx] - edgeLimit) * 0.12;
+        targetSnowHeights[edgeIdx] -= spill;
+        changed = true;
+        if (Math.random() < 0.045) {
+          spawnSpillClump(
+            dockRect.left + 12 + edgeIdx * 4,
+            dockRect.top + 3 + Math.random() * 4,
+            -0.18 - Math.random() * 0.22,
+            0.18 + Math.random() * 0.25,
+            0.65 + Math.random() * 0.6
+          );
+        }
+      }
+      const rIdx = n - 1 - edgeIdx;
+      if (targetSnowHeights[rIdx] > edgeLimit) {
+        const spill = (targetSnowHeights[rIdx] - edgeLimit) * 0.12;
+        targetSnowHeights[rIdx] -= spill;
+        changed = true;
+        if (Math.random() < 0.045) {
+          spawnSpillClump(
+            dockRect.right - 12 - edgeIdx * 4,
+            dockRect.top + 3 + Math.random() * 4,
+            0.18 + Math.random() * 0.22,
+            0.18 + Math.random() * 0.25,
+            0.65 + Math.random() * 0.6
+          );
+        }
+      }
+    }
+
+    if (changed) capNeedsRedraw = true;
   }
 
   function drawSnowCap() {
@@ -129,15 +213,13 @@
     ctx.lineTo(w, baselineY);
     ctx.closePath();
 
-    // Soft, nearly uniform pale-ice-blue fill matching the falling snowflakes
     const fillGrad = ctx.createLinearGradient(0, 0, 0, baselineY);
-    fillGrad.addColorStop(0, "rgba(191, 219, 254, 0.62)");
-    fillGrad.addColorStop(0.65, "rgba(210, 231, 254, 0.58)");
-    fillGrad.addColorStop(1, "rgba(224, 240, 255, 0.66)");
+    fillGrad.addColorStop(0, "rgba(191, 219, 254, 0.64)");
+    fillGrad.addColorStop(0.65, "rgba(210, 231, 254, 0.6)");
+    fillGrad.addColorStop(1, "rgba(224, 240, 255, 0.68)");
     ctx.fillStyle = fillGrad;
     ctx.fill();
 
-    // Subtle soft pale-blue outline (harmonized with fill, not harsh)
     ctx.beginPath();
     ctx.moveTo(pts[0].x, pts[0].y);
     for (let i = 1; i < pts.length; i++) {
@@ -150,7 +232,6 @@
     ctx.lineCap = "round";
     ctx.stroke();
 
-    // Soft bottom edge matching the pale ice-blue tone
     ctx.beginPath();
     ctx.moveTo(4, baselineY);
     ctx.lineTo(w - 4, baselineY);
@@ -167,7 +248,6 @@
       const idx = Math.min(snowHeights.length - 1, Math.max(0, Math.round(relX / STEP_PX)));
       moundH = snowHeights[idx];
     }
-    // .winter-snow-cap top is -22px, baselineY is (snowCapHeight - 1.5)
     return dockRect.top - 22 + (snowCapHeight - 1.5 - moundH);
   }
 
@@ -236,8 +316,7 @@
   let vw = window.innerWidth;
   let vh = window.innerHeight;
   const flakes = [];
-  const FLAKE_COUNT = 26;
-  const ZONE_HEIGHT = 155;
+  const ZONE_HEIGHT = 165;
 
   function resizeSnowCanvas() {
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -250,36 +329,105 @@
   }
 
   function spawnFlake(randomY) {
+    const cfg = SNOW_LEVELS[level] || SNOW_LEVELS[1];
     const dockRect = dockEl.getBoundingClientRect();
-    const left = dockRect.width > 0 ? dockRect.left + 20 : vw * 0.25;
-    const span = dockRect.width > 40 ? dockRect.width - 40 : vw * 0.5;
+    const left = dockRect.width > 0 ? dockRect.left + 18 : vw * 0.25;
+    const span = dockRect.width > 36 ? dockRect.width - 36 : vw * 0.5;
     const topBase = dockRect.width > 0 ? dockRect.top - ZONE_HEIGHT : vh - 260;
     const yStart = randomY ? topBase + Math.random() * (ZONE_HEIGHT - 12) : topBase - Math.random() * 25;
 
     return {
       x: left + Math.random() * span,
       y: yStart,
-      r: 1.2 + Math.random() * 1.65,
-      vy: 0.36 + Math.random() * 0.44,
-      vx: (Math.random() - 0.5) * 0.2,
+      r: 1.2 + Math.random() * (level === 3 ? 2.1 : 1.65),
+      vy: (cfg.vyBase || 0.36) + Math.random() * (0.42 * (cfg.speedMul || 1)),
+      vx: (Math.random() - 0.5) * 0.24 * (cfg.speedMul || 1),
       swayOffset: Math.random() * Math.PI * 2,
-      baseAlpha: 0.48 + Math.random() * 0.34,
+      baseAlpha: 0.48 + Math.random() * 0.36,
       alpha: 0.6,
-      phase: "falling", // "falling" -> "resting" -> "melting"
+      phase: "falling",
       holdTimer: 0,
       meltTimer: 0,
     };
   }
 
-  for (let i = 0; i < FLAKE_COUNT; i++) {
-    flakes.push(spawnFlake(true));
+  function syncFlakePool() {
+    const targetCount = (SNOW_LEVELS[level] || SNOW_LEVELS[0]).count;
+    while (flakes.length < targetCount) {
+      flakes.push(spawnFlake(true));
+    }
+    if (flakes.length > targetCount) {
+      flakes.length = targetCount;
+    }
   }
+
+  // Interactive mouse snow-plow over the snowdrift ridge
+  let lastMouseX = null;
+  let lastMouseY = null;
+  window.addEventListener("mousemove", (e) => {
+    if (level === 0 || !snowHeights.length) return;
+    const dockRect = dockEl.getBoundingClientRect();
+    if (dockRect.width <= 0) return;
+
+    const mx = e.clientX;
+    const my = e.clientY;
+    const dx = lastMouseX !== null ? mx - lastMouseX : 0;
+    lastMouseX = mx;
+    lastMouseY = my;
+
+    if (
+      mx >= dockRect.left + 8 &&
+      mx <= dockRect.right - 8 &&
+      my >= dockRect.top - 26 &&
+      my <= dockRect.top + 14
+    ) {
+      const capLeft = dockRect.left + 16;
+      const relX = Math.max(0, Math.min(snowCapWidth, mx - capLeft));
+      const centerIdx = Math.round(relX / STEP_PX);
+      const pushDir = dx === 0 ? (Math.random() > 0.5 ? 1 : -1) : Math.sign(dx);
+      const sweepSpeed = Math.min(18, Math.abs(dx));
+      const radius = 4;
+
+      for (let d = -radius; d <= radius; d++) {
+        const idx = centerIdx + d;
+        if (idx < 0 || idx >= targetSnowHeights.length) continue;
+        const current = targetSnowHeights[idx];
+        if (current <= 0.6) continue;
+        const factor = 1 - Math.abs(d) / (radius + 1);
+        const removed = Math.min(current - 0.4, (0.9 + sweepSpeed * 0.14) * factor);
+        if (removed <= 0) continue;
+
+        targetSnowHeights[idx] -= removed;
+        snowHeights[idx] = Math.max(0.4, snowHeights[idx] - removed * 0.65);
+
+        // Push some snow sideways along the sweep direction
+        const pushIdx = idx + pushDir * 4;
+        if (pushIdx > 1 && pushIdx < targetSnowHeights.length - 2) {
+          targetSnowHeights[pushIdx] = Math.min(MAX_MOUND_HEIGHT, targetSnowHeights[pushIdx] + removed * 0.42);
+        }
+
+        // Spawn ultra-fine, delicate snow dust specks that drift softly and vanish
+        if (Math.random() < 0.16) {
+          const clumpX = capLeft + idx * STEP_PX;
+          const clumpY = getRidgeClientY(clumpX, dockRect);
+          spawnSpillClump(
+            clumpX,
+            clumpY,
+            pushDir * (0.28 + Math.random() * 0.42) + dx * 0.025,
+            0.12 + Math.random() * 0.35,
+            0.6 + Math.random() * 0.6
+          );
+        }
+      }
+      capNeedsRedraw = true;
+    }
+  }, { passive: true });
 
   let lastTs = performance.now();
   let tick = 0;
 
   function animateSnow(now) {
-    if (!enabled || prefersReduced) return;
+    if (level === 0 || prefersReduced) return;
     const dt = Math.min(0.05, Math.max(0.008, (now - lastTs) / 1000));
     lastTs = now;
     tick += dt * 1.2;
@@ -295,12 +443,13 @@
       return;
     }
 
-    // Smoothly interpolate snowdrift heights toward accumulated targets
+    relaxAvalanches(dockRect);
+
     let anyMoved = false;
     for (let j = 0; j < snowHeights.length; j++) {
       const diff = targetSnowHeights[j] - snowHeights[j];
       if (Math.abs(diff) > 0.005) {
-        snowHeights[j] += diff * Math.min(1, dt * 2.5);
+        snowHeights[j] += diff * Math.min(1, dt * 3.0);
         anyMoved = true;
       }
     }
@@ -326,7 +475,7 @@
           f.y = targetY;
           f.phase = "resting";
           f.alpha = Math.min(0.88, f.baseAlpha + 0.12);
-          f.holdTimer = 1.1 + Math.random() * 1.2;
+          f.holdTimer = level === 3 ? 0.55 + Math.random() * 0.55 : 1.0 + Math.random() * 1.1;
         } else if (f.x < dockRect.left + 8 || f.x > dockRect.right - 8 || f.y > dockRect.bottom) {
           Object.assign(f, spawnFlake(false));
           continue;
@@ -336,14 +485,14 @@
         f.y = getRidgeClientY(f.x, dockRect);
         if (f.holdTimer <= 0) {
           f.phase = "melting";
-          f.meltTimer = 0.7;
-          // As the flake melts into the ridge, gently raise the local snow mound
+          f.meltTimer = level === 3 ? 0.45 : 0.65;
           addSnowDepositAt(f.x, dockRect);
         }
       } else if (f.phase === "melting") {
         f.meltTimer -= dt;
-        f.y = getRidgeClientY(f.x, dockRect) + (0.7 - Math.max(0, f.meltTimer)) * 1.2;
-        f.alpha = Math.max(0, f.baseAlpha * (f.meltTimer / 0.7));
+        const maxMelt = level === 3 ? 0.45 : 0.65;
+        f.y = getRidgeClientY(f.x, dockRect) + (maxMelt - Math.max(0, f.meltTimer)) * 1.2;
+        f.alpha = Math.max(0, f.baseAlpha * (f.meltTimer / maxMelt));
         if (f.meltTimer <= 0) {
           Object.assign(f, spawnFlake(false));
           continue;
@@ -358,25 +507,70 @@
       }
     }
 
+    // Animate & draw ultra-fine avalanche / mouse-swept wisps drifting gently down & fading
+    for (let k = spillClumps.length - 1; k >= 0; k--) {
+      const c = spillClumps[k];
+      c.vy = Math.min(1.05, c.vy + 0.018 * (dt * 60)); // Very gentle fall
+      c.vx *= 0.975;
+      c.x += c.vx * (dt * 60);
+      c.y += c.vy * (dt * 60);
+
+      // Gently hug outer curved border if near left/right edge
+      if (c.y >= dockRect.top && c.y <= dockRect.bottom) {
+        if (c.x > dockRect.left + 2 && c.x < dockRect.left + 26) {
+          c.vx = Math.min(c.vx, -0.18);
+        } else if (c.x < dockRect.right - 2 && c.x > dockRect.right - 26) {
+          c.vx = Math.max(c.vx, 0.18);
+        }
+      }
+
+      if (c.y > dockRect.bottom - 14) {
+        c.life -= dt * 2.1;
+      } else {
+        c.life -= dt * 0.55;
+      }
+
+      if (c.life <= 0 || c.y > dockRect.bottom + 40) {
+        spillClumps.splice(k, 1);
+        continue;
+      }
+
+      const drawAlpha = Math.max(0, c.alpha * c.life);
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, c.r, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(147, 197, 253, ${drawAlpha.toFixed(3)})`;
+      ctx.fill();
+    }
+
     rafId = requestAnimationFrame(animateSnow);
   }
 
   function applyState() {
-    document.body.classList.toggle("winter-frost-off", !enabled);
-    if (toggleBtn) toggleBtn.classList.toggle("active", enabled);
+    const isOff = level === 0;
+    document.body.classList.toggle("winter-frost-off", isOff);
+    if (toggleBtn) {
+      toggleBtn.classList.toggle("active", !isOff);
+      toggleBtn.title = `${(SNOW_LEVELS[level] || SNOW_LEVELS[0]).label} — Bấm để chuyển mức`;
+    }
+    if (levelBadge) {
+      levelBadge.textContent = isOff ? "" : String(level);
+    }
     if (rafId) {
       cancelAnimationFrame(rafId);
       rafId = null;
     }
-    if (enabled) {
+    if (!isOff) {
       resizeSnowCap();
       drawSnowCap();
       drawFrostCrystals();
+      syncFlakePool();
       if (!prefersReduced) {
         lastTs = performance.now();
         rafId = requestAnimationFrame(animateSnow);
       }
     } else {
+      flakes.length = 0;
+      spillClumps.length = 0;
       const ctx = snowCanvas.getContext("2d");
       if (ctx) ctx.clearRect(0, 0, vw, vh);
     }
@@ -384,15 +578,16 @@
 
   if (toggleBtn) {
     toggleBtn.addEventListener("click", () => {
-      enabled = !enabled;
-      try { localStorage.setItem(STORAGE_KEY, enabled ? "1" : "0"); } catch (_) {}
+      // Cycle: 1 -> 2 -> 3 -> 0 (Off) -> 1
+      level = (level + 1) % 4;
+      try { localStorage.setItem(STORAGE_KEY, String(level)); } catch (_) {}
       applyState();
     });
   }
 
   if (typeof ResizeObserver !== "undefined") {
     const ro = new ResizeObserver(() => {
-      if (enabled) {
+      if (level > 0) {
         resizeSnowCap();
         drawSnowCap();
         drawFrostCrystals();
@@ -403,7 +598,7 @@
 
   window.addEventListener("resize", () => {
     resizeSnowCanvas();
-    if (enabled) {
+    if (level > 0) {
       resizeSnowCap();
       drawSnowCap();
       drawFrostCrystals();
