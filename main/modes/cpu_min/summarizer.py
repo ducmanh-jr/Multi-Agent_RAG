@@ -1092,29 +1092,54 @@ class CPUMinSummarizerAgent(BaseAgent):
                 if not d_passages:
                     continue
 
+                q_ref_tables = [
+                    m.group(0).lower()
+                    for m in re.finditer(r"\b(?:table|tab\.?|bảng)\s*[a-z]?\d+\b", clean_q, re.IGNORECASE)
+                ]
+                q_asks_fig = bool(re.search(r"\b(?:figure|fig\.?|hình|biểu\s*đồ)\b", clean_q, re.IGNORECASE))
+                q_cmp_terms = [
+                    t.lower() for t in (*q_tokens, *entities)
+                    if isinstance(t, str) and len(t.strip()) >= 3
+                ]
+
                 def _score_core_passage(item: tuple[str, str, int, dict[str, Any]]) -> float:
                     text = item[1]
+                    u_meta = item[3]
+                    tl = text.lower()
                     score = 0.0
                     L = len(text)
-                    if 80 <= L <= 550:
-                        score += 3.0
-                    elif 40 <= L <= 700:
-                        score += 1.5
+                    if 60 <= L <= 650:
+                        score += 2.5
+                    elif 30 <= L <= 850:
+                        score += 1.0
                     if re.search(
-                        r"\b(?:là|được|nhằm|bao gồm|nghiên cứu|phát triển|kết quả|mục tiêu|ra đời|thành lập|kiến trúc|phương pháp)\b",
+                        r"\b(?:là|được|nhằm|bao gồm|nghiên cứu|phát triển|kết quả|mục tiêu|ra đời|thành lập|kiến trúc|phương pháp|achieves?|reports?|shows?|table|accuracy|latency|throughput|sharpe|return|mrr|bleu|exact\s+match)\b",
                         text,
                         re.IGNORECASE,
                     ):
-                        score += 2.5
-                    if re.search(r"\d+", text):
-                        score += 1.0
-                    if re.match(r"^(?:ảnh|hình|nguồn|bảng|theo|chú thích)\s*[:.]", text, re.IGNORECASE):
-                        score -= 5.0
+                        score += 2.0
+                    if re.search(r"\d+(?:[.,]\d+)?", text):
+                        score += 2.0
+                    if (
+                        str(u_meta.get("unit_type") or "").lower() == "table"
+                        or "|" in text
+                    ):
+                        score += 5.5
+                    if q_ref_tables and any(rt in tl for rt in q_ref_tables):
+                        score += 7.0
+                    if q_cmp_terms:
+                        hits = sum(1 for qt in dict.fromkeys(q_cmp_terms) if qt in tl)
+                        score += min(hits, 8) * 2.5
+                    if not q_asks_fig and re.match(
+                        r"^(?:figure|fig\.?|ảnh|hình|nguồn|chú\s*thích)\s*\d*\s*[:.]",
+                        text.strip(),
+                        re.IGNORECASE,
+                    ):
+                        score -= 8.0
                     return score + 3 * focus_matches(text, focus_terms)
 
-                if focus_terms:
-                    d_passages.sort(key=lambda item: focus_matches(item[1], focus_terms), reverse=True)
-                core_candidate = max(d_passages[:10], key=_score_core_passage)
+                d_passages.sort(key=_score_core_passage, reverse=True)
+                core_candidate = d_passages[0]
                 core_s, core_passage, core_p, core_u = core_candidate
                 current_ref = ref_idx
                 ref_idx += 1
@@ -1780,6 +1805,85 @@ class CPUMinSummarizerAgent(BaseAgent):
             res = build_out_of_domain_response(clean_q, model_family="cpu_min_extractive", answer_language=ans_lang)
             res["reasoning_trace"] = [self.log_action("cpu_min_summarization_completed", {"status": "out_of_domain"})]
             return res
+
+        # Independent P0 Answerability Check: do not emit off-target facts (e.g., 84.6% accuracy for a EUR price query)
+        from core.answerability import (
+            assess_answerability,
+            build_attribute_refusal_message,
+            build_missing_attribute_gap,
+        )
+        from utils.domain_guard import _iter_active_cached_doc_texts
+
+        cand_claims_preview = [{"text": c.get("passage") or c["sentence"]} for c in selected_candidates]
+        cand_units_preview = [c["unit"] for c in selected_candidates if isinstance(c.get("unit"), dict)]
+        ans_assess = assess_answerability(clean_q, cand_claims_preview, cand_units_preview or source_units)
+        if not ans_assess.is_answerable:
+            cached_texts = _iter_active_cached_doc_texts(source_units, lowercase=False)
+            full_assess = assess_answerability(
+                clean_q,
+                [],
+                source_units,
+                extra_corpus_texts=cached_texts,
+            )
+            gap_obj = build_missing_attribute_gap(clean_q, ans_assess)
+            refusal_msg = build_attribute_refusal_message(clean_q, ans_assess, answer_language=ans_lang)
+            if full_assess.is_answerable:
+                # Attribute exists in another page/chunk of the document not yet in selected candidates:
+                # emit structured gap so Hub/P2P can re-retrieve the missing attribute instead of answering off-target.
+                return {
+                    "answer": refusal_msg,
+                    "short_answer": refusal_msg,
+                    "answer_status": "INSUFFICIENT_EVIDENCE",
+                    "claims": [],
+                    "evidence_spans": [],
+                    "evidence_gaps": [gap_obj],
+                    "critic_action": "request_more_context",
+                    "critic_feedback": {
+                        "action": "request_more_context",
+                        "confidence": 0.0,
+                        "is_supported": False,
+                        "reason": ans_assess.mismatch_reason,
+                    },
+                    "generator_model_family": "cpu_min_extractive",
+                    "answer_language": ans_lang,
+                    "reasoning_trace": [
+                        self.log_action(
+                            "cpu_min_summarization_completed",
+                            {
+                                "status": "missing_attribute_needs_reretrieval",
+                                **ans_assess.to_dict(),
+                            },
+                        )
+                    ],
+                }
+            # Attribute/unit/condition is absent across the entire active document -> honest refusal
+            return {
+                "answer": refusal_msg,
+                "short_answer": refusal_msg,
+                "answer_status": "NOT_FOUND_IN_DOCUMENT",
+                "is_out_of_domain": True,
+                "claims": [],
+                "evidence_spans": [],
+                "evidence_gaps": [gap_obj],
+                "critic_action": "approve",
+                "critic_feedback": {
+                    "action": "approve",
+                    "confidence": 1.0,
+                    "is_supported": True,
+                    "reason": "attribute_absent_in_document",
+                },
+                "generator_model_family": "cpu_min_guard",
+                "answer_language": ans_lang,
+                "reasoning_trace": [
+                    self.log_action(
+                        "cpu_min_summarization_completed",
+                        {
+                            "status": "out_of_domain_missing_attribute",
+                            **ans_assess.to_dict(),
+                        },
+                    )
+                ],
+            }
 
         top_cand = selected_candidates[0]
         top_u = top_cand["unit"]

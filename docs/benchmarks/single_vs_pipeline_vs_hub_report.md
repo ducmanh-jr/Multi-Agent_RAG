@@ -2,19 +2,19 @@
 
 - **Dataset:** 20 labeled ground-truth tasks across 5 categories (`single_doc_metric_formula`, `multi_doc_synthesis`, `gap_table_recovery`, `unanswerable_trap`, `identity_partial_failure`).
 - **Fairness Controls:**
-  - Identical 20-task labeled ground-truth multi-document dataset across all 4 baselines
-  - Identical local retrieval/extractive engine and zero-external-API deterministic execution
-  - Baselines 2, 3, and 4 share the EXACT SAME Fact-Checker, Citation Audit, and Hard Publication Gate
-  - Baselines 3 & 4 execute REAL compiled LangGraph `StateGraph` (`build_research_rag_graph` in `pipeline` vs `hub` mode), including `SupervisorHub`, `parallel_dispatch_node`, `AgentTaskExecutor`, `TaskScheduler`, and `apply_publication_gate`
+  - Strict gold isolation (`uses_oracle_gold=False`): runners receive ONLY `query` and `pdf_paths`; gold labels are read exclusively by `_eval_task_output`
+  - Identical `top_k=8`, `allow_pdf_fallback=True`, `max_reflection_loops=2`, and blind deterministic specialists across Pipeline and Hub
+  - Baselines 2, 3, and 4 share the EXACT SAME blind Fact-Checker, Answerability Gate, Citation Audit, and Hard Publication Gate
+  - Baselines 3 & 4 execute REAL compiled LangGraph `StateGraph` (`build_research_rag_graph` in `pipeline` vs `hub` mode)
 
 ## Overall Metrics Comparison (9 Metrics)
 
 | Architecture | Evidence Recall | Doc Coverage | Citation Precision | Claim Verif Acc | Hallucination Rate | Task Success Rate | Handoff Efficiency | Latency avg / p95 (ms) | Est. Tokens |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1. Single-Agent Basic | 91.2% | 92.9% | 80.0% | 75.6% | 20.0% | **55.0%** | 100.0% (0/0) | 17.5 / 26.8 | 9585 |
-| 2. Single-Agent + Verification | 91.2% | 92.9% | 100.0% | 95.6% | 0.0% | **75.0%** | 100.0% (0/0) | 13.9 / 22.2 | 17669 |
-| 3. Multi-Agent Pipeline (+ Same Audit) | 96.2% | 97.5% | 100.0% | 98.1% | 0.0% | **95.0%** | 100.0% (0/0) | 90.1 / 106.5 | 26643 |
-| 4. Multi-Agent Hub-and-Spoke (Research V2) | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | **100.0%** | 100.0% (4/4) | 99.7 / 142.4 | 33815 |
+| 1. Single-Agent Basic | 93.8% | 95.4% | 80.0% | 76.9% | 20.0% | **60.0%** | 100.0% (0/0) | 15.9 / 28.7 | 9633 |
+| 2. Single-Agent + Verification | 93.8% | 95.4% | 100.0% | 96.9% | 0.0% | **80.0%** | 100.0% (0/0) | 51.8 / 74.8 | 17218 |
+| 3. Multi-Agent Pipeline (+ Same Audit) | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | **100.0%** | 100.0% (0/0) | 138.5 / 168.0 | 27949 |
+| 4. Multi-Agent Hub-and-Spoke (Research V2) | 100.0% | 100.0% | 100.0% | 100.0% | 0.0% | **100.0%** | 50.0% (4/8) | 147.3 / 210.2 | 37294 |
 
 ## Per-Category Task Success & Document Coverage
 
@@ -24,18 +24,26 @@
 | `multi_doc_synthesis` | 33% (cov 85%) | 33% (cov 85%) | 100% (cov 100%) | **100%** (cov 100%) |
 | `gap_table_recovery` | 100% (cov 100%) | 100% (cov 100%) | 100% (cov 100%) | **100%** (cov 100%) |
 | `unanswerable_trap` | 0% (cov 100%) | 100% (cov 100%) | 100% (cov 100%) | **100%** (cov 100%) |
-| `identity_partial_failure` | 50% (cov 75%) | 50% (cov 75%) | 50% (cov 75%) | **100%** (cov 100%) |
+| `identity_partial_failure` | 100% (cov 100%) | 100% (cov 100%) | 100% (cov 100%) | **100%** (cov 100%) |
 
 ## Per-Agent Estimated Token Distribution (Multi-Agent Hub)
 
 | Agent Role | Estimated Tokens |
 | :--- | :---: |
-| `fact_checker` | 5288 |
-| `reader` | 6604 |
-| `retrieval` | 8770 |
-| `summarizer` | 5676 |
-| `supervisor` | 3170 |
+| `fact_checker` | 5973 |
+| `reader` | 7419 |
+| `retrieval` | 9682 |
+| `summarizer` | 6411 |
+| `supervisor` | 3502 |
 | `writer` | 4307 |
+
+## Pairwise Hub vs Pipeline Outcome Diff
+
+- **Git Commit:** `8620842` | **`uses_oracle_gold`:** `False`
+- **Hub rescues (Hub pass / Pipeline fail):** 0 — `[]`
+- **Hub regressions (Pipeline pass / Hub fail):** 0 — `[]`
+- **Ties:** 20
+- **Delta cost (Hub - Pipeline):** `+9345` est. tokens, `+8.77` ms avg latency
 
 ## Key Findings & Honest Limitations
 

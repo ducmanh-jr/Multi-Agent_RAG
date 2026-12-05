@@ -191,8 +191,34 @@ _CROSS_LINGUAL_REQUIRED_CONCEPTS: dict[str, tuple[tuple[str, ...], tuple[str, ..
         None,
     ),
     "cost_budget": (
-        ("chi phí", "ngân sách", "cost", "budget"),
-        ("chi phí", "ngân sách", "giá", "cost", "costs", "budget", "price", "expense", "overhead", "fee", "usd", "vnd", "dollar"),
+        (
+            "chi phí", "ngân sách", "giá mua", "giá bán", "giá tiền", "giá thành", "mức giá",
+            "cost", "budget", "price", "purchase price", "euro", "euros", "eur",
+        ),
+        (
+            "chi phí", "ngân sách", "giá", "cost", "costs", "budget", "price", "prices", "pricing",
+            "expense", "fee", "usd", "vnd", "dollar", "dollars", "euro", "euros", "eur", "€", "$", "£", "¥",
+        ),
+        None,
+    ),
+    "revenue": (
+        ("doanh thu", "revenue", "revenues", "turnover"),
+        ("doanh thu", "revenue", "revenues", "sales", "turnover"),
+        None,
+    ),
+    "profit": (
+        ("lợi nhuận", "lãi ròng", "lãi thuần", "profit", "profits", "net income", "ebitda", "earnings"),
+        ("lợi nhuận", "lãi ròng", "lãi thuần", "profit", "profits", "net income", "ebitda", "earnings", "margin"),
+        None,
+    ),
+    "sensitivity_recall": (
+        ("độ nhạy", "sensitivity", "true positive rate"),
+        ("độ nhạy", "sensitivity", "recall", "true positive rate", "tpr"),
+        None,
+    ),
+    "specificity": (
+        ("độ đặc hiệu", "specificity", "true negative rate"),
+        ("độ đặc hiệu", "specificity", "true negative rate", "tnr"),
         None,
     ),
     "invoice": (
@@ -208,6 +234,9 @@ _CROSS_LINGUAL_REQUIRED_CONCEPTS: dict[str, tuple[tuple[str, ...], tuple[str, ..
 }
 
 
+_SHORT_FOREIGN_UNITS = {"euro", "eur", "usd", "vnd", "gbp", "jpy"}
+
+
 def _is_non_vietnamese_loanword(token: str) -> bool:
     """
     Detect polysyllabic or orthographically non-Vietnamese ASCII scientific/domain loanwords
@@ -216,9 +245,13 @@ def _is_non_vietnamese_loanword(token: str) -> bool:
     letters `f`, `j`, `w`, `z` or two separate vowel nuclei inside a single space-delimited token.
     """
     t = (token or "").strip()
-    if len(t) < 5 or not t.isalpha() or has_vietnamese_diacritics(t):
+    if not t or not t.isalpha() or has_vietnamese_diacritics(t):
         return False
     tl = t.lower()
+    if tl in _SHORT_FOREIGN_UNITS:
+        return True
+    if len(t) < 5:
+        return False
     if (
         tl in VN_ASCII_WORDS
         or tl in GENERIC_COMMON_WORDS
@@ -234,19 +267,21 @@ def _is_non_vietnamese_loanword(token: str) -> bool:
     return len(vowel_nuclei) >= 2
 
 
-def _active_doc_cache_keys(source_units: list[dict[str, Any]]) -> tuple[set[str], set[str]]:
-    """Collect active doc_ids and normalized paths/stems so cache scans never leak across unrelated PDFs."""
+def _active_doc_cache_keys(source_units: list[dict[str, Any]]) -> tuple[set[str], set[str], set[str]]:
+    """Collect active doc_ids, normalized paths, and stems so cache scans never leak across same-named PDFs."""
     doc_ids: set[str] = set()
+    norm_paths: set[str] = set()
     stems: set[str] = set()
     for u in source_units:
         did = str(getattr(u, "doc_id", None) or (u.get("doc_id", "") if isinstance(u, dict) else "")).strip().lower()
         if did:
             doc_ids.add(did)
             stems.add(re.sub(r"\.pdf$", "", os.path.basename(did), flags=re.I))
-        sp = str(getattr(u, "source_path", None) or (u.get("source_path", "") if isinstance(u, dict) else "")).strip().lower()
+        sp = str(getattr(u, "source_path", None) or (u.get("source_path", "") if isinstance(u, dict) else "")).strip()
         if sp:
-            stems.add(os.path.splitext(os.path.basename(sp))[0])
-    return doc_ids, {s for s in stems if s}
+            norm_paths.add(os.path.normcase(os.path.abspath(sp)))
+            stems.add(os.path.splitext(os.path.basename(sp.lower()))[0])
+    return doc_ids, norm_paths, {s for s in stems if s}
 
 
 def _iter_active_cached_doc_texts(source_units: list[dict[str, Any]], *, lowercase: bool = True) -> list[str]:
@@ -255,24 +290,35 @@ def _iter_active_cached_doc_texts(source_units: list[dict[str, Any]], *, lowerca
         from core.tools import _PDF_CHUNK_CACHE
     except Exception:
         return []
-    active_doc_ids, active_stems = _active_doc_cache_keys(source_units)
-    if not active_doc_ids and not active_stems:
+    active_doc_ids, active_paths, active_stems = _active_doc_cache_keys(source_units)
+    if not active_doc_ids and not active_paths and not active_stems:
         return []
     texts: list[str] = []
+    seen_paths: set[str] = set()
     for key, chunks in _PDF_CHUNK_CACHE.items():
         if not chunks:
             continue
-        key_str = str(key).lower()
-        key_stem = os.path.splitext(os.path.basename(key_str))[0]
-        matched = key_stem in active_stems
-        if not matched:
+        raw_key_path = str(key).split("::", 1)[0]
+        norm_key_path = os.path.normcase(os.path.abspath(raw_key_path)) if raw_key_path else ""
+        if norm_key_path and norm_key_path in seen_paths:
+            continue
+        matched = False
+        if active_paths and norm_key_path:
+            # Strict path isolation prevents cross-contamination between two same-named PDFs (e.g. results.pdf)
+            matched = norm_key_path in active_paths
+        else:
             for c in chunks[:3]:
                 if isinstance(c, dict):
                     cdid = str(c.get("doc_id") or "").strip().lower()
-                    if cdid and (cdid in active_doc_ids or re.sub(r"\.pdf$", "", os.path.basename(cdid), flags=re.I) in active_stems):
+                    if cdid and cdid in active_doc_ids:
                         matched = True
                         break
+            if not matched and not active_doc_ids:
+                key_stem = os.path.splitext(os.path.basename(raw_key_path.lower()))[0]
+                matched = key_stem in active_stems
         if matched:
+            if norm_key_path:
+                seen_paths.add(norm_key_path)
             joined = " ".join(str(c.get("text", "")) for c in chunks if isinstance(c, dict))
             texts.append(joined.lower() if lowercase else joined)
     return texts

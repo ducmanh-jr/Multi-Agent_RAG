@@ -324,6 +324,7 @@ class EvidenceConfidenceCalibrator:
     )
     apply_quality_penalty: bool = True
     version: str = CALIBRATION_VERSION
+    calibration_mode: str = "prior_heuristic"
 
     def predict(
         self,
@@ -492,6 +493,7 @@ class EvidenceConfidenceCalibrator:
             family_params=fam_params,
             apply_quality_penalty=apply_quality_penalty,
             version=f"{CALIBRATION_VERSION}_fitted",
+            calibration_mode="fitted_ground_truth",
         )
 
     def evaluate_before_after(

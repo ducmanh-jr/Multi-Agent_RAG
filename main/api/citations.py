@@ -27,12 +27,21 @@ def _document_aliases(documents: list[dict[str, Any]]) -> dict[str, set[str]]:
     for document in documents:
         document_id = document["id"]
         aliases[document_id].add(document_id)
+        sha = str(document.get("sha256") or "").strip().lower()
         for field in ("name", "path"):
             raw = document.get(field)
             if raw:
                 path = PurePosixPath(raw.replace("\\", "/"))
                 for alias in {raw, path.name, path.stem}:
                     aliases[alias].add(document_id)
+                if sha:
+                    aliases[f"{path.stem}__{sha[:8]}"].add(document_id)
+                    # Strip leading upload prefix if present to match display_title__sha8 too
+                    clean_stem = path.stem
+                    for pref in (f"{document_id}_",):
+                        if clean_stem.startswith(pref):
+                            clean_stem = clean_stem[len(pref):]
+                    aliases[f"{clean_stem}__{sha[:8]}"].add(document_id)
     return aliases
 
 

@@ -1433,7 +1433,9 @@ def reindex_documents():
         p = d.get("path", "")
         if p and os.path.exists(p):
             try:
-                units = load_or_parse_selected_pdf(p)
+                did = str(d.get("id") or "").strip() or None
+                use_explicit = did if (did and not os.path.basename(p).startswith(f"{did}_")) else None
+                units = load_or_parse_selected_pdf(p, doc_id=use_explicit)
                 all_chunks.extend(units)
             except Exception as exc:
                 logger.warning(f"[Reindex] Error parsing doc '{p}': {exc}")
@@ -1676,12 +1678,16 @@ def get_run_status(run_id: str):
 
     events = []
 
+    from core.worker_observations import PROVIDER_INFERENCE_ACTION
+
     traces = run_record.get("reasoning_trace") or []
-    review_round = 1
+    review_round = 0
 
     agent_events = (
         event for event in traces
-        if event.get("action") not in {RUN_MANIFEST_ACTION, WORKER_INFERENCE_ACTION, TOKEN_USAGE_ACTION}
+        if isinstance(event, dict) and event.get("action") not in {
+            RUN_MANIFEST_ACTION, WORKER_INFERENCE_ACTION, TOKEN_USAGE_ACTION, PROVIDER_INFERENCE_ACTION, "run_outcome",
+        }
     )
     for seq, t in enumerate(agent_events, start=1):
         review_round = max(review_round, (t.get("retry_count") or 0) + 1)
@@ -1793,6 +1799,37 @@ def get_run_status(run_id: str):
             warnings_list.append("Chỉ một phần nhận định được xác minh; còn khía cạnh chưa đủ bằng chứng.")
         elif unresolved:
             warnings_list.append("Còn nhận định chưa được xác nhận.")
+        outcome_ev = next(
+            (ev for ev in reversed(traces) if isinstance(ev, dict) and ev.get("action") == "run_outcome"),
+            None,
+        )
+        # Observed LLM calls: strictly from recorded provider/token call events or finalized run_outcome;
+        # return None for legacy records lacking call telemetry (never fabricate `len(events) or 3`).
+        if isinstance(outcome_ev, dict) and isinstance(outcome_ev.get("llm_calls"), int):
+            observed_llm_calls: Optional[int] = int(outcome_ev["llm_calls"])
+        else:
+            tok_call_cnt = sum(1 for ev in traces if isinstance(ev, dict) and ev.get("action") == TOKEN_USAGE_ACTION)
+            prov_call_cnt = sum(
+                1 for ev in traces
+                if isinstance(ev, dict) and ev.get("action") in {PROVIDER_INFERENCE_ACTION, WORKER_INFERENCE_ACTION}
+            )
+            observed_llm_calls = tok_call_cnt if tok_call_cnt > 0 else (prov_call_cnt if prov_call_cnt > 0 else None)
+
+        if isinstance(outcome_ev, dict) and isinstance(outcome_ev.get("rounds"), int):
+            observed_rounds: Optional[int] = int(outcome_ev["rounds"])
+        else:
+            observed_rounds = review_round if review_round > 0 else None
+
+        if isinstance(outcome_ev, dict) and isinstance(outcome_ev.get("elapsed_ms"), (int, float)):
+            observed_elapsed_ms: Optional[int] = int(outcome_ev["elapsed_ms"])
+        else:
+            observed_elapsed_ms = None
+
+        handoff_gains = [
+            ev for ev in traces
+            if isinstance(ev, dict) and ev.get("action") in {"handoff_outcome_recorded", "peer_handoff_executed"}
+        ]
+
         result = {
 
             "title": run_record.get("question") or "Báo cáo Nghiên cứu Khoa học",
@@ -1826,11 +1863,13 @@ def get_run_status(run_id: str):
 
             "reported_claim_ids": [c["id"] for c in claims_list],
 
-            "llm_calls": len(events) or 3,
+            "llm_calls": observed_llm_calls,
 
-            "elapsed_ms": (max(50, int((datetime.datetime.now() - datetime.datetime.fromisoformat(run_record["created_at"])).total_seconds() * 1000)) if run_record.get("created_at") else 1200),
+            "elapsed_ms": observed_elapsed_ms,
 
-            "rounds": review_round,
+            "rounds": observed_rounds,
+
+            "handoff_gains": handoff_gains,
 
             "warnings": warnings_list,
 

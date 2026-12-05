@@ -268,6 +268,20 @@ def normalize_evidence_unit(raw: Mapping[str, Any] | SourceUnit) -> dict[str, An
         if k in raw and raw[k] is not None and k not in meta:
             meta[k] = raw[k]
     method, conf = infer_extraction_method_and_confidence(raw, unit_type=unit_type, metadata=meta)
+    if "calibrated_confidence" not in meta:
+        try:
+            from core.confidence_calibration import DEFAULT_CONFIDENCE_CALIBRATOR
+
+            meta["calibrated_confidence"] = DEFAULT_CONFIDENCE_CALIBRATOR.predict(
+                conf,
+                method,
+                text=text,
+                bbox=raw.get("bbox"),
+                unit_type=unit_type,
+            )
+            meta["calibration_mode"] = DEFAULT_CONFIDENCE_CALIBRATOR.calibration_mode
+        except Exception:
+            pass
     unit = SourceUnit(
         id=str(raw.get("id") or raw.get("chunk_id") or f"{doc_id}_p{page_no}_u1"),
         text=text,
@@ -595,7 +609,11 @@ class AgentState(TypedDict, total=False):
     verification_incomplete: bool
     research_completed: bool
     agent_decision: Optional[dict[str, Any]]
-    supervisor_mode: str  # "pipeline" | "hub"
+    supervisor_mode: str  # "pipeline" | "hub" | "hybrid_p2p"
+    workflow_plan: dict[str, Any]
+    enable_peer_negotiation: bool
+    peer_negotiation_rounds: int
+    peer_negotiation_outcome: Optional[dict[str, Any]]
     pending_tasks: list[dict[str, Any]]
     committed_task_commits: dict[str, dict[str, Any]]
     task_proposals: list[dict[str, Any]]

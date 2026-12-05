@@ -2396,6 +2396,15 @@ def review_abstention(state):
     units = state.get("source_units") or state.get("retrieved_docs") or []
     query = str(state.get("resolved_query") or state.get("query") or "")
     absent, why = check_out_of_domain(query, units)
+    from core.answerability import assess_answerability, build_missing_attribute_gap
+    from utils.domain_guard import _iter_active_cached_doc_texts
+
+    ans_assess = assess_answerability(query, [], units)
+    cached_doc_texts = _iter_active_cached_doc_texts(units, lowercase=False)
+    full_doc_assess = assess_answerability(query, [], units, extra_corpus_texts=cached_doc_texts)
+    attribute_absent_everywhere = (not ans_assess.is_answerable) and (not full_doc_assess.is_answerable)
+    attribute_exists_elsewhere = (not ans_assess.is_answerable) and full_doc_assess.is_answerable
+
     query_is_vietnamese = is_vietnamese_text(query)
     source_is_vietnamese = detect_corpus_language(units, default="en") == "vi"
     cross_language = query_is_vietnamese != source_is_vietnamese
@@ -2421,17 +2430,29 @@ def review_abstention(state):
     justified = bool(
         units
         and query.strip()
+        and not attribute_exists_elsewhere
         and (
-            (absent and (not cross_language or explicit_identifier))
+            attribute_absent_everywhere
+            or (absent and (not cross_language or explicit_identifier))
             or explicit_source_exclusion
         )
     )
-    reason = ("Không tìm thấy chủ đề trong các đoạn nguồn đã truy xuất." if justified
-              else "Chưa xác nhận được việc thiếu thông tin. Cần đối chiếu thêm đoạn nguồn.")
+    if attribute_absent_everywhere and justified:
+        reason = full_doc_assess.mismatch_reason or "Không tìm thấy thuộc tính/đơn vị được hỏi trong tài liệu nguồn."
+    elif attribute_exists_elsewhere:
+        reason = ans_assess.mismatch_reason or "Thuộc tính được hỏi có thể nằm ở trang khác của tài liệu; cần truy xuất lại."
+    else:
+        reason = ("Không tìm thấy chủ đề trong các đoạn nguồn đã truy xuất." if justified
+                  else "Chưa xác nhận được việc thiếu thông tin. Cần đối chiếu thêm đoạn nguồn.")
     rejected_list = [] if justified else [
         _result({"id": "refusal", "text": state.get("answer") or query}, "NOT_ENOUGH_INFO", reason)
     ]
-    gaps_list = [] if justified else [EvidenceGap(missing_aspect=reason, suggested_query=query).to_dict()]
+    if justified:
+        gaps_list = []
+    elif attribute_exists_elsewhere:
+        gaps_list = [build_missing_attribute_gap(query, ans_assess)]
+    else:
+        gaps_list = [EvidenceGap(missing_aspect=reason, suggested_query=query).to_dict()]
     v_status, v_summary = resolve_verification_status(
         supported_count=0,
         contradicted_count=0,
@@ -3468,6 +3489,64 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
             else:
                 rejected.append(checked)
                 gaps.append(EvidenceGap(missing_aspect=claim["text"], suggested_query=state.get("query") or claim["text"]).to_dict())
+
+    # Independent P0 Answerability Gate: faithfulness alone cannot mark an off-target claim SUPPORTED.
+    extra_traces: list[dict[str, Any]] = []
+    query_for_ans = str(state.get("resolved_query") or state.get("query") or "").strip()
+    if query_for_ans:
+        from core.answerability import assess_answerability, build_missing_attribute_gap
+
+        ans_assess = assess_answerability(query_for_ans, verified, units)
+        if not ans_assess.is_answerable:
+            # Partial multi-entity answerability: when the query asks about multiple independent
+            # condition entities (e.g. "SPY and NVIDIA"), requested attributes/units ARE satisfied,
+            # and at least one condition entity IS grounded in verified claims, preserve the verified
+            # subset and record a missing-condition gap so status cleanly resolves to PARTIAL_EVIDENCE
+            # instead of wiping valid verified findings.
+            rejected_mentions_missing_cond = bool(
+                rejected
+                and ans_assess.missing_conditions
+                and any(
+                    any(
+                        mc.lower() in str(r_item.get("text") or r_item.get("claim_text") or r_item.get("claim") or "").lower()
+                        for mc in ans_assess.missing_conditions
+                    )
+                    for r_item in rejected
+                    if isinstance(r_item, dict)
+                )
+            )
+            multi_part_query = bool(
+                re.search(r"\b(?:and|vs\.?|versus|both|compare|contrast|và|so\s+sánh)\b", query_for_ans, re.IGNORECASE)
+            )
+            partial_condition_only = (
+                bool(verified)
+                and not ans_assess.missing_attributes
+                and not ans_assess.missing_units
+                and bool(ans_assess.missing_conditions)
+                and (bool(ans_assess.matched_conditions) or (multi_part_query and rejected_mentions_missing_cond))
+            )
+            if verified and not partial_condition_only:
+                mismatch_reason = ans_assess.mismatch_reason or "Bằng chứng chưa trả lời đúng thuộc tính/đơn vị câu hỏi yêu cầu."
+                for v_item in verified:
+                    rejected.append(
+                        {
+                            **v_item,
+                            "status": "NOT_ENOUGH_INFO",
+                            "reason": mismatch_reason,
+                            "rationale": mismatch_reason,
+                            "answerability_mismatch": True,
+                        }
+                    )
+                verified = []
+            gaps.insert(0, build_missing_attribute_gap(query_for_ans, ans_assess))
+            extra_traces.append(
+                {
+                    "agent": "fact_checker",
+                    "action": "answerability_partial_gap" if partial_condition_only else "answerability_gate_blocked",
+                    **ans_assess.to_dict(),
+                }
+            )
+
     contradicted_cnt = sum(1 for r in rejected if str(r.get("status") or "").upper() == "CONTRADICT")
     insufficient_cnt = len(rejected) - contradicted_cnt
     label = "support" if verified and not rejected else "not_enough_info"
@@ -3496,6 +3575,8 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
         "rejected_claims": rejected,
         "evidence_gaps": gaps,
     }
+    if extra_traces:
+        out_res["reasoning_trace"] = extra_traces
     if synthesized_spans:
         out_res["evidence_spans"] = all_spans
     return out_res

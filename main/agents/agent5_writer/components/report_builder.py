@@ -429,7 +429,13 @@ def build_academic_report(
                     summary_narrative = "\n\n".join(dedup_summary)
     elif is_ood:
         status_label = "NOT_FOUND_IN_DOCUMENT"
-        if answer and any(tok in answer.lower() for tok in ("table ", "bảng ", "unverified", "kiểm chứng")):
+        if answer and any(
+            tok in answer.lower()
+            for tok in (
+                "table ", "bảng ", "unverified", "kiểm chứng",
+                "không cung cấp thông tin về", "requested information about",
+            )
+        ):
             summary_narrative = _escape_raw_citations(answer)
         else:
             summary_narrative = localized_status_message(
@@ -452,7 +458,17 @@ def build_academic_report(
                 else "Các nhận định trong bản nháp mâu thuẫn với tài liệu nguồn đã chọn và đã bị loại khỏi kết luận xác minh."
             )
         else:
-            summary_narrative = localized_status_message("INSUFFICIENT_EVIDENCE", language=lang, query=query)
+            attr_gaps = [
+                g for g in (evidence_gaps or [])
+                if isinstance(g, dict) and g.get("gap_type") == "missing_attribute"
+            ]
+            if attr_gaps:
+                from core.answerability import assess_answerability, build_attribute_refusal_message
+
+                _ans = assess_answerability(query, [], [])
+                summary_narrative = build_attribute_refusal_message(query, _ans, answer_language=lang)
+            else:
+                summary_narrative = localized_status_message("INSUFFICIENT_EVIDENCE", language=lang, query=query)
 
     findings_str = "\n".join(findings_lines) or (
         "> *No verified findings linked to source pages.*"

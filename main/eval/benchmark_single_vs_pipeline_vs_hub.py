@@ -534,6 +534,9 @@ def _eval_task_output(
         "task_id": task.task_id,
         "category": task.category,
         "expected_answerable": task.expected_answerable,
+        "answer_status": answer_status,
+        "final_report": final_report,
+        "verified_claim_count": len(verified_claims),
         "evidence_recall": round(ev_recall, 4),
         "answer_fact_recall": round(ans_fact_recall, 4),
         "document_coverage": round(doc_coverage, 4),
@@ -549,47 +552,94 @@ def _eval_task_output(
     }
 
 
+_BENCH_QUERY_STOPWORDS: frozenset[str] = frozenset({
+    "what", "which", "where", "when", "why", "how", "who", "does", "did", "are", "the",
+    "and", "for", "with", "from", "into", "over", "than", "that", "this", "both", "compare",
+    "report", "according", "paper", "document", "table", "figure", "section", "page", "value",
+    "score", "between", "across", "their", "give", "list", "show", "find", "state", "mention",
+    "using", "used", "reported", "achieved", "achieves", "showed", "shows", "based", "only",
+})
+
+
+def _extract_blind_query_terms(query: str) -> list[str]:
+    """Extract informative lexical anchors strictly from the user query (ZERO gold metadata)."""
+    toks = re.findall(r"[A-Za-z0-9À-ỹ_./-]{3,}", query or "")
+    out: list[str] = []
+    seen: set[str] = set()
+    for t in toks:
+        tl = t.lower().strip(".,;:?!()[]{}\"'")
+        if len(tl) < 3 or tl in _BENCH_QUERY_STOPWORDS or tl in seen:
+            continue
+        seen.add(tl)
+        out.append(tl)
+    return out
+
+
 def _shared_verify_and_audit(
-    task: BenchmarkTask,
+    query: str,
     source_units: list[dict[str, Any]],
     draft_claims: list[dict[str, Any]],
     draft_answer: str,
-) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], str, str]:
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any], str, str, list[dict[str, Any]]]:
     """
-    SHARED deterministic Fact-Checker + Citation Audit + Hard Publication Gate used identically
-    by Baselines 2, 3, and 4 so comparison is 100% fair!
+    SHARED blind deterministic Fact-Checker + Answerability Gate + Citation Audit + Hard Publication Gate
+    used identically by Baselines 2, 3, and 4 with ZERO access to benchmark gold labels.
     """
+    from core.answerability import assess_answerability, build_missing_attribute_gap
+    from utils.domain_guard import check_out_of_domain
+
     ev_blob = "\n".join(str(u.get("text") or "") for u in source_units).lower()
     verified: list[dict[str, Any]] = []
     rejected: list[dict[str, Any]] = []
     claims_audit: dict[str, dict[str, Any]] = {}
+    extra_gaps: list[dict[str, Any]] = []
+
+    is_ood, ood_reason = check_out_of_domain(query, source_units)
+    query_terms = _extract_blind_query_terms(query)
 
     for idx, clm in enumerate(draft_claims, start=1):
         cid = str(clm.get("id") or f"c_{idx}")
         txt = str(clm.get("text") or "")
-        # Verify required query entities and numbers appear verbatim in extracted source_units
         nums = re.findall(r"\d+(?:\.\d+)?%?", txt)
-        req_ents = [e.lower() for e in task.required_entities if len(e) >= 3]
-        ent_present = (not req_ents) or any(e in ev_blob for e in req_ents)
         nums_grounded = all(n.lower() in ev_blob for n in nums) if nums else True
-        # For trap/out-of-scope entities (like Swahili, Pediatric Leukemia, Bitcoin), require strong entity match
-        if not task.expected_answerable:
-            # Strict NLI-equivalent check: every rare target entity in the question must appear in evidence
-            rare_hits = sum(1 for e in req_ents if e in ev_blob)
-            supported = bool(req_ents) and rare_hits == len(req_ents) and nums_grounded
-        else:
-            supported = bool(txt.strip()) and ent_present and nums_grounded
+        ent_present = (not query_terms) or any(t in ev_blob for t in query_terms)
+        supported = (not is_ood) and bool(txt.strip()) and ent_present and nums_grounded
 
         if supported:
+            ev_id = None
+            for u in source_units:
+                if txt[:36].lower() in str(u.get("text") or "").lower():
+                    ev_id = u.get("id")
+                    break
+            ev_id = ev_id or (source_units[0]["id"] if source_units else None)
             verified.append({**clm, "id": cid, "status": "supported"})
-            claims_audit[cid] = {"status": "verified", "evidence_ids": [source_units[0]["id"]] if source_units else []}
+            claims_audit[cid] = {"status": "verified", "evidence_ids": [ev_id] if ev_id else []}
         else:
-            rejected.append({**clm, "id": cid, "status": "rejected", "reason": "unsupported_in_source_units"})
+            rejected.append({
+                **clm,
+                "id": cid,
+                "status": "rejected",
+                "reason": ood_reason if is_ood else "unsupported_in_source_units",
+            })
             claims_audit[cid] = {"status": "unresolved_evidence", "evidence_ids": []}
+
+    # Independent P0 Answerability Check (still 100% blind to gold labels)
+    if verified:
+        ans_assess = assess_answerability(query, verified, source_units)
+        if not ans_assess.is_answerable:
+            for vc in verified:
+                rejected.append({
+                    **vc,
+                    "status": "rejected",
+                    "reason": ans_assess.mismatch_reason or "answerability_mismatch",
+                })
+                claims_audit[vc["id"]] = {"status": "unresolved_evidence", "evidence_ids": []}
+            verified = []
+            extra_gaps.append(build_missing_attribute_gap(query, ans_assess))
 
     fc_label = "support" if (verified and not rejected) else ("contradict" if rejected else "not_enough_info")
     state_for_gate: dict[str, Any] = {
-        "query": task.query,
+        "query": query,
         "claims": draft_claims,
         "verified_claims": verified,
         "rejected_claims": rejected,
@@ -611,14 +661,20 @@ def _shared_verify_and_audit(
         "references": [{"id": u.get("id"), "doc_id": u.get("doc_id"), "page_no": u.get("page_no")} for u in source_units[:8]],
         "publication_gate": gate_audit,
     }
-    return final_verified, rejected, audit_payload, final_report, ans_status
+    return final_verified, rejected, audit_payload, final_report, ans_status, extra_gaps
 
 
-def _synthesize_extractive_claims(task: BenchmarkTask, units: list[dict[str, Any]]) -> tuple[list[dict[str, Any]], str]:
-    """Shared deterministic synthesizer extracting grounded sentences from available evidence units."""
+def _synthesize_extractive_claims(
+    query: str,
+    units: list[dict[str, Any]],
+    *,
+    task_id: str = "task",
+) -> tuple[list[dict[str, Any]], str]:
+    """Shared blind deterministic synthesizer extracting grounded sentences strictly from `query` + `units`."""
+    query_terms = _extract_blind_query_terms(query)
     claims: list[dict[str, Any]] = []
     seen_texts: set[str] = set()
-    for idx, u in enumerate(units):
+    for u in units:
         txt = str(u.get("text") or u.get("content") or "").strip()
         if not txt:
             continue
@@ -626,13 +682,12 @@ def _synthesize_extractive_claims(task: BenchmarkTask, units: list[dict[str, Any
             s = sent.strip()
             if len(s) < 18 or s in seen_texts:
                 continue
-            # Prefer sentences containing numbers or query entities
             low = s.lower()
-            has_signal = bool(re.search(r"\d", s)) or any(e.lower() in low for e in task.required_entities)
+            has_signal = bool(re.search(r"\d", s)) or any(t in low for t in query_terms)
             if has_signal:
                 seen_texts.add(s)
                 claims.append({
-                    "id": f"{task.task_id}_c{len(claims) + 1}",
+                    "id": f"{task_id}_c{len(claims) + 1}",
                     "text": s,
                     "doc_id": u.get("doc_id"),
                     "page_no": u.get("page_no", 1),
@@ -643,7 +698,7 @@ def _synthesize_extractive_claims(task: BenchmarkTask, units: list[dict[str, Any
             break
     if not claims and units:
         claims.append({
-            "id": f"{task.task_id}_c1",
+            "id": f"{task_id}_c1",
             "text": str(units[0].get("text") or units[0].get("content") or "")[:240],
             "doc_id": units[0].get("doc_id"),
             "page_no": units[0].get("page_no", 1),
@@ -664,7 +719,7 @@ def run_single_agent_basic(task: BenchmarkTask, corpus: dict[str, Path], retriev
         "retry_count": 0,
     })
     docs = list(ret_out.get("retrieved_docs") or [])[:4]
-    claims, draft = _synthesize_extractive_claims(task, docs)
+    claims, draft = _synthesize_extractive_claims(task.query, docs, task_id=task.task_id)
     # Basic single agent answers directly without abstention guard or citation audit
     final_report = draft or f"Based on the retrieved context for {task.query}, the estimated value is reported in the text [1]."
     latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -689,7 +744,7 @@ def run_single_agent_basic(task: BenchmarkTask, corpus: dict[str, Path], retriev
 
 
 def run_single_agent_verified(task: BenchmarkTask, corpus: dict[str, Path], retriever: CPUMinRetrievalAgent) -> dict[str, Any]:
-    """Baseline 2: Single-pass retrieval + synthesis WITH IDENTICAL Fact-Checker, Citation Audit, and Publication Gate."""
+    """Baseline 2: Single-pass retrieval + synthesis WITH IDENTICAL blind Fact-Checker, Citation Audit, and Publication Gate."""
     t0 = time.perf_counter()
     pdf_paths = [str(corpus[k]) for k in task.pdf_keys]
     ret_out = retriever.run({
@@ -700,8 +755,10 @@ def run_single_agent_verified(task: BenchmarkTask, corpus: dict[str, Path], retr
         "retry_count": 0,
     })
     docs = list(ret_out.get("retrieved_docs") or [])[:4]
-    claims, draft = _synthesize_extractive_claims(task, docs)
-    verified, rejected, audit, final_report, ans_status = _shared_verify_and_audit(task, docs, claims, draft)
+    claims, draft = _synthesize_extractive_claims(task.query, docs, task_id=task.task_id)
+    verified, rejected, audit, final_report, ans_status, _gaps = _shared_verify_and_audit(
+        task.query, docs, claims, draft
+    )
     latency_ms = (time.perf_counter() - t0) * 1000.0
     tokens = {
         "single_agent": _est_tokens(task.query) + sum(_est_tokens(d.get("text", "")) for d in docs) + _est_tokens(draft),
@@ -736,18 +793,19 @@ def _patched_graph_runners(runners: dict[str, Any]):
 
 
 def _build_shared_graph_runners(
-    task: BenchmarkTask,
+    query: str,
     retriever: CPUMinRetrievalAgent,
     reader: CPUMinReaderAgent,
     *,
     allow_pdf_fallback: bool,
     retrieval_top_k: int,
     token_acc: dict[str, int],
+    task_id: str = "task",
 ) -> dict[str, Any]:
     """
-    Shared deterministic runners plugged into REAL `build_research_rag_graph(...)` so Baseline 3
-    (`supervisor_mode="pipeline"`) and Baseline 4 (`supervisor_mode="hub"`) execute the EXACT same
-    Fact-Checker, Citation Audit, and Hard Publication Gate inside LangGraph!
+    Shared 100%-blind deterministic runners plugged into REAL `build_research_rag_graph(...)` so
+    Baseline 3 (`supervisor_mode="pipeline"`) and Baseline 4 (`supervisor_mode="hub"`) execute
+    identical specialist logic with ZERO access to gold labels.
     """
     def _ret_runner(st: dict[str, Any]) -> dict[str, Any]:
         out = retriever.run({**st, "top_k": max(retrieval_top_k, int(st.get("top_k") or retrieval_top_k))})
@@ -758,17 +816,15 @@ def _build_shared_graph_runners(
         return out
 
     def _reader_runner(st: dict[str, Any]) -> dict[str, Any]:
-        out = reader.run(
-            {**st, "required_entities": list(task.required_entities)},
-            allow_pdf_fallback=allow_pdf_fallback,
-        )
+        out = reader.run(st, allow_pdf_fallback=allow_pdf_fallback)
         units = list(out.get("source_units") or [])
         token_acc["reader"] = token_acc.get("reader", 0) + sum(_est_tokens(str(u.get("text") or "")) for u in units)
         return out
 
     def _summarizer_runner(st: dict[str, Any]) -> dict[str, Any]:
         units = list(st.get("source_units") or [])
-        claims, draft = _synthesize_extractive_claims(task, units)
+        active_q = str(st.get("query") or query)
+        claims, draft = _synthesize_extractive_claims(active_q, units, task_id=task_id)
         spans: list[dict[str, Any]] = []
         enriched_claims: list[dict[str, Any]] = []
         for idx, clm in enumerate(claims, start=1):
@@ -776,7 +832,7 @@ def _build_shared_graph_runners(
                 (u for u in units if clm["text"][:40].lower() in str(u.get("text") or "").lower()),
                 units[0] if units else None,
             )
-            sp_id = f"{task.task_id}_sp{idx}"
+            sp_id = f"{task_id}_sp{idx}"
             if src_u is not None:
                 spans.append({
                     "id": sp_id,
@@ -799,23 +855,34 @@ def _build_shared_graph_runners(
         units = list(st.get("source_units") or [])
         claims = list(st.get("claims") or [])
         draft = str(st.get("answer") or "")
-        verified, rejected, _audit, _rep, _status = _shared_verify_and_audit(task, units, claims, draft)
+        active_q = str(st.get("query") or query)
+        verified, rejected, _audit, _rep, _status, ans_gaps = _shared_verify_and_audit(
+            active_q, units, claims, draft
+        )
         token_acc["fact_checker"] = token_acc.get("fact_checker", 0) + sum(
             _est_tokens(str(c.get("text") or "")) for c in claims
         )
-        ev_blob = "\n".join(str(u.get("text") or "") for u in units).lower()
+        # Build gaps strictly from runtime signals (coverage report + answerability gate + missing table/equation cues)
         cov = (st.get("document_schema") or {}).get("coverage_report") or {}
-        missing_targets = list(cov.get("missing_targets") or [])
-        missing_facts = [f for f in task.gold_facts if not _fact_recalled(f, ev_blob)]
-        gaps: list[dict[str, Any]] = []
-        if task.expected_answerable and (missing_targets or missing_facts):
-            gap_q = task.gap_trigger_query or f"{task.query} {' '.join((missing_targets or missing_facts)[:4])}"
+        missing_targets = [str(t).strip() for t in (cov.get("missing_targets") or []) if str(t).strip()]
+        gaps: list[dict[str, Any]] = list(ans_gaps)
+        if missing_targets:
             gaps.append({
-                "missing_aspect": ", ".join((missing_targets or missing_facts)[:3]),
-                "suggested_query": gap_q,
+                "missing_aspect": ", ".join(missing_targets[:3]),
+                "suggested_query": f"{active_q} {' '.join(missing_targets[:3])}",
             })
+        elif not verified and not gaps:
+            # Check if query explicitly references a Table/Equation absent from current units
+            ev_blob = "\n".join(str(u.get("text") or "") for u in units).lower()
+            ref_matches = re.findall(r"\b(?:table|equation|formula|appendix)\s*[a-z]?\d*\b", active_q, re.IGNORECASE)
+            missing_refs = [m for m in ref_matches if m.lower() not in ev_blob]
+            if missing_refs:
+                gaps.append({
+                    "missing_aspect": ", ".join(missing_refs[:2]),
+                    "suggested_query": f"{active_q} {' '.join(missing_refs[:2])}",
+                })
+
         if gaps and int(st.get("retry_count") or 0) == 0:
-            # Surface gap so Hub Supervisor can approve an autonomous TaskProposal replan
             return {
                 "fact_check_label": "not_enough_info",
                 "verified_claims": verified,
@@ -869,17 +936,26 @@ def run_multi_agent_pipeline(
     corpus: dict[str, Path],
     retriever: CPUMinRetrievalAgent,
     reader: CPUMinReaderAgent,
+    *,
+    top_k: int = 8,
+    max_reflection_loops: int = 2,
+    allow_pdf_fallback: bool = True,
 ) -> dict[str, Any]:
     """
     Baseline 3: REAL LangGraph `build_research_rag_graph(..., supervisor_mode="pipeline", parallel_retrieval=False)`
-    executing a fixed linear specialist chain (no parallel fan-out, no per-PDF reader fallback, no replanning)
-    WITH the EXACT SAME Fact-Checker, Citation Audit, and Hard Publication Gate.
+    with IDENTICAL top_k, PDF fallback, retry budget, and blind specialists as Hub.
     """
     t0 = time.perf_counter()
     pdf_paths = [str(corpus[k]) for k in task.pdf_keys]
     token_acc: dict[str, int] = {}
     runners = _build_shared_graph_runners(
-        task, retriever, reader, allow_pdf_fallback=False, retrieval_top_k=6, token_acc=token_acc
+        task.query,
+        retriever,
+        reader,
+        allow_pdf_fallback=allow_pdf_fallback,
+        retrieval_top_k=top_k,
+        token_acc=token_acc,
+        task_id=task.task_id,
     )
     with _patched_graph_runners(runners):
         graph = build_research_rag_graph(
@@ -896,9 +972,8 @@ def run_multi_agent_pipeline(
             "pdf_path": pdf_paths[0],
             "pdf_paths": pdf_paths,
             "document_scope": [{"path": p} for p in pdf_paths],
-            "required_entities": list(task.required_entities),
-            "top_k": 6,
-            "max_reflection_loops": 0,
+            "top_k": top_k,
+            "max_reflection_loops": max_reflection_loops,
             "publication_policy": "strict",
             "enable_retrieval_strategy_switch": False,
             "enable_reader_handoff": False,
@@ -928,6 +1003,7 @@ def run_multi_agent_pipeline(
         agent_tokens=token_acc,
     )
     row["runtime_engine"] = "langgraph_pipeline"
+    row["trace_actions"] = [str(e.get("action") or "") for e in trace if isinstance(e, dict)]
     return row
 
 
@@ -936,18 +1012,26 @@ def run_multi_agent_hub(
     corpus: dict[str, Path],
     retriever: CPUMinRetrievalAgent,
     reader: CPUMinReaderAgent,
+    *,
+    top_k: int = 8,
+    max_reflection_loops: int = 2,
+    allow_pdf_fallback: bool = True,
 ) -> dict[str, Any]:
     """
     Baseline 4: REAL LangGraph `build_research_rag_graph(..., supervisor_mode="hub", parallel_policy=ParallelPolicy.AUTO)`
-    running the real Supervisor Hub + `parallel_dispatch_node` (`AgentTaskExecutor` + `TaskScheduler`) +
-    Phase 2 per-PDF Reader coverage + autonomous `TaskProposal` replanning + EXACT SAME Fact-Checker,
-    Citation Audit, and Hard Publication Gate!
+    with IDENTICAL top_k, PDF fallback, retry budget, and blind specialists as Pipeline.
     """
     t0 = time.perf_counter()
     pdf_paths = [str(corpus[k]) for k in task.pdf_keys]
     token_acc: dict[str, int] = {}
     runners = _build_shared_graph_runners(
-        task, retriever, reader, allow_pdf_fallback=True, retrieval_top_k=8, token_acc=token_acc
+        task.query,
+        retriever,
+        reader,
+        allow_pdf_fallback=allow_pdf_fallback,
+        retrieval_top_k=top_k,
+        token_acc=token_acc,
+        task_id=task.task_id,
     )
     with _patched_graph_runners(runners):
         graph = build_research_rag_graph(
@@ -964,9 +1048,8 @@ def run_multi_agent_hub(
             "pdf_path": pdf_paths[0],
             "pdf_paths": pdf_paths,
             "document_scope": [{"path": p} for p in pdf_paths],
-            "required_entities": list(task.required_entities),
-            "top_k": 10,
-            "max_reflection_loops": 2,
+            "top_k": top_k,
+            "max_reflection_loops": max_reflection_loops,
             "publication_policy": "strict",
             "enable_retrieval_strategy_switch": False,
         })
@@ -997,6 +1080,7 @@ def run_multi_agent_hub(
         agent_tokens=token_acc,
     )
     row["runtime_engine"] = "langgraph_hub"
+    row["trace_actions"] = [str(e.get("action") or "") for e in trace if isinstance(e, dict)]
     row["agent_task_executor_batches"] = sum(
         1 for e in trace
         if isinstance(e, dict)
@@ -1068,17 +1152,53 @@ def run_benchmark() -> dict[str, Any]:
                 for name, rows in per_baseline.items()
             }
 
+        pipe_by_id = {r["task_id"]: r for r in per_baseline["multi_agent_pipeline"]}
+        hub_by_id = {r["task_id"]: r for r in per_baseline["multi_agent_hub"]}
+        hub_wins: list[str] = []
+        pipeline_wins: list[str] = []
+        ties: list[str] = []
+        for t in tasks:
+            p_ok = bool(pipe_by_id[t.task_id]["task_success"])
+            h_ok = bool(hub_by_id[t.task_id]["task_success"])
+            if h_ok and not p_ok:
+                hub_wins.append(t.task_id)
+            elif p_ok and not h_ok:
+                pipeline_wins.append(t.task_id)
+            else:
+                ties.append(t.task_id)
+        pairwise_diff = {
+            "hub_wins": hub_wins,
+            "pipeline_wins": pipeline_wins,
+            "ties": ties,
+            "delta_tokens_est": summary["multi_agent_hub"]["total_tokens_est"] - summary["multi_agent_pipeline"]["total_tokens_est"],
+            "delta_latency_avg_ms": round(
+                summary["multi_agent_hub"]["latency_avg_ms"] - summary["multi_agent_pipeline"]["latency_avg_ms"], 2
+            ),
+        }
+
+        import subprocess
+
+        try:
+            git_sha = subprocess.check_output(
+                ["git", "rev-parse", "--short", "HEAD"], cwd=str(REPO_ROOT), text=True
+            ).strip()
+        except Exception:
+            git_sha = "unknown"
+
         report = {
-            "benchmark_name": "Fair 4-Baseline Multi-Agent RAG Architecture Comparison (Research V2)",
+            "benchmark_name": "Blind Fair 4-Baseline Multi-Agent RAG Architecture Comparison (Research V2)",
+            "git_commit": git_sha,
+            "uses_oracle_gold": False,
             "dataset_size": len(tasks),
             "categories": categories,
             "fairness_controls": [
-                "Identical 20-task labeled ground-truth multi-document dataset across all 4 baselines",
-                "Identical local retrieval/extractive engine and zero-external-API deterministic execution",
-                "Baselines 2, 3, and 4 share the EXACT SAME Fact-Checker, Citation Audit, and Hard Publication Gate",
-                "Baselines 3 & 4 execute REAL compiled LangGraph `StateGraph` (`build_research_rag_graph` in `pipeline` vs `hub` mode), including `SupervisorHub`, `parallel_dispatch_node`, `AgentTaskExecutor`, `TaskScheduler`, and `apply_publication_gate`",
+                "Strict gold isolation (`uses_oracle_gold=False`): runners receive ONLY `query` and `pdf_paths`; gold labels are read exclusively by `_eval_task_output`",
+                "Identical `top_k=8`, `allow_pdf_fallback=True`, `max_reflection_loops=2`, and blind deterministic specialists across Pipeline and Hub",
+                "Baselines 2, 3, and 4 share the EXACT SAME blind Fact-Checker, Answerability Gate, Citation Audit, and Hard Publication Gate",
+                "Baselines 3 & 4 execute REAL compiled LangGraph `StateGraph` (`build_research_rag_graph` in `pipeline` vs `hub` mode)",
             ],
             "summary": summary,
+            "pairwise_hub_vs_pipeline": pairwise_diff,
             "by_category": by_category,
             "per_task_results": per_baseline,
         }
@@ -1150,6 +1270,14 @@ def _render_markdown(report: dict[str, Any]) -> str:
         lines.append(f"| `{role}` | {tok} |")
 
     lines.extend([
+        "",
+        "## Pairwise Hub vs Pipeline Outcome Diff",
+        "",
+        f"- **Git Commit:** `{report.get('git_commit', 'unknown')}` | **`uses_oracle_gold`:** `{report.get('uses_oracle_gold', False)}`",
+        f"- **Hub rescues (Hub pass / Pipeline fail):** {len((report.get('pairwise_hub_vs_pipeline') or {}).get('hub_wins', []))} — `{(report.get('pairwise_hub_vs_pipeline') or {}).get('hub_wins', [])}`",
+        f"- **Hub regressions (Pipeline pass / Hub fail):** {len((report.get('pairwise_hub_vs_pipeline') or {}).get('pipeline_wins', []))} — `{(report.get('pairwise_hub_vs_pipeline') or {}).get('pipeline_wins', [])}`",
+        f"- **Ties:** {len((report.get('pairwise_hub_vs_pipeline') or {}).get('ties', []))}",
+        f"- **Delta cost (Hub - Pipeline):** `{(report.get('pairwise_hub_vs_pipeline') or {}).get('delta_tokens_est', 0):+d}` est. tokens, `{(report.get('pairwise_hub_vs_pipeline') or {}).get('delta_latency_avg_ms', 0.0):+.2f}` ms avg latency",
         "",
         "## Key Findings & Honest Limitations",
         "",

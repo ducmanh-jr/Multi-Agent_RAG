@@ -352,8 +352,11 @@ def _figure_index(path: Path, version: tuple[int, int, int]):
         content_hash = hashlib.sha256()
         for chunk in iter(lambda: source.read(1 << 20), b""):
             content_hash.update(chunk)
-        digest = content_hash.hexdigest()[:24]
-    doc_id = re.sub(r"^[0-9a-f]{8}_", "", path.stem)
+        full_hex = content_hash.hexdigest()
+        digest = full_hex[:24]
+    from core.tools import _resolve_stable_doc_identity
+
+    doc_id, _ = _resolve_stable_doc_identity(str(path), full_hex)
     figures = {}
     with fitz.open(path) as doc:
         if not doc.is_pdf or doc.needs_pass:

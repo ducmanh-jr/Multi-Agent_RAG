@@ -288,6 +288,89 @@ def _is_fresh_scout_terminal_trace(
     return True
 
 
+def select_workflow_strategy(
+    state: Mapping[str, Any],
+    *,
+    comparison_plan: bool = False,
+) -> dict[str, Any]:
+    """
+    Phase 5A — Goal-Driven Dynamic Workflow Selection.
+    Chooses an explicit stage plan and role hints tailored to the query objective and attached PDFs
+    rather than forcing every request through one fixed linear happy path.
+    """
+    query = str(state.get("resolved_query") or state.get("query") or "").strip()
+    q_low = query.lower()
+    attached_pdfs = [
+        p for p in (state.get("pdf_paths") or ([state["pdf_path"]] if state.get("pdf_path") else []))
+        if isinstance(p, str) and p.strip()
+    ]
+    has_attached = bool(attached_pdfs)
+
+    if not has_attached:
+        return {
+            "strategy": "open_discovery",
+            "stages": ["scout", "retrieval", "reader", "summarizer", "fact_checker", "writer"],
+            "skip_scout": False,
+            "task_hints": {"requires_discovery": True},
+            "reason": "no_attached_documents_requires_scout",
+        }
+
+    is_explicit_fig = bool(figure_context(state).get("explicit"))
+    if is_explicit_fig:
+        return {
+            "strategy": "visual_figure_qa",
+            "stages": ["retrieval", "reader", "summarizer", "fact_checker", "writer"],
+            "skip_scout": True,
+            "task_hints": {"focus_figures": True},
+            "reason": "explicit_figure_query_on_attached_pdf",
+        }
+
+    is_compare = bool(
+        comparison_plan
+        or len(attached_pdfs) >= 2
+        or state.get("is_comparative_query")
+        or re.search(r"\b(?:compare|contrast|versus|vs\.?|so\s+sánh|đối\s+chiếu)\b", q_low, re.IGNORECASE)
+    )
+    if is_compare and len(attached_pdfs) >= 2:
+        stages = (
+            ["retrieval", "reader", "comparison_review", "fact_checker", "writer"]
+            if comparison_plan
+            else ["retrieval", "reader", "summarizer", "fact_checker", "writer"]
+        )
+        return {
+            "strategy": "multi_doc_comparison",
+            "stages": stages,
+            "skip_scout": True,
+            "task_hints": {"multi_doc_comparison": True, "document_count": len(attached_pdfs)},
+            "reason": f"multi_document_comparison_across_{len(attached_pdfs)}_pdfs",
+        }
+
+    is_table_or_math = bool(
+        re.search(
+            r"\b(?:table|tab\.?|bảng|equation|formula|công\s*thức|algorithm|thuật\s*toán|"
+            r"percentage\s+points?|điểm\s+phần\s+trăm|\bpp\b|exceeds?|chênh\s*lệch)\b",
+            q_low,
+            re.IGNORECASE,
+        )
+    )
+    if is_table_or_math:
+        return {
+            "strategy": "table_or_equation_focused",
+            "stages": ["retrieval", "reader", "summarizer", "fact_checker", "writer"],
+            "skip_scout": True,
+            "task_hints": {"focus_tables": True, "focus_equations": True},
+            "reason": "table_or_math_target_on_attached_pdf",
+        }
+
+    return {
+        "strategy": "single_fact_attached",
+        "stages": ["retrieval", "reader", "summarizer", "fact_checker", "writer"],
+        "skip_scout": True,
+        "task_hints": {"single_doc_direct": True},
+        "reason": "attached_pdf_single_fact_skips_scout",
+    }
+
+
 def _next_default_role(
     last_role: str,
     state: Mapping[str, Any],
@@ -297,7 +380,10 @@ def _next_default_role(
     last_result: Mapping[str, Any] | None = None,
     round_idx: int | None = None,
 ) -> str:
-    """Fast-path deterministic transition when the specialist proceeded or a corrective handoff was rejected."""
+    """Goal-driven deterministic transition honoring `workflow_plan` when no corrective handoff overrides it."""
+    wf_plan = state.get("workflow_plan") if isinstance(state.get("workflow_plan"), Mapping) else None
+    wf_stages = [str(s) for s in (wf_plan.get("stages") or []) if isinstance(s, str)] if wf_plan else []
+
     if not last_role or last_role == "supervisor":
         # Honor explicit supervisor -> retrieval handoff from Planner if emitted
         trace = state.get("reasoning_trace") or []
@@ -307,6 +393,8 @@ def _next_default_role(
                 rec = str(last_ev.get("recipient") or "").strip()
                 if rec in _ROLE_TO_NODE:
                     return rec
+        if wf_stages and wf_stages[0] in _ROLE_TO_NODE:
+            return wf_stages[0]
         return "scout"
 
     if last_role == "scout":
@@ -330,6 +418,10 @@ def _next_default_role(
             schedule = comparison_schedule(state.get("reasoning_trace") or [])
             if schedule is not None:
                 return "comparison_review" if schedule["status"] == "COMPLETED" else END
+        if wf_stages and "reader" in wf_stages:
+            nxt_idx = wf_stages.index("reader") + 1
+            if nxt_idx < len(wf_stages) and wf_stages[nxt_idx] in _ROLE_TO_NODE:
+                return wf_stages[nxt_idx]
         return "summarizer"
 
     if last_role == "summarizer":
@@ -481,6 +573,23 @@ def supervisor_hub_step(
     trace: list[dict[str, Any]] = []
     messages: list[dict[str, Any]] = []
     updates: dict[str, Any] = {}
+
+    # Phase 5A: Select goal-driven dynamic workflow plan on initial entry if not already established
+    active_workflow_plan = state.get("workflow_plan") if isinstance(state.get("workflow_plan"), Mapping) else None
+    if not active_workflow_plan:
+        active_workflow_plan = select_workflow_strategy(state, comparison_plan=comparison_plan)
+        updates["workflow_plan"] = dict(active_workflow_plan)
+        trace.append({
+            "node": "SupervisorHub",
+            "action": "workflow_plan_selected",
+            "strategy": active_workflow_plan["strategy"],
+            "stages": list(active_workflow_plan["stages"]),
+            "skip_scout": bool(active_workflow_plan.get("skip_scout")),
+            "task_hints": dict(active_workflow_plan.get("task_hints") or {}),
+            "reason": active_workflow_plan["reason"],
+            "round_index": round_idx,
+        })
+        state = {**state, "workflow_plan": dict(active_workflow_plan)}
 
     # Hard cycle safety stop so a misbehaving custom agent can never spin infinitely
     if _hub_steps_so_far(state) >= MAX_HUB_STEPS:

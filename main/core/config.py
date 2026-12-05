@@ -91,9 +91,13 @@ class Settings(_AgentModeSettings):
     EXECUTION_MODE: str = field(
         default_factory=lambda: os.getenv("EXECUTION_MODE", "local_api").lower()
     )
-    # Multi-Agent Orchestration Topology: "hub" (Hub-and-Spoke default) | "pipeline" (legacy ablation baseline)
+    # Multi-Agent Orchestration Topology: "hub" (Hub-and-Spoke default) | "hybrid_p2p" (bounded P2P + Hub) | "pipeline" (legacy baseline)
     SUPERVISOR_MODE: str = field(
         default_factory=lambda: (os.getenv("SUPERVISOR_MODE", "hub").strip().lower() or "hub")
+    )
+    # Tier-2 Role-Level LLM Specialist Planner (automatically skipped on deterministic cpu_min mode)
+    ENABLE_SPECIALIST_LLM_PLANNER: bool = field(
+        default_factory=lambda: os.getenv("ENABLE_SPECIALIST_LLM_PLANNER", "true").strip().lower() in {"1", "true", "yes", "on"}
     )
 
     # Remote Kaggle Worker Endpoint (Cloudflare Tunnel or ngrok URL)
