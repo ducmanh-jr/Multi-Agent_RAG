@@ -41,13 +41,32 @@ Xét trên bình diện toàn hệ thống, **Multi-Agent RAG** được tổ ch
 
 ```mermaid
 flowchart LR
-    UI["Web UI Monochrome (SPA + KaTeX)"] <-->|"REST & SSE"| API["Backend FastAPI + SQLite (workspace.db)"]
-    API --> GRAPH["LangGraph StateGraph (12 Nodes + Supervisor)"]
-    GRAPH --> GW["ModelGateway (6 Execution Modes)"]
-    GW -->|"cpu_min / cpu_max"| CPU["Local CPU Pipeline (PDF, OCR, BM25)"]
-    GW -->|"gemini"| GEM["Google Gemini Cloud API"]
-    GW -->|"gpu_finetune / gpu_max"| CF["Cloudflare Tunnel to Kaggle Dual T4 (7 Models / 32B-AWQ)"]
-    GW -->|"hybrid"| HYB["Hybrid Chain: gpu_finetune, gpu_max, cpu_max"]
+    subgraph L1["1. Giao diện & API"]
+        UI["Web UI Monochrome (SPA + KaTeX)"]
+        API["FastAPI Backend + SQLite"]
+        UI <-->|"REST / SSE"| API
+    end
+
+    subgraph L2["2. Điều phối Đa tác tử"]
+        GRAPH["LangGraph StateGraph (12 Nút)"]
+        SUP["Supervisor Planner + Kiểm chứng 2 tầng"]
+        GRAPH --- SUP
+    end
+
+    subgraph L3["3. Hạ tầng Thực thi (ModelGateway)"]
+        GW["Định tuyến Cô lập 6 Chế độ"]
+        GPU_FN["Ưu tiên 1: gpu_finetune (Cụm 7 Mô hình Dual T4)"]
+        GPU_MAX["Ưu tiên 2: gpu_max (Qwen2.5-32B-AWQ)"]
+        CPU["Cục bộ: cpu_min / cpu_max"]
+        GEM["Đám mây: Gemini API (Cô lập)"]
+        GW -->|"Chế độ ưu tiên"| GPU_FN
+        GW -->|"Dự phòng GPU"| GPU_MAX
+        GW -->|"Ngoại tuyến"| CPU
+        GW -->|"Cloud API"| GEM
+    end
+
+    API --> GRAPH
+    GRAPH --> GW
 ```
 
 Trong kiến trúc này, mỗi phân hệ đảm nhận một trách nhiệm chuyên biệt nhưng gắn kết chặt chẽ với nhau:

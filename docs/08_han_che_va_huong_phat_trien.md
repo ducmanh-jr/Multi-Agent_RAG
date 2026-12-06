@@ -26,9 +26,25 @@ Bên cạnh những kết quả đạt được, việc nhìn nhận thẳng th�
 
 ```mermaid
 flowchart LR
-    NOW["Hiện tại: StateGraph 12 Nodes + 7-Model Multi-LoRA + 6 Modes"] --> SHORT["Ngắn hạn: Prefix Caching + Đồng bộ Boundary Guard + Regression Suite"]
-    SHORT --> MID["Trung hạn: Native VLM Reader (Qwen2.5-VL) + GraphRAG"]
-    MID --> LONG["Dài hạn: Multi-Tenant Workspace + Phân quyền & Quota Nội bộ"]
+    subgraph P0["Hiện tại (Nền tảng Vững chắc)"]
+        NOW["StateGraph 12 Nút + Cụm 7 Mô hình gpu_finetune + 6 Chế độ"]
+    end
+
+    subgraph P1["Ngắn hạn (Tối ưu & Đồng bộ)"]
+        SHORT["Prefix Caching + Đồng bộ Boundary Guard + Bộ Test Hồi quy"]
+    end
+
+    subgraph P2["Trung hạn (Mở rộng Trí tuệ)"]
+        MID["Native VLM Reader (Qwen2.5-VL) + GraphRAG Đa tài liệu"]
+    end
+
+    subgraph P3["Dài hạn (Quy mô Tổ chức)"]
+        LONG["Multi-Tenant Workspace + Quản trị Quota GPU Nội bộ"]
+    end
+
+    NOW --> SHORT
+    SHORT --> MID
+    MID --> LONG
 ```
 
 - **Trong ngắn hạn:** Đồng bộ hóa logic kiểm tra trang ngoài phạm vi và bộ chuẩn hóa `$$` cho công thức block sang tất cả các chế độ (`cpu_min`, `cpu_max`, `gemini`); kích hoạt Prefix Caching trên vLLM/T4 để cắt giảm 30–40% độ trễ lặp prompt; và tự động hóa bộ kiểm thử hồi quy định kỳ dựa trên 4 truy vấn chuẩn `B1`–`B4` cùng tập Toán `THTT 572`.

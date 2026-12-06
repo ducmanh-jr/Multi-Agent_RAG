@@ -39,22 +39,33 @@ Tổng thể quy trình huấn luyện từ mô hình nền, các mô hình chuy
 
 ```mermaid
 flowchart TD
-    BASE["Base LLM: Qwen/Qwen2.5-7B-Instruct (4-bit NF4 + SDPA + NEFTune 5.0)"]
-    BASE --> A1["01_agent1_router: SFT + rsLoRA (r=64, max_seq=2048)"]
-    BASE --> A3G["03_agent3_summarizer Generator: SFT then DPO (dpo_beta=0.1, max_seq=1536)"]
-    BASE --> A3C["03_agent3_summarizer Critic: critic_sft đối nghịch (r=32, max_seq=1536)"]
-    BASE --> A5["05_agent5_writer: SFT then RPO/DPO (rpo_alpha=0.1, dpo_beta=0.1, max_seq=1536)"]
+    subgraph LLM["Nhóm Mô hình Nền Qwen2.5-7B-Instruct (4-bit NF4 + rsLoRA)"]
+        BASE["Mô hình Nền Dùng chung (SDPA + NEFTune 5.0)"]
+        A1["01_agent1_router: SFT + rsLoRA (r=64, max_seq=2048)"]
+        A3G["03_agent3_summarizer Generator: SFT + DPO (beta=0.1)"]
+        A3C["03_agent3_summarizer Critic: critic_sft Đối nghịch (r=32)"]
+        A5["05_agent5_writer: SFT + RPO/DPO (rpo_alpha=0.1)"]
+        BASE --> A1
+        BASE --> A3G
+        BASE --> A3C
+        BASE --> A5
+    end
 
-    SPEC["Các Mô hình Chuyên biệt Độc lập"]
-    SPEC --> A2["02_agent2_reader: LayoutLMv3 trên DocLayNet 11 nhãn (max_seq=512)"]
-    SPEC --> A4["04_agent4_factchecker: BAAI/bge-reranker-v2-m3 NLI 3 lớp (class_weights 1.0/1.35/1.15, label_smoothing=0.05)"]
-    SPEC --> A6["06_embed_bge_m3: BAAI/bge-m3 + CachedMultipleNegativesRankingLoss (MRR@10 / Recall@10)"]
-    SPEC --> A7["07_reranker_bge_large: BAAI/bge-reranker-v2-m3 + MarginRankingLoss (nDCG@10)"]
+    subgraph ENC["Nhóm Mô hình Chuyên biệt Độc lập"]
+        A2["02_agent2_reader: LayoutLMv3 trên DocLayNet (11 nhãn)"]
+        A4["04_agent4_factchecker: NLI 3 lớp (class_weights 1.0 / 1.35 / 1.15)"]
+        A6["06_embed_bge_m3: BGE-M3 + Contrastive Loss (MRR@10)"]
+        A7["07_reranker_bge_large: BGE-Reranker + Margin Loss (nDCG@10)"]
+    end
 
-    R2["Training Round 2: retrain_lora_t4x2.py"]
-    FILT["Lọc dữ liệu: looks_vietnamese và validate_response_quality"] --> R2
-    R2 -->|"SFTConfig + DPOConfig (rpo_alpha=0.1, ref_model=None)"| A3G
-    R2 -->|"SFTConfig + DPOConfig (rpo_alpha=0.1, ref_model=None)"| A5
+    subgraph R2["Tái Huấn luyện Vòng 2 (retrain_lora_t4x2.py)"]
+        DATA["UIT-ViQuAD2.0 + Lọc looks_vietnamese & Quality"]
+        TRAIN["SFTConfig + DPOConfig (rpo_alpha=0.1, ref_model=None)"]
+        DATA --> TRAIN
+    end
+
+    TRAIN -->|"Nâng cấp Adapter"| A3G
+    TRAIN -->|"Nâng cấp Adapter"| A5
 ```
 
 Cấu hình chi tiết của từng mô hình trong `training_lab/` được tổng hợp đầy đủ như sau:
@@ -101,20 +112,20 @@ sequenceDiagram
     participant CF as Cloudflare Tunnel
     participant GW as Supervisor Gateway (8000)
     participant WM as WorkerManager
-    participant W as Worker (gpu_finetune / gpu_max)
+    participant FN as Worker gpu_finetune (Ưu tiên 1)
+    participant MAX as Worker gpu_max (32B-AWQ)
 
-    Client->>CF: POST /api/summarize/generator (Bearer Token)
-    CF->>GW: Forward request
-    GW->>GW: verify_inference_auth() và check_inference_rate_limit()
-    GW->>W: proxy_all() tới Worker local port
-    W-->>GW: JSON Response (Adapter generator)
-    GW-->>Client: JSON Response
+    Client->>CF: Gửi yêu cầu suy luận (Bearer Token)
+    CF->>GW: Chuyển tiếp bảo mật
+    GW->>GW: Xác thực Token & Giới hạn tốc độ
+    GW->>FN: Điều phối tới Adapter chuyên biệt
+    FN-->>GW: Trả về kết quả đã kiểm chứng
+    GW-->>Client: Phản hồi JSON
 
-    Note over Client,W: Khi chuyển chế độ giữa gpu_finetune và gpu_max
-    Client->>GW: POST /api/admin/switch_mode (X-Admin-Token)
-    GW->>WM: Switch mode
-    WM->>W: kill_process_group() + GPUVRAMProbe (giải phóng VRAM)
-    WM->>W: Khởi động Worker mới
+    Note over Client,MAX: Chuyển đổi linh hoạt giữa gpu_finetune và gpu_max
+    Client->>GW: Yêu cầu chuyển chế độ (X-Admin-Token)
+    GW->>WM: Dừng worker cũ & kiểm tra giải phóng VRAM
+    WM->>MAX: Khởi chạy tiến trình mới trên Dual T4
 ```
 
 Ở lớp cổng vào, [supervisor_gateway.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/kaggle/gateway/supervisor_gateway.py#L99-L140) tách biệt rạch ròi quyền quản trị (`verify_admin_auth` cho `/api/admin/status`, `/api/admin/switch_mode`, `/api/admin/logs`) và quyền suy luận (`verify_inference_auth` kèm `check_inference_rate_limit`). Khi người dùng chuyển đổi qua lại giữa `gpu_finetune` và `gpu_max`, `WorkerManager` ([worker_manager.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/kaggle/gateway/worker_manager.py#L47-L279)) sử dụng `kill_process_group` và `GPUVRAMProbe` để xác nhận VRAM đã được giải phóng hoàn toàn trước khi nạp tiến trình mới, ngăn ngừa các lỗi `VRAMReclaimError` hoặc `DrainTimeoutAbortError`.

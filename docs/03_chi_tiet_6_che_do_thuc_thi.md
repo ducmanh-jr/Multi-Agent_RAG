@@ -8,15 +8,15 @@ Trong thực tế triển khai các ứng dụng AI đa mô hình, một lỗi t
 
 ```mermaid
 flowchart TD
-    IN["Yêu cầu thực thi từ Agent"] --> VAL["validate_execution_mode(mode)"]
-    VAL --> GATE{"mode == gemini?"}
-    GATE -->|"Có"| ALLOW["GEMINI_ALLOWED_MODES: Cho phép Gemini API"]
-    GATE -->|"Không"| NON["NON_GEMINI_MODES: Chặn tuyệt đối Gemini (ProviderPolicyError)"]
-    NON --> SPLIT{"Phân nhánh chế độ cục bộ / Kaggle"}
-    SPLIT -->|"cpu_min / cpu_max"| CPU["Local CPU Inference"]
-    SPLIT -->|"gpu_finetune"| FN["Kaggle 7-Model Multi-LoRA"]
-    SPLIT -->|"gpu_max"| MAX["Kaggle Qwen2.5-32B-AWQ"]
-    SPLIT -->|"hybrid"| HYB["Hybrid Chain: gpu_finetune, gpu_max, cpu_max"]
+    IN["Yêu cầu từ Tác tử"] --> VAL["Kiểm tra Hợp lệ Chế độ (ModelGateway)"]
+    VAL --> GATE{"Chế độ là gemini?"}
+    GATE -->|"Có"| ALLOW["Cho phép Google Gemini API (Cô lập riêng)"]
+    GATE -->|"Không"| NON["Chặn tuyệt đối Gemini (Ném ProviderPolicyError)"]
+    NON --> SPLIT{"Phân tuyến Hạ tầng Thực thi"}
+    SPLIT -->|"Ưu tiên 1"| FN["gpu_finetune: Cụm 7 Mô hình Chuyên biệt (Kaggle Dual T4)"]
+    SPLIT -->|"Ưu tiên 2"| MAX["gpu_max: Qwen2.5-32B-AWQ (vLLM TP=2)"]
+    SPLIT -->|"Lai thông minh"| HYB["hybrid: gpu_finetune tới gpu_max tới cpu_max"]
+    SPLIT -->|"Cục bộ Offline"| CPU["cpu_min / cpu_max (Không phụ thuộc mạng)"]
 ```
 
 Nguyên tắc bất biến của `ModelGateway` được thực thi ở cấp độ mã nguồn: chỉ duy nhất chế độ `gemini` (`GEMINI_ALLOWED_MODES`) được phép giao tiếp với Google Gemini API thông qua kiểm tra `assert_provider_allowed` và `is_gemini_allowed`. Mọi chế độ còn lại đều nằm trong `NON_GEMINI_MODES`; nếu bất kỳ thành phần nào cố tình gọi Gemini khi đang ở chế độ khác, hệ thống lập tức chặn đứng bằng ngoại lệ `ProviderPolicyError`. Nhờ vậy, tính cô lập về dữ liệu và tính minh bạch trong đánh giá thực nghiệm luôn được bảo toàn.
@@ -32,7 +32,7 @@ Sáu chế độ thực thi được thiết kế để phủ trọn dải nhu c
 | **`cpu_min`** | Cục bộ (Local CPU) | Truy xuất từ khóa / TF-IDF / BM25 nhẹ + Trích xuất nguyên văn (Extractive) | Không | Phản hồi cực nhanh (~1s), không phụ thuộc mạng hay GPU; phù hợp kiểm tra trích xuất thô, nhưng không có khả năng tổng hợp ngôn ngữ tự nhiên. |
 | **`cpu_max`** | Cục bộ (Local CPU) | Hybrid Search + Reranker + Tóm tắt trích xuất nâng cao / Local CPU inference | Không | Cải thiện đáng kể độ chính xác truy xuất so với `cpu_min`, vận hành hoàn toàn ngoại tuyến trên phần cứng CPU. |
 | **`gemini`** | Cloud API | Google Gemini API (sinh văn bản, tóm tắt, kiểm chứng và Vision đọc biểu đồ) | Gemini API | Tốc độ tốt, khả năng tổng hợp tiếng Việt và suy luận đa tài liệu mượt mà; có cơ chế ghi nhận quota qua `api_usage_logs`. |
-| **`gpu_finetune`** | Kaggle Dual T4 (Remote) | Cụm **7 mô hình chuyên biệt** trên nền `Qwen2.5-7B-Instruct` (4-bit NF4) + Multi-LoRA Hot-Swap + BGE-M3 & BGE-Reranker | Cloudflare Tunnel | Chuyên biệt hóa cao theo từng vai trò tác tử, kiểm soát biên chặt chẽ, hỗ trợ tốt công thức LaTeX/KaTeX và tối ưu VRAM Dual T4. |
+| **`gpu_finetune` *(Ưu tiên hàng đầu)*** | Kaggle Dual T4 (Remote) | Cụm **7 mô hình chuyên biệt** trên nền `Qwen2.5-7B-Instruct` (4-bit NF4) + Multi-LoRA Hot-Swap + BGE-M3 & BGE-Reranker | Cloudflare Tunnel | **Chế độ trọng tâm của dự án:** chuyên biệt hóa cao theo từng vai trò tác tử, kiểm soát biên chặt chẽ, hỗ trợ tốt công thức LaTeX/KaTeX và tối ưu VRAM Dual T4. |
 | **`gpu_max`** | Kaggle Dual T4 (Remote) | Mô hình đơn lớn `Qwen2.5-32B-Instruct-AWQ` chạy qua vLLM (`tensor_parallel_size = 2`) | Cloudflare Tunnel | Tận dụng toàn bộ 2 GPU T4 cho một mô hình 32B lượng tử hóa AWQ nhằm tối đa hóa năng lực suy luận phức hợp và ngữ cảnh dài. |
 | **`hybrid`** | Kết hợp Động | Chuỗi ưu tiên `gpu_finetune` → `gpu_max` → `cpu_max` | Tùy trạng thái Kaggle | Tận dụng tối đa GPU Kaggle khi trực tuyến và tự động hạ cấp an toàn về `cpu_max` khi mất kết nối, **tuyệt đối không gọi Gemini**. |
 
@@ -44,11 +44,11 @@ Khác với năm chế độ đơn lẻ, chế độ `hybrid` được thiết k
 
 ```mermaid
 flowchart LR
-    REQ["Yêu cầu từ Agent Node"] --> CHECK_FN{"gpu_finetune online?"}
-    CHECK_FN -->|"Có"| USE_FN["Dùng gpu_finetune"]
-    CHECK_FN -->|"Không"| CHECK_STAGE{"stage là summarizer, fact_checker hoặc general?"}
-    CHECK_STAGE -->|"Có và gpu_max online"| USE_MAX["Dùng gpu_max 32B-AWQ"]
-    CHECK_STAGE -->|"Không hoặc gpu_max offline"| USE_CPU["Dùng cpu_max Local"]
+    REQ["Yêu cầu Suy luận"] --> CHECK_FN{"gpu_finetune trực tuyến? (Ưu tiên 1)"}
+    CHECK_FN -->|"Có"| USE_FN["Chọn gpu_finetune (Cụm 7 Mô hình)"]
+    CHECK_FN -->|"Không"| CHECK_STAGE{"Giai đoạn nặng và gpu_max sẵn sàng? (Ưu tiên 2)"}
+    CHECK_STAGE -->|"Có"| USE_MAX["Chọn gpu_max (Qwen2.5-32B-AWQ)"]
+    CHECK_STAGE -->|"Không"| USE_CPU["Hạ cấp an toàn về cpu_max (Cục bộ)"]
 ```
 
 Cách sắp xếp chuỗi ưu tiên này xuất phát từ hai cân nhắc kỹ thuật: đầu tiên, khi `gpu_finetune` đang trực tuyến, các adapter LoRA chuyên biệt cho từng tác tử thường cho kết quả bám sát định dạng trích dẫn của hệ thống nhất nên được xếp ở vị trí số một. Thứ hai, nếu `gpu_finetune` tạm ngưng nhưng `gpu_max` (vLLM 32B) đang sẵn sàng, hệ thống chỉ chuyển các tác vụ suy luận ngôn ngữ nặng (`summarizer`, `fact_checker`, `general`) sang `gpu_max`, còn `cpu_max` luôn đóng vai trò chốt chặn cuối cùng (`chain.append("cpu_max")`) để bảo đảm dịch vụ không bao giờ bị treo khi tunnel Kaggle gián đoạn.

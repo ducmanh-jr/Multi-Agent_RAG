@@ -84,15 +84,24 @@ Vòng đời của một tài liệu PDF kể từ khi được nạp vào hệ 
 
 ```mermaid
 flowchart LR
-    PDF["Tệp PDF đầu vào"] --> PARSE["load_or_parse_selected_pdf()"]
-    PARSE -->|"Có text layer"| TEXT["Trích xuất văn bản theo trang"]
-    PARSE -->|"Trang ảnh scan"| OCR["_ocr_scanned_pages_cached() (RapidOCR)"]
-    PARSE -->|"Chứa biểu đồ / công thức"| FIG["read_figure() & extract_page_latex_equations()"]
-    TEXT --> SU["Chuẩn hóa SourceUnit (hash + page_no)"]
+    subgraph IN["1. Tiền xử lý Đa phương thức"]
+        PDF["Tệp PDF đầu vào"] --> PARSE["Phân tích Trang PDF"]
+        PARSE -->|"Có lớp văn bản"| TEXT["Trích xuất Text theo trang"]
+        PARSE -->|"Trang ảnh scan"| OCR["RapidOCR Khôi phục chữ"]
+        PARSE -->|"Biểu đồ / Công thức"| FIG["Đọc Hình ảnh & LaTeX-OCR"]
+    end
+
+    subgraph VERIFY["2. Chuẩn hóa & Kiểm toán"]
+        SU["Chuẩn hóa SourceUnit (Hash + Số trang)"]
+        AUDIT["Đối chiếu Số liệu & Trích dẫn (Citation Audit)"]
+        OUT["Báo cáo Chuẩn xác (Verified + KaTeX)"]
+        SU --> AUDIT
+        AUDIT --> OUT
+    end
+
+    TEXT --> SU
     OCR --> SU
     FIG --> SU
-    SU --> AUDIT["audit_claim_citations() & write_with_citation_audit()"]
-    AUDIT --> OUT["Báo cáo cuối cùng (Verified Citations + KaTeX)"]
 ```
 
 Cụ thể, ở giai đoạn tiền xử lý và đọc hiểu ([tools.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/tools.py), [figure_reader.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/figure_reader.py)):

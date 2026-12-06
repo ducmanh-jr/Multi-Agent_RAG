@@ -17,35 +17,51 @@ Trong các thiết kế RAG cổ điển, luồng xử lý thường đi theo m�
 
 ```mermaid
 flowchart TD
-    N_START(["Bắt đầu"]) --> ORCH["orchestrator_router"]
+    N_START(["Truy vấn Người dùng"]) --> ORCH["orchestrator_router (Phân loại Ý định)"]
 
-    ORCH -->|"CHAT / GENERAL_QA"| DIRECT["direct_assistant_node"]
-    ORCH -->|"TOOL_TASK"| TASK["task_execution_node"]
-    ORCH -->|"REJECT / CLARIFY"| TMPL["template_response_node"]
-    ORCH -->|"Need external or new source"| SCOUT["scout_node"]
-    ORCH -->|"LOCAL_PDF / Selected PDFs"| RET["retrieval_node"]
+    subgraph FAST["Nhánh Xử lý Nhanh"]
+        DIRECT["direct_assistant_node (Hội thoại)"]
+        TASK["task_execution_node (Công cụ)"]
+        TMPL["template_response_node (Từ chối / Làm rõ)"]
+    end
 
-    DIRECT --> N_END(["Kết thúc"])
+    ORCH -->|"Hội thoại chung"| DIRECT
+    ORCH -->|"Tác vụ công cụ"| TASK
+    ORCH -->|"Không hợp lệ / Mơ hồ"| TMPL
+    ORCH -->|"Cần tìm nguồn mới"| SCOUT["scout_node (Định vị Nguồn)"]
+    ORCH -->|"Tài liệu PDF nội bộ"| RET
+
+    SCOUT -->|"Tìm thấy nguồn"| RET
+    SCOUT -->|"Không hợp lệ"| TMPL
+
+    subgraph RAG["Chuỗi Suy luận & Kiểm chứng Hai tầng"]
+        RET["retrieval_node (Truy xuất Lai)"]
+        READ["reader_node (Đọc PDF, OCR, Hình ảnh)"]
+        SUM["summarizer_node (Tổng hợp + Inner Critic Tầng 1)"]
+        FC["fact_checker_node (Kiểm chứng NLI Tầng 2)"]
+        RETRY["retry_loop_node (Đặt lại Trạng thái + Truy vấn Bù thiếu)"]
+        RET --> READ
+        READ --> SUM
+        SUM -->|"Đạt Tầng 1"| FC
+        SUM -->|"Thiếu bằng chứng"| RETRY
+        FC -->|"Thiếu bằng chứng"| RETRY
+        RETRY -->|"Vòng lặp mới"| RET
+    end
+
+    subgraph OUT["Xuất bản & An toàn"]
+        WRITER["writer_node (Biên tập + Citation Audit)"]
+        ESC["escalation_node (Cảnh báo Fail-Closed)"]
+        N_END(["Báo cáo Cuối cùng"])
+        WRITER --> N_END
+        ESC --> N_END
+    end
+
+    SUM -->|"Lỗi kiểm chứng"| ESC
+    FC -->|"Đạt Tầng 2"| WRITER
+    FC -->|"Vượt ngưỡng retry"| ESC
+    DIRECT --> N_END
     TASK --> N_END
     TMPL --> N_END
-
-    SCOUT -->|"Found valid source"| RET
-    SCOUT -->|"REJECT / CLARIFY / Error"| TMPL
-
-    RET --> READ["reader_node"]
-    READ --> SUM["summarizer_node"]
-
-    SUM -->|"Pass Tier 1"| FC["fact_checker_node"]
-    SUM -->|"Missing evidence + retries left"| RETRY["retry_loop_node"]
-    SUM -->|"VERIFICATION_FAILED / Max retries"| ESC["escalation_node"]
-
-    FC -->|"Pass Tier 2"| WRITER["writer_node"]
-    FC -->|"Not enough info + retries left"| RETRY
-    FC -->|"Max retries / Failed"| ESC
-
-    RETRY --> RET
-    WRITER --> N_END
-    ESC --> N_END
 ```
 
 Nhìn vào sơ đồ trên, có thể chia 12 nút thành ba nhóm chức năng rõ rệt:
@@ -86,28 +102,28 @@ Một điểm thiết kế tinh tế nhưng rất quan trọng của đồ thị
 
 ```mermaid
 sequenceDiagram
-    participant SUM as summarizer_node (Tier 1)
-    participant FC as fact_checker_node (Tier 2)
-    participant RETRY as retry_loop_node
-    participant SUP as AgenticSupervisorPlanner
-    participant RET as retrieval_node
-    participant ESC as escalation_node
+    participant SUM as Summarizer (Tầng 1)
+    participant FC as Fact-Checker (Tầng 2)
+    participant RETRY as Retry Loop
+    participant SUP as Supervisor Planner
+    participant RET as Retrieval
+    participant ESC as Escalation (Fail-Closed)
 
-    SUM->>SUM: Inner Critic kiểm tra bằng chứng
-    alt Thiếu bằng chứng và còn lượt retry
-        SUM->>RETRY: route_after_summarizer()
-        RETRY->>RETRY: build_attempt_reset_state() giữ seen_chunks
-        RETRY->>SUP: build_gap_requeries()
-        SUP-->>RET: Truy vấn bù thiếu mới
-    else Lỗi kiểm chứng VERIFICATION_FAILED
-        SUM->>ESC: route_after_summarizer() tới Fail-Closed
-    else Đạt Tier 1
-        SUM->>FC: Kiểm chứng từng AtomicClaim
-        alt Chưa đủ bằng chứng và còn lượt retry
-            FC->>RETRY: route_after_fact_check()
-            RETRY->>RET: Thử lại với truy vấn mới
-        else Hết lượt retry
-            FC->>ESC: Xuất cảnh báo confidence=low
+    SUM->>SUM: Inner Critic tự kiểm tra bằng chứng
+    alt Thiếu bằng chứng và còn lượt thử
+        SUM->>RETRY: Kích hoạt vòng lặp bổ sung
+        RETRY->>RETRY: Xóa nháp cũ, giữ lại seen_chunks
+        RETRY->>SUP: Sinh truy vấn bù thiếu mới
+        SUP-->>RET: Thực hiện truy xuất bổ sung
+    else Lỗi kiểm chứng nghiêm trọng
+        SUM->>ESC: Dừng an toàn và gắn cờ chưa xác minh
+    else Đạt Tầng 1
+        SUM->>FC: Kiểm chứng từng mệnh đề nguyên tử
+        alt Chưa đủ bằng chứng và còn lượt thử
+            FC->>RETRY: Quay lại truy xuất bổ sung
+            RETRY->>RET: Thực hiện truy xuất bổ sung
+        else Hết lượt thử lại
+            FC->>ESC: Xuất báo cáo kèm cảnh báo độ tin cậy thấp
         end
     end
 ```
