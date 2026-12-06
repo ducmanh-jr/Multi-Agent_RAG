@@ -17,5 +17,6 @@ httpx>=0.27.0
 python-multipart>=0.0.18
 sympy>=1.14.0
 rapidocr-onnxruntime>=1.4.4
-rapid-latex-ocr>=0.0.9
+# Optional scanned-equation LaTeX OCR (rapid-latex-ocr==0.0.9 pins numpy<2.0.0, conflicting with numpy==2.4.4 in requirements-baseline.txt; handled as optional fallback in main/core/figure_reader.py)
+# Install separately if needed: python -m pip install --no-deps rapid-latex-ocr==0.0.9
 pillow>=10.0.0

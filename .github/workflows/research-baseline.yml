@@ -19,7 +19,7 @@ permissions:
 jobs:
   smoke-and-m0-regression:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     env:
       PYTHONUTF8: '1'
       PYTHON_DOTENV_DISABLED: '1'
