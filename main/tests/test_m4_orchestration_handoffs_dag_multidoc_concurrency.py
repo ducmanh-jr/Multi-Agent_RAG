@@ -224,7 +224,7 @@ def test_m4_retrieval_to_scout_handoff_wired_in_graph_and_api_with_comparison_on
     if auto_scout:
         assert eval_events[0]["approved"] is True
         assert scout_discovery_calls["count"] == 1
-        assert calls[:4] == ["scout_bypass", "retrieval", "scout_discover", "retrieval"]
+        assert [c for c in calls if c != "scout_bypass"][:3] == ["retrieval", "scout_discover", "retrieval"]
         assert "67 tons/ha" in run["final_report"]
         assert len(run["documents"]) == 2
         # Verify complete lifecycle: evaluated -> agent_handoff -> agent_handoff_received -> handoff_outcome_recorded

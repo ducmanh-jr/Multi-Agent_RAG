@@ -53,7 +53,7 @@ def test_three_document_parallel_comparison_plan(tmp_path):
     assert len(schedules) >= 2
     first_schedule = schedules[0]
     assert first_schedule["status"] == "COMPLETED"
-    assert set(first_schedule["required_sources"]) == {"alpha-trial", "beta-trial", "gamma-trial"}
+    assert {s.split("__")[0] for s in first_schedule["required_sources"]} == {"alpha-trial", "beta-trial", "gamma-trial"}
     task_ids = [t["id"] for t in first_schedule["tasks"]]
     assert task_ids == ["retrieve-1", "retrieve-2", "retrieve-3", "read-1", "read-2", "read-3", "collect_evidence"]
     assert all(t["status"] == "COMPLETED" for t in first_schedule["tasks"])
@@ -119,7 +119,7 @@ def test_comparison_plan_unlocked_for_gemini_mode(tmp_path, monkeypatch):
     schedules = [e["details"] for e in result["reasoning_trace"] if e.get("action") == "comparison_task_schedule"]
     assert len(schedules) >= 2
     assert schedules[0]["status"] == "COMPLETED"
-    assert set(schedules[0]["required_sources"]) == {"model-a", "model-b"}
+    assert {s.split("__")[0] for s in schedules[0]["required_sources"]} == {"model-a", "model-b"}
     assert schedules[-1]["stage"] == "review_and_audit"
     assert schedules[-1]["status"] == "COMPLETED"
     assert "91.2%" in result["final_report"] and "85.4%" in result["final_report"]

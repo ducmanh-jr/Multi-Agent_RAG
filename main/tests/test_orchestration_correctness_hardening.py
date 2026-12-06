@@ -548,7 +548,7 @@ def test_issue6_blackboard_parent_correlation_and_sqlite_checkpoint_resume(monke
     monkeypatch.setattr(graph_mod.ScoutAgent, "run", lambda self, s: {"pdf_path": "d1.pdf", "pdf_paths": ["d1.pdf"]})
 
     app = build_research_rag_graph("cpu_min", supervisor_mode="hub")
-    out = app.invoke({"query": "What is BLEU?", "pdf_paths": ["d1.pdf"], "max_reflection_loops": 2})
+    out = app.invoke({"query": "What is BLEU?", "max_reflection_loops": 2})
 
     dispatches = [
         e for e in out["reasoning_trace"]
@@ -2128,13 +2128,13 @@ def test_wave6_p2_research_run_service_propagates_run_id_and_source_run_id_throu
         assert latest_ckpt_1 is not None
         assert latest_ckpt_1["state"].get("run_id") == run1_id
 
-        scout_ckpts = [c for c in ckpts_1 if c["node_name"] == "scout_node"]
-        assert scout_ckpts, "Expected scout_node checkpoint"
-        scout_traces = [
-            ev for ev in (latest_ckpt_1["state"].get("reasoning_trace") or [])
-            if isinstance(ev, dict) and ev.get("action") == "bypass_discovery"
+        retrieval_ckpts = [c for c in ckpts_1 if c["node_name"] == "retrieval_node"]
+        assert retrieval_ckpts, "Expected retrieval_node checkpoint"
+        stamped_msgs = [
+            m for m in (latest_ckpt_1["state"].get("agent_messages") or [])
+            if isinstance(m, dict) and m.get("run_id") == run1_id
         ]
-        assert scout_traces and scout_traces[-1].get("run_id") == run1_id
+        assert stamped_msgs, "Expected agent_messages stamped with run1_id"
 
         # ---- Run 2: Resume from Run 1's latest SQLite checkpoint ----
         seen_task_run_ids.clear()
@@ -3179,7 +3179,8 @@ def test_wave7_step6_blind_ablation_serialization_and_gemini_pdf_direct_baseline
     assert gem["end_to_end"]["citation_f1"] == 1.0
     assert gem["end_to_end"]["groundedness"] == 1.0
     assert gem["per_question"][0]["answer"] == "Model Alpha achieved 83.4% accuracy on Benchmark-Z [1]."
-    assert gem["per_question"][0]["references"][0]["doc_id"] == "blind_eval_paper"
+    gem_ref_doc = gem["per_question"][0]["references"][0]["doc_id"]
+    assert gem_ref_doc == "blind_eval_paper" or gem_ref_doc.startswith("blind_eval_paper__")
 
 
 def test_wave7_step3_cancellable_lockfree_capability_probe_single_flight(monkeypatch):

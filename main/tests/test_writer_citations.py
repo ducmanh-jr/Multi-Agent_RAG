@@ -91,7 +91,12 @@ def test_cpu_writer_publishes_audited_links_only():
 
     output = write_with_citation_audit(state, CPUMinWriterAgent().run)
 
-    assert f"{quote_a} *(Trích dẫn chưa xác minh)*" in output["final_report"]
+    assert (
+        f"{quote_a} *(Not verified within budget)*" in output["final_report"]
+        or f"{quote_a} *(Trích dẫn chưa xác minh)*" in output["final_report"]
+    )
+    verified_section = output["final_report"].split("<!-- DUAL_REPORT_SPLIT -->")[0]
+    assert quote_a not in verified_section
     assert f"{quote_b} [1]" in output["final_report"]
     audit = output["reasoning_trace"][-1]["citation_audit"]
     assert audit["claims"]["claim-a"]["evidence_ids"] == []

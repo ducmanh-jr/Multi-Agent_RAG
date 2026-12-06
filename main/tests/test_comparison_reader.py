@@ -134,7 +134,10 @@ def test_comparison_readers_run_concurrently_with_single_document_inputs(tmp_pat
         path, = state["pdf_paths"]
         source = Path(path).stem
         assert state["pdf_path"] == path and not allow_pdf_fallback
-        assert {chunk["doc_id"] for chunk in state["retrieved_docs"]} == {source}
+        chunk_doc_ids = {chunk["doc_id"] for chunk in state["retrieved_docs"]}
+        assert len(chunk_doc_ids) == 1
+        only_doc = next(iter(chunk_doc_ids))
+        assert only_doc == source or only_doc.startswith(f"{source}__")
         called.append(source)
         barrier.wait(timeout=5)
         return read(self, state, allow_pdf_fallback=allow_pdf_fallback)

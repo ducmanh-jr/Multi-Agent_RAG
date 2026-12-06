@@ -87,8 +87,8 @@ def test_grouped_two_row_table_header_flattening(monkeypatch):
         ]
         monkeypatch.setattr(
             ingest_mod,
-            "_extract_page_table_entries_robust",
-            lambda _page, _derot: [([10.0, 20.0, 400.0, 180.0], fake_rows)],
+            "_extract_page_table_entries_tagged",
+            lambda _page, _derot: [([10.0, 20.0, 400.0, 180.0], fake_rows, "table_vector_grid")],
         )
         chunks = ingest_mod.extract_page_tables_sharded(
             page,

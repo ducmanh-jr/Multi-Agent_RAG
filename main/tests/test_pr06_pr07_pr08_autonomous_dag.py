@@ -349,7 +349,7 @@ def test_p2a_all_reader_modes_read_multiple_pdfs_with_provenance(tmp_path):
     for agent_cls in (GPUFinetuneReaderAgent, GPUMaxReaderAgent):
         out = agent_cls().run(state)
         units = out["source_units"]
-        doc_stems = {os.path.splitext(str(u.get("doc_id") or ""))[0] for u in units}
+        doc_stems = {os.path.splitext(str(u.get("doc_id") or ""))[0].split("__")[0] for u in units}
         assert "paper_a" in doc_stems
         assert "paper_b" in doc_stems
         assert all(u.get("provenance") for u in units)

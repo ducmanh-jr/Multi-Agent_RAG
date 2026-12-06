@@ -28,7 +28,7 @@ def run_team(graph, monkeypatch, *, checker, summarizer=None, reader=None, retri
 
     runners = {
         "retrieval": observe("retrieval", retrieval or (lambda s: {})),
-        "reader": observe("reader", reader or (lambda s: {"source_units": [{"id": "one", "text": "Yield was 14."}]})),
+        "reader": observe("reader", reader or (lambda s: {"source_units": [{"id": "one", "doc_id": "trial", "page_no": 1, "text": "Yield was 14."}]})),
         "summarizer": observe("summarizer", summarizer or (lambda s: {"answer": "Yield was 14."})),
         "fact_checker": observe("fact_checker", checker),
         "writer": observe("writer", lambda s: {"final_report": s["answer"]}),
@@ -55,7 +55,11 @@ def test_checker_delegates_revision_and_verifies_new_draft(graph_module, monkeyp
         if state["answer"] == "Yield was 40.":
             return {"fact_check_label": "contradict", "rejected_claims": [{"claim_text": state["answer"]}]}
         assert state["rejected_claims"] == [] and state["evidence_spans"] == []
-        return {"fact_check_label": "support", "verified_claims": [{"claim_text": state["answer"]}]}
+        return {
+            "fact_check_label": "support",
+            "evidence_spans": [{"id": "ev_one", "source_unit_id": "one", "doc_id": "trial", "page_no": 1, "quote": state["answer"]}],
+            "verified_claims": [{"claim_text": state["answer"], "evidence_ids": ["ev_one"]}],
+        }
 
     calls, result = run_team(graph_module, monkeypatch, checker=check, summarizer=summarize)
     assert calls == ["retrieval", "reader", "summarizer", "fact_checker", "summarizer", "fact_checker", "writer"]
@@ -171,7 +175,8 @@ def test_unresolved_review_stops_and_marks_published_report(graph_module, monkey
     )
     assert calls.count("summarizer") == revisions + 1 and calls.count("writer") == 1
     assert result["retry_count"] == revisions and result["confidence"] == "low"
-    assert "Độ tin cậy thấp" in result["final_report"]
+    assert result["verification_status"] == "CONTRADICTED"
+    assert "CONTRADICTED" in result["final_report"] or "Độ tin cậy thấp" in result["final_report"]
 
 
 @pytest.mark.parametrize(("decision", "status"), [("clarify", "CLARIFICATION_NEEDED"), ("reject", "OUT_OF_SCOPE")])

@@ -92,5 +92,5 @@ def test_multi_pdf_fallback_deduplicates_across_two_pdfs_and_tracks_provenance(t
     })
     assert len(result["source_units"]) == 1
     unit = result["source_units"][0]
-    assert {p["doc_id"] for p in unit["provenance"]} == {"paper_a", "paper_b"}
+    assert {str(p["doc_id"]).split("__")[0] for p in unit["provenance"]} == {"paper_a", "paper_b"}
     assert result["document_schema"]["dedup_merged_count"] == 1
