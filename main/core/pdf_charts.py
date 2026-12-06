@@ -86,30 +86,36 @@ def _collect_axis_segments(
     """Extracts candidate vertical (vx, y0, y1) and horizontal (x0, x1, hy) axis segments."""
     v_segs: list[tuple[float, float, float]] = []
     h_segs: list[tuple[float, float, float]] = []
+    is_identity = (derot == fitz.Identity)
     for d in drawings:
         rect_raw = d.get("rect")
         if rect_raw is None:
             continue
-        r = fitz.Rect(rect_raw) * derot
+        r = fitz.Rect(rect_raw) if is_identity else (fitz.Rect(rect_raw) * derot)
         box = [float(r.x0), float(r.y0), float(r.x1), float(r.y1)]
+        w, h = box[2] - box[0], box[3] - box[1]
+        # No line segment inside `d` can have dy >= 45 or dx >= 70 if its bounding box is smaller.
+        if w < 70.0 and h < 45.0:
+            continue
         if any(_rect_overlap(box, ex) >= 0.45 for ex in excluded):
             continue
         items = d.get("items") or []
         line_items = [it for it in items if it[0] == "l"]
         if line_items:
             for it in line_items:
-                p1 = it[1] * derot
-                p2 = it[2] * derot
-                dx = abs(float(p2.x) - float(p1.x))
-                dy = abs(float(p2.y) - float(p1.y))
+                p1 = it[1] if is_identity else (it[1] * derot)
+                p2 = it[2] if is_identity else (it[2] * derot)
+                x1, y1 = float(p1.x), float(p1.y)
+                x2, y2 = float(p2.x), float(p2.y)
+                dx = abs(x2 - x1)
+                dy = abs(y2 - y1)
                 if dx <= 2.5 and dy >= 45.0:
-                    vx = 0.5 * (float(p1.x) + float(p2.x))
-                    v_segs.append((vx, min(float(p1.y), float(p2.y)), max(float(p1.y), float(p2.y))))
+                    vx = 0.5 * (x1 + x2)
+                    v_segs.append((vx, min(y1, y2), max(y1, y2)))
                 elif dy <= 2.5 and dx >= 70.0:
-                    hy = 0.5 * (float(p1.y) + float(p2.y))
-                    h_segs.append((min(float(p1.x), float(p2.x)), max(float(p1.x), float(p2.x)), hy))
+                    hy = 0.5 * (y1 + y2)
+                    h_segs.append((min(x1, x2), max(x1, x2), hy))
         else:
-            w, h = box[2] - box[0], box[3] - box[1]
             if w <= 3.5 and h >= 45.0:
                 v_segs.append((0.5 * (box[0] + box[2]), box[1], box[3]))
             elif h <= 3.5 and w >= 70.0:
@@ -499,16 +505,29 @@ def extract_page_charts_structured(
 
         # 5. If not a bar chart, detect Line Chart polylines inside plot box
         if not series_out:
+            is_identity = (derot == fitz.Identity)
             polylines: list[tuple[Optional[tuple[int, int, int]], list[tuple[float, float]]]] = []
             for d in drawings:
+                rect_raw = d.get("rect")
+                if rect_raw is not None:
+                    dr = fitz.Rect(rect_raw) if is_identity else (fitz.Rect(rect_raw) * derot)
+                    if dr.x1 < (fx0 - 4.0) or dr.x0 > (fx1 + 4.0) or dr.y1 < (fy0 - 4.0) or dr.y0 > (fy1 + 4.0):
+                        continue
+                    if (dr.x1 - dr.x0) < 12.0:
+                        continue
                 items = d.get("items") or []
                 l_items = [it for it in items if it[0] == "l"]
                 if not l_items:
                     continue
+                # Downsample ultra-dense vector waveforms (e.g. 20k+ raw segments) since downstream
+                # X-binning merges points within 4pt anyway (max ~150 bins across a full page).
+                if len(l_items) > 1200:
+                    stride = max(1, len(l_items) // 400)
+                    l_items = l_items[::stride]
                 pts: list[tuple[float, float]] = []
                 for it in l_items:
-                    p1 = it[1] * derot
-                    p2 = it[2] * derot
+                    p1 = it[1] if is_identity else (it[1] * derot)
+                    p2 = it[2] if is_identity else (it[2] * derot)
                     for px, py in ((float(p1.x), float(p1.y)), (float(p2.x), float(p2.y))):
                         if (fx0 - 4.0) <= px <= (fx1 + 4.0) and (fy0 - 4.0) <= py <= (fy1 + 4.0):
                             if not pts or math.hypot(px - pts[-1][0], py - pts[-1][1]) >= 1.5:

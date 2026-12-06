@@ -947,7 +947,8 @@ def audit_citation_regions(
         return {"passed": False, "region_recall": 0.0, "region_precision": 0.0}
 
     def _doc_norm(v: Any) -> str:
-        return str(v or "").replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".pdf").lower()
+        base = str(v or "").replace("\\", "/").rsplit("/", 1)[-1].removesuffix(".pdf").lower()
+        return re.sub(r"__[0-9a-f]{8}$", "", base)
 
     matched_gold: set[int] = set()
     matched_pred: set[int] = set()

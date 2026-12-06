@@ -1213,6 +1213,66 @@ def _materialize_table_entries(
     return entries
 
 
+def _drawings_can_form_vector_grid(drawings: list[Any]) -> bool:
+    """Fast O(N) pre-check: returns True if vector drawings can possibly form a >=2-column line grid."""
+    if not drawings:
+        return False
+    h_cnt = 0
+    v_cnt = 0
+    rect_cnt = 0
+    for d in drawings:
+        if not isinstance(d, dict) or "items" not in d:
+            return True  # conservative for synthetic/mock drawing dicts
+        items = d.get("items") or ()
+        has_curve_box = False
+        for it in items:
+            if not it:
+                continue
+            k = it[0]
+            if k == "l" and len(it) >= 3:
+                p1, p2 = it[1], it[2]
+                dx = abs(float(p1.x) - float(p2.x))
+                dy = abs(float(p1.y) - float(p2.y))
+                if dy <= 3.0 and dx >= 3.0:
+                    h_cnt += 1
+                elif dx <= 3.0 and dy >= 3.0:
+                    v_cnt += 1
+            elif k == "re" and len(it) >= 2:
+                r = it[1].normalize()
+                if r.width <= 3.0 and r.height >= 3.0:
+                    v_cnt += 1
+                elif r.height <= 3.0 and r.width >= 3.0:
+                    h_cnt += 1
+                elif r.width > 3.0 and r.height > 3.0:
+                    rect_cnt += 1
+            elif k == "qu":
+                rect_cnt += 1
+            elif k == "c":
+                has_curve_box = True
+        if has_curve_box:
+            dr = d.get("rect")
+            if dr is not None and float(dr.width) > 3.0 and float(dr.height) > 3.0:
+                rect_cnt += 1
+        if (h_cnt + 2 * rect_cnt) >= 2 and (v_cnt + 2 * rect_cnt) >= 2:
+            return True
+    return False
+
+
+def _has_pymupdf_layout_backend(page: Any) -> bool:
+    """Returns True when PyMuPDF has an active layout backend (PyMuPDF 2.0 or pymupdf_layout)."""
+    try:
+        import pymupdf as _pymupdf_mod
+    except Exception:
+        _pymupdf_mod = fitz
+    if callable(getattr(_pymupdf_mod, "use_layout", None) or getattr(fitz, "use_layout", None)):
+        return True
+    if getattr(page, "layout_information", None) is not None:
+        return True
+    get_layout_meth = getattr(page, "get_layout", None)
+    globs = getattr(getattr(get_layout_meth, "__func__", None), "__globals__", None)
+    return bool(isinstance(globs, dict) and globs.get("_get_layout") is not None)
+
+
 def _extract_page_table_entries_tagged(
     page: fitz.Page,
     derot: fitz.Matrix | None = None,
@@ -1228,15 +1288,19 @@ def _extract_page_table_entries_tagged(
         return []
 
     mat = derot if derot is not None else getattr(page, "derotation_matrix", fitz.Identity)
-    has_drawings = False
+    drawings: list[Any] = []
     try:
-        has_drawings = bool(page.get_drawings())
+        drawings = list(page.get_drawings() or [])
     except Exception:
-        has_drawings = False
+        drawings = []
+    has_drawings = bool(drawings)
+    is_real_fitz_page = isinstance(page, fitz.Page)
+    can_form_grid = (not is_real_fitz_page) or _drawings_can_form_vector_grid(drawings)
 
     with _INGEST_LOCK:
         classic_entries: list[tuple[list[float], list[list[str]]]] = []
-        if has_drawings:
+        classic_ran_as_default = False
+        if has_drawings and can_form_grid:
             # Path A: PyMuPDF 1.28.2+ / 2.0 explicit `use_layout=False` kwarg
             kwarg_supported = False
             try:
@@ -1296,6 +1360,9 @@ def _extract_page_table_entries_tagged(
                             horizontal_strategy="lines",
                         )
                         classic_entries = _materialize_table_entries(list(getattr(classic, "tables", None) or []), mat)
+                        # Without pymupdf_layout, default page.find_tables() uses identical lines/lines args.
+                        if prev_layout_fn is None and prev_info is None:
+                            classic_ran_as_default = True
                     except Exception:
                         classic_entries = []
                     finally:
@@ -1315,11 +1382,17 @@ def _extract_page_table_entries_tagged(
                 booktabs_entries = []
 
         # Default / layout-assisted pass (captures borderless tables & non-drawing pages)
-        try:
-            tabs = page.find_tables()
-            layout_entries = _materialize_table_entries(list(getattr(tabs, "tables", None) or []), mat)
-        except Exception:
+        skip_default_lines_pass = classic_ran_as_default or (
+            is_real_fitz_page and not can_form_grid and not _has_pymupdf_layout_backend(page)
+        )
+        if skip_default_lines_pass:
             layout_entries = []
+        else:
+            try:
+                tabs = page.find_tables()
+                layout_entries = _materialize_table_entries(list(getattr(tabs, "tables", None) or []), mat)
+            except Exception:
+                layout_entries = []
 
     if not classic_entries and not booktabs_entries:
         return [(b, r, "table_layout") for b, r in layout_entries]

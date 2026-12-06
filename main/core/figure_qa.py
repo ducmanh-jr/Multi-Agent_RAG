@@ -926,7 +926,17 @@ def _illustrates_answer(figure: dict, spans: list, query_terms: set[str]) -> boo
     number = _NUMBERED.findall(_fold(label))
     fig_page = figure.get("page_no")
     for span in spans:
-        if span.get("doc_id") != figure["doc_id"]:
+        span_doc = str(span.get("doc_id") or "")
+        fig_doc = str(figure["doc_id"] or "")
+        doc_matches = (
+            span_doc == fig_doc
+            or (
+                bool(figure.get("unique_title"))
+                and bool(span_doc)
+                and bool(re.fullmatch(rf"{re.escape(span_doc)}__[0-9a-f]{{8}}", fig_doc, re.IGNORECASE))
+            )
+        )
+        if not doc_matches:
             continue
         if span.get("source_unit_id") in {f'{figure["figure_id"]}:{field}' for field in ("caption", "embedded_text")}:
             return True

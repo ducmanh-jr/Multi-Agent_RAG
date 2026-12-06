@@ -498,6 +498,15 @@ def assess_answerability(
 
     observed = _detect_observed_attributes(text_l, text_un)
     q_l = slots.query.lower()
+    has_multi_entity_compare_cue = bool(
+        re.search(
+            r"(?:\b(?:compare|contrast|versus|vs\.?|what\s+about)\b|"
+            r"\b(?:so\s+sánh|đối\s+chiếu|còn\s+(?:trên|ở|với))\b|"
+            r"\([^)]*(?:method\s+[a-z0-9]|phương\s+pháp\s+[a-z0-9]|model\s+[a-z0-9]|mô\s+hình\s+[a-z0-9])[^)]*,[^)]*(?:điểm\s*phần\s*trăm|percentage\s*points?|\bpp\b)[^)]*\))",
+            q_l,
+            re.IGNORECASE,
+        )
+    )
     query_asks_diff = bool(
         re.search(
             r"(?:compute|calculate|difference|exceeds?|higher\s+than|lower\s+than|more\s+than|by\s+how\s+many|"
@@ -505,6 +514,7 @@ def assess_answerability(
             q_l,
             re.IGNORECASE,
         )
+        or ("percentage_point" in slots.requested_attributes and has_multi_entity_compare_cue)
     )
 
     matched_attrs: list[str] = []

@@ -49,11 +49,16 @@ _SUBQUERY_TOKEN_RE = re.compile(r"[a-zA-ZÀ-ỹ0-9][a-zA-ZÀ-ỹ0-9_.-]*")
 
 
 def _subquery_tokens(text: str) -> set[str]:
-    return {
-        tok.lower()
-        for tok in _SUBQUERY_TOKEN_RE.findall(str(text or ""))
-        if len(tok) >= 2 and tok.lower() not in _STOP_WORDS_VI_EN and tok.lower() not in _NON_ENTITY_ACTION_WORDS
-    }
+    out: set[str] = set()
+    for tok in _SUBQUERY_TOKEN_RE.findall(str(text or "")):
+        tl = tok.lower()
+        if len(tok) == 1:
+            if tok.isupper() or tok.isdigit():
+                out.add(f"__id_{tok}")
+            continue
+        if tl not in _STOP_WORDS_VI_EN and tl not in _NON_ENTITY_ACTION_WORDS:
+            out.add(tl)
+    return out
 
 
 def _deduplicate_subqueries_jaccard(sub_queries: list[str], *, threshold: float = 0.75) -> list[str]:
@@ -362,12 +367,20 @@ class AgenticSupervisorPlanner:
 
         # 2. Extract Required Entities, Acronyms, Years, Numbers
         years_and_nums = re.findall(r"\b(?:19\d\d|20\d\d|\d+(?:[.,]\d+)?%?)\b", clean_q)
+        labeled_entities = re.findall(
+            r"\b(?:Model|Method|System|Algorithm|Variant|Baseline|Approach|Agent|Group|Dataset|Table|Figure|Trial|"
+            r"Phương\s+pháp|Mô\s+hình|Hệ\s+thống|Thuật\s+toán)\s+[A-Z0-9](?:[A-Za-z0-9_.-]{0,12})?\b",
+            clean_q,
+        )
         capitalized = re.findall(r"\b[A-ZĐ][A-Za-zÀ-ỹ0-9_-]{1,}\b", clean_q)
         quoted = re.findall(r"[\"“”']([^\"“”']{2,40})[\"“”']", clean_q)
+        labeled_prefixes = {le.split()[0].lower() for le in labeled_entities if le.split()}
         required_entities: list[str] = []
-        for item in years_and_nums + capitalized + quoted:
+        for item in labeled_entities + years_and_nums + capitalized + quoted:
             it_clean = item.strip()
             it_low = it_clean.lower()
+            if it_clean in capitalized and it_low in labeled_prefixes:
+                continue
             if (
                 it_clean
                 and it_low not in _STOP_WORDS_VI_EN
@@ -451,7 +464,7 @@ class AgenticSupervisorPlanner:
                     )
 
         # Deduplicate exact & near-duplicate sub-queries and cap at 4
-        dedup_subs = _deduplicate_subqueries_jaccard(sub_queries, threshold=0.80)[:4]
+        dedup_subs = _deduplicate_subqueries_jaccard(sub_queries, threshold=0.85)[:4]
 
         # 4. Determine Complexity & Optimal Hybrid alpha / top_k
         word_count = len(clean_q.split())

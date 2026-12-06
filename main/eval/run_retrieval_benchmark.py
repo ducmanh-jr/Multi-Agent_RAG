@@ -215,7 +215,8 @@ def evaluate_ranker(cases: list[dict[str, Any]], retrieve: Retrieve) -> dict[str
         ranked = []
         ranked_chunks = []
         for chunk in chunks[:CANDIDATE_LIMIT]:
-            document = scope.get(Path(str(chunk.get("doc_id") or "")).name.casefold().removesuffix(".pdf"))
+            raw_key = Path(str(chunk.get("doc_id") or "")).name.casefold().removesuffix(".pdf")
+            document = scope.get(raw_key) or scope.get(re.sub(r"__[0-9a-f]{8}$", "", raw_key))
             page = chunk.get("page_no") or chunk.get("page")
             if document is None or type(page) is not int or page < 1:
                 raise ValueError(f"{case['id']}: retriever returned an invalid or out-of-scope source")

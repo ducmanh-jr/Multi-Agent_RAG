@@ -307,8 +307,19 @@ async def review_comparison(
                 all_sources_covered = bool(sources) and set(sources).issubset(covered_docs)
                 if not (all_verified_supported and all_sources_covered):
                     raise _ReviewStopped("fact_check_incomplete")
-        elif not (update.get("final_report") or "").strip() or update.get("answer_status") == "INSUFFICIENT_EVIDENCE":
+        elif (
+            not (update.get("final_report") or "").strip()
+            or update.get("answer_status") in {"INSUFFICIENT_EVIDENCE", "VERIFICATION_FAILED"}
+            or update.get("processing_status") == "VERIFICATION_FAILED"
+            or update.get("verification_status") == "VERIFICATION_FAILED"
+        ):
             reason = next((event["reason"] for event in events if event.get("action") == "comparison_evidence_incomplete"), None)
+            if not reason and (
+                update.get("answer_status") == "VERIFICATION_FAILED"
+                or update.get("processing_status") == "VERIFICATION_FAILED"
+                or update.get("verification_status") == "VERIFICATION_FAILED"
+            ):
+                reason = "audit_report_failed"
             raise _ReviewStopped(reason or "report_audit_incomplete")
 
     outcomes = await scheduler.run(execute)

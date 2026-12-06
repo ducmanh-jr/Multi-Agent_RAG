@@ -1107,7 +1107,12 @@ def decide_for_role(
 
     if decision.task_proposal is None and decision.action not in {"proceed", "escalate_or_finalize"}:
         proposal: TaskProposal | None = None
-        if specialist_planner_fn is not None:
+        max_loops_raw = state.get("max_reflection_loops")
+        has_reflection_budget = (
+            max_loops_raw is None
+            or _current_round(state, update) < int(max_loops_raw)
+        )
+        if specialist_planner_fn is not None and has_reflection_budget:
             proposal = build_llm_assisted_task_proposal(
                 role, state, decision, specialist_planner_fn=specialist_planner_fn, task=task
             )

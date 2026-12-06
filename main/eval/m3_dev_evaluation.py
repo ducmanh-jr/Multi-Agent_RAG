@@ -560,7 +560,8 @@ def run_m3_dev_evaluation(*, write_report_path: Path | None = None) -> dict[str,
                         ranked_pages = []
                         ranked_chunks = []
                         for ch in chunks:
-                            doc_name = scope.get(Path(str(ch.get("doc_id") or "")).name.casefold().removesuffix(".pdf"))
+                            raw_key = Path(str(ch.get("doc_id") or "")).name.casefold().removesuffix(".pdf")
+                            doc_name = scope.get(raw_key) or scope.get(re.sub(r"__[0-9a-f]{8}$", "", raw_key))
                             pg = ch.get("page_no") or ch.get("page")
                             if doc_name and isinstance(pg, int):
                                 ranked_pages.append((doc_name, pg))
