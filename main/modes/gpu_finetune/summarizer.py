@@ -65,9 +65,15 @@ def _prioritize_units_for_query(query: str, source_units: list[Any]) -> list[Any
         )
     )
     q_tokens = [
-        t.lower() for t in re.findall(r"[A-Za-z0-9À-ỹ_]{3,}", query or "")
-        if t.lower() not in {"tóm", "tắt", "tổng", "quan", "nội", "dung", "cấu", "hình", "các", "bước", "chỉ", "thị", "tài", "liệu", "nghiên", "cứu", "giải", "thích", "viết", "công", "thức", "chuẩn", "bị"}
+        t.lower() for t in re.findall(r"[A-Za-z0-9À-ỹ_]{2,}", re.sub(r"\b([A-Za-z])_([A-Za-z0-9]+)\b", r"\1\2", query or ""))
+        if t.lower() not in {"tóm", "tắt", "tổng", "quan", "nội", "dung", "cấu", "hình", "các", "bước", "chỉ", "thị", "tài", "liệu", "nghiên", "cứu", "giải", "thích", "viết", "công", "thức", "chuẩn", "bị", "là", "gì", "và", "với", "cho", "bao", "nhiêu", "trên", "dựa", "vào"}
     ]
+
+    label_refs = [
+        f"{m.group(1).lower()}\\s*{m.group(2)}"
+        for m in re.finditer(r"\b(table|bảng|figure|fig\.?|hình|thí dụ|ví dụ|bài)\s*(\d+)\b", query or "", re.IGNORECASE)
+    ]
+    wants_table = any(k in low_q for k in ("table", "bảng", "bleu", "perplexity", "tham số", "parameter"))
 
     def _score(unit: Any) -> tuple[int, int, int]:
         txt = (unit.get("text") if isinstance(unit, dict) else getattr(unit, "text", "")) or ""
@@ -78,14 +84,32 @@ def _prioritize_units_for_query(query: str, source_units: list[Any]) -> list[Any
             # Keep natural reading order (page 1 -> N) while pushing task/point tables to the end
             return (-is_task_table, 0, -page_no)
         hits = sum(1 for tok in q_tokens if tok in low)
+        exact_label_boost = sum(50 for pat in label_refs if re.search(rf"\b{pat}\b", low))
+        table_boost = 6 if (wants_table and "|" in txt and "---" in txt) else 0
         has_code_or_math = 1 if any(m in low for m in ("proxy_pass", "server_name", "upstream", "softmax", "attention(", "$$", "listen 80")) else 0
-        return (-is_task_table, hits * 3 + has_code_or_math * 2, -page_no)
+        has_param_eq = 15 if (any(k in low_q for k in ("d_k", "d_v", "dk", "dv", "tham số")) and any(m in low for m in ("dk = dv", "h = 8", "parallel attention"))) else 0
+        return (-is_task_table, exact_label_boost + table_boost + has_param_eq + hits * 3 + has_code_or_math * 2, -page_no)
 
-    return sorted(source_units, key=_score, reverse=True)
+    ranked = sorted(source_units, key=_score, reverse=True)
+    if is_overview_q or len(ranked) <= 4:
+        return ranked
+    # Ensure page diversity in top context slots so multi-part queries don't get crowded out by 4 chunks from 1 page
+    primary: list[Any] = []
+    overflow: list[Any] = []
+    page_counts: dict[int, int] = {}
+    for u in ranked:
+        pno = int((u.get("page_no") or u.get("page") or 1) if isinstance(u, dict) else 1)
+        cnt = page_counts.get(pno, 0)
+        if cnt < 2:
+            primary.append(u)
+            page_counts[pno] = cnt + 1
+        else:
+            overflow.append(u)
+    return primary + overflow
 
 
-def _format_clean_context(units: list[Any], max_chars: int = 3800) -> str:
-    """Format prioritized units cleanly as [1] (Trang X): ... preserving full top-2 chunks within 4096-token budget."""
+def _format_clean_context(units: list[Any], max_chars: int = 6000) -> str:
+    """Format prioritized units cleanly as [1] (Trang X): ... preserving full top-3 chunks/tables within budget."""
     valid_units = [u for u in units if ((u.get("text") if isinstance(u, dict) else getattr(u, "text", "")) or "").strip()]
     if not valid_units:
         return ""
@@ -95,8 +119,8 @@ def _format_clean_context(units: list[Any], max_chars: int = 3800) -> str:
         txt = (u.get("text") if isinstance(u, dict) else getattr(u, "text", "")) or ""
         txt = re.sub(r"[ \t]+\n", "\n", txt)
         txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
-        # Give top-2 units (e.g. primary matched page chunks) up to 1600 chars so full solutions aren't cut off
-        unit_cap = 1600 if idx <= 2 else 700
+        # Give top-2 units up to 1350 chars and remaining units 750 chars so 6-7 diverse pages fit within budget
+        unit_cap = 1350 if idx <= 2 else 750
         remaining = max_chars - total - 40
         if remaining <= 200 and parts:
             break
@@ -319,11 +343,30 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
 
         prioritized_units = _prioritize_units_for_query(clean_q, source_units)
         if prioritized_units:
-            top_pg = (prioritized_units[0].get("page_no") or prioritized_units[0].get("page")) if isinstance(prioritized_units[0], dict) else getattr(prioritized_units[0], "page_no", None)
-            if top_pg is not None:
-                same_pg_units = [u for u in source_units if ((u.get("page_no") or u.get("page")) if isinstance(u, dict) else getattr(u, "page_no", None)) == top_pg]
-                other_units = [u for u in prioritized_units if ((u.get("page_no") or u.get("page")) if isinstance(u, dict) else getattr(u, "page_no", None)) != top_pg]
-                prioritized_units = same_pg_units + other_units
+            distinct_docs: list[str] = []
+            for u in prioritized_units:
+                d_key = str((u.get("doc_id") or u.get("document_id") or "") if isinstance(u, dict) else getattr(u, "doc_id", "")).strip()
+                if d_key and d_key not in distinct_docs:
+                    distinct_docs.append(d_key)
+            if len(distinct_docs) > 1:
+                # Interleave units round-robin across documents so multi-doc comparisons include all selected docs fairly
+                by_doc: dict[str, list[Any]] = {d: [] for d in distinct_docs}
+                for u in prioritized_units:
+                    d_key = str((u.get("doc_id") or u.get("document_id") or "") if isinstance(u, dict) else getattr(u, "doc_id", "")).strip()
+                    by_doc.setdefault(d_key, []).append(u)
+                interleaved: list[Any] = []
+                max_len = max((len(v) for v in by_doc.values()), default=0)
+                for idx_rr in range(max_len):
+                    for d_key in distinct_docs:
+                        if idx_rr < len(by_doc[d_key]):
+                            interleaved.append(by_doc[d_key][idx_rr])
+                prioritized_units = interleaved
+            else:
+                top_pg = (prioritized_units[0].get("page_no") or prioritized_units[0].get("page")) if isinstance(prioritized_units[0], dict) else getattr(prioritized_units[0], "page_no", None)
+                if top_pg is not None:
+                    same_pg_units = [u for u in source_units if ((u.get("page_no") or u.get("page")) if isinstance(u, dict) else getattr(u, "page_no", None)) == top_pg]
+                    other_units = [u for u in prioritized_units if ((u.get("page_no") or u.get("page")) if isinstance(u, dict) else getattr(u, "page_no", None)) != top_pg]
+                    prioritized_units = same_pg_units + other_units
         _, _, context_coverage = pack_context_with_coverage(prioritized_units, max_tokens=2200)
         context_str = _format_clean_context(prioritized_units, max_chars=3800)
 
@@ -385,7 +428,7 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                 clean_q,
                 context_str,
                 feedback=last_critic_feedback,
-                force_vietnamese=has_pdf_input,
+                force_vietnamese=is_vi_query,
                 number_drift=drift_info,
             )
 
@@ -403,9 +446,11 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                         "adapter": "Qwen/Qwen2.5-7B-Instruct-AWQ",
                     },
                 )
-                gen_dict = {"answer": str(raw_gen or "").strip(), "claims": [], "evidence_spans": []}
+                raw_str = str(raw_gen or "").strip()
+                cjk_leak_count = len(re.findall(r"[\u4e00-\u9fff]", raw_str))
+                gen_dict = {"answer": raw_str, "claims": [], "evidence_spans": []}
                 gen_out = SummarizerGeneratorOutput.from_dict(gen_dict, default_query=clean_q)
-                had_leak = _has_prompt_leak(gen_out.answer)
+                had_leak = _has_prompt_leak(gen_out.answer) or cjk_leak_count >= 4
                 had_loop = _has_repetition_loop(gen_out.answer)
                 current_answer = _sanitize_answer_prose(gen_out.answer)
                 try:

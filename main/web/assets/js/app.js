@@ -643,6 +643,60 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function refreshWelcomeGreeting() {
+    const el = document.getElementById("welcomeGreeting");
+    if (!el) return;
+    const hour = new Date().getHours();
+    const period =
+      hour >= 5 && hour < 11 ? "Chào buổi sáng" :
+      hour >= 11 && hour < 13 ? "Chào buổi trưa" :
+      hour >= 13 && hour < 18 ? "Chào buổi chiều" : "Chào buổi tối";
+
+    const greetings = [
+      `${period}. Hôm nay mình tra cứu gì?`,
+      "Rất vui được gặp lại. Ta bắt đầu từ đâu?",
+      `${period}. Bạn muốn kiểm chứng tài liệu nào?`,
+      "Sẵn sàng cho phiên nghiên cứu mới chưa?",
+      "Mọi nguồn PDF đã sẵn sàng. Bạn cần tìm gì?",
+      `${period}. Có vấn đề nào cần đối soát không?`,
+      "Xin chào. Hôm nay ta đi sâu vào chủ đề nào?",
+      `${period}. Chúng ta bắt đầu đọc từ trang nào đây?`,
+      "Bạn muốn tổng hợp hay đối chiếu dữ liệu nào?",
+      `${period}. Có câu hỏi nghiên cứu nào mới không?`,
+      "Hệ thống đã sẵn sàng cho tài liệu tiếp theo.",
+      "Hôm nay bạn muốn kiểm tra số liệu hay tóm tắt bài báo?",
+      `${period}. Đưa tài liệu vào là mình bắt đầu ngay.`,
+      "Chào mừng trở lại. Nay mình khai thác mảng nào?",
+      "Bạn cần trích xuất luận điểm từ bài nghiên cứu nào hôm nay?",
+      `${period}. Mọi trích dẫn đều sẽ được đối soát kỹ.`,
+      "Bạn đang tìm câu trả lời cho giả thuyết nào hôm nay?",
+      `${period}. Hãy chọn một tài liệu để bắt đầu.`,
+      "Xin chào. Mình cùng bóc tách dữ liệu nghiên cứu nhé.",
+      "Hôm nay bạn cần tra nhanh hay phân tích chuyên sâu?",
+      `${period}. Chủ đề tiếp theo là gì đây?`,
+      "Bạn muốn đối chiếu những bài báo nào với nhau?",
+      "Lại gặp nhau rồi. Nay ta đọc tài liệu gì?",
+      `${period}. Mọi trang nguồn đều sẵn sàng để trích lục.`,
+      "Có đoạn văn hay bảng số liệu nào cần xác thực không?",
+      "Cứ đặt câu hỏi, mình sẽ tìm đúng trang gốc.",
+      `${period}. Bắt đầu phiên làm việc mới nhé.`,
+      "Bạn muốn tóm lược nhanh phần nào trong bộ tài liệu?",
+      "Sẵn sàng hỗ trợ. Bạn đang quan tâm mảng nào?",
+      `${period}. Hôm nay ta giải quyết câu hỏi nào trước?`
+    ];
+
+    const key = "researchdesk_last_greeting_idx";
+    const lastIdx = parseInt(sessionStorage.getItem(key) || "-1", 10);
+    let nextIdx = Math.floor(Math.random() * greetings.length);
+    if (greetings.length > 1 && nextIdx === lastIdx) {
+      nextIdx = (nextIdx + 1) % greetings.length;
+    }
+    sessionStorage.setItem(key, String(nextIdx));
+    el.textContent = greetings[nextIdx];
+  }
+
+  refreshWelcomeGreeting();
+
   function resetToWelcomeScreen(preserveDocs = false) {
     clearActivePolling();
     clearActiveTimer();
@@ -650,6 +704,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (welcomeHero) {
       messageFeed.appendChild(welcomeHero);
       welcomeHero.style.display = "flex";
+      refreshWelcomeGreeting();
     }
     state.activeRunId = null;
     state.activeSessionId = null;
@@ -660,6 +715,10 @@ document.addEventListener("DOMContentLoaded", () => {
     localStorage.removeItem("researchdesk_active_run");
     localStorage.removeItem("researchdesk_active_session");
     updateSidecarEvidence([]);
+    if (sidecar && !sidecar.classList.contains("collapsed")) {
+      sidecar.classList.add("collapsed");
+      if (toggleSidecarBtn) toggleSidecarBtn.classList.remove("active");
+    }
     
     // Uncheck all document checkboxes only when not preserving current document selection
     if (!preserveDocs && docList) {
@@ -1180,6 +1239,7 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     const text = (queryText || promptInput.value || "").trim();
     if (!text) return;
+    document.querySelectorAll(".slash-command-popup").forEach(el => { el.style.display = "none"; });
 
     clearActivePolling();
     promptInput.value = "";
@@ -1240,7 +1300,7 @@ document.addEventListener("DOMContentLoaded", () => {
               ℹ️ Vui lòng <b>chọn một tài liệu</b> trong kho hoặc bật <b>Auto-Scout</b> để bắt đầu nghiên cứu.
             </div>
             <div style="font-size: 12.5px; color: #64748b; margin-top: 6px; line-height: 1.5;">
-              • Bấm vào tên bài báo (ví dụ: <i>Báo Hà Nội mới</i> hoặc <i>Môi trường</i>) ở cột bên trái để chọn.<br>
+              • Bấm vào tên bài báo (ví dụ: <i>Vaswani_2017_Attention.pdf</i>) ở cột bên trái để chọn.<br>
               • Hoặc gạt bật nút <b>Auto-Scout</b> ở phía trên để AI tự động tìm kiếm bài báo khoa học.
             </div>
           </div>
@@ -2018,6 +2078,8 @@ document.addEventListener("DOMContentLoaded", () => {
     container.innerHTML = "";
     container.appendChild(card);
 
+    const evidence = (data && Array.isArray(data.evidence) ? data.evidence : []) || [];
+
     // Sync sidecar evidence when clicking on the message card or its citations
     card.addEventListener("click", () => {
       if (evidence && evidence.length) {
@@ -2220,9 +2282,12 @@ document.addEventListener("DOMContentLoaded", () => {
           itemCard.addEventListener("click", () => {
             const fig = figuresList[parseInt(itemCard.dataset.fidx, 10)];
             if (!fig) return;
-            const pNo = fig.page || fig.page_no || 1;
+            const idPageMatch = String(fig.figure_id || fig.image_url || "").match(/-p(\d+)-f\d+/);
+            const pNo = parseInt(fig.page || fig.page_no || (idPageMatch ? idPageMatch[1] : 1), 10) || 1;
             const dId = fig.document_id || state.selectedDocId;
-            const regs = Array.isArray(fig.bbox) && fig.bbox.length >= 4 ? [{ page: pNo, bbox: fig.bbox }] : null;
+            const regs = fig.pdfjs_region
+              ? [fig.pdfjs_region]
+              : (Array.isArray(fig.bbox) && fig.bbox.length >= 4 ? [{ page: pNo, bbox: fig.bbox }] : null);
             jumpToPdfPage(pNo, dId, fig.caption || fig.label || "", regs);
           });
         });
@@ -2239,8 +2304,12 @@ document.addEventListener("DOMContentLoaded", () => {
           .replace(/(?:^|\n)\s*(?:>\s*)?(?:\*\*|#{1,4}\s*)?Hình ảnh trích xuất:(?:\*\*)?[^\n]*\n*/gi, "\n")
           .replace(/,?\s*(?:như|theo)\s+mô tả trong[^.\n]*?\bcủa\s+\[\d+\](?:\s*(?:,|và)\s*\[\d+\])*\s*/gi, "")
           .replace(/\s*\bcủa\s+\[\d+\](?:\s*(?:,|và)\s*\[\d+\])*/gi, "")
-          .replace(/\s*\[(?:\d+(?:\s*,\s*\d+)*)\]/g, "")
+          .replace(/(?<![=a-zA-Z0-9])\s*\[(?:\d{1,2}(?:\s*,\s*\d{1,2})*)\]/g, "")
+          .replace(/\[\s*Nguồn\s*:\s*\]/gi, "")
+          .replace(/\(\s*Nguồn\s*:\s*\)/gi, "")
+          .replace(/[ \t]{2,}/g, " ")
           .replace(/[ \t]+([.,;:!?])/g, "$1")
+          .replace(/,\s*\./g, ".")
           .replace(/\n{3,}/g, "\n\n")
           .trim();
         return s;
@@ -2377,7 +2446,7 @@ document.addEventListener("DOMContentLoaded", () => {
               </div>
             </div>
             <div class="chat-action-right">
-              <button type="button" class="toggle-cited-view-btn" id="toggleCitedViewBtn" style="font-size:11.5px; font-weight:500; color:#18181b; background:#ffffff; border:1px solid #d4d4d8; padding:4px 10px; border-radius:14px; cursor:pointer; transition:all 0.15s; white-space:nowrap; flex-shrink:0;">Xem câu trả lời cùng nguồn</button>
+              ${citationBadgesHtml ? `<button type="button" class="toggle-cited-view-btn" id="toggleCitedViewBtn" style="font-size:11.5px; font-weight:500; color:#18181b; background:#ffffff; border:1px solid #d4d4d8; padding:4px 10px; border-radius:14px; cursor:pointer; transition:all 0.15s; white-space:nowrap; flex-shrink:0;">Xem câu trả lời cùng nguồn</button>` : ""}
             </div>
           </div>
 
@@ -2828,7 +2897,9 @@ document.addEventListener("DOMContentLoaded", () => {
   let currentPdfDoc = null;
   let currentPdfUrl = null;
   let currentPdfPage = 1;
-  let currentPdfScale = 1.25;
+  let currentPdfScale = 1.0;
+  let userZoomOverride = false;
+  let suppressPdfScrollSyncUntil = 0;
   let currentHighlightPhrase = null;
   let isPdfjsRendering = false;
   let pdfRenderJobCounter = 0;
@@ -2936,6 +3007,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function updateVisiblePdfPageIndicator() {
+    if (Date.now() < suppressPdfScrollSyncUntil) return;
     if (!currentPdfDoc || pdfPageSlots.size === 0) return;
     const pdfjsContainer = document.getElementById("pdfjsContainer");
     if (!pdfjsContainer || pdfjsContainer.style.display === "none") return;
@@ -3332,10 +3404,27 @@ document.addEventListener("DOMContentLoaded", () => {
           textLayerDiv.innerHTML = "";
         }
         currentPdfDoc = null;
+        userZoomOverride = false;
         pdfDocToUse = await getOrLoadPdfDocument(docFileUrl);
         if (myJobId !== pdfRenderJobCounter) return true;
         currentPdfUrl = docFileUrl;
         currentPdfDoc = pdfDocToUse;
+      }
+
+      // Show PDF.js view before measuring container width for auto-fit
+      if (pdfWrapper) pdfWrapper.style.display = "none";
+      if (pdfjsContainer) pdfjsContainer.style.display = "block";
+      if (pdfjsToolbar) pdfjsToolbar.style.display = "flex";
+
+      if (!userZoomOverride && pdfjsContainer && pdfjsContainer.clientWidth > 0) {
+        try {
+          const firstPage = await pdfDocToUse.getPage(1);
+          if (myJobId !== pdfRenderJobCounter) return true;
+          const baseVp = firstPage.getViewport({ scale: 1 });
+          const availW = Math.max(240, pdfjsContainer.clientWidth - 28);
+          const fitScale = Math.round((availW / baseVp.width) * 100) / 100;
+          currentPdfScale = Math.min(1.35, Math.max(0.5, fitScale));
+        } catch (_) {}
       }
 
       const needStackBuild = Boolean(options.forceRebuild)
@@ -3378,6 +3467,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (zoomInd) zoomInd.textContent = `${Math.round(currentPdfScale * 100)}%`;
 
       // Scroll ONLY #pdfjsContainer to highlight box/span (never shift outer page scroll)
+      suppressPdfScrollSyncUntil = Date.now() + 1800;
       const scrollTarget = firstBoxEl || firstMatchedSpan;
       if (scrollTarget) {
         setTimeout(() => {
@@ -3386,10 +3476,11 @@ document.addEventListener("DOMContentLoaded", () => {
             if (pdfjsContainer) {
               const cRect = pdfjsContainer.getBoundingClientRect();
               const tRect = scrollTarget.getBoundingClientRect();
-              const targetTop = pdfjsContainer.scrollTop + (tRect.top - cRect.top) - (pdfjsContainer.clientHeight / 2) + (tRect.height / 2);
-              pdfjsContainer.scrollTo({ top: Math.max(0, targetTop), behavior: "smooth" });
+              const rawTop = pdfjsContainer.scrollTop + (tRect.top - cRect.top) - (pdfjsContainer.clientHeight / 2) + (tRect.height / 2);
+              const minPageTop = Math.max(0, targetSlot.wrapper.offsetTop);
+              pdfjsContainer.scrollTo({ top: Math.max(minPageTop, rawTop), behavior: "auto" });
             } else {
-              scrollTarget.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
+              scrollTarget.scrollIntoView({ behavior: "auto", block: "center", inline: "nearest" });
             }
           } catch (_) {}
         }, 60);
@@ -3503,6 +3594,7 @@ document.addEventListener("DOMContentLoaded", () => {
   if (zoomInBtn) {
     zoomInBtn.addEventListener("click", () => {
       if (currentPdfDoc && currentPdfScale < 2.5) {
+        userZoomOverride = true;
         currentPdfScale = Math.min(2.5, Math.round((currentPdfScale + 0.2) * 100) / 100);
         const hasActiveHighlight = Boolean(currentHighlightPhrase || (currentHighlightRegions && currentHighlightRegions.length));
         const targetPage = hasActiveHighlight ? (highlightedPdfPage || currentPdfPage) : currentPdfPage;
@@ -3513,8 +3605,9 @@ document.addEventListener("DOMContentLoaded", () => {
   const zoomOutBtn = document.getElementById("pdfZoomOutBtn");
   if (zoomOutBtn) {
     zoomOutBtn.addEventListener("click", () => {
-      if (currentPdfDoc && currentPdfScale > 0.75) {
-        currentPdfScale = Math.max(0.75, Math.round((currentPdfScale - 0.2) * 100) / 100);
+      if (currentPdfDoc && currentPdfScale > 0.5) {
+        userZoomOverride = true;
+        currentPdfScale = Math.max(0.5, Math.round((currentPdfScale - 0.2) * 100) / 100);
         const hasActiveHighlight = Boolean(currentHighlightPhrase || (currentHighlightRegions && currentHighlightRegions.length));
         const targetPage = hasActiveHighlight ? (highlightedPdfPage || currentPdfPage) : currentPdfPage;
         renderPdfWithHighlight(currentPdfUrl, targetPage, currentHighlightPhrase, null, { forceRebuild: true });
@@ -3605,8 +3698,8 @@ document.addEventListener("DOMContentLoaded", () => {
     const sidecarDocTitle = document.getElementById("sidecarDocTitle");
     if (sidecarDocTitle) {
       const displayTitle = doc.title || doc.name || "Tài liệu học thuật";
-      sidecarDocTitle.textContent = displayTitle;
-      sidecarDocTitle.title = displayTitle;
+      sidecarDocTitle.textContent = requestedPage > 1 ? `${displayTitle} • Trang ${requestedPage}` : displayTitle;
+      sidecarDocTitle.title = requestedPage > 1 ? `${displayTitle} (Đang xem trang ${requestedPage})` : displayTitle;
     }
 
     const docFileUrl = `/api/documents/${encodeURIComponent(doc.id)}/file`;
@@ -3791,9 +3884,9 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     if (!isNowCollapsed) {
       if (state.selectedDocId) {
-        viewDocumentInSidecar(state.selectedDocId);
+        viewDocumentInSidecar(state.selectedDocId, { preserveTab: true, pageNo: currentPdfPage || 1 });
       } else if (state.documents.length > 0) {
-        viewDocumentInSidecar(state.documents[0].id);
+        viewDocumentInSidecar(state.documents[0].id, { preserveTab: true, pageNo: currentPdfPage || 1 });
       }
     } else if (pdfFrame && pdfFrame.src !== "about:blank") {
       pdfFrame.src = "about:blank";
@@ -3809,7 +3902,23 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  // Initial sync for panel buttons
+  // Initial sync for panel buttons & auto-collapse sidebar on narrow viewports (<= 1024px)
+  function syncResponsiveSidebar() {
+    if (sidebar && window.innerWidth <= 1024 && !sidebar.classList.contains("collapsed")) {
+      sidebar.classList.add("collapsed");
+      if (toggleSidebarBtn) toggleSidebarBtn.classList.remove("active");
+    }
+  }
+  syncResponsiveSidebar();
+  let _lastNarrowState = window.innerWidth <= 1024;
+  window.addEventListener("resize", () => {
+    const isNowNarrow = window.innerWidth <= 1024;
+    if (isNowNarrow && !_lastNarrowState) {
+      syncResponsiveSidebar();
+    }
+    _lastNarrowState = isNowNarrow;
+  });
+
   if (sidebar && toggleSidebarBtn) {
     toggleSidebarBtn.classList.toggle("active", !sidebar.classList.contains("collapsed"));
   }
@@ -3905,11 +4014,17 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   if (sendBtn) {
-    sendBtn.addEventListener("click", (e) => {
+    let _lastSendTriggerTs = 0;
+    const triggerSendAction = (e) => {
       e.preventDefault();
       e.stopPropagation();
+      const now = Date.now();
+      if (now - _lastSendTriggerTs < 350) return;
+      _lastSendTriggerTs = now;
       handleSendBtnClick();
-    });
+    };
+    sendBtn.addEventListener("mousedown", triggerSendAction);
+    sendBtn.addEventListener("click", triggerSendAction);
   }
 
   if (promptInput) {
@@ -3997,16 +4112,34 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // ==================== 9. MODEL POPOVER ====================
+  function positionModelPopover() {
+    if (!agentMatrixPopover || !modelDropdownBtn || !agentMatrixPopover.classList.contains("open")) return;
+    const popW = Math.min(490, window.innerWidth - 32);
+    agentMatrixPopover.style.width = `${popW}px`;
+    agentMatrixPopover.style.right = "auto";
+    const parentEl = agentMatrixPopover.offsetParent;
+    const btnRect = modelDropdownBtn.getBoundingClientRect();
+    if (parentEl) {
+      const parentRect = parentEl.getBoundingClientRect();
+      const desiredLeft = Math.max(16, Math.min(btnRect.left, window.innerWidth - 16 - popW));
+      agentMatrixPopover.style.left = `${desiredLeft - parentRect.left}px`;
+    } else {
+      agentMatrixPopover.style.left = "0px";
+    }
+  }
+
   if (modelDropdownBtn && agentMatrixPopover) {
     modelDropdownBtn.addEventListener("click", (e) => {
       e.stopPropagation();
       agentMatrixPopover.classList.toggle("open");
       if (agentMatrixPopover.classList.contains("open")) {
+        positionModelPopover();
         updateGeminiUsageBadge();
         checkKaggleStatus();
         checkOllamaStatus();
       }
     });
+    window.addEventListener("resize", positionModelPopover);
 
     if (closePopoverBtn) {
       closePopoverBtn.addEventListener("click", (e) => {
@@ -4058,18 +4191,24 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
 
+    const gpuFinetuneStatusTag = document.getElementById("gpuFinetuneStatusTag");
+    if (gpuFinetuneStatusTag) {
+      gpuFinetuneStatusTag.textContent = state.isKaggleOnline ? "Online" : "Offline";
+    }
+
     const cpuMaxBtn = document.querySelector('.quick-select-btn[data-mode="cpu_max"]');
-    const cpuMaxSplit = document.getElementById("cpuMaxSplit");
-    if (cpuMaxBtn && cpuMaxSplit) {
+    const cpuMaxStatusTag = document.getElementById("cpuMaxStatusTag");
+    if (cpuMaxStatusTag) {
+      cpuMaxStatusTag.textContent = state.isOllamaOnline ? "Online" : "Offline";
+    }
+    if (cpuMaxBtn) {
       if (!state.isOllamaOnline) {
-        cpuMaxSplit.classList.add("mode-offline-dimmed");
         cpuMaxBtn.classList.add("mode-offline-dimmed");
         cpuMaxBtn.classList.remove("active");
-        cpuMaxBtn.title = "⚠️ Máy chủ Ollama CPU Max đang TẮT (OFF). Hãy nhấn nút [OFF] màu đỏ bên cạnh để bật.";
+        cpuMaxBtn.title = "Nhấn chuột phải để bật CPU Max";
       } else {
-        cpuMaxSplit.classList.remove("mode-offline-dimmed");
         cpuMaxBtn.classList.remove("mode-offline-dimmed");
-        cpuMaxBtn.title = "Áp dụng CPU Max cho toàn bộ 5 Agent";
+        cpuMaxBtn.title = "Nhấn chuột phải để tắt CPU Max";
       }
     }
 
@@ -4212,72 +4351,93 @@ document.addEventListener("DOMContentLoaded", () => {
   // Periodic poll every 15s to keep quota real-time
   setInterval(updateGeminiUsageBadge, 15000);
 
-  // Ollama CPU Status Check & 1-Click Power Button
-  const ollamaToggleBtn = document.getElementById("ollamaToggleBtn");
+  // Variant 4: 2-Tab, Accordion & Right-click CPU Max Toggle
+  document.querySelectorAll(".v4-tab-btn").forEach(btn => {
+    btn.addEventListener("click", () => {
+      document.querySelectorAll(".v4-tab-btn").forEach(b => b.classList.remove("active"));
+      btn.classList.add("active");
+      const tab = btn.dataset.v4Tab;
+      const tabAi = document.getElementById("v4TabAi");
+      const tabInfra = document.getElementById("v4TabInfra");
+      if (tabAi) tabAi.classList.toggle("v4-hidden", tab !== "ai");
+      if (tabInfra) tabInfra.classList.toggle("v4-hidden", tab !== "infra");
+    });
+  });
+
+  const v4AgentsToggle = document.getElementById("v4AgentsToggle");
+  if (v4AgentsToggle) {
+    v4AgentsToggle.addEventListener("click", () => {
+      const list = document.getElementById("v4AgentList");
+      const sign = document.getElementById("v4AgentsSign");
+      if (list) {
+        const open = list.classList.toggle("open");
+        if (sign) sign.textContent = open ? "−" : "+";
+      }
+    });
+  }
+
+  const cpuMaxRowBtn = document.getElementById("cpuMaxRowBtn");
+  const cpuMaxContextMenu = document.getElementById("cpuMaxContextMenu");
+  const cpuMaxContextToggleBtn = document.getElementById("cpuMaxContextToggleBtn");
+
+  if (cpuMaxRowBtn && cpuMaxContextMenu && cpuMaxContextToggleBtn) {
+    cpuMaxRowBtn.addEventListener("contextmenu", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      cpuMaxContextToggleBtn.textContent = state.isOllamaOnline ? "Tắt CPU Max" : "Bật CPU Max";
+      cpuMaxContextMenu.style.left = `${e.clientX}px`;
+      cpuMaxContextMenu.style.top = `${e.clientY}px`;
+      cpuMaxContextMenu.classList.add("open");
+    });
+
+    document.addEventListener("click", (e) => {
+      if (!e.target.closest("#cpuMaxContextMenu")) {
+        cpuMaxContextMenu.classList.remove("open");
+      }
+    });
+
+    cpuMaxContextToggleBtn.addEventListener("click", async () => {
+      cpuMaxContextMenu.classList.remove("open");
+      if (state.isOllamaOnline) {
+        state.isOllamaOnline = false;
+        updateModelOptionsAvailability(state.isKaggleOnline, state.isGeminiOnline, false);
+        return;
+      }
+      const tag = document.getElementById("cpuMaxStatusTag");
+      if (tag) tag.textContent = "...";
+      try {
+        const res = await fetch("/api/config/local-cpu/start", { method: "POST" });
+        const data = await res.json();
+        if (data.is_online) {
+          state.isOllamaOnline = true;
+          updateModelOptionsAvailability(undefined, undefined, true);
+          setAllAgentsMode("cpu_max");
+        } else {
+          state.isOllamaOnline = false;
+          updateModelOptionsAvailability(undefined, undefined, false);
+          alert(data.message || "Chưa thể khởi động Ollama tự động. Vui lòng chạy lệnh 'ollama serve' trong terminal.");
+        }
+      } catch (err) {
+        state.isOllamaOnline = false;
+        updateModelOptionsAvailability(undefined, undefined, false);
+        alert("Lỗi khi yêu cầu bật Ollama: " + err.message);
+      }
+    });
+  }
 
   async function checkOllamaStatus() {
-    if (!ollamaToggleBtn) return false;
     try {
       const res = await fetch("/api/config/local-cpu/test");
       const data = await res.json();
       const isOnline = Boolean(data.is_online);
       state.isOllamaOnline = isOnline;
-      if (isOnline) {
-        ollamaToggleBtn.className = "split-action-btn online";
-        ollamaToggleBtn.innerHTML = '<span class="action-text">ON</span>';
-        ollamaToggleBtn.title = "Ollama CPU đang chạy (Online).";
-      } else {
-        ollamaToggleBtn.className = "split-action-btn offline";
-        ollamaToggleBtn.innerHTML = '<span class="action-text">OFF</span>';
-        ollamaToggleBtn.title = "Ollama CPU chưa bật. Nhấp để bật ngay.";
-      }
       updateModelOptionsAvailability(state.isKaggleOnline, state.isGeminiOnline, isOnline);
       return isOnline;
     } catch (e) {
       state.isOllamaOnline = false;
-      if (ollamaToggleBtn) {
-        ollamaToggleBtn.className = "split-action-btn offline";
-        ollamaToggleBtn.innerHTML = '<span class="action-text">OFF</span>';
-        ollamaToggleBtn.title = "Chưa kết nối server CPU. Nhấp để bật.";
-      }
       updateModelOptionsAvailability(state.isKaggleOnline, state.isGeminiOnline, false);
       return false;
     }
-  }
-  if (ollamaToggleBtn) {
-    ollamaToggleBtn.addEventListener("click", async (e) => {
-      e.stopPropagation();
-      e.preventDefault();
-
-      ollamaToggleBtn.className = "split-action-btn loading";
-      ollamaToggleBtn.innerHTML = '<span class="action-text">...</span>';
-      ollamaToggleBtn.disabled = true;
-
-      try {
-        const res = await fetch("/api/config/local-cpu/start", { method: "POST" });
-        const data = await res.json();
-
-        if (data.is_online) {
-          ollamaToggleBtn.className = "split-action-btn online";
-          ollamaToggleBtn.innerHTML = '<span class="action-text">ON</span>';
-          ollamaToggleBtn.title = "Ollama CPU đang chạy (Online)";
-          state.isOllamaOnline = true;
-          updateModelOptionsAvailability(undefined, undefined, true);
-          setAllAgentsMode("cpu_max");
-          alert(data.message || "Đã khởi động Ollama CPU thành công.");
-        } else {
-          ollamaToggleBtn.className = "split-action-btn offline";
-          ollamaToggleBtn.innerHTML = '<span class="action-text">OFF</span>';
-          alert(data.message || "Chưa thể khởi động Ollama tự động. Vui lòng chạy lệnh 'ollama serve' trong terminal.");
-        }
-      } catch (err) {
-        ollamaToggleBtn.className = "split-action-btn offline";
-        ollamaToggleBtn.innerHTML = '<span class="action-text">OFF</span>';
-        alert("Lỗi khi yêu cầu bật Ollama: " + err.message);
-      } finally {
-        ollamaToggleBtn.disabled = false;
-      }
-    });
   }
 
   async function loadSystemConfig() {
@@ -4287,6 +4447,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
       if (config.remote_worker && config.remote_worker !== "Local API") {
         kaggleUrlInput.value = config.remote_worker;
+      }
+      const kaggleTokenInput = document.getElementById("kaggleTokenInput");
+      if (kaggleTokenInput && config.has_admin_token) {
+        kaggleTokenInput.placeholder = "SUPERVISOR_ADMIN_TOKEN (đã cấu hình — nhập để đổi)";
       }
 
       await checkKaggleStatus();
@@ -4315,8 +4479,11 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   let kaggleFailCount = 0;
+  let _checkingKaggle = false;
 
   async function checkKaggleStatus() {
+    if (_checkingKaggle) return state.isKaggleOnline;
+    _checkingKaggle = true;
     try {
       const res = await fetch("/api/config/remote-url/test");
       const data = await res.json();
@@ -4363,14 +4530,18 @@ document.addEventListener("DOMContentLoaded", () => {
       updateGpuMutualExclusionUI(false);
       updateModelOptionsAvailability(false, state.isGeminiOnline, state.isOllamaOnline);
       return false;
+    } finally {
+      _checkingKaggle = false;
     }
   }
 
   if (saveKaggleBtn && kaggleUrlInput) {
     saveKaggleBtn.addEventListener("click", async () => {
       const url = kaggleUrlInput.value.trim();
+      const tokenEl = document.getElementById("kaggleTokenInput");
+      const token = tokenEl ? tokenEl.value.trim() : "";
       if (!url) {
-        alert("Vui lòng nhập đường link Ngrok (ví dụ: https://xxxx.ngrok-free.app)");
+        alert("Vui lòng nhập đường link Tunnel (ví dụ: https://xxxx.trycloudflare.com)");
         return;
       }
 
@@ -4378,19 +4549,25 @@ document.addEventListener("DOMContentLoaded", () => {
       saveKaggleBtn.disabled = true;
 
       try {
+        const payload = { remote_url: url };
+        if (token) payload.admin_token = token;
         const res = await fetch("/api/config/remote-url", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ remote_url: url }),
+          body: JSON.stringify(payload),
         });
 
         const data = await res.json();
         const isOnline = Boolean(data.is_online);
-        
+        const activeModeFromWorker = (data.raw_health && data.raw_health.active_mode) || "";
+        const targetMode = isOnline
+          ? ((isGpuMaxActive || activeModeFromWorker === "gpu_max") ? "gpu_max" : "gpu_finetune")
+          : "cpu_min";
+
         await fetch("/api/config/mode", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode: isOnline ? "kaggle_gpu" : "local_api" }),
+          body: JSON.stringify({ mode: targetMode }),
         });
 
         updateModelOptionsAvailability(isOnline, true);
@@ -4400,8 +4577,11 @@ document.addEventListener("DOMContentLoaded", () => {
             kaggleStatusBadge.textContent = "Online";
             kaggleStatusBadge.className = "kaggle-status-badge online";
           }
-          const defaultOnlineMode = isGpuMaxActive ? "gpu_max" : "gpu_finetune";
-          await setAllAgentsMode(defaultOnlineMode);
+          if (tokenEl && token) {
+            tokenEl.value = "";
+            tokenEl.placeholder = "SUPERVISOR_ADMIN_TOKEN (đã cấu hình — nhập để đổi)";
+          }
+          await setAllAgentsMode(targetMode);
           alert("Kết nối thành công!\n\nCụm Kaggle Dual Tesla T4 đã Online.\nChi tiết: " + (data.details || "2x GPU sẵn sàng."));
         } else {
           if (kaggleStatusBadge) {
@@ -4824,7 +5004,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!md) return "";
     let text = md.trim();
 
-    // 1. Normalize inline code fences, stray '#', and citation groups
+    // 1. Normalize inline code fences, stray '#', inline subtraction newlines, and citation groups
+    text = text.replace(/\r\n/g, '\n');
+    text = text.replace(/(\d+|[A-Za-z)=+])[ \t]*\n+[ \t]*-[ \t]*([A-Za-z0-9(\\$])/g, '$1 - $2');
     text = text.replace(/([^\n])```([a-z0-9_-]*)/gi, '$1\n\n```$2');
     text = text.replace(/^\s*#\s*$/gm, '');
     text = text.replace(/\[u(\d+)\]/g, '[$1]');
@@ -4926,6 +5108,10 @@ document.addEventListener("DOMContentLoaded", () => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       if (newChatBtn) newChatBtn.click();
+    }
+    if (e.ctrlKey && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      toggleSidebar();
     }
     if (e.ctrlKey && e.key.toLowerCase() === "b") {
       e.preventDefault();

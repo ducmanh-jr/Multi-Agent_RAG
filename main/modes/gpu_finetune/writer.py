@@ -87,25 +87,16 @@ class GPUFinetuneWriterAgent(BaseAgent):
                 specific_reason = str(state.get("answer") or "")
                 if "không tồn tại trang" in specific_reason.lower() or "chỉ có" in specific_reason.lower() or "ngoài phạm vi" in specific_reason.lower():
                     refusal_report = (
-                        f"# Báo cáo Thẩm định Học thuật (Academic Audit Report)\n\n"
-                        f"> **Trạng thái Thẩm định:** [`OUT_OF_BOUNDS_PAGE` | `HONEST_REFUSAL`]\n\n"
-                        f"### 1. Tóm tắt Kết luận\n"
+                        f"Tôi không thể trả lời yêu cầu *\"{query}\"* vì số trang bạn đề cập nằm ngoài phạm vi của tài liệu đang chọn.\n\n"
                         f"{specific_reason}\n\n"
-                        f"### 2. Chi tiết Thẩm định\n"
-                        f"- **Yêu cầu đối chiếu:** *\"{query}\"*\n"
-                        f"- **Kết luận xác minh:** Số trang yêu cầu nằm ngoài phạm vi số trang thực tế của tài liệu mục tiêu. "
-                        f"Hệ thống từ chối tạo sinh nội dung suy đoán để tuân thủ nghiêm ngặt chính sách bảo vệ trung thực học thuật (Zero-Hallucination Policy).\n"
+                        f"Bạn có thể kiểm tra lại số trang hoặc hỏi lại không giới hạn trang để tôi tìm trên toàn bộ tài liệu."
                     )
                 else:
                     refusal_report = (
-                        f"# Báo cáo Thẩm định Học thuật (Academic Audit Report)\n\n"
-                        f"> **Trạng thái Thẩm định:** [`NOT_FOUND_IN_DOCUMENT` | `HONEST_REFUSAL`]\n\n"
-                        f"### 1. Tóm tắt Kết luận\n"
-                        f"Dựa trên việc rà soát và đối chiếu toàn diện tài liệu mục tiêu, hệ thống xác nhận **không tìm thấy** "
-                        f"bất kỳ thông tin hoặc bằng chứng thực nghiệm nào liên quan đến yêu cầu: *\"{query}\"*.\n\n"
-                        f"### 2. Chi tiết Thẩm định\n"
-                        f"- **Mệnh đề kiểm tra:** Không có cơ sở đối chiếu trong tài liệu mục tiêu.\n"
-                        f"- **Kết luận xác minh:** Từ chối phản hồi suy đoán nhằm tuân thủ nghiêm ngặt chính sách bảo vệ trung thực học thuật (Zero-Hallucination Policy).\n"
+                        f"Trong tài liệu bạn đang chọn **không có thông tin** liên quan đến câu hỏi: *\"{query}\"*.\n\n"
+                        f"Để tìm được câu trả lời, bạn có thể:\n"
+                        f"- Chọn thêm hoặc chuyển sang tài liệu phù hợp hơn ở danh sách bên trái.\n"
+                        f"- Bật **Auto-Scout** để hệ thống tự động tìm kiếm trên toàn bộ kho tài liệu."
                     )
             trace = self.log_action("gpu_finetune_honest_refusal_fast_path", {"length": len(refusal_report), "model": "honest_refusal_fast_path"})
             return {

@@ -82,9 +82,14 @@ def detect_number_drift(query: str, source_units: list[Any]) -> dict[str, Any]:
     # Prefer unit-matched pairs (e.g. '90 km' vs '70 km') to avoid listing unrelated OCR digits
     q_unit = _extract_unit_numbers(query)
     s_unit = _extract_unit_numbers(best_unit_text)
+    # If every unit-bearing number in the query exists in ANY retrieved source unit, it is not a drift
+    all_s_set: set[str] = set()
+    for u in source_units:
+        u_txt = str(getattr(u, "text", None) or (u.get("text", "") if isinstance(u, dict) else str(u)))
+        all_s_set.update(_extract_numbers(u_txt))
+
     q_set, s_set = set(q_nums), set(s_nums)
-    # If every unit-bearing number in the query already exists in the source text, it is not a drift
-    if q_unit and all(n in s_set for n, _ in q_unit):
+    if q_unit and all(n in all_s_set for n, _ in q_unit):
         return {
             "has_drift": False,
             "query_numbers": q_nums,

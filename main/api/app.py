@@ -325,8 +325,8 @@ class SetModeRequest(BaseModel):
 
 
 class SetRemoteUrlRequest(BaseModel):
-
     remote_url: str
+    admin_token: Optional[str] = None
 
 
 
@@ -369,6 +369,12 @@ async def set_remote_url(req: SetRemoteUrlRequest):
 
     update_env_file("REMOTE_INFERENCE_URL", new_url)
 
+    if req.admin_token is not None and req.admin_token.strip():
+        token_val = req.admin_token.strip()
+        settings.SUPERVISOR_ADMIN_TOKEN = token_val
+        settings.INFERENCE_API_KEY = token_val
+        update_env_file("SUPERVISOR_ADMIN_TOKEN", token_val)
+
 
 
     is_online = False
@@ -389,7 +395,9 @@ async def set_remote_url(req: SetRemoteUrlRequest):
 
                 health_data = resp.json()
 
-                details = f"Online - {health_data.get('gpu_count', 2)}x GPU ({health_data.get('model_worker', '')})"
+                mw = health_data.get('model_worker') or health_data.get('active_mode') or 'Kaggle Dual T4 Worker'
+
+                details = f"Online - {health_data.get('gpu_count', 2)}x GPU ({mw})"
 
             else:
 
@@ -817,6 +825,8 @@ def get_config():
         "demo": False,
 
         "auth_required": False,
+
+        "has_admin_token": bool(settings.SUPERVISOR_ADMIN_TOKEN),
 
         "workflow_profile": "academic",
 

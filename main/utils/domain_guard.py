@@ -69,8 +69,8 @@ def _has_phrase(phrase: str, doc_lower: str, doc_unaccented: str, query_has_acce
     pat1 = r"(?<![\wà-ỹÀ-Ỹ])" + p_c + r"(?![\wà-ỹÀ-Ỹ])"
     if re.search(pat1, doc_lower):
         return True
-    # Only fall back to unaccented match if the query itself was typed without accents
-    if not query_has_accents:
+    # Fall back to unaccented match if query has no accents OR for multi-word phrases (handles accent-stripped OCR PDFs)
+    if not query_has_accents or len(words) >= 2:
         p_u = r"\s+".join(re.escape(strip_accents(w)) for w in words)
         pat2 = r"(?<!\w)" + p_u + r"(?!\w)"
         if re.search(pat2, doc_unaccented):

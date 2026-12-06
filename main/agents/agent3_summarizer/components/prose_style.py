@@ -75,6 +75,7 @@ def sanitize_answer_prose(text: str) -> str:
     """Clean raw chunk/doc IDs, decimal/year newline splits, CJK leaks, and repetition loops."""
     if not text:
         return text
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
 
     def _clean_doc_id(m: re.Match) -> str:
         body = m.group(1)
@@ -118,7 +119,22 @@ def sanitize_answer_prose(text: str) -> str:
     )
     res = re.sub(r"\[Unit ID:[^\]]*\]\s*:?", "", res, flags=re.I)
     res = re.sub(r"（[a-zA-Zāáǎàēéěèīíǐìōóǒòūúǔùǖǘǚǜ\s\-]+）", "", res)
-    res = re.sub(r"[\u4e00-\u9fff\u3002\u3000-\u303f\uac00-\ud7af]+", "", res)
+    # Normalize fullwidth CJK punctuation before stripping CJK characters so colons/commas don't orphan
+    for fw, asc in (
+        ("：", ": "), ("，", ", "), ("；", "; "), ("。", ". "),
+        ("、", ", "), ("！", "! "), ("？", "? "), ("（", "("), ("）", ")"),
+    ):
+        res = res.replace(fw, asc)
+    # Replace CJK character runs with a space (not empty string) so adjacent English/numbers don't glue together
+    res = re.sub(r"[\u4e00-\u9fff\u3000-\u303f\uac00-\ud7af\uff00-\uffef]+", " ", res)
+    # Clean up orphaned punctuation artifacts left behind after CJK removal (e.g. ".,.,:", ",.,", ": ,")
+    res = re.sub(r"'\s*,\s*'", " ", res)
+    res = re.sub(r"(?<!\.)\.(?:\s*[.,;:])+", ".", res)
+    res = re.sub(r",(?:[ \t]*[.,;:])+", ",", res)
+    res = re.sub(r":(?:[ \t]*[.,;:])+", ":", res)
+    res = re.sub(r"\(\s*\)", "", res)
+    res = re.sub(r"(?m)^(\s*(?:[-*+]|\d+\.)\s*)[.,;:]+\s*", r"\1", res)
+    res = re.sub(r"(?m)^\s*[.,;:]+\s+", "", res)
 
     loop_m = re.search(r"(\b[\wÀ-ỹ]{2,}(?:\s+[\wÀ-ỹ]{2,}){0,3}\b)(?:\s+\1){3,}", res, re.IGNORECASE)
     if loop_m:
@@ -139,12 +155,28 @@ def sanitize_answer_prose(text: str) -> str:
                 prefix = prefix[:last_open].rstrip()
         res = prefix
     res = re.sub(r"[ \t]{2,}", " ", res)
-    # Prevent inline subtraction wrapped across a newline (e.g. "ED = 492\n- x") from becoming a Markdown bullet
-    res = re.sub(r"(\d+|[A-Za-z)])[ \t]*\n{1,2}[ \t]*-[ \t]*([A-Za-z0-9(])", r"\1 - \2", res)
-    # Rejoin alphanumeric identifiers split before a trailing digit+period (e.g. "minimap\n\n2." -> "minimap2.", "B\n\n1." -> "B1.")
-    res = re.sub(r"\b([A-Za-zÀ-ỹ]+)[ \t]*\n{1,2}[ \t]*(\d+)\.[ \t]*", r"\1\2. ", res)
+    # Prevent inline subtraction wrapped across a newline (e.g. "ED = 492\n- x", "BF = 487\n- 118") from becoming a Markdown bullet
+    res = re.sub(r"(\d+|[A-Za-z)=+])[ \t]*\n+[ \t]*-[ \t]*([A-Za-z0-9(\\$])", r"\1 - \2", res)
     # Rejoin split multi-digit numbers across newlines (e.g. "7\n\n80." -> "780.")
     res = re.sub(r"(\d)[ \t]*\n{1,2}[ \t]*(\d+\.)", r"\1\2", res)
+    res = re.sub(r"[ \t]+([.,;:!?])", r"\1", res)
+    res = re.sub(r",\s*\.", ".", res)
+    # Replace LaTeX \tag{...} which causes KaTeX parse errors in inline/display math
+    res = re.sub(r"\\tag\{([^}]*)\}", r"\\; (\1)", res)
+    # Deduplicate consecutive identical markdown bullet lines
+    dedup_lines: list[str] = []
+    prev_bullet_norm = None
+    for ln in res.splitlines():
+        stripped = ln.strip()
+        if stripped.startswith(("- ", "* ")):
+            norm_b = re.sub(r"\s+", " ", stripped.lower())
+            if norm_b == prev_bullet_norm:
+                continue
+            prev_bullet_norm = norm_b
+        else:
+            prev_bullet_norm = None
+        dedup_lines.append(ln)
+    res = "\n".join(dedup_lines)
     # Fix common mixed-language / mistranslated terms from 7B decoding
     for bad_phrase, good_phrase in (
         ("Diagramm", "Sơ đồ"),

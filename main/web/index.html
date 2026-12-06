@@ -14,12 +14,14 @@
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/marked@14.1.2/marked.min.js" crossorigin="anonymous"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/dompurify@3.1.7/dist/purify.min.js" crossorigin="anonymous"></script>
-  <link rel="stylesheet" href="assets/css/style.css?v=20261204_v27">
+  <link rel="stylesheet" href="assets/css/style.css?v=20261206_v28">
 </head>
 <body>
   <!-- Antigravity Interactive Background Canvas -->
   <canvas id="antigravity-bg"></canvas>
   <canvas id="winter-snow-canvas" aria-hidden="true"></canvas>
+  <canvas id="fullscreen-weather-canvas" aria-hidden="true"></canvas>
+  <canvas id="bottomSnowCap" class="bottom-snow-cap" aria-hidden="true"></canvas>
 
   <div class="workspace-layout">
 
@@ -159,37 +161,65 @@
       
       <!-- Top-Right Floating Panel Controls (Khối điều khiển bố cục góc cao bên phải) -->
       <div class="canvas-top-right-bar" id="canvasTopRightBar">
-        <button class="layout-toggle-btn active" id="winterFrostToggleBtn" title="Tuyết nhẹ (1) -> Vừa (2) -> Dày nhanh (3) -> Tắt">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="12" y1="2" x2="12" y2="22"></line>
-            <path d="M17 5l-5 4-5-4"></path>
-            <path d="M17 19l-5-4-5 4"></path>
-            <line x1="2" y1="12" x2="22" y2="12"></line>
-            <path d="M5 7l4 5-4 5"></path>
-            <path d="M19 7l-4 5 4 5"></path>
+        <!-- Đoàn tàu trượt sang trái khi nhấn nút 3 chấm -->
+        <div class="top-right-train" id="topRightTrain">
+          <a class="layout-toggle-btn" href="/web/log/" target="_blank" rel="noopener noreferrer" title="Mở Terminal Log Hệ Thống (/web/log/)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="4 17 10 11 4 5"></polyline>
+              <line x1="12" y1="19" x2="20" y2="19"></line>
+            </svg>
+          </a>
+          <button type="button" class="layout-toggle-btn" id="bgModeClassicBtn" title="Bật/Tắt nền hiện tại (Antigravity + Tuyết khung chat)">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M12 3l1.9 4.6L18.5 9.5l-4.6 1.9L12 16l-1.9-4.6L5.5 9.5l4.6-1.9L12 3z"></path>
+              <circle cx="19" cy="19" r="2"></circle>
+            </svg>
+            <span class="bg-level-badge"></span>
+          </button>
+          <button type="button" class="layout-toggle-btn" id="bgModeSnowBtn" title="Bật/Tắt Tuyết rơi toàn màn hình">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="2" x2="12" y2="22"></line>
+              <path d="M17 5l-5 4-5-4"></path>
+              <path d="M17 19l-5-4-5 4"></path>
+              <line x1="2" y1="12" x2="22" y2="12"></line>
+              <path d="M5 7l4 5-4 5"></path>
+              <path d="M19 7l-4 5 4 5"></path>
+            </svg>
+            <span class="bg-level-badge"></span>
+          </button>
+          <button type="button" class="layout-toggle-btn" id="bgModeRainBtn" title="Bật/Tắt Mưa rơi toàn màn hình">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M4 14.899A7 7 0 1 1 15.71 8h1.79a4.5 4.5 0 0 1 2.5 8.242"></path>
+              <path d="M16 14v6"></path>
+              <path d="M8 14v6"></path>
+              <path d="M12 16v6"></path>
+            </svg>
+            <span class="bg-level-badge"></span>
+          </button>
+          <button class="layout-toggle-btn active" id="toggleSidebarBtn" title="Đóng/Mở Sidebar Trái (Ctrl+S)">
+            <svg width="18" height="16" viewBox="0 0 20 18" fill="none" class="panel-layout-icon">
+              <path class="panel-fill-left" d="M 1.5 4.5 C 1.5 2.8 2.8 1.5 4.5 1.5 L 7.5 1.5 L 7.5 16.5 L 4.5 16.5 C 2.8 16.5 1.5 15.2 1.5 13.5 Z" fill="currentColor"/>
+              <line x1="7.5" y1="1.5" x2="7.5" y2="16.5" stroke="currentColor" stroke-width="1.8"/>
+              <rect x="1.5" y="1.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/>
+            </svg>
+          </button>
+          <button class="layout-toggle-btn active" id="toggleSidecarBtn" title="Đóng/Mở Bảng Tài Liệu &amp; Báo Cáo Phải (Ctrl+B)">
+            <svg width="18" height="16" viewBox="0 0 20 18" fill="none" class="panel-layout-icon">
+              <path class="panel-fill-right" d="M 12.5 1.5 L 15.5 1.5 C 17.2 1.5 18.5 2.8 18.5 4.5 L 18.5 13.5 C 18.5 15.2 17.2 16.5 15.5 16.5 L 12.5 16.5 Z" fill="currentColor"/>
+              <line x1="12.5" y1="1.5" x2="12.5" y2="16.5" stroke="currentColor" stroke-width="1.8"/>
+              <rect x="1.5" y="1.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/>
+            </svg>
+          </button>
+        </div>
+
+        <button type="button" class="layout-toggle-btn" id="topRightMoreBtn" title="Mở rộng tiện ích &amp; hiệu ứng nền">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor">
+            <circle cx="12" cy="5" r="1.8"></circle>
+            <circle cx="12" cy="12" r="1.8"></circle>
+            <circle cx="12" cy="19" r="1.8"></circle>
           </svg>
-          <span class="winter-level-badge" id="winterLevelBadge">1</span>
         </button>
-        <a class="layout-toggle-btn" href="/web/log/" target="_blank" rel="noopener noreferrer" title="Mở Terminal Log Hệ Thống (/web/log/)">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="4 17 10 11 4 5"></polyline>
-            <line x1="12" y1="19" x2="20" y2="19"></line>
-          </svg>
-        </a>
-        <button class="layout-toggle-btn active" id="toggleSidebarBtn" title="Đóng/Mở Sidebar Trái (Ctrl+S)">
-          <svg width="18" height="16" viewBox="0 0 20 18" fill="none" class="panel-layout-icon">
-            <path class="panel-fill-left" d="M 1.5 4.5 C 1.5 2.8 2.8 1.5 4.5 1.5 L 7.5 1.5 L 7.5 16.5 L 4.5 16.5 C 2.8 16.5 1.5 15.2 1.5 13.5 Z" fill="currentColor"/>
-            <line x1="7.5" y1="1.5" x2="7.5" y2="16.5" stroke="currentColor" stroke-width="1.8"/>
-            <rect x="1.5" y="1.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/>
-          </svg>
-        </button>
-        <button class="layout-toggle-btn active" id="toggleSidecarBtn" title="Đóng/Mở Bảng Tài Liệu &amp; Báo Cáo Phải (Ctrl+B)">
-          <svg width="18" height="16" viewBox="0 0 20 18" fill="none" class="panel-layout-icon">
-            <path class="panel-fill-right" d="M 12.5 1.5 L 15.5 1.5 C 17.2 1.5 18.5 2.8 18.5 4.5 L 18.5 13.5 C 18.5 15.2 17.2 16.5 15.5 16.5 L 12.5 16.5 Z" fill="currentColor"/>
-            <line x1="12.5" y1="1.5" x2="12.5" y2="16.5" stroke="currentColor" stroke-width="1.8"/>
-            <rect x="1.5" y="1.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/>
-          </svg>
-        </button>
+
         <div id="activeScopeChip" style="display: none;"><span id="activeDocName"></span></div>
       </div>
 
@@ -198,55 +228,28 @@
         
         <!-- Welcome Hero Screen (Tiêu chí 14, 15) -->
         <div class="welcome-hero" id="welcomeHero">
-          <div class="hero-glyph">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <polygon points="12 2 19 8.5 19 15.5 12 22 5 15.5 5 8.5 12 2"></polygon>
-              <line x1="12" y1="22" x2="12" y2="15.5"></line>
-              <polyline points="19 8.5 12 15.5 5 8.5"></polyline>
-            </svg>
-          </div>
-          <h1 class="hero-title">Bạn muốn nghiên cứu điều gì hôm nay?</h1>
-          <p class="hero-desc">Hệ thống trợ lý học thuật 5 tác tử. Mọi dữ liệu đều được đối soát chéo và trích dẫn chuẩn xác từ trang PDF gốc.</p>
-          
+          <h1 class="hero-title" id="welcomeGreeting">Rất vui được gặp lại. Hôm nay mình tra cứu gì?</h1>
+          <p class="hero-desc">Mọi dữ liệu đều được đối soát chéo và trích dẫn từ trang PDF gốc.</p>
+
           <div class="suggestion-grid">
-            <button class="suggestion-card" data-query="Báo Thủ đô ra số đầu tiên vào ngày nào ?">
-              <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"></rect><line x1="16" y1="2" x2="16" y2="6"></line><line x1="8" y1="2" x2="8" y2="6"></line><line x1="3" y1="10" x2="21" y2="10"></line></svg>
-              </div>
-              <div class="suggestion-card-content">
-                <span class="suggestion-title">Báo Thủ đô ra số đầu tiên vào ngày nào ?</span>
-                <span class="suggestion-sub">Đối soát ngày thành lập báo trong tư liệu</span>
-              </div>
+            <button class="suggestion-card" data-query="Cơ chế Self-Attention trong Transformer hoạt động như thế nào?">
+              <span class="suggestion-title">Cơ chế Self-Attention trong Transformer hoạt động như thế nào?</span>
+              <span class="suggestion-sub">AI &amp; Kiến trúc</span>
             </button>
 
-            <button class="suggestion-card" data-query="Bảo tàng Dân tộc học Việt Nam được thành lập khi nào ?">
-              <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path></svg>
-              </div>
-              <div class="suggestion-card-content">
-                <span class="suggestion-title">Bảo tàng Dân tộc học Việt Nam được thành lập khi nào ?</span>
-                <span class="suggestion-sub">Trích lục quyết định thành lập và năm mở cửa</span>
-              </div>
+            <button class="suggestion-card" data-query="Những yếu tố nguy cơ chính nào dẫn đến bệnh lý tim mạch?">
+              <span class="suggestion-title">Những yếu tố nguy cơ chính nào dẫn đến bệnh lý tim mạch?</span>
+              <span class="suggestion-sub">Y học &amp; Sức khỏe</span>
             </button>
 
-            <button class="suggestion-card" data-query="Vì sao Báo Hà Nội mới ra số đầu tiên năm 1968 ?">
-              <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"></circle><polyline points="12 6 12 12 16 14"></polyline></svg>
-              </div>
-              <div class="suggestion-card-content">
-                <span class="suggestion-title">Vì sao Báo Hà Nội mới ra số đầu tiên năm 1968 ?</span>
-                <span class="suggestion-sub">Xác thực sự kiện hợp nhất báo Thủ đô &amp; Thời mới</span>
-              </div>
+            <button class="suggestion-card" data-query="Chính sách tiền tệ tác động ra sao đến lạm phát và tăng trưởng?">
+              <span class="suggestion-title">Chính sách tiền tệ tác động ra sao đến lạm phát và tăng trưởng?</span>
+              <span class="suggestion-sub">Kinh tế vĩ mô</span>
             </button>
 
-            <button class="suggestion-card" data-query="Bảo tàng Dân tộc học có bao nhiêu hiện vật ?">
-              <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="18" y1="20" x2="18" y2="10"></line><line x1="12" y1="20" x2="12" y2="4"></line><line x1="6" y1="20" x2="6" y2="14"></line></svg>
-              </div>
-              <div class="suggestion-card-content">
-                <span class="suggestion-title">Bảo tàng Dân tộc học có bao nhiêu hiện vật ?</span>
-                <span class="suggestion-sub">Kiểm chứng số liệu thống kê hiện vật và phim ảnh</span>
-              </div>
+            <button class="suggestion-card" data-query="Biến đổi khí hậu ảnh hưởng thế nào đến đồng bằng sông Cửu Long?">
+              <span class="suggestion-title">Biến đổi khí hậu ảnh hưởng thế nào đến đồng bằng sông Cửu Long?</span>
+              <span class="suggestion-sub">Địa lý &amp; Khí hậu</span>
             </button>
           </div>
         </div>
@@ -288,189 +291,142 @@
                   <svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polyline points="6 9 12 15 18 9"></polyline></svg>
                 </button>
 
-                <!-- Bảng Glassmorphism Popover Mở Ngược Lên (Tiêu chí 6, 7, 8, 9) -->
-                <div class="agent-matrix-popover bottom-up" id="agentMatrixPopover">
-                  <div class="popover-header">
-                    <div class="popover-header-title">
-                      <span class="popover-title">Cấu Hình Mô Hình Agent</span>
-                      <span class="popover-subtitle">Multi-Agent StateGraph Architecture</span>
-                    </div>
-                    <div class="popover-header-actions">
-                      <button class="auto-select-best-btn" id="autoSelectBestBtn" title="Tự động kiểm tra và cấu hình mô hình tối ưu nhất">
-                        <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
-                        <span>Tự động chọn tối ưu</span>
-                      </button>
-                      <button class="popover-close-btn" id="closePopoverBtn" title="Đóng">x</button>
+                <!-- Bảng Cấu Hình Mô Hình Agent (Biến thể 4: Monochrome 2-Tab) -->
+                <div class="agent-matrix-popover bottom-up v4-popover" id="agentMatrixPopover">
+                  <div class="v4-card-header">
+                    <div class="v4-tabs">
+                      <button type="button" class="v4-tab-btn active" data-v4-tab="ai">Mô hình AI</button>
+                      <button type="button" class="v4-tab-btn" data-v4-tab="infra">Hạ tầng &amp; Nâng cao</button>
                     </div>
                   </div>
 
-                  <!-- Chọn Nhanh Tùy Chọn Toàn Bộ 5 Agent (1-Click) -->
-                  <div class="quick-select-box">
-                    <div class="quick-select-header">
-                      <span class="quick-select-title">Chọn Nhanh Toàn Bộ Agent</span>
-                      <span class="quick-active-pill" id="quickActivePill">CPU Min</span>
-                    </div>
-                    <div class="quick-btn-group">
-                      <button class="quick-select-btn" data-mode="gemini" title="Áp dụng Gemini API cho toàn bộ 5 Agent">
-                        <span class="quick-btn-name">Gemini API</span>
-                        <span class="gemini-popover-badge" id="geminiPopoverBadge">0 / 1.500</span>
+                  <!-- TAB 1: MÔ HÌNH AI -->
+                  <div class="v4-card-body" id="v4TabAi">
+                    <div class="v4-section-label">Chế độ thực thi</div>
+                    <div class="v4-tray">
+                      <button type="button" class="quick-select-btn v4-row" data-mode="gemini">
+                        <span class="v4-title">Gemini API</span>
+                        <span class="v4-tag" id="geminiPopoverBadge">0 / 1.500</span>
                       </button>
-                      <button class="quick-select-btn active" data-mode="cpu_min" title="Áp dụng CPU Min cho toàn bộ 5 Agent">
-                        CPU Min
+
+                      <button type="button" class="quick-select-btn v4-row active" data-mode="cpu_min">
+                        <span class="v4-title">CPU Min</span>
+                        <span class="v4-tag">Local</span>
                       </button>
-                      <div class="quick-btn-split mode-offline-dimmed" id="cpuMaxSplit">
-                        <button class="quick-select-btn split-main mode-offline-dimmed" data-mode="cpu_max" title="Áp dụng CPU Max cho toàn bộ 5 Agent">
-                          CPU Max
-                        </button>
-                        <button class="split-action-btn offline" id="ollamaToggleBtn" title="Chuyển trạng thái server Ollama CPU (localhost:11434)">
-                          <span class="action-text">OFF</span>
-                        </button>
-                      </div>
-                      <button class="quick-select-btn mode-offline-dimmed" data-mode="gpu_finetune" title="Áp dụng GPU Finetune (Cụm 7 Mô Hình SOTA) cho toàn bộ 5 Agent">
-                        GPU Finetune
+
+                      <button type="button" class="quick-select-btn v4-row mode-offline-dimmed" id="cpuMaxRowBtn" data-mode="cpu_max" title="Nhấn chuột phải để bật/tắt CPU Max">
+                        <span class="v4-title">CPU Max</span>
+                        <span class="v4-tag" id="cpuMaxStatusTag">Offline</span>
                       </button>
-                      <button class="quick-select-btn mode-offline-dimmed" data-mode="gpu_max" title="Áp dụng GPU Max (Đại mô hình 32B AWQ TP=2) cho toàn bộ 5 Agent">
-                        GPU Max
+
+                      <button type="button" class="quick-select-btn v4-row mode-offline-dimmed" data-mode="gpu_finetune">
+                        <span class="v4-title">GPU Finetune</span>
+                        <span class="v4-tag" id="gpuFinetuneStatusTag">Offline</span>
                       </button>
-                      <button class="quick-select-btn mode-offline-dimmed" data-mode="hybrid" title="Áp dụng Hybrid (Điều phối đa mô hình &amp; Kiểm chứng chéo tối ưu nhất) cho toàn bộ 5 Agent">
-                        Hybrid
+
+                      <button type="button" class="quick-select-btn v4-row mode-offline-dimmed" data-mode="gpu_max">
+                        <span class="v4-title">GPU Max</span>
+                        <span class="v4-tag">32GB VRAM</span>
+                      </button>
+
+                      <button type="button" class="quick-select-btn v4-row mode-offline-dimmed" data-mode="hybrid">
+                        <span class="v4-title">Hybrid</span>
+                        <span class="v4-tag">Auto</span>
                       </button>
                     </div>
 
                     <!-- Banner Thông Báo Độc Quyền VRAM khi chạy 32B -->
                     <div class="hot-swap-banner" id="hotSwapBanner">
                       <div class="hot-swap-banner-text">
-                        <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"></polygon></svg>
                         <span>GPU Max 32B độc chiếm 32GB VRAM</span>
                       </div>
                       <button type="button" class="hot-swap-revert-btn" id="revertTo7ModelsBtn">Đổi về 7 Mô Hình</button>
                     </div>
+
+                    <div class="v4-divider"></div>
+
+                    <button type="button" class="v4-accordion-btn" id="v4AgentsToggle">
+                      <span>Tùy chỉnh riêng từng Agent (5)</span>
+                      <span id="v4AgentsSign">+</span>
+                    </button>
+
+                    <div class="v4-agent-list" id="v4AgentList">
+                      <div class="v4-agent-row">
+                        <span class="v4-agent-name">1. Retrieval Agent</span>
+                        <select class="agent-model-select v4-select" data-agent="retrieval">
+                          <option value="gemini">Gemini API</option>
+                          <option value="cpu_min" selected>CPU Min</option>
+                          <option value="cpu_max" disabled>CPU Max (Offline)</option>
+                          <option value="gpu_finetune" disabled>GPU Finetune (Offline)</option>
+                          <option value="gpu_max" disabled>GPU Max (Offline)</option>
+                          <option value="hybrid" disabled>Hybrid (Offline)</option>
+                        </select>
+                      </div>
+                      <div class="v4-agent-row">
+                        <span class="v4-agent-name">2. Reader Agent</span>
+                        <select class="agent-model-select v4-select" data-agent="reader">
+                          <option value="gemini">Gemini API</option>
+                          <option value="cpu_min" selected>CPU Min</option>
+                          <option value="cpu_max" disabled>CPU Max (Offline)</option>
+                          <option value="gpu_finetune" disabled>GPU Finetune (Offline)</option>
+                          <option value="gpu_max" disabled>GPU Max (Offline)</option>
+                          <option value="hybrid" disabled>Hybrid (Offline)</option>
+                        </select>
+                      </div>
+                      <div class="v4-agent-row">
+                        <span class="v4-agent-name">3. Summarizer Agent</span>
+                        <select class="agent-model-select v4-select" data-agent="summarizer">
+                          <option value="gemini">Gemini API</option>
+                          <option value="cpu_min" selected>CPU Min</option>
+                          <option value="cpu_max" disabled>CPU Max (Offline)</option>
+                          <option value="gpu_finetune" disabled>GPU Finetune (Offline)</option>
+                          <option value="gpu_max" disabled>GPU Max (Offline)</option>
+                          <option value="hybrid" disabled>Hybrid (Offline)</option>
+                        </select>
+                      </div>
+                      <div class="v4-agent-row">
+                        <span class="v4-agent-name">4. Fact-Checker Agent</span>
+                        <select class="agent-model-select v4-select" data-agent="factchecker">
+                          <option value="gemini">Gemini API</option>
+                          <option value="cpu_min" selected>CPU Min</option>
+                          <option value="cpu_max" disabled>CPU Max (Offline)</option>
+                          <option value="gpu_finetune" disabled>GPU Finetune (Offline)</option>
+                          <option value="gpu_max" disabled>GPU Max (Offline)</option>
+                          <option value="hybrid" disabled>Hybrid (Offline)</option>
+                        </select>
+                      </div>
+                      <div class="v4-agent-row">
+                        <span class="v4-agent-name">5. Writer Agent</span>
+                        <select class="agent-model-select v4-select" data-agent="writer">
+                          <option value="gemini">Gemini API</option>
+                          <option value="cpu_min" selected>CPU Min</option>
+                          <option value="cpu_max" disabled>CPU Max (Offline)</option>
+                          <option value="gpu_finetune" disabled>GPU Finetune (Offline)</option>
+                          <option value="gpu_max" disabled>GPU Max (Offline)</option>
+                          <option value="hybrid" disabled>Hybrid (Offline)</option>
+                        </select>
+                      </div>
+                    </div>
                   </div>
 
-                  <!-- Ô Điền Link Kaggle Ngrok (Tiêu chí 8) -->
-                  <div class="kaggle-config-box">
-                    <div class="kaggle-label-row">
-                      <label class="config-label">GPU Kaggle Tunnel (Ngrok):</label>
-                      <span class="kaggle-status-badge" id="kaggleStatusBadge">Offline</span>
-                    </div>
-                    <div class="kaggle-input-row">
-                      <input type="text" id="kaggleUrlInput" class="config-input" placeholder="https://xxxx.ngrok-free.app">
-                      <button class="config-save-btn" id="saveKaggleBtn">Lưu</button>
-                    </div>
-                    <div class="config-help">Kết nối cụm GPU Dual T4 trên Kaggle để tăng tốc độ suy luận.</div>
-                  </div>
-
-                  <div class="matrix-divider"></div>
-
-                  
-                  <!-- Tùy chỉnh Vòng Lặp Tự Phản Biện & Đào Sâu (Autonomous Loops) -->
-                  <div class="reflection-loops-box">
-                    <div class="loops-label-row">
-                      <label class="config-label">Vòng lặp Tự Phản Biện &amp; Đào Sâu (Autonomous Loops):</label>
-                      <span class="loops-status-val" id="reflectionLoopsStatus">2 Vòng (Khuyên dùng)</span>
-                    </div>
-                    <div class="loops-btn-group">
-                      <button type="button" class="loop-select-btn" data-loops="1" title="1 vòng lặp: Tốc độ tức thì, phù hợp tra cứu nhanh">1x Nhanh</button>
-                      <button type="button" class="loop-select-btn active" data-loops="2" title="2 vòng lặp: Tự phản biện và truy hồi bù khuyết cân bằng">2x Cân Bằng</button>
-                      <button type="button" class="loop-select-btn" data-loops="3" title="3 vòng lặp: Tự đào sâu chuyên sâu, tối đa hóa độ chính xác">3x Chuyên Sâu</button>
-                    </div>
-                    <div class="config-help">Số vòng Agent tự động rà soát, phát hiện lỗ hổng tri thức và tìm kiếm bổ sung trước khi kết luận.</div>
-                  </div>
-
-                  <div class="matrix-divider"></div>
-
-                  <!-- Ma Trận 5 Agent -->
-                  <div class="agent-matrix-list">
-                    <div class="agent-matrix-row">
-                      <div class="agent-meta">
-                        <div class="agent-name-row">
-                          <span class="agent-name">1. Retrieval Agent</span>
-                          <span class="agent-badge">Tìm kiếm</span>
-                        </div>
-                        <span class="agent-role">Truy hồi tài liệu khoa học</span>
+                  <!-- TAB 2: HẠ TẦNG & NÂNG CAO -->
+                  <div class="v4-card-body v4-hidden" id="v4TabInfra">
+                    <div class="v4-field">
+                      <div class="v4-field-head">
+                        <span>Kaggle Tunnel URL</span>
+                        <span class="kaggle-status-badge v4-status-text" id="kaggleStatusBadge">Offline</span>
                       </div>
-                      <select class="agent-model-select" data-agent="retrieval">
-                        <option value="gemini">Gemini API</option>
-                        <option value="cpu_min" selected>CPU Min</option>
-                        <option value="cpu_max" disabled>CPU Max (Đang tắt)</option>
-                        <option value="gpu_finetune" disabled>GPU Finetune (Chưa kết nối)</option>
-                        <option value="gpu_max" disabled>GPU Max (Chưa kết nối)</option>
-                        <option value="hybrid" disabled>Hybrid (Chưa kết nối)</option>
-                      </select>
-                    </div>
-
-                    <div class="agent-matrix-row">
-                      <div class="agent-meta">
-                        <div class="agent-name-row">
-                          <span class="agent-name">2. Reader Agent</span>
-                          <span class="agent-badge">Đọc hiểu</span>
-                        </div>
-                        <span class="agent-role">Bóc tách cấu trúc &amp; bảng biểu</span>
+                      <div class="v4-input-row">
+                        <input type="text" id="kaggleUrlInput" class="v4-input" placeholder="https://xxxx.trycloudflare.com">
+                        <button type="button" class="v4-btn-save" id="saveKaggleBtn">Lưu</button>
                       </div>
-                      <select class="agent-model-select" data-agent="reader">
-                        <option value="gemini">Gemini API</option>
-                        <option value="cpu_min" selected>CPU Min</option>
-                        <option value="cpu_max" disabled>CPU Max (Đang tắt)</option>
-                        <option value="gpu_finetune" disabled>GPU Finetune (Chưa kết nối)</option>
-                        <option value="gpu_max" disabled>GPU Max (Chưa kết nối)</option>
-                        <option value="hybrid" disabled>Hybrid (Chưa kết nối)</option>
-                      </select>
-                    </div>
-
-                    <div class="agent-matrix-row">
-                      <div class="agent-meta">
-                        <div class="agent-name-row">
-                          <span class="agent-name">3. Summarizer Agent</span>
-                          <span class="agent-badge">Tổng hợp</span>
-                        </div>
-                        <span class="agent-role">Đúc kết luận điểm chuyên sâu</span>
-                      </div>
-                      <select class="agent-model-select" data-agent="summarizer">
-                        <option value="gemini">Gemini API</option>
-                        <option value="cpu_min" selected>CPU Min</option>
-                        <option value="cpu_max" disabled>CPU Max (Đang tắt)</option>
-                        <option value="gpu_finetune" disabled>GPU Finetune (Chưa kết nối)</option>
-                        <option value="gpu_max" disabled>GPU Max (Chưa kết nối)</option>
-                        <option value="hybrid" disabled>Hybrid (Chưa kết nối)</option>
-                      </select>
-                    </div>
-
-                    <div class="agent-matrix-row">
-                      <div class="agent-meta">
-                        <div class="agent-name-row">
-                          <span class="agent-name">4. Fact-Checker Agent</span>
-                          <span class="agent-badge">Đối soát</span>
-                        </div>
-                        <span class="agent-role">Kiểm chứng NLI &amp; chống ảo giác</span>
-                      </div>
-                      <select class="agent-model-select" data-agent="factchecker">
-                        <option value="gemini">Gemini API</option>
-                        <option value="cpu_min" selected>CPU Min</option>
-                        <option value="cpu_max" disabled>CPU Max (Đang tắt)</option>
-                        <option value="gpu_finetune" disabled>GPU Finetune (Chưa kết nối)</option>
-                        <option value="gpu_max" disabled>GPU Max (Chưa kết nối)</option>
-                        <option value="hybrid" disabled>Hybrid (Chưa kết nối)</option>
-                      </select>
-                    </div>
-
-                    <div class="agent-matrix-row">
-                      <div class="agent-meta">
-                        <div class="agent-name-row">
-                          <span class="agent-name">5. Writer Agent</span>
-                          <span class="agent-badge">Biên soạn</span>
-                        </div>
-                        <span class="agent-role">Biên tập báo cáo học thuật</span>
-                      </div>
-                      <select class="agent-model-select" data-agent="writer">
-                        <option value="gemini">Gemini API</option>
-                        <option value="cpu_min" selected>CPU Min</option>
-                        <option value="cpu_max" disabled>CPU Max (Đang tắt)</option>
-                        <option value="gpu_finetune" disabled>GPU Finetune (Chưa kết nối)</option>
-                        <option value="gpu_max" disabled>GPU Max (Chưa kết nối)</option>
-                        <option value="hybrid" disabled>Hybrid (Chưa kết nối)</option>
-                      </select>
                     </div>
                   </div>
+                </div>
+
+                <!-- Menu chuột phải bật/tắt CPU Max -->
+                <div class="v4-ctx-menu" id="cpuMaxContextMenu">
+                  <button type="button" class="v4-ctx-item" id="cpuMaxContextToggleBtn">Bật CPU Max</button>
                 </div>
 
               </div>
@@ -591,9 +547,17 @@
 
   </div>
 
+  <!-- Menu chuột phải chọn 3 mức (Ít / Vừa / Nhiều) cho hiệu ứng nền -->
+  <div class="v4-ctx-menu" id="weatherContextMenu">
+    <button type="button" class="v4-ctx-item" data-weather-level="1">Ít (Chậm)</button>
+    <button type="button" class="v4-ctx-item" data-weather-level="2">Vừa</button>
+    <button type="button" class="v4-ctx-item" data-weather-level="3">Nhiều (Nhanh)</button>
+  </div>
+
   <script src="assets/js/antigravity-bg.js?v=20261107_v1"></script>
   <script src="assets/js/winter-frost.js?v=20261204_v28"></script>
+  <script src="assets/js/bg-effects.js?v=20261206_v2"></script>
   <script src="assets/vendor/pdf.min.js"></script>
-  <script src="assets/js/app.js?v=20261203_v19"></script>
+  <script src="assets/js/app.js?v=20261206_v21"></script>
 </body>
 </html>

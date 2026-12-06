@@ -131,6 +131,7 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                 max_doc_page = max(all_pages) if all_pages else 1
                 min_doc_page = min(all_pages) if all_pages else 1
                 doc_name = os.path.basename(pdf_path) if pdf_path else "tài liệu mục tiêu"
+                doc_name = re.sub(r"^(?:doc|gemini)_[a-f0-9]+_", "", doc_name)
 
                 if req_page > max_doc_page or req_page < min_doc_page:
                     out_of_bounds_msg = (
@@ -146,14 +147,9 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                         "answer_status": "NOT_FOUND_IN_DOCUMENT",
                         "answer": out_of_bounds_msg,
                         "final_report": (
-                            f"# Báo cáo Thẩm định Học thuật (Academic Audit Report)\n\n"
-                            f"> **Trạng thái Thẩm định:** [`OUT_OF_BOUNDS_PAGE` | `HONEST_REFUSAL`]\n\n"
-                            f"### 1. Tóm tắt Kết luận\n"
+                            f"Tôi không thể trả lời yêu cầu *\"{query}\"* vì số trang bạn đề cập nằm ngoài phạm vi của tài liệu đang chọn.\n\n"
                             f"{out_of_bounds_msg}\n\n"
-                            f"### 2. Chi tiết Thẩm định\n"
-                            f"- **Yêu cầu đối chiếu:** *\"{query}\"*\n"
-                            f"- **Kết luận xác minh:** Số trang yêu cầu ({req_page}) nằm ngoài phạm vi số trang thực tế của tài liệu mục tiêu ({min_doc_page}..{max_doc_page}). "
-                            f"Hệ thống từ chối tạo sinh nội dung suy đoán để tuân thủ nghiêm ngặt chính sách bảo vệ trung thực học thuật (Zero-Hallucination Policy).\n"
+                            f"Bạn có thể kiểm tra lại số trang hoặc hỏi lại không giới hạn trang để tôi tìm trên toàn bộ tài liệu."
                         ),
                         "sub_queries": sub_queries,
                         "required_entities": required_entities,
@@ -167,6 +163,20 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
 
         active_pool = pdf_chunks if pdf_chunks else self.corpus_docs
 
+        # Expand compound queries (split on '?' / ';' / ' và ') and normalize subscript tokens (d_k -> dk)
+        if len(sub_queries) <= 1:
+            clauses = [c.strip() for c in re.split(r"[?;]+|\s+và\s+", query or "", flags=re.IGNORECASE) if len(c.strip()) >= 8]
+            if len(clauses) >= 2:
+                for cl in clauses[:3]:
+                    if cl not in sub_queries:
+                        sub_queries.append(cl)
+        norm_subs = list(sub_queries)
+        for sq in sub_queries:
+            no_sub = re.sub(r"\b([A-Za-z])_([A-Za-z0-9]+)\b", r"\1\2", sq)
+            if no_sub != sq and no_sub not in norm_subs:
+                norm_subs.append(no_sub)
+        sub_queries = norm_subs[:5]
+
         # 3-4. Multi-query hybrid search over FTS5 + BM25 + RRF
         fused_docs = execute_lexical_rrf_search(
             active_fts,
@@ -175,10 +185,30 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
             top_k=top_k,
             rrf_top_n=None,
             rrf_k=60,
-            max_queries=4,
+            max_queries=5,
             empty_fallback_pool=active_pool,
             empty_fallback_limit=top_k,
         )
+
+        # Guarantee per-clause coverage when query has multiple sub-queries
+        clause_hits: list[dict[str, Any]] = []
+        if len(sub_queries) >= 2 and active_fts is not None:
+            top_k = max(top_k, 14)
+            seen_fused_ids = {d.get("id") for d in fused_docs if isinstance(d, dict)}
+            for sq in sub_queries:
+                try:
+                    hits = active_fts.search(sq, top_k=3) or []
+                    if not hits and active_bm25 is not None:
+                        hits = active_bm25.search(sq, top_k=3) or []
+                    for h_doc in hits[:2]:
+                        hid = h_doc.get("id")
+                        if hid:
+                            clause_hits.append(h_doc)
+                            if hid not in seen_fused_ids:
+                                fused_docs.append(h_doc)
+                                seen_fused_ids.add(hid)
+                except Exception:
+                    pass
 
         # 4.1 Explicit Target Page Boost:
         # If the query targets a specific valid page (e.g. trang 12), ensure that page's chunks are at position #1!
@@ -232,7 +262,13 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                     reranked_data = rerank_resp.json()
                     ranked_indices = reranked_data.get("ranked_indices", [])
                     if ranked_indices:
-                        fused_docs = [fused_docs[i] for i in ranked_indices if i < len(fused_docs)]
+                        reranked = [fused_docs[i] for i in ranked_indices if i < len(fused_docs)]
+                        reranked_ids = {d.get("id") for d in reranked if isinstance(d, dict)}
+                        for ch in clause_hits:
+                            if ch.get("id") not in reranked_ids:
+                                reranked.append(ch)
+                                reranked_ids.add(ch.get("id"))
+                        fused_docs = reranked
                         self.logger.info(f"[GPU Finetune Retrieval] Re-ordered top-{len(fused_docs)} with Fine-Tuned BGE-Reranker-Large")
             except Exception as e:
                 self.logger.debug(f"[GPU Finetune Retrieval] Remote reranker skipped ({e}), maintaining RRF order.")

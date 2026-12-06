@@ -37,7 +37,7 @@ class GPUFinetuneReaderAgent(BaseAgent):
 
         document_schema: dict[str, Any] = {}
         # 1. Build SourceUnits from retrieved chunks via shared Reader core
-        source_units, pages_covered, curr_offset = build_source_units_from_chunks(retrieved_docs, limit=10)
+        source_units, pages_covered, curr_offset = build_source_units_from_chunks(retrieved_docs, limit=14)
 
         # 2. LayoutLMv3 Document Layout Analysis
         extracted_tables = []
@@ -58,15 +58,21 @@ class GPUFinetuneReaderAgent(BaseAgent):
                 except Exception as e:
                     self.logger.debug(f"[GPU Finetune Reader] Remote layout worker skipped ({e}), falling back to local extractor.")
 
-            # Fallback local table extraction if remote returned empty
+            # Fallback local table extraction across retrieved pages (prioritize pages mentioning Table/Bảng)
             if not extracted_tables:
-                for p in sorted(pages_covered)[:2]:
+                table_hint_pages = [
+                    int(u.get("page_no") or u.get("page") or 1)
+                    for u in source_units
+                    if isinstance(u, dict) and any(k in str(u.get("text") or "").lower() for k in ("table", "bảng", "bleu"))
+                ]
+                ordered_pages = list(dict.fromkeys(table_hint_pages + sorted(pages_covered)))
+                for p in ordered_pages[:6]:
                     tbl = extract_table_or_equations_tool(pdf_path, p)
                     if tbl and tbl.strip() and "|" in tbl and not tbl.strip().startswith("Không phát hiện"):
                         extracted_tables.append((p, tbl.strip()))
 
         # 3. Augment source units with extracted tables if any
-        for t_idx, item in enumerate(extracted_tables[:2]):
+        for t_idx, item in enumerate(extracted_tables[:4]):
             if isinstance(item, tuple):
                 tbl_p, tbl_str = item
             else:
