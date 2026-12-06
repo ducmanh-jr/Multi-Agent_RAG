@@ -4,10 +4,12 @@ on:
   push:
     branches:
       - main
+      - develop
       - tatmanh
   pull_request:
     branches:
       - main
+      - develop
       - tatmanh
   workflow_dispatch:
 

@@ -765,13 +765,20 @@ def dispatch_next_node(
     """
     node = (completed_node or "").strip()
     effective_sup_mode = str(supervisor_mode or state.get("supervisor_mode") or "pipeline").strip().lower()
-    if effective_sup_mode == "hub":
+    if effective_sup_mode in {"hub", "hybrid_p2p"}:
         if not node:
             return "orchestrator_router"
         if node == "supervisor_node":
             return route_from_supervisor_hub(state)
         if node in {"escalation_node", END, "__end__"}:
             return END
+        if effective_sup_mode == "hybrid_p2p" and node in {"reader_node", "summarizer_node", "fact_checker_node", "writer_node"}:
+            p2p = state.get("peer_negotiation_outcome")
+            if isinstance(p2p, dict) and p2p.get("status") == "accepted":
+                sender_node = f"{p2p.get('sender')}_node"
+                rec_role = str(p2p.get("recipient") or "").strip()
+                if sender_node == node and rec_role in {"retrieval", "summarizer"}:
+                    return f"{rec_role}_node"
         if node in _HUB_RETURN_TO_SUPERVISOR_NODES:
             return "supervisor_node"
         return "orchestrator_router"
@@ -884,12 +891,15 @@ def build_research_rag_graph(
     comparison_plan: bool = False,
     planner_llm_fn: Optional[Callable[[str], Any]] = None,
     arbiter_llm_fn: Optional[Callable[[str], Any]] = None,
+    specialist_planner_fn: Optional[Callable[..., Any]] = None,
+    enable_specialist_llm_planner: Optional[bool] = None,
+    enable_peer_negotiation: Optional[bool] = None,
     start_at_node: Optional[str] = None,
     enable_reader_handoff: bool = True,
     supervisor_mode: Optional[str] = None,
     disabled_agent_handoffs: Optional[list[str]] = None,
 ):
-    """Build a run-local team supporting both `hub` (default Hub-and-Spoke) and `pipeline` (legacy baseline) modes."""
+    """Build a run-local team supporting `hub` (default Hub-and-Spoke), `hybrid_p2p` (bounded P2P + Hub), and `pipeline` (baseline)."""
     resolved_par_policy = resolve_parallel_policy(parallel_retrieval, parallel_policy)
     effective_parallel_enabled = resolved_par_policy != ParallelPolicy.DISABLED
     run_config = run_config or RunConfig.capture()
@@ -898,7 +908,15 @@ def build_research_rag_graph(
         if supervisor_mode is not None
         else (getattr(run_config, "SUPERVISOR_MODE", "hub") or "hub")
     ).strip().lower()
+    if effective_supervisor_mode not in {"hub", "hybrid_p2p", "pipeline"}:
+        effective_supervisor_mode = "hub"
+    p2p_enabled = (effective_supervisor_mode == "hybrid_p2p") or bool(enable_peer_negotiation)
     hub_mode = effective_supervisor_mode != "pipeline"
+    effective_llm_planner_enabled = (
+        bool(enable_specialist_llm_planner)
+        if enable_specialist_llm_planner is not None
+        else bool(getattr(run_config, "ENABLE_SPECIALIST_LLM_PLANNER", True))
+    )
     graph_disabled_handoffs = [
         str(r).strip().lower()
         for r in (disabled_agent_handoffs or [])
@@ -1042,6 +1060,26 @@ def build_research_rag_graph(
             return AgentTask.from_dict(pending[0])
         return None
 
+    def _resolve_role_planner_fn(role: str) -> Callable[[str], Any] | None:
+        if specialist_planner_fn is not None:
+            try:
+                sig_p = inspect.signature(specialist_planner_fn).parameters
+                if len(sig_p) >= 2:
+                    return partial(specialist_planner_fn, role)
+            except (TypeError, ValueError):
+                pass
+            return specialist_planner_fn
+        if effective_llm_planner_enabled:
+            from core.agent_decisions import make_role_specialist_planner_fn
+
+            role_mode = agent_modes.get(role) or mode or getattr(run_config, "EXECUTION_MODE", "cpu_min")
+            return make_role_specialist_planner_fn(
+                role,
+                mode=role_mode,
+                enable_llm_planner=effective_llm_planner_enabled,
+            )
+        return None
+
     def _attach_protocol_envelope(
         role: str,
         state: AgentState,
@@ -1062,7 +1100,13 @@ def build_research_rag_graph(
         decision = (
             explicit_decision
             if explicit_decision is not None
-            else decide_for_role(role, merged_for_decide, update, task.to_dict() if task else None)
+            else decide_for_role(
+                role,
+                merged_for_decide,
+                update,
+                task.to_dict() if task else None,
+                specialist_planner_fn=_resolve_role_planner_fn(role),
+            )
         )
         round_idx = int(update.get("retry_count") if update.get("retry_count") is not None else (state.get("retry_count") or 0))
         dec_dict = normalize_decision_dict(
@@ -1114,7 +1158,68 @@ def build_research_rag_graph(
             **update,
             "last_result": result_obj.to_dict(),
             "agent_messages": existing_msgs,
+            "peer_negotiation_outcome": None,
         }
+
+        # Phase 5C: Bounded Peer-to-Peer Negotiation (`hybrid_p2p` / `enable_peer_negotiation`)
+        target_agent = str(dec_dict.get("target_agent") or "").strip().lower()
+        dec_action = str(dec_dict.get("action") or "proceed").strip()
+        if (
+            p2p_enabled
+            and hub_mode
+            and role in {"reader", "summarizer", "fact_checker", "writer"}
+            and dec_action not in {"proceed", "escalate_or_finalize", ""}
+            and target_agent in {"retrieval", "summarizer"}
+        ):
+            from core.peer_negotiation import negotiate_peer_handoff
+
+            raw_focus = (dec_dict.get("parameters") or {}).get("focus") if isinstance(dec_dict.get("parameters"), dict) else ()
+            focus_tuple = tuple(str(f) for f in (raw_focus or ()) if str(f).strip())
+            p2p_outcome = negotiate_peer_handoff(
+                role,
+                target_agent,
+                state,
+                update,
+                reason=str(dec_dict.get("reason") or dec_action),
+                focus=focus_tuple,
+            )
+            if p2p_outcome is not None:
+                p2p_trace = list(wrapped.get("reasoning_trace") or [])
+                p2p_trace.extend(p2p_outcome.trace_events)
+                wrapped["agent_messages"] = [*existing_msgs, *p2p_outcome.agent_messages]
+                wrapped["peer_negotiation_outcome"] = p2p_outcome.to_dict()
+                if p2p_outcome.status == "accepted":
+                    next_retry = int(state.get("retry_count") or 0) + 1
+                    wrapped["retry_count"] = next_retry
+                    wrapped["peer_negotiation_rounds"] = int(state.get("peer_negotiation_rounds") or 0) + 1
+                    if p2p_outcome.agreed_focus:
+                        wrapped["sub_queries"] = list(p2p_outcome.agreed_focus)
+                    elif p2p_outcome.agreed_query:
+                        wrapped["sub_queries"] = [p2p_outcome.agreed_query]
+                    if role in {"summarizer", "fact_checker", "writer"}:
+                        wrapped["draft_revision_needed"] = True
+                    p2p_trace.append({
+                        "action": "peer_handoff_executed",
+                        "agent": role,
+                        "sender": role,
+                        "recipient": target_agent,
+                        "offer_id": p2p_outcome.offer.offer_id,
+                        "signature": p2p_outcome.offer.signature(),
+                        "agreed_query": p2p_outcome.agreed_query,
+                        "candidate_pages": list(p2p_outcome.candidate_pages),
+                        "retry_count": next_retry,
+                    })
+                    p2p_trace.append({
+                        "action": "agent_handoff",
+                        "sender": role,
+                        "recipient": target_agent,
+                        "reason": f"peer_accepted:{p2p_outcome.offer.offer_id}",
+                        "focus": list(p2p_outcome.agreed_focus or (p2p_outcome.agreed_query,)),
+                        "signature": p2p_outcome.offer.signature(),
+                        "retry_count": next_retry,
+                        "peer_direct": True,
+                    })
+                wrapped["reasoning_trace"] = p2p_trace
         if role == "scout" and isinstance(wrapped.get("reasoning_trace"), list):
             state_run_id = str(state.get("run_id") or "").strip() or None
             stamped_trace: list[Any] = []
@@ -1521,7 +1626,7 @@ def build_research_rag_graph(
                 outcome_status = "draft_revised" if (update.get("answer") or "").strip() else "draft_empty"
             elif role == "fact_checker":
                 outcome_status = str(update.get("fact_check_label") or "evaluated")
-            trace.append({
+            outcome_payload: dict[str, Any] = {
                 "action": "handoff_outcome_recorded",
                 "agent": role,
                 "sender": request["sender"],
@@ -1530,7 +1635,47 @@ def build_research_rag_graph(
                 "decision_id": request.get("decision_id"),
                 "task_id": request.get("task_id"),
                 "outcome_status": outcome_status,
-            })
+            }
+            if role in {"retrieval", "reader"}:
+                prev_items = state.get("retrieved_docs") or [] if role == "retrieval" else (state.get("source_units") or [])
+                next_items = update.get("retrieved_docs") or [] if role == "retrieval" else (update.get("source_units") or [])
+                prev_ids = {str(x.get("id") or "") for x in prev_items if isinstance(x, dict) and x.get("id")}
+                prev_docs = {str(x.get("doc_id") or "") for x in prev_items if isinstance(x, dict) and x.get("doc_id")}
+                prev_pages = {
+                    (str(x.get("doc_id") or ""), int(x.get("page_no") or 1))
+                    for x in prev_items
+                    if isinstance(x, dict)
+                }
+                new_items = [x for x in next_items if isinstance(x, dict) and str(x.get("id") or "") not in prev_ids]
+                added_docs = sorted({str(x.get("doc_id") or "") for x in new_items if x.get("doc_id") and str(x.get("doc_id")) not in prev_docs})
+                added_pages = sorted({
+                    f"{x.get('doc_id')}:p{int(x.get('page_no') or 1)}"
+                    for x in new_items
+                    if (str(x.get("doc_id") or ""), int(x.get("page_no") or 1)) not in prev_pages
+                })
+                added_tables = sum(1 for x in new_items if str(x.get("unit_type") or "").lower() == "table")
+                resolved_attrs: list[str] = []
+                prev_gaps = [g for g in (state.get("evidence_gaps") or []) if isinstance(g, dict)]
+                missing_attr_keys = [
+                    a for g in prev_gaps for a in (g.get("missing_attributes") or [])
+                    if isinstance(a, str)
+                ]
+                if missing_attr_keys and new_items:
+                    from core.answerability import ATTRIBUTE_RULE_MAP, _collect_text_blob, _matches_any_pattern
+
+                    nl, nun = _collect_text_blob([], new_items)
+                    for akey in dict.fromkeys(missing_attr_keys):
+                        arule = ATTRIBUTE_RULE_MAP.get(akey)
+                        if arule and _matches_any_pattern(arule.evidence_patterns, nl, nun):
+                            resolved_attrs.append(akey)
+                outcome_payload["evidence_gain"] = {
+                    "new_items_count": len(new_items),
+                    "added_doc_ids": added_docs,
+                    "added_pages": added_pages,
+                    "added_table_units": added_tables,
+                    "resolved_missing_attributes": resolved_attrs,
+                }
+            trace.append(outcome_payload)
 
         if role == "reader":
             schema = {
@@ -1630,7 +1775,13 @@ def build_research_rag_graph(
 
         # Every specialist computes its own mandatory `AgentDecision` via `decide_for_role`.
         role_decision = (
-            decide_for_role(role, reviewed_snapshot, update, task.to_dict() if task else None)
+            decide_for_role(
+                role,
+                reviewed_snapshot,
+                update,
+                task.to_dict() if task else None,
+                specialist_planner_fn=_resolve_role_planner_fn(role),
+            )
             if not visual
             else None
         )
@@ -1803,7 +1954,13 @@ def build_research_rag_graph(
         else:
             result["confidence"] = legacy_confidence_from_status(result.get("verification_status"))
 
-        writer_decision = decide_for_role("writer", state, result, task.to_dict() if task else None)
+        writer_decision = decide_for_role(
+            "writer",
+            state,
+            result,
+            task.to_dict() if task else None,
+            specialist_planner_fn=_resolve_role_planner_fn("writer"),
+        )
         if use_inline_handoff:
             raw_proposal = (
                 result.get("agent_decision")
@@ -2556,8 +2713,44 @@ def build_research_rag_graph(
             hub_targets.append("comparison_review_node")
         workflow.add_edge("orchestrator_router", "supervisor_node")
         workflow.add_conditional_edges("supervisor_node", route_from_supervisor_hub, hub_targets)
-        for specialist_node in _HUB_SPECIALIST_RETURN_NODES:
-            workflow.add_edge(specialist_node, "supervisor_node")
+        if p2p_enabled:
+            # Phase 5C: Bounded Peer-to-Peer Direct Handoff Edges (`hybrid_p2p`)
+            # Accepted peer offers transition directly between authorized specialist pairs without
+            # going through SupervisorHub; rejected or budget-capped offers escalate back to Hub.
+            _p2p_edges: dict[str, list[str]] = {
+                "reader_node": ["retrieval_node", "supervisor_node"],
+                "summarizer_node": ["retrieval_node", "supervisor_node"],
+                "fact_checker_node": ["retrieval_node", "supervisor_node"],
+                "writer_node": ["summarizer_node", "supervisor_node"],
+            }
+
+            def _make_p2p_router(source_node: str, allowed_targets: list[str]):
+                expected_sender = source_node.replace("_node", "")
+
+                def _route_peer(st: AgentState) -> str:
+                    p2p = st.get("peer_negotiation_outcome")
+                    if isinstance(p2p, dict) and p2p.get("status") == "accepted":
+                        if str(p2p.get("sender") or "") == expected_sender:
+                            dest = f"{p2p.get('recipient')}_node"
+                            if dest in allowed_targets:
+                                return dest
+                    return "supervisor_node"
+
+                return _route_peer
+
+            for specialist_node in _HUB_SPECIALIST_RETURN_NODES:
+                if specialist_node in _p2p_edges:
+                    targets_for_node = _p2p_edges[specialist_node]
+                    workflow.add_conditional_edges(
+                        specialist_node,
+                        _make_p2p_router(specialist_node, targets_for_node),
+                        targets_for_node,
+                    )
+                else:
+                    workflow.add_edge(specialist_node, "supervisor_node")
+        else:
+            for specialist_node in _HUB_SPECIALIST_RETURN_NODES:
+                workflow.add_edge(specialist_node, "supervisor_node")
         if comparison_enabled:
             workflow.add_edge("comparison_review_node", "supervisor_node")
         workflow.add_edge("escalation_node", END)

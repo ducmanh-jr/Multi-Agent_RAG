@@ -904,6 +904,12 @@ def build_policy_driven_task_proposal(
                 continue
             aspect = str(gap.get("missing_aspect") or sq).strip()
             target_doc = str(gap.get("target_doc_id") or gap.get("source_path") or "").strip() or None
+            gap_meta = {**prop_meta_base, "gap_index": idx}
+            if gap.get("gap_type"):
+                gap_meta["gap_type"] = str(gap["gap_type"])
+            for g_key in ("missing_attributes", "missing_units", "missing_conditions"):
+                if gap.get(g_key):
+                    gap_meta[g_key] = list(gap[g_key])
             proposed.append(
                 ProposedSubTask(
                     objective=f"Retrieve missing evidence for gap: {aspect[:180]}",
@@ -913,7 +919,7 @@ def build_policy_driven_task_proposal(
                     priority=max(1, 10 - idx),
                     budget_cost=1,
                     deadline_seconds=60.0,
-                    metadata={**prop_meta_base, "gap_index": idx},
+                    metadata=gap_meta,
                 )
             )
         if not proposed and decision.focus:
@@ -1029,6 +1035,52 @@ def build_llm_assisted_task_proposal(
         )
     except Exception:
         return None
+
+
+def make_role_specialist_planner_fn(
+    role: str,
+    *,
+    mode: str | None = None,
+    enable_llm_planner: bool = True,
+) -> Callable[[str], Any] | None:
+    """
+    Build a role-owned Tier-2 LLM specialist planner callback for LLM-backed execution modes.
+    Returns None on deterministic `cpu_min` mode or when explicitly disabled so offline CI remains
+    100% deterministic with zero LLM calls.
+    """
+    if not enable_llm_planner:
+        return None
+    norm_mode = str(mode or "").strip().lower()
+    if norm_mode in {"cpu_min", "deterministic", "extractive"}:
+        return None
+    clean_role = str(role or "").strip().lower()
+    allowed = sorted(ROLE_DECISION_TARGETS.get(clean_role, set()))
+    if not allowed:
+        return None
+
+    def _plan_with_llm(context_json: str) -> Any:
+        from contextlib import nullcontext
+        from core.config import agent_inference_mode
+        from utils.llm_client import llm_client
+
+        system_prompt = (
+            f"You are the autonomous task planner inside the '{clean_role}' specialist agent of a Multi-Agent RAG system. "
+            f"Given the structured issue context, propose 1 to 3 concrete subtasks targeting ONLY allowed roles {allowed}. "
+            "Respond strictly with JSON: {\"objective\": str, \"expected_output\": str, \"confidence\": float, "
+            "\"reason\": str, \"proposed_tasks\": [{\"objective\": str, \"target_role\": str, \"target_query\": str, "
+            "\"target_doc_id\": str|null, \"priority\": int}]}. Never invent URLs or documents outside document_scope."
+        )
+        ctx = agent_inference_mode(norm_mode) if norm_mode else nullcontext()
+        with ctx:
+            return llm_client.generate_json(
+                prompt=f"Context:\n{context_json}\n\nReturn JSON TaskProposal:",
+                system_instruction=system_prompt,
+                agent=clean_role,
+                max_tokens=320,
+                temperature=0.0,
+            )
+
+    return _plan_with_llm
 
 
 def decide_for_role(

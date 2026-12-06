@@ -844,6 +844,34 @@ class TaskProposalValidationResult:
         }
 
 
+FORBIDDEN_EXTRA_STATE_KEYS: frozenset[str] = frozenset({
+    "committed_task_commits",
+    "agent_messages",
+    "reasoning_trace",
+    "task_proposals",
+    "last_result",
+    "final_report",
+    "written_report_data",
+    "thinking_trace",
+    "handoff_budgets",
+    "handoff_budget_limits",
+    "token_usage",
+    "hub_token_budget",
+    "disabled_agent_handoffs",
+    "planner_llm_fn",
+    "specialist_planner_fn",
+})
+
+ALLOWED_EXTRA_STATE_KEYS_BY_ROLE: dict[str, frozenset[str]] = {
+    "scout": frozenset({"sub_queries", "evidence_gaps"}),
+    "retrieval": frozenset({"retrieved_docs", "chat_history", "enable_reader_handoff"}),
+    "reader": frozenset({"evidence_gaps", "seen_chunks", "top_k"}),
+    "summarizer": frozenset({"retrieved_docs", "rejected_claims", "evidence_gaps", "chat_history"}),
+    "fact_checker": frozenset({"retrieved_docs", "sub_queries", "document_schema"}),
+    "writer": frozenset({"sub_queries", "evidence_gaps", "unverified_claims"}),
+}
+
+
 def validate_task_proposal(
     proposal: TaskProposal | Mapping[str, Any],
     *,
@@ -906,6 +934,20 @@ def validate_task_proposal(
             err = f"duplicate_subtask_content:{st.subtask_id}"
         elif st.subtask_id in st.depends_on_success or st.subtask_id in st.depends_on_terminal:
             err = f"self_dependency:{st.subtask_id}"
+        else:
+            raw_extra = (st.metadata or {}).get("extra_state_keys")
+            if raw_extra is not None:
+                if not isinstance(raw_extra, (list, tuple, set, frozenset)):
+                    err = f"invalid_extra_state_keys_type:{st.subtask_id}"
+                else:
+                    req_keys = {str(k).strip() for k in raw_extra if str(k).strip()}
+                    role_extra_allow = ALLOWED_EXTRA_STATE_KEYS_BY_ROLE.get(st.target_role, frozenset())
+                    forbidden_hits = sorted(req_keys & FORBIDDEN_EXTRA_STATE_KEYS)
+                    disallowed_hits = sorted((req_keys - role_extra_allow) - FORBIDDEN_EXTRA_STATE_KEYS)
+                    if forbidden_hits:
+                        err = f"forbidden_extra_state_keys:{','.join(forbidden_hits)}"
+                    elif disallowed_hits:
+                        err = f"unauthorized_extra_state_keys:{st.target_role}:{','.join(disallowed_hits)}"
 
         if err:
             rejected_tasks.append({"subtask_id": st.subtask_id, "reason": err})

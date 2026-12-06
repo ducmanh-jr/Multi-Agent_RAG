@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import inspect
 import os
+import re
 import time
 import uuid
 from contextlib import aclosing
@@ -33,8 +34,13 @@ from core.schemas import (
 )
 from core.supervisor import supervisor_planner
 from core.task_scheduler import ParallelPolicy, ScheduleTimeoutError, resolve_parallel_policy, should_enable_parallel_dispatch
-from core.token_usage import RunTokenLedger, capture_token_usage
-from core.worker_observations import capture_worker_observations, drain_worker_observations
+from core.token_usage import RunTokenLedger, TOKEN_USAGE_ACTION, capture_token_usage
+from core.worker_observations import (
+    PROVIDER_INFERENCE_ACTION,
+    WORKER_INFERENCE_ACTION,
+    capture_worker_observations,
+    drain_worker_observations,
+)
 from utils.language import localized_status_message, resolve_language_bundle
 from utils.logger import logger
 
@@ -77,6 +83,9 @@ CHECKPOINT_STATE_KEYS = (
     "committed_task_commits",
     "task_proposals",
     "supervisor_mode",
+    "workflow_plan",
+    "peer_negotiation_rounds",
+    "peer_negotiation_outcome",
     "enable_retrieval_strategy_switch",
     "pending_tasks",
     "last_result",
@@ -330,6 +339,32 @@ def _match_source_catalog_id(raw_doc: Any, sources: list[dict[str, Any]]) -> str
     return sources[0]["id"] if len(sources) == 1 else None
 
 
+_LIVE_RUNNING_HEADER_RE = re.compile(
+    r"^\s*(?:"
+    r"TẠ\s*P\s*CHÍ[^\n]{0,80}(?:\n+|\s{2,})|"
+    r"TẠP\s+CHÍ\s+(?:NGHIÊN\s+CỨU\s+Y\s+HỌC|KHOA\s+HỌC[^\n]{0,60})(?:\n+|\s+)|"
+    r"TCNCYH\s+\d+[^\n]{0,40}(?:\n+|\s+)|"
+    r"Published\s+as\s+a\s+conference\s+paper[^\n]{0,80}(?:\n+|\s+)|"
+    r"Preprint\.?\s+Under\s+review\.?(?:\n+|\s+)|"
+    r"arXiv:\d{4}\.\d+(?:v\d+)?(?:\s*\[[^\]]+\])?(?:\s+\d{1,2}\s+\w+\s+\d{4})?(?:\n+|\s+)|"
+    r"Proceedings\s+of\s+the\s+[^\n]{0,90}(?:\n+|\s{2,})|"
+    r"IEEE\s+TRANSACTIONS\s+ON\s+[^\n]{0,90}(?:\n+|\s{2,})|"
+    r"(?:ISSN|DOI)\s*[:.]\s*\S+(?:\n+|\s+)"
+    r")+",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_live_quote(raw_text: Any, *, max_chars: int = 240) -> str:
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return ""
+    stripped = _LIVE_RUNNING_HEADER_RE.sub("", txt).strip()
+    if len(stripped) >= 24:
+        txt = stripped
+    return " ".join(txt.split())[:max_chars]
+
+
 def _extract_live_pdf_targets(
     state: dict[str, Any],
     output: dict[str, Any],
@@ -362,7 +397,8 @@ def _extract_live_pdf_targets(
             continue
         if page < 1:
             continue
-        quote = " ".join(str(item.get("quote") or item.get("text") or item.get("content") or "").split())[:200]
+        raw_q = item.get("quote") or item.get("text") or item.get("content") or ""
+        quote = _sanitize_live_quote(raw_q, max_chars=320 if is_cited else 240)
         doc_ref = item.get("source_path") or item.get("doc_id") or item.get("document_id") or item.get("title") or ""
         cat_id = _match_source_catalog_id(doc_ref, sources)
         sig = (page, str(cat_id or doc_ref), quote[:48])
@@ -375,7 +411,11 @@ def _extract_live_pdf_targets(
             try:
                 nums = [round(float(raw_bbox[i]), 2) for i in range(4)]
                 if nums[2] > nums[0] and nums[3] > nums[1]:
-                    bbox = nums
+                    h = nums[3] - nums[1]
+                    is_norm = max(abs(v) for v in nums) <= 1.5
+                    # Reject giant full-page chunk bboxes so frontend never paints an entire page!
+                    if (is_norm and h <= 0.36) or (not is_norm and h <= 300.0):
+                        bbox = nums
             except (TypeError, ValueError):
                 bbox = None
         targets.append({
@@ -740,14 +780,13 @@ class ResearchRunService:
         )
         scout_enabled = request.auto_scout and not sources and not has_checkpoint_evidence
         waiting = not sources and not scout_enabled and not has_checkpoint_evidence
+        raw_sup_mode = str(
+            request.supervisor_mode
+            if request.supervisor_mode is not None
+            else getattr(request.config, "SUPERVISOR_MODE", "hub")
+        ).strip().lower()
         effective_supervisor_mode = (
-            "pipeline"
-            if str(
-                request.supervisor_mode
-                if request.supervisor_mode is not None
-                else getattr(request.config, "SUPERVISOR_MODE", "hub")
-            ).strip().lower() == "pipeline"
-            else "hub"
+            raw_sup_mode if raw_sup_mode in {"pipeline", "hub", "hybrid_p2p"} else "hub"
         )
         resolved_parallel_policy = resolve_parallel_policy(request.parallel_retrieval, request.parallel_policy)
         initial_independent_count = max(
@@ -854,19 +893,19 @@ class ResearchRunService:
         execution: _ComparisonExecution | None,
         ledger: RunTokenLedger,
     ) -> ResearchResult:
+        run_started_monotonic = time.monotonic()
         paths = [source["path"] for source in sources]
         lang_bundle = resolve_language_bundle(
             request.query,
             explicit_answer_language=request.answer_language,
         )
+        raw_sup_mode = str(
+            request.supervisor_mode
+            if request.supervisor_mode is not None
+            else getattr(request.config, "SUPERVISOR_MODE", "hub")
+        ).strip().lower()
         effective_supervisor_mode = (
-            "pipeline"
-            if str(
-                request.supervisor_mode
-                if request.supervisor_mode is not None
-                else getattr(request.config, "SUPERVISOR_MODE", "hub")
-            ).strip().lower() == "pipeline"
-            else "hub"
+            raw_sup_mode if raw_sup_mode in {"pipeline", "hub", "hybrid_p2p"} else "hub"
         )
         state: dict[str, Any] = {
             "run_id": run_id,
@@ -1159,10 +1198,37 @@ class ResearchRunService:
                             verification_error=state.get("verification_error"),
                         )
                         final_v_status = v_st_enum.value
+                def _count_real_llm_calls(trace_items: list[dict[str, Any]]) -> int:
+                    tok_calls = sum(1 for ev in trace_items if isinstance(ev, dict) and ev.get("action") == TOKEN_USAGE_ACTION)
+                    if tok_calls > 0:
+                        return tok_calls
+                    prov_calls = sum(
+                        1 for ev in trace_items
+                        if isinstance(ev, dict) and ev.get("action") in {PROVIDER_INFERENCE_ACTION, WORKER_INFERENCE_ACTION}
+                    )
+                    return prov_calls
+
+                def _count_real_rounds(trace_items: list[dict[str, Any]], st_obj: dict[str, Any]) -> int:
+                    max_r = int(st_obj.get("retry_count") or 0) + 1
+                    for ev in trace_items:
+                        if isinstance(ev, dict) and ev.get("action") not in {
+                            RUN_MANIFEST_ACTION, WORKER_INFERENCE_ACTION, TOKEN_USAGE_ACTION, PROVIDER_INFERENCE_ACTION, "run_outcome",
+                        }:
+                            rc = ev.get("retry_count")
+                            if isinstance(rc, int) and rc >= 0:
+                                max_r = max(max_r, rc + 1)
+                    return max_r
+
+                observed_elapsed_ms = max(0, int(round((time.monotonic() - run_started_monotonic) * 1000)))
+                observed_llm_calls = _count_real_llm_calls(traces)
+                observed_rounds = _count_real_rounds(traces, state)
                 outcome_event: dict[str, Any] = {
                     "action": "run_outcome",
                     "verification_status": final_v_status,
                     "verification_summary": final_v_summary,
+                    "llm_calls": observed_llm_calls,
+                    "rounds": observed_rounds,
+                    "elapsed_ms": observed_elapsed_ms,
                 }
                 if final_ans_status:
                     outcome_event["answer_status"] = final_ans_status
@@ -1188,6 +1254,19 @@ class ResearchRunService:
         except Exception as exc:
             traces.extend(drain_worker_observations())
             traces.extend(ledger.drain())
+            fail_elapsed_ms = max(0, int(round((time.monotonic() - run_started_monotonic) * 1000)))
+            fail_llm_calls = sum(1 for ev in traces if isinstance(ev, dict) and ev.get("action") == TOKEN_USAGE_ACTION) or sum(
+                1 for ev in traces
+                if isinstance(ev, dict) and ev.get("action") in {PROVIDER_INFERENCE_ACTION, WORKER_INFERENCE_ACTION}
+            )
+            fail_rounds = max(
+                [int(state.get("retry_count") or 0) + 1]
+                + [
+                    int(ev.get("retry_count") or 0) + 1
+                    for ev in traces
+                    if isinstance(ev, dict) and isinstance(ev.get("retry_count"), int)
+                ]
+            )
             if budget_stop := ledger.stop_status:
                 traces = [
                     event for event in traces
@@ -1205,6 +1284,9 @@ class ResearchRunService:
                     "answer_status": budget_stop,
                     "verification_status": v_fail_st.value,
                     "verification_summary": v_fail_sum,
+                    "llm_calls": fail_llm_calls,
+                    "rounds": fail_rounds,
+                    "elapsed_ms": fail_elapsed_ms,
                 })
                 error = budget_stop
             elif execution and (timeout.expired() or isinstance(exc, ScheduleTimeoutError)):
@@ -1224,6 +1306,9 @@ class ResearchRunService:
                     "answer_status": "TIMED_OUT",
                     "verification_status": v_fail_st.value,
                     "verification_summary": v_fail_sum,
+                    "llm_calls": fail_llm_calls,
+                    "rounds": fail_rounds,
+                    "elapsed_ms": fail_elapsed_ms,
                 })
                 error = "Comparison run timed out."
             else:
@@ -1240,6 +1325,9 @@ class ResearchRunService:
                     "answer_status": "VERIFICATION_FAILED",
                     "verification_status": v_fail_st.value,
                     "verification_summary": v_fail_sum,
+                    "llm_calls": fail_llm_calls,
+                    "rounds": fail_rounds,
+                    "elapsed_ms": fail_elapsed_ms,
                 })
             await asyncio.to_thread(
                 db.update_run_result, run_id, status="failed", reasoning_trace=traces, error=error,

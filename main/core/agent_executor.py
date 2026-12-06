@@ -694,7 +694,12 @@ class AgentTaskExecutor:
         role_allow = ROLE_SCOPED_STATE_KEYS.get(role)
         scoped: dict[str, Any] = {}
         if role_allow is not None:
-            allowed_keys = (COMMON_TASK_STATE_KEYS | role_allow | extra_keys) - ORCHESTRATION_STRIP_KEYS
+            from core.agent_protocol import ALLOWED_EXTRA_STATE_KEYS_BY_ROLE
+
+            all_role_keys = set().union(*ROLE_SCOPED_STATE_KEYS.values())
+            other_role_restricted = all_role_keys - role_allow - ALLOWED_EXTRA_STATE_KEYS_BY_ROLE.get(role, frozenset())
+            permitted_extra = extra_keys - ORCHESTRATION_STRIP_KEYS - other_role_restricted
+            allowed_keys = (COMMON_TASK_STATE_KEYS | role_allow | permitted_extra) - ORCHESTRATION_STRIP_KEYS
             for k in allowed_keys:
                 if k not in base_state:
                     continue
@@ -703,9 +708,9 @@ class AgentTaskExecutor:
                 else:
                     scoped[k] = base_state[k]
         else:
-            # Unknown / custom specialist role: still isolate orchestration ledgers cleanly.
+            # Unknown / custom specialist role: strictly isolate orchestration ledgers regardless of extra_state_keys.
             for k, v in base_state.items():
-                if k in ORCHESTRATION_STRIP_KEYS and k not in extra_keys:
+                if k in ORCHESTRATION_STRIP_KEYS:
                     continue
                 scoped[k] = _sanitize_document_schema(v, role) if k == "document_schema" else v
 
@@ -733,7 +738,32 @@ class AgentTaskExecutor:
             raise TaskExecutionValidationError(
                 f"Runner for role {task.role!r} (task {task.task_id!r}) returned {type(raw_output).__name__}, expected dict."
             )
-        return dict(raw_output)
+        out = dict(raw_output)
+        role = str(task.role or "").strip().lower()
+        # Role-aware output contract enforcement
+        _LIST_CONTRACTS: dict[str, tuple[str, ...]] = {
+            "retrieval": ("retrieved_docs",),
+            "reader": ("source_units",),
+            "summarizer": ("claims", "evidence_spans"),
+            "fact_checker": ("verified_claims", "rejected_claims", "evidence_gaps"),
+            "writer": ("verified_claims",),
+        }
+        for key in _LIST_CONTRACTS.get(role, ()):
+            if key in out and out[key] is not None and not isinstance(out[key], list):
+                raise TaskExecutionValidationError(
+                    f"Role {role!r} output field {key!r} must be a list, got {type(out[key]).__name__}."
+                )
+        if role == "fact_checker" and "fact_check_label" in out and out["fact_check_label"] is not None:
+            lbl = str(out["fact_check_label"]).strip().lower()
+            if lbl not in {"support", "supported", "contradict", "contradicted", "not_enough_info", "insufficient", "partial"}:
+                raise TaskExecutionValidationError(
+                    f"Role 'fact_checker' emitted invalid fact_check_label={out['fact_check_label']!r}."
+                )
+        if role == "writer" and "final_report" in out and out["final_report"] is not None and not isinstance(out["final_report"], str):
+            raise TaskExecutionValidationError(
+                f"Role 'writer' output field 'final_report' must be str, got {type(out['final_report']).__name__}."
+            )
+        return out
 
     async def execute_tasks_async(
         self,

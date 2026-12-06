@@ -198,7 +198,12 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   const pdfAgentOverlay = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.createPdfAgentOverlay === "function")
-    ? window.ResearchDeskMotion.createPdfAgentOverlay()
+    ? window.ResearchDeskMotion.createPdfAgentOverlay({
+        computeExactHighlightRects: computeExactHighlightRectsForTheatre,
+        getPageSlot: (p) => pdfPageSlots.get(p),
+        getPdfScale: () => currentPdfScale,
+        ensurePageRendered: (p) => ensurePdfPageRendered(p, pdfRenderJobCounter),
+      })
     : null;
 
   const agentMotionStudio = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.createAgentMotionStudio === "function")
@@ -263,12 +268,13 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
-  async function loadPdfForTheatre(runData, sessionMeta) {
+  async function loadPdfForTheatre(runData, sessionMeta, preferredDocId = null) {
     if (typeof window.pdfjsLib === "undefined") return null;
     try {
       window.pdfjsLib.GlobalWorkerOptions.workerSrc = "assets/vendor/pdf.worker.min.js";
       let targetDoc = null;
       const candidates = [];
+      if (preferredDocId) candidates.push(preferredDocId);
       if (Array.isArray(sessionMeta?.documents)) {
         sessionMeta.documents.forEach(d => { if (d && d.id) candidates.push(d.id); });
       }
@@ -328,7 +334,14 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!item || typeof item !== "object") return;
       const page = parseInt(item.page ?? item.page_no ?? item.page_number, 10);
       if (!Number.isSafeInteger(page) || page < 1) return;
-      const quote = String(item.quote || item.text || item.snippet || item.excerpt || item.caption || "").trim();
+      let quote = String(item.quote || item.text || item.snippet || item.excerpt || item.caption || "").trim();
+      if (!quote && Array.isArray(evidence) && evidence.length) {
+        const matchSpan = (item.evidence_id && evidence.find(s => s && s.id === item.evidence_id))
+          || evidence.find(s => s && Number(s.page ?? s.page_no) === page && String(s.quote || s.text || "").trim());
+        if (matchSpan) {
+          quote = String(matchSpan.quote || matchSpan.text || "").trim();
+        }
+      }
       const regions = [];
       if (Array.isArray(item.regions) && item.regions.length) {
         regions.push(...item.regions);
@@ -349,6 +362,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const unitId = String(item.source_unit_id || item.unit_id || "");
       const isEquation = unitId.startsWith("vis_eq_") || quote.includes("$$") || /\\(?:frac|sum|alpha|beta|theta|sigma|nabla|int)/i.test(quote);
       const isFigure = Boolean(figureBox || kindHint === "figure" || item.figure_id || /^figure\s+\d/i.test(String(item.label || "")));
+      if (!quote && !isFigure) return;
       const key = `${page}:${quote.slice(0, 64)}:${isFigure ? "fig" : "txt"}`;
       if (seen.has(key)) return;
       seen.add(key);
@@ -400,7 +414,8 @@ document.addEventListener("DOMContentLoaded", () => {
           regions: Array.isArray(regions) ? regions : [],
           scale: effScale,
         });
-        tmpHighlightLayer.querySelectorAll(".pdf-highlight-ribbon").forEach((el) => {
+        // Wave 21 emits `.pdf-text-highlight-ribbon` (keep `.pdf-highlight-ribbon` for backwards compat)
+        tmpHighlightLayer.querySelectorAll(".pdf-text-highlight-ribbon, .pdf-highlight-ribbon").forEach((el) => {
           const left = parseFloat(el.style.left);
           const top = parseFloat(el.style.top);
           const width = parseFloat(el.style.width);
@@ -418,11 +433,13 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
+      // Only accept compact region bboxes as fallback (NEVER turn an entire-page chunk bbox into a highlight!)
       if (ribbons.length === 0 && !figureRect && Array.isArray(regions) && regions.length > 0) {
+        const maxFallbackH = (vp.height || 660) * 0.32;
         for (const reg of regions) {
           if (!reg || (reg.page && Number(reg.page) !== pageNo)) continue;
           const rr = computeOverlayRectFromDescriptor(reg, vp, effScale);
-          if (rr && rr.width > 4 && rr.height > 4) {
+          if (rr && rr.width > 4 && rr.height > 4 && rr.height <= maxFallbackH) {
             ribbons.push(rr);
           }
         }
@@ -463,6 +480,26 @@ document.addEventListener("DOMContentLoaded", () => {
       })
     : null;
 
+  function destroyInlineMotionStages() {
+    if (!messageFeed) return;
+    messageFeed.querySelectorAll(".message-card").forEach((card) => {
+      if (card._inlineMotionStage && typeof card._inlineMotionStage.destroy === "function") {
+        try { card._inlineMotionStage.destroy(); } catch (_) {}
+      }
+      card._inlineMotionStage = null;
+    });
+  }
+
+  function pauseAllInlineMotionReplays() {
+    if (!messageFeed) return;
+    messageFeed.querySelectorAll(".message-card").forEach((card) => {
+      if (card._inlineMotionStage && typeof card._inlineMotionStage.stopReplay === "function" &&
+          typeof card._inlineMotionStage.isReplaying === "function" && card._inlineMotionStage.isReplaying()) {
+        try { card._inlineMotionStage.stopReplay(); } catch (_) {}
+      }
+    });
+  }
+
   function switchWorkspaceView(viewName = "research", { autoPlayIfReplay = false } = {}) {
     const next = viewName === "motion" ? "motion" : (viewName === "theatre" ? "theatre" : "research");
     activeWorkspaceView = next;
@@ -473,6 +510,9 @@ document.addEventListener("DOMContentLoaded", () => {
       btn.classList.toggle("active", isMatch);
       btn.setAttribute("aria-pressed", isMatch ? "true" : "false");
     });
+    if (next !== "research") {
+      pauseAllInlineMotionReplays();
+    }
     if (agentMotionStudio) {
       agentMotionStudio.setVisible(next === "motion", { autoPlayIfReplay });
     }
@@ -492,6 +532,128 @@ document.addEventListener("DOMContentLoaded", () => {
     switchWorkspaceView("motion", { autoPlayIfReplay: true });
   }
 
+  function openTheatreForRun(runData) {
+    if (!agentTheatre || !runData) {
+      switchWorkspaceView("theatre");
+      return;
+    }
+    const meta = buildMotionSessionMeta(null, runData);
+    agentTheatre.openRun(runData, meta);
+    switchWorkspaceView("theatre");
+  }
+
+  function ensurePdfSidecarReadyForMotion(runData) {
+    const docIds = Array.isArray(runData?.document_ids) ? runData.document_ids : [];
+    const primaryDocId = runData?.document_id || docIds[0] || state.selectedDocId || (state.attachedDocIds && state.attachedDocIds[0]) || null;
+    if (!primaryDocId) return;
+    try { openSidecar(); } catch (_) {}
+    if (state.selectedDocId !== primaryDocId || !currentPdfDoc) {
+      try {
+        viewDocumentInSidecar(primaryDocId, { preserveTab: false, openIfCollapsed: true, pageNo: 1 });
+      } catch (_) {}
+    } else {
+      try { switchSidecarTab("pdfViewerTab"); } catch (_) {}
+    }
+  }
+
+  let isFeedAutoScrollPinned = true;
+  if (messageFeed) {
+    messageFeed.addEventListener("scroll", () => {
+      const dist = messageFeed.scrollHeight - messageFeed.scrollTop - messageFeed.clientHeight;
+      isFeedAutoScrollPinned = dist <= 120;
+    }, { passive: true });
+    messageFeed.addEventListener("wheel", (e) => {
+      if (e.deltaY < 0) isFeedAutoScrollPinned = false;
+    }, { passive: true });
+  }
+
+  function scrollFeedToBottomIfPinned(force = false) {
+    if (!messageFeed) return;
+    if (force) isFeedAutoScrollPinned = true;
+    if (!isFeedAutoScrollPinned) return;
+    requestAnimationFrame(() => {
+      if (!messageFeed || (!force && !isFeedAutoScrollPinned)) return;
+      messageFeed.scrollTo({ top: messageFeed.scrollHeight, behavior: "smooth" });
+    });
+  }
+
+  function scrollAccordionIntoClearView(accEl) {
+    if (!messageFeed || !accEl) return;
+    requestAnimationFrame(() => {
+      if (!messageFeed || !accEl.isConnected) return;
+      const feedRect = messageFeed.getBoundingClientRect();
+      const accRect = accEl.getBoundingClientRect();
+      const desiredTop = Math.max(0, messageFeed.scrollTop + (accRect.top - feedRect.top) - 16);
+      messageFeed.scrollTo({ top: desiredTop, behavior: "smooth" });
+    });
+  }
+
+  function ensureInlineLiveStage(messageCard) {
+    if (!messageCard || !window.ResearchDeskMotion || typeof window.ResearchDeskMotion.createInlineLiveMotionStage !== "function") {
+      return null;
+    }
+    if (messageCard._inlineMotionStage) return messageCard._inlineMotionStage;
+    let host = messageCard.querySelector(".inline-live-stage-host");
+    if (!host) {
+      const body = messageCard.querySelector(".thinking-traces-body");
+      if (!body) return null;
+      host = document.createElement("div");
+      host.className = "inline-live-stage-host";
+      body.insertBefore(host, body.firstChild);
+    }
+    const stage = window.ResearchDeskMotion.createInlineLiveMotionStage(host, {
+      onReplayStart: (runData) => {
+        ensurePdfSidecarReadyForMotion(runData);
+        if (pdfAgentOverlay && typeof pdfAgentOverlay.clearLiveOverlays === "function") {
+          pdfAgentOverlay.clearLiveOverlays();
+        }
+      },
+      onReplayStep: async (step, idx, _total, allPages) => {
+        if (!pdfAgentOverlay || typeof pdfAgentOverlay.playStep !== "function") return;
+        // Multi-document run support: if this step targets a different PDF than currently loaded, switch sidecar first!
+        if (step && step.pdfDocId) {
+          const targetDoc = resolveTargetDocument(step.pdfDocId);
+          if (targetDoc && targetDoc.id) {
+            const targetUrl = `/api/documents/${encodeURIComponent(targetDoc.id)}/file`;
+            if (currentPdfUrl !== targetUrl) {
+              try {
+                await viewDocumentInSidecar(targetDoc.id, {
+                  preserveTab: false,
+                  openIfCollapsed: true,
+                  pageNo: step.pdfPage || 1,
+                });
+              } catch (_) {}
+            }
+          }
+        }
+        pdfAgentOverlay.playStep(step, {
+          ensurePageRendered: (p) => ensurePdfPageRendered(p, pdfRenderJobCounter),
+          resetBefore: idx === 0,
+          allPages: Array.isArray(allPages) ? allPages : null,
+        });
+      },
+      onReplayEnd: (runData, finalStep) => {
+        if (pdfAgentOverlay && typeof pdfAgentOverlay.onReplayComplete === "function") {
+          pdfAgentOverlay.onReplayComplete(runData, finalStep);
+        }
+      },
+      onJumpToPdfPage: ({ page, docId, quote }) => {
+        jumpToPdfPage(page || 1, docId || null, quote || null, {
+          exactDocument: Boolean(docId),
+        });
+      },
+      onLayoutChange: () => {
+        scrollFeedToBottomIfPinned(false);
+      },
+      onOpenFullStudio: (runData) => openMotionStudioForRun(runData),
+      onOpenFullTheatre: (runData) => openTheatreForRun(runData),
+    });
+    messageCard._inlineMotionStage = stage;
+    const legacyStrip = messageCard.querySelector(".live-stage-strip");
+    if (legacyStrip) legacyStrip.style.display = "none";
+    return stage;
+  }
+
   function attachMotionPlaybackButton(messageCard, runData) {
     if (!messageCard || !runData) return;
     messageCard._runData = runData;
@@ -503,7 +665,29 @@ document.addEventListener("DOMContentLoaded", () => {
       btn.addEventListener("click", (e) => {
         e.stopPropagation();
         const latest = messageCard._runData || runData;
-        openMotionStudioForRun(latest);
+        const acc = messageCard.querySelector(".thinking-accordion");
+        const stage = ensureInlineLiveStage(messageCard);
+        if (stage && acc) {
+          const alreadyOpenAndPlaying = acc.classList.contains("open") && typeof stage.isReplaying === "function" && stage.isReplaying();
+          if (alreadyOpenAndPlaying) {
+            stage.stopReplay();
+            return;
+          }
+          acc.classList.add("open");
+          const meta = buildMotionSessionMeta(null, latest);
+          const st = String(latest?.status || "").toLowerCase();
+          if (st === "completed" || st === "failed" || st === "cancelled" || latest?.final_report || latest?.report) {
+            stage.loadCompletedRun(latest, meta);
+            stage.startReplay(0);
+          } else {
+            stage.onLiveRunUpdate(latest, meta);
+          }
+          // Scroll cleanly both immediately and right after the 260ms accordion expand finishes
+          setTimeout(() => scrollAccordionIntoClearView(acc), 60);
+          setTimeout(() => scrollAccordionIntoClearView(acc), 290);
+        } else {
+          openMotionStudioForRun(latest);
+        }
       });
     }
   }
@@ -512,7 +696,8 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!messageCard) return;
     const strip = messageCard.querySelector(".live-stage-strip");
     if (!strip) return;
-    if (runIsDone) {
+    // Hide legacy 5-pill strip whenever the rich Inline Live Motion Stage is mounted (no duplicate bars!)
+    if (runIsDone || messageCard._inlineMotionStage) {
       strip.style.display = "none";
       return;
     }
@@ -659,6 +844,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return (str || "")
       .normalize("NFD")
       .replace(/[\u0300-\u036f]/g, "")
+      .replace(/[đĐ]/g, "d")
       .toLowerCase()
       .trim();
   }
@@ -1150,6 +1336,11 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       if (mySwitchToken !== activeSessionSwitchToken) return;
+      destroyInlineMotionStages();
+      if (pdfAgentOverlay) {
+        pdfAgentOverlay.clearCursor({ keepOverlays: false });
+        if (typeof pdfAgentOverlay.hideLiveTheatreBar === "function") pdfAgentOverlay.hideLiveTheatreBar();
+      }
       messageFeed.innerHTML = "";
       messageFeed.appendChild(frag);
 
@@ -1235,11 +1426,13 @@ document.addEventListener("DOMContentLoaded", () => {
     pendingSidecarPdfTarget = null;
     clearActivePolling();
     clearActiveTimer();
+    destroyInlineMotionStages();
     messageFeed.innerHTML = "";
     if (welcomeHero) {
       messageFeed.appendChild(welcomeHero);
       welcomeHero.style.display = "flex";
     }
+    if (messageFeed) messageFeed.scrollTop = 0;
     setChatReadingMode(false);
     state.activeRunId = null;
     state.activeSessionId = null;
@@ -1264,7 +1457,10 @@ document.addEventListener("DOMContentLoaded", () => {
     renderActiveScopeBar();
     if (agentMotionStudio) agentMotionStudio.reset();
     if (agentTheatre) agentTheatre.reset();
-    if (pdfAgentOverlay) pdfAgentOverlay.clearCursor();
+    if (pdfAgentOverlay) {
+      pdfAgentOverlay.clearCursor({ keepOverlays: false });
+      if (typeof pdfAgentOverlay.hideLiveTheatreBar === "function") pdfAgentOverlay.hideLiveTheatreBar();
+    }
     if (chatHistoryList) {
       chatHistoryList.querySelectorAll(".history-item").forEach(el => el.classList.remove("active"));
     }
@@ -1997,9 +2193,17 @@ document.addEventListener("DOMContentLoaded", () => {
         localStorage.setItem("researchdesk_active_session", data.session_id);
       }
       setButtonState("running");
-      if (pdfAgentOverlay) pdfAgentOverlay.onLiveRunStart();
       const liveRunStub = { id: data.id, question: text, status: "processing", document_ids: docIds, reasoning_trace: [] };
       const liveMeta = buildMotionSessionMeta(null, { document_ids: docIds });
+      if (docIds && docIds.length > 0) {
+        ensurePdfSidecarReadyForMotion(liveRunStub);
+      }
+      if (pdfAgentOverlay) pdfAgentOverlay.onLiveRunStart(liveRunStub);
+      const inlineStage = ensureInlineLiveStage(messageCard);
+      if (inlineStage) {
+        inlineStage.onLiveRunStart(liveRunStub, liveMeta);
+      }
+      scrollFeedToBottomIfPinned(true);
       if (agentMotionStudio) {
         agentMotionStudio.onLiveRunUpdate(liveRunStub, liveMeta);
       }
@@ -2041,6 +2245,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
         updateThinkingTraces(messageCard, data, startTime);
         const pollMeta = buildMotionSessionMeta(null, data);
+        const liveInlineStage = ensureInlineLiveStage(messageCard);
+        if (liveInlineStage) {
+          liveInlineStage.onLiveRunUpdate(data, pollMeta);
+        }
         if (agentMotionStudio) {
           agentMotionStudio.onLiveRunUpdate(data, pollMeta);
         }
@@ -2048,6 +2256,31 @@ document.addEventListener("DOMContentLoaded", () => {
           agentTheatre.onLiveRunUpdate(data, pollMeta);
         }
         if (pdfAgentOverlay) {
+          // Ensure Auto-Scout or Multi-Document live targets automatically open/switch the right sidecar PDF!
+          const lp = data.live_progress;
+          const liveTargets = Array.isArray(lp?.events) && lp.events.length
+            ? (lp.events[lp.events.length - 1]?.targets || lp.targets || [])
+            : (lp?.targets || []);
+          const liveTarget = Array.isArray(liveTargets) && liveTargets.length ? liveTargets[0] : null;
+          const desiredDocRef = liveTarget?.catalog_id || liveTarget?.doc_id || lp?.documents?.[0]?.id || null;
+          if (desiredDocRef && data.status !== "completed" && data.status !== "failed" && data.status !== "cancelled") {
+            const resolvedLiveDoc = resolveTargetDocument(desiredDocRef);
+            if (resolvedLiveDoc && resolvedLiveDoc.id) {
+              const desiredUrl = `/api/documents/${encodeURIComponent(resolvedLiveDoc.id)}/file`;
+              if (currentPdfUrl !== desiredUrl && !window._rdLiveSwitchingUrl) {
+                window._rdLiveSwitchingUrl = desiredUrl;
+                try {
+                  await viewDocumentInSidecar(resolvedLiveDoc.id, {
+                    preserveTab: false,
+                    openIfCollapsed: true,
+                    pageNo: liveTarget?.page || 1,
+                  });
+                } catch (_) {} finally {
+                  if (window._rdLiveSwitchingUrl === desiredUrl) window._rdLiveSwitchingUrl = null;
+                }
+              }
+            }
+          }
           pdfAgentOverlay.onLiveRunUpdate(data, {
             ensurePageRendered: (p) => ensurePdfPageRendered(p, pdfRenderJobCounter),
           });
@@ -2194,6 +2427,7 @@ document.addEventListener("DOMContentLoaded", () => {
           </div>
           <div class="thinking-collapsible-wrapper">
             <div class="thinking-body thinking-traces-body">
+              <div class="inline-live-stage-host"></div>
               <div class="thinking-timeline thinking-traces-content">
                 <div class="thinking-node active">
                   <div class="node-rail">
@@ -2333,6 +2567,11 @@ document.addEventListener("DOMContentLoaded", () => {
       raw === "token_usage" ||
       raw === "llm_usage" ||
       raw === "worker_inference_telemetry" ||
+      raw === "worker_inference" ||
+      raw === "provider_inference" ||
+      raw === "run_manifest" ||
+      raw === "run_outcome" ||
+      raw === "answer_figures" ||
       raw === "heartbeat" ||
       raw.endsWith("_token_usage")
     );
@@ -3081,6 +3320,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
       container.appendChild(card);
       attachMotionPlaybackButton(messageCard, data);
+      const completedStage = ensureInlineLiveStage(messageCard);
+      if (completedStage) {
+        completedStage.loadCompletedRun(data, buildMotionSessionMeta(null, data));
+      }
       updateLiveStageStrip(messageCard, data, true);
       if (options && options.animateReveal === true && window.ResearchDeskMotion && typeof window.ResearchDeskMotion.animateLiveAnswerReveal === "function") {
         window.ResearchDeskMotion.animateLiveAnswerReveal(card.querySelector(".chatbot-answer-body"));
@@ -4216,8 +4459,39 @@ document.addEventListener("DOMContentLoaded", () => {
     ];
   }
 
+  function normalizeMathUnicode(input) {
+    let s = String(input || "");
+    // Normalize Mathematical Alphanumeric Symbols (𝑍, 𝑋, 𝜇, 𝜎, 𝑥, 𝛼...) via NFKC without stripping Vietnamese diacritics
+    if (/[\uD835]|[\u2100-\u214F]/.test(s)) {
+      s = s.replace(/[\uD835][\uDC00-\uDFFF]|[\u2100-\u214F]/g, (m) => {
+        try { return m.normalize("NFKC"); } catch (_) { return m; }
+      });
+    }
+    // Collapse Cambria Math / Word faux-bold duplicated single math glyphs (e.g. ZZ= (XX-μμ)/σσ -> Z= (X-μ)/σ)
+    s = s
+      .replace(/([αβγδεϵθλμσςφϕψωπδΔΣΩ])\1+/g, "$1")
+      .replace(/(^|[\s(=+\-−*/,])([A-Za-z])\2(?=$|[\s)=+\-−*/,])/g, "$1$2");
+    return s;
+  }
+
+  function canonicalNumberToken(tok) {
+    const s = String(tok || "").trim();
+    if (!/^-?\d[\d.,]*%?$/.test(s)) return s;
+    const hasPct = s.endsWith("%");
+    let core = hasPct ? s.slice(0, -1) : s;
+    // Vietnamese format: 1.010,49 -> 1010.49 ; 88,6 -> 88.6 ; 0,8130 -> 0.8130
+    if (/^-?\d{1,3}(?:\.\d{3})+,\d+$/.test(core)) {
+      core = core.replace(/\./g, "").replace(",", ".");
+    } else if (/^-?\d+,\d+$/.test(core)) {
+      core = core.replace(",", ".");
+    } else if (/^-?\d{1,3}(?:,\d{3})+\.\d+$/.test(core)) {
+      core = core.replace(/,/g, "");
+    }
+    return hasPct ? `${core}%` : core;
+  }
+
   function normPdfHighlightString(input) {
-    let s = String(input || "")
+    let s = normalizeMathUnicode(input)
       .replace(/ﬁ/g, "fi")
       .replace(/ﬂ/g, "fl")
       .replace(/ﬀ/g, "ff")
@@ -4259,6 +4533,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function normalizePdfCharUnit(rawCh) {
     let mapped = _PDF_LIGATURE_MAP[rawCh] || rawCh;
+    // Handle UTF-16 surrogate Mathematical Alphanumeric chars (e.g. 𝑍 -> Z, 𝜇 -> μ, 𝜎 -> σ)
+    if (mapped.length > 1 || /[\u2100-\u214F]/.test(mapped)) {
+      try { mapped = mapped.normalize("NFKC"); } catch (_) {}
+    }
     if (typeof removeDiacritics === "function" && !/^[a-zA-Z0-9\s.,;:!?%()[\]{}\-_/+*=<>'"|]+$/.test(mapped) && !_PDF_MATH_GLYPH_RE.test(mapped)) {
       mapped = removeDiacritics(mapped);
     }
@@ -4295,7 +4573,7 @@ document.addEventListener("DOMContentLoaded", () => {
           merged.push({ itemIdx: seg.itemIdx, charStart: seg.charStart, charEnd: seg.charEnd });
         }
       }
-      tokens.push({ norm: curNorm, segments: merged });
+      tokens.push({ norm: canonicalNumberToken(curNorm), rawNorm: curNorm, segments: merged });
       curNorm = "";
       curSegments = [];
     };
@@ -4336,16 +4614,20 @@ document.addEventListener("DOMContentLoaded", () => {
       .replace(/^\s*[-*•]\s+/gm, "")
       .replace(/([a-zA-Z0-9])-\s+([a-zA-Z])/g, "$1$2");
     const mapped = [];
-    for (let i = 0; i < cleaned.length; i++) {
-      const rawCh = cleaned[i];
+    for (let i = 0; i < cleaned.length; ) {
+      const cp = cleaned.codePointAt(i);
+      const step = cp > 0xffff ? 2 : 1;
+      const rawCh = cleaned.slice(i, i + step);
       if (/[\r\n\t\s]/.test(rawCh)) {
         if (mapped.length && !mapped[mapped.length - 1].sep) mapped.push({ sep: true, ch: " " });
+        i += step;
         continue;
       }
       const normUnit = normalizePdfCharUnit(rawCh);
       for (let k = 0; k < normUnit.length; k++) {
-        mapped.push({ ch: normUnit[k], itemIdx: 0, charStart: i, charEnd: i + 1, sep: false });
+        mapped.push({ ch: normUnit[k], itemIdx: 0, charStart: i, charEnd: i + step, sep: false });
       }
+      i += step;
     }
     return tokenizeMappedCharStream(mapped).map(t => t.norm);
   }
@@ -4353,9 +4635,12 @@ document.addEventListener("DOMContentLoaded", () => {
   function tokensRoughlyEqual(a, b) {
     if (!a || !b) return false;
     if (a === b) return true;
-    // Never fuzzy-match distinct numbers
-    if (/^\d/.test(a) || /^\d/.test(b)) {
-      return a.replace(/%$/, "") === b.replace(/%$/, "") && (a.endsWith("%") || b.endsWith("%"));
+    const ca = canonicalNumberToken(a);
+    const cb = canonicalNumberToken(b);
+    if (ca === cb) return true;
+    // Never fuzzy-match distinct numbers (but allow Vietnamese comma/dot decimal & optional %)
+    if (/^-?\d/.test(ca) || /^-?\d/.test(cb)) {
+      return ca.replace(/%$/, "") === cb.replace(/%$/, "") && (ca.endsWith("%") || cb.endsWith("%"));
     }
     if (a.length >= 4 && b.length >= 4) {
       if (Math.abs(a.length - b.length) <= 2 && (a.startsWith(b) || b.startsWith(a))) return true;
@@ -4492,28 +4777,236 @@ document.addEventListener("DOMContentLoaded", () => {
     return items;
   }
 
+  function sortAndTagColumnsForPdfItems(items, viewportWidth = 800, pdfScale = 1.0) {
+    if (!Array.isArray(items) || items.length < 2) {
+      if (Array.isArray(items)) items.forEach((it, idx) => { it.colBand = 0; it.idx = idx; });
+      return items || [];
+    }
+    const maxR = items.reduce((m, it) => Math.max(m, it.right || 0), 0);
+    const W = Math.max(viewportWidth || 0, maxR, 200);
+    const lineTol = Math.max(4.0, 4.6 * pdfScale);
+
+    const groupVisualRows = (arr) => {
+      const byY = [...arr].sort((a, b) => (a.baseline - b.baseline) || (a.left - b.left));
+      const rows = [];
+      for (const it of byY) {
+        const last = rows[rows.length - 1];
+        if (last && Math.abs(last.baseline - it.baseline) <= lineTol) {
+          last.items.push(it);
+        } else {
+          rows.push({ baseline: it.baseline, items: [it] });
+        }
+      }
+      for (const r of rows) r.items.sort((a, b) => a.left - b.left);
+      return rows;
+    };
+
+    const sortReadingBlock = (arr) => {
+      if (arr.length <= 1) return arr;
+      const rows = groupVisualRows(arr);
+      const out = [];
+      for (const r of rows) out.push(...r.items);
+      return out;
+    };
+
+    const allRows = groupVisualRows(items);
+
+    // Probe central vertical gutter on visual rows so word-by-word single-column PDFs and
+    // wide tables on single-column pages are NEVER misclassified as 2-column layouts,
+    // while genuine 2-column papers (even with vertically offset baselines around equations/figures!) ARE detected!
+    let bestGutter = null;
+    let bestScore = 0;
+    let bestSplitBaselines = [];
+    for (let frac = 0.44; frac <= 0.56; frac += 0.015) {
+      const gx = W * frac;
+      const alignedSplitRows = [];
+      const leftOnlyRows = [];
+      const rightOnlyRows = [];
+      let crossingRows = 0;
+      let proseBridgeRows = 0;
+      for (const r of allRows) {
+        let straddles = false;
+        let maxLeftRight = -Infinity;
+        let minLeftLeft = Infinity;
+        let minRightLeft = Infinity;
+        let maxRightRight = -Infinity;
+        let fhSum = 0;
+        for (const it of r.items) {
+          fhSum += it.fontHeight || (10 * pdfScale);
+          if (it.left < gx - 2.0 * pdfScale && it.right > gx + 2.0 * pdfScale) {
+            straddles = true;
+            break;
+          }
+          if (it.right <= gx + 2.5 * pdfScale) {
+            if (it.right > maxLeftRight) maxLeftRight = it.right;
+            if (it.left < minLeftLeft) minLeftLeft = it.left;
+          } else {
+            if (it.left < minRightLeft) minRightLeft = it.left;
+            if (it.right > maxRightRight) maxRightRight = it.right;
+          }
+        }
+        if (straddles) {
+          crossingRows++;
+          continue;
+        }
+        const hasLeft = Number.isFinite(maxLeftRight);
+        const hasRight = Number.isFinite(minRightLeft);
+        if (hasLeft && hasRight) {
+          const gap = minRightLeft - maxLeftRight;
+          const medianFh = fhSum / Math.max(1, r.items.length);
+          const leftSpan = maxLeftRight - minLeftLeft;
+          const rightSpan = maxRightRight - minRightLeft;
+          const minGutterGap = Math.max(8.5 * pdfScale, medianFh * 0.95);
+          if (gap >= minGutterGap && leftSpan >= W * 0.14 && rightSpan >= W * 0.14) {
+            alignedSplitRows.push(r);
+          } else if (gap < Math.max(7.5 * pdfScale, medianFh * 0.82)) {
+            proseBridgeRows++;
+          }
+        } else if (hasLeft && (maxLeftRight - minLeftLeft) >= W * 0.12 && maxLeftRight <= gx - 2.5 * pdfScale) {
+          leftOnlyRows.push(r);
+        } else if (hasRight && (maxRightRight - minRightLeft) >= W * 0.12 && minRightLeft >= gx + 2.5 * pdfScale) {
+          rightOnlyRows.push(r);
+        }
+      }
+      // Count vertically overlapping left-only / right-only rows (handles baseline shifts caused by equations/figures!)
+      const peerTol = 32 * pdfScale;
+      const pairedLeft = leftOnlyRows.filter(l =>
+        rightOnlyRows.some(r => Math.abs(r.baseline - l.baseline) <= peerTol) ||
+        alignedSplitRows.some(r => Math.abs(r.baseline - l.baseline) <= peerTol)
+      );
+      const pairedRight = rightOnlyRows.filter(r =>
+        leftOnlyRows.some(l => Math.abs(l.baseline - r.baseline) <= peerTol) ||
+        alignedSplitRows.some(l => Math.abs(l.baseline - r.baseline) <= peerTol)
+      );
+      const effectiveSplitCount = alignedSplitRows.length + Math.min(pairedLeft.length, pairedRight.length);
+      const nonSplitCenterRows = crossingRows + proseBridgeRows;
+      const minSplitNeeded = nonSplitCenterRows === 0 ? 5 : 8;
+      if (effectiveSplitCount >= minSplitNeeded && effectiveSplitCount >= nonSplitCenterRows * 1.35) {
+        const score = effectiveSplitCount * 3 - nonSplitCenterRows * 4;
+        if (score > bestScore) {
+          bestScore = score;
+          bestGutter = gx;
+          bestSplitBaselines = [
+            ...alignedSplitRows.map(r => r.baseline),
+            ...pairedLeft.map(r => r.baseline),
+            ...pairedRight.map(r => r.baseline),
+          ];
+        }
+      }
+    }
+
+    if (bestGutter === null) {
+      // Single-column page: keep clean visual reading order so PDF stream quirks never break quotes or tables
+      const ordered = sortReadingBlock(items);
+      ordered.forEach((it, idx) => { it.colBand = 0; it.idx = idx; });
+      return ordered;
+    }
+
+    // Genuine 2-column layout: determine vertical Y band where split columns actually occur
+    let splitMinY = Infinity;
+    let splitMaxY = -Infinity;
+    for (const y of bestSplitBaselines) {
+      if (y < splitMinY) splitMinY = y;
+      if (y > splitMaxY) splitMaxY = y;
+    }
+    if (!Number.isFinite(splitMinY)) {
+      const ordered = sortReadingBlock(items);
+      ordered.forEach((it, idx) => { it.colBand = 0; it.idx = idx; });
+      return ordered;
+    }
+
+    // Detect full-width spanning rows (e.g. wide titles/tables/abstracts sitting inside or above/below the 2-col body)
+    const topZone = [];
+    const leftCol = [];
+    const rightCol = [];
+    const bottomZone = [];
+    for (const r of allRows) {
+      const rowStraddles = r.items.some(it => it.left < bestGutter - 4 * pdfScale && it.right > bestGutter + 4 * pdfScale);
+      const rowBridge = !rowStraddles && (() => {
+        let maxLR = -Infinity;
+        let minRL = Infinity;
+        let fhSum = 0;
+        for (const it of r.items) {
+          fhSum += it.fontHeight || (10 * pdfScale);
+          if (it.right <= bestGutter + 2.5 * pdfScale) maxLR = Math.max(maxLR, it.right);
+          else minRL = Math.min(minRL, it.left);
+        }
+        return Number.isFinite(maxLR) && Number.isFinite(minRL) && (minRL - maxLR) < Math.max(7.5 * pdfScale, (fhSum / Math.max(1, r.items.length)) * 0.82);
+      })();
+
+      if (r.baseline < splitMinY - 10 * pdfScale) {
+        for (const it of r.items) { it.colBand = 0; topZone.push(it); }
+      } else if (r.baseline > splitMaxY + 26 * pdfScale) {
+        for (const it of r.items) { it.colBand = 0; bottomZone.push(it); }
+      } else if (rowStraddles || rowBridge) {
+        const dest = r.baseline < (splitMinY + splitMaxY) / 2 ? topZone : bottomZone;
+        for (const it of r.items) { it.colBand = 0; dest.push(it); }
+      } else {
+        for (const it of r.items) {
+          if ((it.left + it.right) / 2 < bestGutter) {
+            it.colBand = 1;
+            leftCol.push(it);
+          } else {
+            it.colBand = 2;
+            rightCol.push(it);
+          }
+        }
+      }
+    }
+
+    const ordered = [
+      ...sortReadingBlock(topZone),
+      ...sortReadingBlock(leftCol),
+      ...sortReadingBlock(rightCol),
+      ...sortReadingBlock(bottomZone),
+    ];
+    ordered.forEach((it, idx) => { it.idx = idx; });
+    return ordered;
+  }
+
   function tokenizePdfItems(items, viewportWidth = 800) {
     const mapped = [];
     for (let i = 0; i < items.length; i++) {
       const it = items[i];
       if (i > 0) {
         const prev = items[i - 1];
-        const sameLine = Math.abs(it.baseline - prev.baseline) <= Math.max(4.2, prev.fontHeight * 0.45);
+        const sameCol = (it.colBand ?? 0) === (prev.colBand ?? 0);
+        const sameLine = sameCol && Math.abs(it.baseline - prev.baseline) <= Math.max(4.2, prev.fontHeight * 0.45);
         const gap = it.left - prev.right;
+        const pTrim = prev.str.trimEnd();
+        const cTrim = it.str.trimStart();
         const tightKerningSplit =
           sameLine &&
           gap < Math.max(1.2, prev.fontHeight * 0.14) &&
           gap > -prev.fontHeight * 0.65 &&
           !/\s$/.test(prev.str) &&
           !/^\s/.test(it.str);
+        // LaTeX math mode often splits decimals into separate PDF items: `"0"`, `"."`, `"001"` or `"4"`, `"."`, `"14"`
+        const prevNonSep = mapped.length >= 2 && !mapped[mapped.length - 1].sep && !mapped[mapped.length - 2].sep
+          ? mapped[mapped.length - 2].ch
+          : "";
+        const lastMappedCh = mapped.length >= 1 && !mapped[mapped.length - 1].sep
+          ? mapped[mapped.length - 1].ch
+          : "";
+        const mathDecimalJoin =
+          sameLine &&
+          gap < Math.max(5.5, prev.fontHeight * 0.55) &&
+          gap > -prev.fontHeight * 0.65 &&
+          (
+            (/\d$/.test(pTrim) && /^[.,]\d*$/.test(cTrim)) ||
+            (/\d[.,]$/.test(pTrim) && /^\d/.test(cTrim)) ||
+            ((lastMappedCh === "." || lastMappedCh === ",") && /\d/.test(prevNonSep) && /^\d/.test(cTrim)) ||
+            (/^[−\-+]$/.test(pTrim) && /^\d/.test(cTrim) && gap < Math.max(6.0, prev.fontHeight * 0.62))
+          );
         const softLineWrapHyphen =
+          sameCol &&
           !sameLine &&
           it.baseline > prev.baseline &&
           (it.baseline - prev.baseline) <= Math.max(22, prev.fontHeight * 2.3) &&
           Math.abs(it.left - prev.left) < Math.max(180, viewportWidth * 0.46) &&
-          /[a-zA-Z]-$/.test(prev.str.trimEnd()) &&
-          /^[a-zA-Z]/.test(it.str.trimStart());
-        if (!tightKerningSplit && !softLineWrapHyphen) {
+          /[a-zA-Z]-$/.test(pTrim) &&
+          /^[a-zA-Z]/.test(cTrim);
+        if (!tightKerningSplit && !mathDecimalJoin && !softLineWrapHyphen) {
           if (mapped.length && !mapped[mapped.length - 1].sep) {
             mapped.push({ sep: true, ch: " " });
           }
@@ -4521,18 +5014,22 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       const s = it.str;
-      for (let c = 0; c < s.length; c++) {
-        const rawCh = s[c];
+      for (let c = 0; c < s.length; ) {
+        const cp = s.codePointAt(c);
+        const step = cp > 0xffff ? 2 : 1;
+        const rawCh = s.slice(c, c + step);
         if (/[\r\n\t\s]/.test(rawCh)) {
           if (mapped.length && !mapped[mapped.length - 1].sep) {
             mapped.push({ sep: true, ch: " " });
           }
+          c += step;
           continue;
         }
         const normUnit = normalizePdfCharUnit(rawCh);
         for (let k = 0; k < normUnit.length; k++) {
-          mapped.push({ ch: normUnit[k], itemIdx: i, charStart: c, charEnd: c + 1, sep: false });
+          mapped.push({ ch: normUnit[k], itemIdx: i, charStart: c, charEnd: c + step, sep: false });
         }
+        c += step;
       }
     }
     return tokenizeMappedCharStream(mapped);
@@ -4729,12 +5226,13 @@ document.addEventListener("DOMContentLoaded", () => {
     );
     const viewport = options.viewport || null;
     const highlightLayer = options.highlightLayer || null;
-    const items = buildPdfHighlightItems(textLayerDiv, { ...options, scale: pdfScale });
-    if (!items.length) return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
+    const rawItems = buildPdfHighlightItems(textLayerDiv, { ...options, scale: pdfScale });
+    if (!rawItems.length) return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
 
     const sameLineTol = Math.max(3.8, 4.6 * pdfScale);
     const paraGapLimit = Math.max(16, 22 * pdfScale);
     const viewportWidth = viewport ? viewport.width : 800;
+    const items = sortAndTagColumnsForPdfItems(rawItems, viewportWidth, pdfScale);
 
     // Optional backend region bboxes to break ties when a short quote appears twice on the same page
     const regionRects = [];
@@ -4784,28 +5282,54 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
+      const joinLineNorm = (segItems) => {
+        let out = "";
+        for (let m = 0; m < segItems.length; m++) {
+          const it = segItems[m];
+          if (!it.norm) continue;
+          if (m > 0) {
+            const prev = segItems[m - 1];
+            const gap = it.left - prev.right;
+            const tight = gap < Math.max(1.2, prev.fontHeight * 0.14) && gap > -prev.fontHeight * 0.6 && !/\s$/.test(prev.str) && !/^\s/.test(it.str);
+            const pTrim = prev.str.trimEnd();
+            const cTrim = it.str.trimStart();
+            const decJoin = gap < Math.max(5.5, prev.fontHeight * 0.55) && gap > -prev.fontHeight * 0.65 && (
+              (/\d$/.test(pTrim) && /^[.,]\d*$/.test(cTrim)) ||
+              (/\d[.,]$/.test(pTrim) && /^\d/.test(cTrim)) ||
+              ((out.endsWith(".") || out.endsWith(",")) && /\d[.,]$/.test(out) && /^\d/.test(cTrim))
+            );
+            out += (tight || decJoin) ? it.norm : ` ${it.norm}`;
+          } else {
+            out += it.norm;
+          }
+        }
+        return out.trim();
+      };
+
       const finalLines = [];
       for (const ln of rawLines) {
         ln.items.sort((a, b) => a.left - b.left);
         if (!splitColumns || ln.items.length <= 1) {
-          ln.text = ln.items.map(x => x.norm).join(" ");
+          ln.text = joinLineNorm(ln.items);
           finalLines.push(ln);
           continue;
         }
         const medianFh = ln.items[Math.floor(ln.items.length / 2)].fontHeight || (10 * pdfScale);
-        const gutterLimit = Math.max(28 * pdfScale, medianFh * 3.0);
+        const gutterLimit = Math.max(36 * pdfScale, medianFh * 3.8);
         let seg = [ln.items[0]];
         for (let k = 1; k < ln.items.length; k++) {
           const prev = ln.items[k - 1];
           const cur = ln.items[k];
-          if (cur.left - prev.right > gutterLimit) {
-            finalLines.push({ top: ln.top, items: seg, text: seg.map(x => x.norm).join(" ") });
+          const colChanged = (cur.colBand ?? 0) !== (prev.colBand ?? 0);
+          const wideNonColGap = (cur.colBand ?? 0) === 0 && (cur.left - prev.right > gutterLimit);
+          if (colChanged || wideNonColGap) {
+            finalLines.push({ top: ln.top, items: seg, text: joinLineNorm(seg) });
             seg = [cur];
           } else {
             seg.push(cur);
           }
         }
-        finalLines.push({ top: ln.top, items: seg, text: seg.map(x => x.norm).join(" ") });
+        finalLines.push({ top: ln.top, items: seg, text: joinLineNorm(seg) });
       }
       finalLines.sort((a, b) => (a.top - b.top) || (a.items[0].left - b.items[0].left));
       return finalLines;
@@ -4929,13 +5453,69 @@ document.addEventListener("DOMContentLoaded", () => {
 
     // ==================== MODE B: Multi-row Markdown Pipe Table Matching ====================
     if (/^\s*\|.+\|\s*$/m.test(rawQuote) || (rawQuote.includes("|") && rawQuote.split("|").length >= 4)) {
-      const tableRows = rawQuote
-        .split(/\r?\n/)
-        .map(r => r.trim())
-        .filter(r => r.includes("|") && !/^\|?[\s|:\-]+\|?$/.test(r));
+      const parseMarkdownPipeRows = (src) => {
+        const rawLines = src.split(/\r?\n/).map(r => r.trim()).filter(Boolean);
+        // Handle both standard newline-delimited AND flattened single-line pipe tables (`| h1 | h2 | | --- | --- | | v1 | v2 |`)
+        const outRows = [];
+        for (const rl of rawLines) {
+          if (!rl.includes("|")) continue;
+          const firstPipe = rl.indexOf("|");
+          const pipePart = rl.slice(firstPipe);
+          const sepMatch = pipePart.match(/\|(?:\s*:?-{2,}:?\s*\|)+/);
+          if (sepMatch && rawLines.length <= 2) {
+            const colCount = (sepMatch[0].match(/:?-{2,}:?/g) || []).length;
+            if (colCount >= 2) {
+              const allCells = pipePart.split("|").slice(1);
+              if (allCells.length && !allCells[allCells.length - 1].trim()) allCells.pop();
+              let cur = [];
+              let justClosed = false;
+              for (let ci = 0; ci < allCells.length; ci++) {
+                const cell = allCells[ci];
+                // Skip the single empty gap between a row's closing `|` and the next row's opening `|`
+                if (justClosed && cur.length === 0 && !cell.trim()) {
+                  justClosed = false;
+                  continue;
+                }
+                justClosed = false;
+                cur.push(cell);
+                if (cur.length === colCount) {
+                  const rowTxt = `| ${cur.join(" | ")} |`;
+                  if (!/^\|?[\s|:\-]+\|?$/.test(rowTxt)) outRows.push(rowTxt);
+                  cur = [];
+                  justClosed = true;
+                }
+              }
+              if (cur.length >= 2) {
+                const rowTxt = `| ${cur.join(" | ")} |`;
+                if (!/^\|?[\s|:\-]+\|?$/.test(rowTxt)) outRows.push(rowTxt);
+              }
+              continue;
+            }
+          }
+          // Fallback splitter for flattened pipe tables without separator line
+          if (/\|\s+\|/.test(pipePart) && rawLines.length === 1) {
+            for (const piece of pipePart.split(/\|\s+(?=\|)/)) {
+              const clean = piece.trim();
+              if (clean.includes("|") && !/^\|?[\s|:\-]+\|?$/.test(clean)) outRows.push(clean);
+            }
+          } else if (!/^\|?[\s|:\-]+\|?$/.test(pipePart)) {
+            outRows.push(pipePart);
+          }
+        }
+        return outRows;
+      };
+
+      const tableRows = parseMarkdownPipeRows(rawQuote);
+      const compactNumsInText = (s) => String(s || "")
+        .replace(/(\d)\s*\.\s*(\d)/g, "$1.$2")
+        .replace(/(\d)\s*,\s*(\d{3})\b/g, "$1,$2");
+
       const matchTableOnLines = (candidateLines) => {
         const usedLineIndices = new Set();
         const matchedItems = [];
+        let totalCellHits = 0;
+        let matchedRowCount = 0;
+
         for (const rowStr of tableRows) {
           const cells = rowStr
             .split("|")
@@ -4944,52 +5524,106 @@ document.addEventListener("DOMContentLoaded", () => {
           const numericCells = [];
           const textCells = [];
           for (const c of cells) {
-            const nums = c.match(/\d+(?:\.\d+)?%?/g) || [];
-            nums.forEach(n => { if (n.length >= 2) numericCells.push(n); });
+            const nums = c.match(/\d+(?:[.,]\d+)*%?/g) || [];
+            nums.forEach(n => {
+              const cleanN = n.replace(/,(\d{3})\b/g, "$1");
+              if (n.length >= 2 || n.includes("%")) {
+                numericCells.push(n);
+                if (cleanN !== n) numericCells.push(cleanN);
+              }
+            });
             if (!nums.length && c.length >= 2 && !/^(col_\d+|datasets?|metrics?)$/.test(c)) {
               textCells.push(c);
             }
           }
           const uniqueNums = Array.from(new Set(numericCells));
           const uniqueTexts = Array.from(new Set(textCells));
-          if (!(uniqueNums.length >= 2 || (uniqueNums.length >= 1 && uniqueTexts.length >= 1))) continue;
+          if (!(uniqueNums.length >= 2 || (uniqueNums.length >= 1 && uniqueTexts.length >= 1) || uniqueTexts.length >= 3)) continue;
 
+          const scoreLineForRow = (ln, numList, txtList) => {
+            const cmp = compactNumsInText(ln.text);
+            const cmpNoComma = cmp.replace(/(\d),(\d{3})\b/g, "$1$2");
+            let score = 0;
+            let hits = 0;
+            const hitNums = new Set();
+            for (const n of numList) {
+              const esc = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const numRe = new RegExp(`(?:^|[^0-9.])${esc}(?:$|[^0-9.])`);
+              if (numRe.test(cmp) || numRe.test(cmpNoComma)) {
+                score += n.includes(".") ? 3.2 : 2.2;
+                hits += 1;
+                hitNums.add(n);
+              }
+            }
+            for (const t of txtList) {
+              const esc = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              const txtRe = new RegExp(`(?:^|[^a-z0-9])${esc}(?:$|[^a-z0-9])`);
+              if (txtRe.test(cmp)) {
+                score += 1.5;
+                hits += 1;
+              }
+            }
+            return { score, hits, hitNums };
+          };
+
+          const totalRowTokens = uniqueNums.length + uniqueTexts.length;
+          const minRowHits = totalRowTokens >= 5 ? Math.max(2, Math.ceil(totalRowTokens * 0.35)) : 2;
           let bestIdx = -1;
-          let bestScore = 0;
+          let bestRes = null;
           for (let li = 0; li < candidateLines.length; li++) {
             if (usedLineIndices.has(li)) continue;
             const ln = candidateLines[li];
-            let score = 0;
-            let hits = 0;
-            for (const n of uniqueNums) {
-              if (ln.text.includes(n)) { score += 2.5; hits += 1; }
-            }
-            for (const t of uniqueTexts) {
-              if (ln.text.includes(t)) { score += 1.5; hits += 1; }
-            }
-            if (hits >= 2) {
-              if (ln.items.some(it => rectOverlapsRegion(it))) score *= 1.25;
-              if (score > bestScore) {
-                bestScore = score;
+            const res = scoreLineForRow(ln, uniqueNums, uniqueTexts);
+            if (res.hits >= minRowHits || (res.hitNums.size >= 2 && res.score >= 5.2)) {
+              let effScore = res.score;
+              if (ln.items.some(it => rectOverlapsRegion(it))) effScore *= 1.25;
+              if (!bestRes || effScore > bestRes.effScore) {
+                bestRes = { ...res, effScore };
                 bestIdx = li;
               }
             }
           }
-          if (bestIdx !== -1 && bestScore >= 3.5) {
+          if (bestIdx !== -1 && bestRes.effScore >= 3.8) {
             usedLineIndices.add(bestIdx);
             matchedItems.push(...candidateLines[bestIdx].items);
+            totalCellHits += bestRes.hits;
+            matchedRowCount += 1;
+
+            // Handle merged multi-subrow PDF table cells (e.g. one pipe row spanning 2 adjacent PDF visual rows)
+            const remainingNums = uniqueNums.filter(n => !bestRes.hitNums.has(n));
+            if (remainingNums.length >= 2) {
+              for (const delta of [-2, -1, 1, 2]) {
+                const adjIdx = bestIdx + delta;
+                if (adjIdx < 0 || adjIdx >= candidateLines.length || usedLineIndices.has(adjIdx)) continue;
+                const yDiff = Math.abs(candidateLines[adjIdx].top - candidateLines[bestIdx].top);
+                if (yDiff > paraGapLimit * 1.9) continue;
+                const adjRes = scoreLineForRow(candidateLines[adjIdx], remainingNums, uniqueTexts);
+                if (adjRes.hitNums.size >= 2 && adjRes.score >= 4.0) {
+                  usedLineIndices.add(adjIdx);
+                  matchedItems.push(...candidateLines[adjIdx].items);
+                  totalCellHits += adjRes.hits;
+                }
+              }
+            }
           }
         }
-        return matchedItems;
+        return { items: matchedItems, totalCellHits, matchedRowCount };
       };
 
-      // Try column-scoped lines first so single-column tables in 2-column papers NEVER bleed into adjacent prose!
-      let matchedTableItems = matchTableOnLines(buildVisualLines({ splitColumns: true }));
-      if (!matchedTableItems.length) {
-        matchedTableItems = matchTableOnLines(buildVisualLines({ splitColumns: false }));
-      }
-      if (matchedTableItems.length) {
-        matchedTableItems.forEach(addFullItem);
+      // Score both column-scoped and full-width lines: use full-width ONLY when it matches strictly more table cells
+      // (e.g. full-width spanning tables in 2-column papers like BioBERT Table 8), preserving column safety for narrow tables!
+      const splitRes = matchTableOnLines(buildVisualLines({ splitColumns: true }));
+      const fullRes = matchTableOnLines(buildVisualLines({ splitColumns: false }));
+      const chosenRes = (fullRes.items.length > 0 && (
+        splitRes.items.length === 0 ||
+        fullRes.totalCellHits > splitRes.totalCellHits * 1.18 ||
+        fullRes.matchedRowCount > splitRes.matchedRowCount
+      ))
+        ? fullRes
+        : splitRes;
+
+      if (chosenRes.items.length) {
+        chosenRes.items.forEach(addFullItem);
         return finalizeHighlights({ isTable: true });
       }
     }
@@ -5105,7 +5739,7 @@ document.addEventListener("DOMContentLoaded", () => {
     };
 
     const scoreLatexLineAgainstPdfLine = (sig, pdfLine, pdfRawText) => {
-      const raw = String(pdfRawText || "");
+      const raw = normalizeMathUnicode(pdfRawText || "");
       const norm = pdfLine.text || normPdfHighlightString(raw);
       const compactNorm = norm.replace(/(\d)\s*\.\s*(\d)/g, "$1.$2");
       let score = 0;
@@ -5208,7 +5842,16 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!isMathQuote) return null;
       const lines = buildVisualLines({ splitColumns: true });
       if (!lines.length) return null;
-      const rawLineTexts = lines.map(ln => ln.items.map(x => x.text).join(" "));
+      const rawLineTexts = lines.map(ln => normalizeMathUnicode(ln.items.map(x => x.text).join(" ")));
+      const lineColOf = (ln) => ln?.items?.[0]?.colBand ?? 0;
+      const sameColLine = (lnA, lnB) => {
+        const cA = lineColOf(lnA);
+        const cB = lineColOf(lnB);
+        if (cA > 0 && cB > 0 && cA !== cB) return false;
+        const xA = lnA?.items?.[0]?.left ?? 0;
+        const xB = lnB?.items?.[0]?.left ?? 0;
+        return Math.abs(xA - xB) <= viewportWidth * 0.38;
+      };
       const eqLines = extractLatexEquationLines();
 
       // C1: Multi-line aligned / algorithm block sequence matching (matches ALL K lines 1-to-1 monotonically)
@@ -5291,14 +5934,137 @@ document.addEventListener("DOMContentLoaded", () => {
         "leftarrow", "rightarrow", "cdot", "sqrt", "sum", "prod", "begin", "end", "aligned", "quad", "qquad",
         "the", "and", "for", "with", "from", "that", "this", "rule", "formula", "equation", "function", "steps",
       ]);
-      // Only take caption prose BEFORE `$$` (strip trailing variable legends `(...)` AFTER `$$` so legend terms
-      // like "exponential decay rates" never hijack highlights onto unrelated `Require:` lines!)
+      // Only take caption prose BEFORE `$$` (strip ANY trailing parenthetical variable legends `(...)` AFTER `$$`
+      // so legend phrases like "(X là giá trị gốc, μ là giá trị trung bình...)" never hijack the equation match!)
+      const legendMatch = rawQuote.match(/(?:\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\])\s*\(([^)]+)\)/);
+      const legendRaw = legendMatch ? legendMatch[1] : "";
+      const legendStop = new Set([
+        "cua", "cho", "cac", "khi", "voi", "mot", "nhu", "nay", "trong", "the", "and", "for", "with", "that", "this", "where", "is", "are", "la",
+      ]);
+      const legendKeywords = Array.from(new Set(
+        (normPdfHighlightString(legendRaw.replace(/\\[a-z]+/gi, " ")).match(/[a-z]{3,}/g) || []).filter(w => !legendStop.has(w))
+      ));
+
       const proseOnly = rawQuote
-        .replace(/\$\$[\s\S]*?\$\$\s*(?:\([^)]*:\s*[^)]*\))?/g, " ")
-        .replace(/\\\[[\s\S]*?\\\]\s*(?:\([^)]*:\s*[^)]*\))?/g, " ");
+        .replace(/\$\$[\s\S]*?\$\$\s*(?:\([^)]*\))?/g, " ")
+        .replace(/\\\[[\s\S]*?\\\]\s*(?:\([^)]*\))?/g, " ");
       const proseKeywords = Array.from(new Set(
         (normPdfHighlightString(proseOnly).match(/[a-z]{3,}/g) || []).filter(w => !latexStop.has(w))
       ));
+
+      // C2-eqnum: When quote cites a numbered equation like `(5)` alongside `$$...$$`, anchor directly on that exact formula block!
+      if (eqNumTok && hasDisplayMath) {
+        const eqNumEsc = eqNumTok.replace(/[()]/g, "\\$&");
+        const eqNumLineRe = new RegExp(`(?:^|\\s)${eqNumEsc}(?:\\s|$)`);
+        const candidateAnchors = [];
+        for (let i = 0; i < lines.length; i++) {
+          if (!eqNumLineRe.test(lines[i].text) && !eqNumLineRe.test(rawLineTexts[i])) continue;
+          const anchorCol = lineColOf(lines[i]);
+          // Walk strictly inside the SAME column (so interleaved opposite-column lines NEVER break neighbor indexing!)
+          const colLineIndices = [];
+          for (let li = 0; li < lines.length; li++) {
+            if (lineColOf(lines[li]) === anchorCol) colLineIndices.push(li);
+          }
+          const posInCol = colLineIndices.indexOf(i);
+          if (posInCol === -1) continue;
+
+          const eqBlockColPos = [posInCol];
+          const anchorTop = lines[i].top;
+          const eqBandTol = Math.max(24 * pdfScale, paraGapLimit * 1.15);
+          for (let cp = posInCol - 1; cp >= Math.max(0, posInCol - 2); cp--) {
+            const li = colLineIndices[cp];
+            if (anchorTop - lines[li].top > eqBandTol) break;
+            const rTxt = rawLineTexts[li].trim();
+            if (rTxt.length <= 42 && !/[.:]$/.test(rTxt) && /[=+\-−*/()αβγδεϵθλμσςφϕψωπ]|^[A-Za-z0-9\s]+$/.test(rTxt)) {
+              eqBlockColPos.unshift(cp);
+            } else {
+              break;
+            }
+          }
+          for (let cp = posInCol + 1; cp <= Math.min(colLineIndices.length - 1, posInCol + 2); cp++) {
+            const li = colLineIndices[cp];
+            if (lines[li].top - anchorTop > eqBandTol) break;
+            const rTxt = rawLineTexts[li].trim();
+            if (rTxt.length <= 36 && !/^(?:trong\s*do|where|hinh|bang|\d+\.\d+)/i.test(lines[li].text) && !/[.:]$/.test(rTxt)) {
+              eqBlockColPos.push(cp);
+            } else {
+              break;
+            }
+          }
+          const eqBlockIndices = eqBlockColPos.map(cp => colLineIndices[cp]);
+          const blockLines = eqBlockIndices.map(idx => lines[idx]);
+          const blockRaw = eqBlockIndices.map(idx => rawLineTexts[idx]).join(" ");
+          const blockNorm = blockLines.map(l => l.text).join(" ");
+          const sigRes = scoreLatexLineAgainstPdfLine(
+            singleSig,
+            { text: blockNorm, items: blockLines.flatMap(l => l.items) },
+            blockRaw
+          );
+          let cScore = sigRes.score + 6.0;
+          // Check immediately preceding line in the SAME column for caption title (e.g. "Công thức Standard Scaler:")
+          let captionIdx = -1;
+          const firstEqColPos = eqBlockColPos[0];
+          for (let cp = firstEqColPos - 1; cp >= Math.max(0, firstEqColPos - 2); cp--) {
+            const li = colLineIndices[cp];
+            if (lines[eqBlockIndices[0]].top - lines[li].top > paraGapLimit * 1.75) break;
+            const hitCount = proseKeywords.filter(kw => lines[li].text.includes(kw)).length;
+            if (hitCount >= 1) {
+              cScore += hitCount * 2.5;
+              if (lines[li].text.length <= 68) captionIdx = li;
+              break;
+            }
+          }
+          candidateAnchors.push({ eqBlockIndices, eqBlockColPos, colLineIndices, captionIdx, anchorCol, score: cScore });
+        }
+
+        candidateAnchors.sort((a, b) => b.score - a.score);
+        const bestEq = candidateAnchors[0];
+        if (bestEq && bestEq.score >= 5.0) {
+          const pickedIndices = new Set(bestEq.eqBlockIndices);
+          if (bestEq.captionIdx >= 0) pickedIndices.add(bestEq.captionIdx);
+
+          // If quote includes a variable legend after `$$...$$`, walk strictly down the SAME column
+          // through "Trong đó:" + ALL consecutive matching legend bullets (stopping strictly at section headers like "2.8.")
+          if (legendKeywords.length >= 2) {
+            const { colLineIndices, eqBlockColPos } = bestEq;
+            const lastEqColPos = eqBlockColPos[eqBlockColPos.length - 1];
+            let prevTop = lines[colLineIndices[lastEqColPos]].top;
+            let legendStarted = false;
+            const pendingIntro = [];
+            for (let cp = lastEqColPos + 1; cp < Math.min(colLineIndices.length, lastEqColPos + 10); cp++) {
+              const li = colLineIndices[cp];
+              const gap = lines[li].top - prevTop;
+              if (gap > paraGapLimit * 1.65) break;
+              const lNorm = lines[li].text.trim();
+              const lRaw = rawLineTexts[li].trim();
+              if (/^\d+\.\d+\.?\s+/.test(lNorm) || /^(?:hinh|bang|table|figure)\s+\d+/i.test(lNorm)) break;
+              if (/^(?:trong\s+do|where|voi)\s*:?$/i.test(lNorm) || /^[●•\-–—*]$/.test(lRaw)) {
+                pendingIntro.push(li);
+                prevTop = lines[li].top;
+                continue;
+              }
+              const kwHits = legendKeywords.filter(kw => lNorm.includes(kw)).length;
+              const glyphHit = mathGlyphGroups.some(gs => gs.some(g => lRaw.includes(g)));
+              const isBulletLegend = /^[●•\-–—*]/.test(lRaw) && (kwHits >= 1 || glyphHit || /\bla\b|\bis\b|:/.test(lNorm));
+              if (isBulletLegend || kwHits >= 2 || (legendStarted && kwHits >= 1 && lRaw.length <= 78)) {
+                pendingIntro.forEach(idx => pickedIndices.add(idx));
+                pendingIntro.length = 0;
+                pickedIndices.add(li);
+                legendStarted = true;
+                prevTop = lines[li].top;
+              } else {
+                break;
+              }
+            }
+          }
+
+          const sortedPicked = Array.from(pickedIndices).sort((a, b) => a - b);
+          for (const idx of sortedPicked) {
+            lines[idx].items.forEach(addFullItem);
+          }
+          return finalizeHighlights();
+        }
+      }
 
       const scoreWindow = (winLines, winRawTexts) => {
         const joinedNorm = winLines.map(l => l.text).join(" ");
@@ -5337,7 +6103,7 @@ document.addEventListener("DOMContentLoaded", () => {
         return { score, anchorHits };
       };
 
-      const maxWin = 2;
+      const maxWin = singleSig.hasDiv ? 3 : 2;
       let bestSingle = null;
       let bestSingleScore = 0;
       let bestSingleHits = 0;
@@ -5356,8 +6122,7 @@ document.addEventListener("DOMContentLoaded", () => {
           const sliceLines = lines.slice(i, i + winLen);
           let hasParaGap = false;
           for (let g = 1; g < sliceLines.length; g++) {
-            const dx = Math.abs(sliceLines[g].items[0].left - sliceLines[g - 1].items[0].left);
-            if (sliceLines[g].top - sliceLines[g - 1].top > paraGapLimit || dx > viewportWidth * 0.4) {
+            if (!sameColLine(sliceLines[g], sliceLines[g - 1]) || sliceLines[g].top - sliceLines[g - 1].top > paraGapLimit) {
               hasParaGap = true;
               break;
             }
@@ -5528,7 +6293,16 @@ document.addEventListener("DOMContentLoaded", () => {
       const itA = items[segA.itemIdx];
       const itB = items[segB.itemIdx];
       if (!itA || !itB) return true;
+      // Never bridge unrelated left vs right columns in 2-column papers!
+      if ((itA.colBand ?? 0) > 0 && (itB.colBand ?? 0) > 0 && itA.colBand !== itB.colBand) {
+        return false;
+      }
       return Math.abs(itA.baseline - itB.baseline) <= paraGapLimit * 1.65;
+    };
+
+    const tokenColBand = (tokIdx) => {
+      const seg = pageTokens[tokIdx]?.segments?.[0];
+      return seg && items[seg.itemIdx] ? (items[seg.itemIdx].colBand ?? 0) : 0;
     };
 
     const expandBoundaries = (qStartIdx, qEndIdx, pStartIdx, pEndIdx, qList) => {
@@ -5594,22 +6368,27 @@ document.addEventListener("DOMContentLoaded", () => {
         return finalizeHighlights();
       }
 
-      // A1-clauses: Multi-sentence / ellipsis-separated exact clause matching
+      // A1-clauses: Multi-sentence / ellipsis-separated exact clause matching.
+      // Only split on true sentence boundaries or ellipses (NEVER arbitrary newlines inside cell-per-line tables!),
+      // and ONLY accept early return when ALL substantial clauses match (never drop a middle/final sentence!).
       const clauses = quoteWithoutMath
-        .split(/(?<=[.!?])\s+|\n+|\.{3,}|…/)
+        .split(/(?<=[.!?])\s+|\[\.{2,3}\]|\[\u2026\]|\.{3,}|…/)
         .map(s => tokenizeHighlightQuote(s))
         .filter(toks => toks.length >= 3);
       if (clauses.length >= 2) {
         let clauseTokCovered = 0;
+        let missedSubstantialClause = false;
         for (const clToks of clauses) {
           const cHits = findExactTokenOccurrences(clToks);
           if (cHits.length > 0) {
             const best = cHits.find(h => tokenSpanOverlapsRegion(h, h + clToks.length - 1)) ?? cHits[0];
             addTokenSpan(best, best + clToks.length - 1);
             clauseTokCovered += clToks.length;
+          } else if (clToks.length >= 4) {
+            missedSubstantialClause = true;
           }
         }
-        if (clauseTokCovered >= Math.max(4, Math.floor(quoteTokens.length * 0.45))) {
+        if (!missedSubstantialClause && clauseTokCovered >= Math.max(4, Math.floor(quoteTokens.length * 0.85))) {
           return finalizeHighlights();
         }
         itemIntervals.clear();
@@ -5640,27 +6419,40 @@ document.addEventListener("DOMContentLoaded", () => {
 
         if (anchors.length > 0) {
           anchors.sort((a, b) => (a.pStart - b.pStart) || (a.qStart - b.qStart));
-          const maxPageSpan = Math.max(Math.ceil(quoteTokens.length * 1.45), 24);
+          const maxPageSpan = Math.max(Math.ceil(quoteTokens.length * 1.38) + 4, 18);
           let bestCluster = null;
           let bestScore = -1;
 
           for (let i = 0; i < anchors.length; i++) {
             const seed = anchors[i];
+            const seedCol = tokenColBand(seed.pStart);
             const coveredQ = new Set();
             let qMin = seed.qStart;
             let qMax = seed.qEnd;
             let pMin = seed.pStart;
             let pMax = seed.pEnd;
+            let prevQ = seed.qStart;
+            let prevP = seed.pEnd;
             for (let t = seed.qStart; t <= seed.qEnd; t++) coveredQ.add(t);
 
             for (let j = i + 1; j < anchors.length; j++) {
               const cand = anchors[j];
               if (cand.pEnd - seed.pStart > maxPageSpan) break;
-              if (cand.qStart >= qMin - 2) {
+              const candCol = tokenColBand(cand.pStart);
+              // Keep cluster inside one column unless naturally wrapping bottom of col 1 -> top of col 2
+              if (seedCol > 0 && candCol > 0 && candCol !== seedCol && !(seedCol === 1 && candCol === 2 && cand.pStart - prevP <= 6)) {
+                continue;
+              }
+              // Require monotonic quote progression and prevent stretching across unrelated sentences!
+              const pGap = cand.pStart - prevP;
+              const qGap = Math.max(0, cand.qStart - prevQ);
+              if (cand.qStart >= qMin - 2 && pGap <= Math.max(10, qGap * 2 + 5)) {
                 for (let t = cand.qStart; t <= cand.qEnd; t++) coveredQ.add(t);
                 if (cand.qStart < qMin) qMin = cand.qStart;
                 if (cand.qEnd > qMax) qMax = cand.qEnd;
                 if (cand.pEnd > pMax) pMax = cand.pEnd;
+                if (cand.qStart >= prevQ) prevQ = cand.qStart;
+                if (cand.pEnd > prevP) prevP = cand.pEnd;
               }
             }
 
@@ -5674,7 +6466,10 @@ document.addEventListener("DOMContentLoaded", () => {
             }
           }
 
-          if (bestCluster && (bestCluster.coveredCount >= 3 || bestCluster.coveredCount >= quoteTokens.length * 0.5)) {
+          const minA2Coverage = quoteTokens.length <= 8
+            ? Math.max(3, Math.ceil(quoteTokens.length * 0.5))
+            : Math.max(4, Math.min(14, Math.ceil(quoteTokens.length * 0.34)));
+          if (bestCluster && bestCluster.coveredCount >= minA2Coverage) {
             const expanded = expandBoundaries(
               bestCluster.qMin,
               bestCluster.qMax,
@@ -5701,14 +6496,17 @@ document.addEventListener("DOMContentLoaded", () => {
       itemIntervals.clear();
     }
 
-    // ==================== MODE D: Adaptive Proportional Token-Cluster Fallback (No Fixed 10-Span Cap) ====================
+    // ==================== MODE D: Column-Safe Precision Token-Cluster Fallback (Anti-False-Positive) ====================
     const stopWords = new Set([
       "cua", "cho", "cac", "khi", "voi", "mot", "nhu", "nay", "nhung", "trong", "duoc",
       "theo", "tren", "duoi", "hoac", "nhieu", "hon", "cung", "can", "the", "and", "for",
       "with", "that", "this", "from", "are", "was", "were", "have", "has", "had",
     ]);
     const targetTokens = new Set(
-      quoteTokens.filter(w => (w.length >= 3 || /^\d+(?:\.\d+)?%?$/.test(w)) && !stopWords.has(w))
+      quoteTokens.filter(w => (w.length >= 3 || /^-?\d+(?:\.\d+)?%?$/.test(w)) && !stopWords.has(w))
+    );
+    const numericTargets = new Set(
+      Array.from(targetTokens).filter(w => /\d/.test(w) && (w.length >= 2 || w.includes("%")))
     );
     if (!targetTokens.size || !pageTokens.length) {
       return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
@@ -5716,25 +6514,45 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const adaptiveWinLimit = Math.min(
       pageTokens.length,
-      Math.max(Math.ceil(quoteTokens.length * 1.45), 24)
+      Math.max(Math.ceil(quoteTokens.length * 1.35) + 3, 18)
     );
+    const minNeededHits = targetTokens.size >= 4
+      ? Math.max(3, Math.ceil(targetTokens.size * 0.42))
+      : Math.min(2, targetTokens.size);
     let bestWin = null;
     let bestWinScore = 0;
 
     for (let i = 0; i < pageTokens.length; i++) {
       if (!targetTokens.has(pageTokens[i].norm)) continue;
+      const startCol = tokenColBand(i);
       const seen = new Set([pageTokens[i].norm]);
+      let numHits = numericTargets.has(pageTokens[i].norm) ? 1 : 0;
       let lastHit = i;
       const endLim = Math.min(pageTokens.length, i + adaptiveWinLimit);
       for (let j = i + 1; j < endLim; j++) {
+        // Stop cleanly at column change or major paragraph break so we NEVER highlight across unrelated paragraphs!
+        const curCol = tokenColBand(j);
+        if (startCol > 0 && curCol > 0 && curCol !== startCol) break;
+        if (!isSameParagraphJump(j - 1, j)) break;
+
         if (targetTokens.has(pageTokens[j].norm)) {
-          seen.add(pageTokens[j].norm);
+          if (!seen.has(pageTokens[j].norm)) {
+            seen.add(pageTokens[j].norm);
+            if (numericTargets.has(pageTokens[j].norm)) numHits += 1;
+          }
           lastHit = j;
         }
-        if (seen.size >= 2) {
+        const shortNumericMatch = targetTokens.size <= 5 && seen.size >= 2 && numHits >= 1;
+        if (seen.size >= minNeededHits || shortNumericMatch) {
+          // If the quote cites >=2 distinct numbers (e.g. 88,6% and 100%) and this paragraph contains NONE, reject it!
+          if (numericTargets.size >= 2 && numHits === 0) continue;
+          // For long quotes with numbers, require at least 1 matching number OR strong lexical coverage (>= 55%)!
+          if (numericTargets.size >= 1 && numHits === 0 && (seen.size / targetTokens.size) < 0.55) continue;
           const spanLen = lastHit - i + 1;
-          const density = seen.size / Math.max(1, spanLen * 0.55);
-          let score = seen.size * 2.2 + density;
+          const coverage = seen.size / targetTokens.size;
+          const density = seen.size / Math.max(1, spanLen * 0.6);
+          if (coverage < 0.34 && targetTokens.size >= 6) continue;
+          let score = seen.size * 2.2 + numHits * 4.5 + coverage * 5.0 + density;
           if (tokenSpanOverlapsRegion(i, lastHit)) score *= 1.25;
           if (score > bestWinScore) {
             bestWinScore = score;

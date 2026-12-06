@@ -429,6 +429,7 @@ def load_or_parse_selected_pdf(
     chunk_size_words: Any = 240,
     overlap_words: int = 50,
     root_dir: Optional[str] = None,
+    doc_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
     """
     Dynamically parses and caches the user-selected PDF document with:
@@ -448,6 +449,8 @@ def load_or_parse_selected_pdf(
             chunk_size_words = int(chunk_size_words)
         except Exception:
             chunk_size_words = 240
+    chunk_size_words = max(1, chunk_size_words)
+    explicit_doc_id = str(doc_id).strip() if isinstance(doc_id, str) and doc_id.strip() else None
 
     resolved = str(pdf_path).strip()
     if not os.path.exists(resolved):
@@ -463,7 +466,10 @@ def load_or_parse_selected_pdf(
         mtime = os.path.getmtime(resolved)
     except Exception:
         mtime = 0.0
-    cache_key = f"{os.path.abspath(resolved)}::{mtime}"
+    cache_key = (
+        f"{os.path.abspath(resolved)}::{mtime}::cs{chunk_size_words}"
+        f"::ov{int(overlap_words or 0)}::v{EXTRACTOR_VERSION}::doc{explicit_doc_id or ''}"
+    )
     with _PDF_CACHE_LOCK:
         if cache_key in _PDF_CHUNK_CACHE:
             _PDF_CHUNK_CACHE.move_to_end(cache_key)
@@ -487,17 +493,55 @@ def load_or_parse_selected_pdf(
             if cache_key in _PDF_CHUNK_CACHE:
                 _PDF_CHUNK_CACHE.move_to_end(cache_key)
                 return _PDF_CHUNK_CACHE[cache_key]
-        return _parse_and_cache_selected_pdf_locked(resolved, cache_key, chunk_size_words)
+        return _parse_and_cache_selected_pdf_locked(
+            resolved,
+            cache_key,
+            chunk_size_words,
+            explicit_doc_id=explicit_doc_id,
+        )
+
+
+def _resolve_stable_doc_identity(
+    resolved: str,
+    doc_sha256: str,
+    explicit_doc_id: Optional[str] = None,
+) -> tuple[str, str]:
+    """Return `(stable_doc_id, display_title)` preventing collisions between same-named PDFs."""
+    raw_stem = Path(resolved).stem
+    m_doc_upload = re.match(r"^(doc_[0-9a-f]{8})_(.+)$", raw_stem, re.IGNORECASE)
+    m_hex_upload = re.match(r"^([0-9a-f]{8})_(.+)$", raw_stem, re.IGNORECASE)
+    if m_doc_upload:
+        upload_id: Optional[str] = raw_stem
+        display_title = m_doc_upload.group(2)
+    elif m_hex_upload:
+        upload_id = raw_stem
+        display_title = m_hex_upload.group(2)
+    else:
+        upload_id = None
+        display_title = raw_stem
+
+    if explicit_doc_id:
+        stable_doc_id = explicit_doc_id
+    elif upload_id:
+        stable_doc_id = upload_id
+    elif doc_sha256:
+        stable_doc_id = f"{display_title}__{doc_sha256[:8]}"
+    else:
+        import hashlib as _hashlib
+
+        path_hash = _hashlib.sha256(os.path.abspath(resolved).encode("utf-8")).hexdigest()[:8]
+        stable_doc_id = f"{display_title}__{path_hash}"
+    return stable_doc_id, display_title
 
 
 def _parse_and_cache_selected_pdf_locked(
     resolved: str,
     cache_key: str,
     chunk_size_words: int,
+    *,
+    explicit_doc_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
 
-    doc_title = Path(resolved).stem
-    doc_title = re.sub(r"^[0-9a-f]{8}_", "", doc_title)
     chunks: list[dict[str, Any]] = []
     pages_status: list[dict[str, Any]] = []
     doc_sha256 = ""
@@ -505,6 +549,7 @@ def _parse_and_cache_selected_pdf_locked(
         doc_sha256 = compute_file_sha256(resolved)
     except Exception:
         doc_sha256 = ""
+    doc_title, display_title = _resolve_stable_doc_identity(resolved, doc_sha256, explicit_doc_id)
 
     # Support plain text / markdown files selected via local path
     if Path(resolved).suffix.lower() in {".txt", ".md"}:
@@ -517,7 +562,7 @@ def _parse_and_cache_selected_pdf_locked(
                     "chunk_id": cid,
                     "doc_id": doc_title,
                     "document_sha256": doc_sha256,
-                    "title": doc_title,
+                    "title": display_title,
                     "page_no": 1,
                     "page": 1,
                     "page_rotation": 0,
@@ -537,6 +582,8 @@ def _parse_and_cache_selected_pdf_locked(
                 })
                 record_ingest_manifest(resolved, {
                     "sha256": doc_sha256,
+                    "doc_id": doc_title,
+                    "title": display_title,
                     "extractor_version": EXTRACTOR_VERSION,
                     "page_count": 1,
                     "status": "completed",
@@ -544,6 +591,11 @@ def _parse_and_cache_selected_pdf_locked(
                 })
         except Exception as exc:
             logger.warning(f"[ToolRegistry] Text file read failed on '{resolved}': {exc}")
+        if chunks:
+            with _PDF_CACHE_LOCK:
+                if len(_PDF_CHUNK_CACHE) >= _MAX_PDF_CACHE_ENTRIES:
+                    _PDF_CHUNK_CACHE.popitem(last=False)
+                _PDF_CHUNK_CACHE[cache_key] = chunks
         return chunks
 
     try:
@@ -855,6 +907,14 @@ def _parse_and_cache_selected_pdf_locked(
                     doc_title=doc_title,
                     page_heights=page_heights_map,
                 )
+
+            # Normalize display title on all emitted chunks while keeping stable `doc_id` / `chunk_id`
+            for c in chunks:
+                if isinstance(c, dict):
+                    c["doc_id"] = doc_title
+                    c["title"] = display_title
+                    if doc_sha256 and not c.get("document_sha256"):
+                        c["document_sha256"] = doc_sha256
 
             failed_pages = [p["page_no"] for p in pages_status if p["status"] == "failed"]
             overall = "completed" if not failed_pages else ("partial_completed" if chunks else "failed")

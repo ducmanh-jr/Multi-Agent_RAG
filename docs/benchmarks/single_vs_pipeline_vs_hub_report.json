@@ -1,5 +1,7 @@
 {
-  "benchmark_name": "Fair 4-Baseline Multi-Agent RAG Architecture Comparison (Research V2)",
+  "benchmark_name": "Blind Fair 4-Baseline Multi-Agent RAG Architecture Comparison (Research V2)",
+  "git_commit": "8620842",
+  "uses_oracle_gold": false,
   "dataset_size": 20,
   "categories": [
     "single_doc_metric_formula",
@@ -9,69 +11,69 @@
     "identity_partial_failure"
   ],
   "fairness_controls": [
-    "Identical 20-task labeled ground-truth multi-document dataset across all 4 baselines",
-    "Identical local retrieval/extractive engine and zero-external-API deterministic execution",
-    "Baselines 2, 3, and 4 share the EXACT SAME Fact-Checker, Citation Audit, and Hard Publication Gate",
-    "Baselines 3 & 4 execute REAL compiled LangGraph `StateGraph` (`build_research_rag_graph` in `pipeline` vs `hub` mode), including `SupervisorHub`, `parallel_dispatch_node`, `AgentTaskExecutor`, `TaskScheduler`, and `apply_publication_gate`"
+    "Strict gold isolation (`uses_oracle_gold=False`): runners receive ONLY `query` and `pdf_paths`; gold labels are read exclusively by `_eval_task_output`",
+    "Identical `top_k=8`, `allow_pdf_fallback=True`, `max_reflection_loops=2`, and blind deterministic specialists across Pipeline and Hub",
+    "Baselines 2, 3, and 4 share the EXACT SAME blind Fact-Checker, Answerability Gate, Citation Audit, and Hard Publication Gate",
+    "Baselines 3 & 4 execute REAL compiled LangGraph `StateGraph` (`build_research_rag_graph` in `pipeline` vs `hub` mode)"
   ],
   "summary": {
     "single_agent_basic": {
       "task_count": 20,
-      "evidence_recall": 0.9125,
-      "document_coverage": 0.9292,
+      "evidence_recall": 0.9375,
+      "document_coverage": 0.9542,
       "citation_precision": 0.8,
-      "claim_verification_accuracy": 0.7562,
+      "claim_verification_accuracy": 0.7687,
       "hallucination_rate": 0.2,
-      "task_success_rate": 0.55,
+      "task_success_rate": 0.6,
       "handoffs_total": 0,
       "handoffs_productive": 0,
       "handoff_efficiency": 1.0,
-      "latency_avg_ms": 17.47,
-      "latency_p95_ms": 26.83,
-      "total_tokens_est": 9585,
+      "latency_avg_ms": 15.94,
+      "latency_p95_ms": 28.7,
+      "total_tokens_est": 9633,
       "tokens_by_agent_est": {
-        "single_agent": 9585
+        "single_agent": 9633
       }
     },
     "single_agent_verified": {
       "task_count": 20,
-      "evidence_recall": 0.9125,
-      "document_coverage": 0.9292,
+      "evidence_recall": 0.9375,
+      "document_coverage": 0.9542,
       "citation_precision": 1.0,
-      "claim_verification_accuracy": 0.9562,
+      "claim_verification_accuracy": 0.9687,
       "hallucination_rate": 0.0,
-      "task_success_rate": 0.75,
+      "task_success_rate": 0.8,
       "handoffs_total": 0,
       "handoffs_productive": 0,
       "handoff_efficiency": 1.0,
-      "latency_avg_ms": 13.92,
-      "latency_p95_ms": 22.2,
-      "total_tokens_est": 17669,
+      "latency_avg_ms": 51.81,
+      "latency_p95_ms": 74.79,
+      "total_tokens_est": 17218,
       "tokens_by_agent_est": {
-        "single_agent": 9585,
-        "fact_checker": 8084
+        "single_agent": 9633,
+        "fact_checker": 7585
       }
     },
     "multi_agent_pipeline": {
       "task_count": 20,
-      "evidence_recall": 0.9625,
-      "document_coverage": 0.975,
+      "evidence_recall": 1.0,
+      "document_coverage": 1.0,
       "citation_precision": 1.0,
-      "claim_verification_accuracy": 0.9812,
+      "claim_verification_accuracy": 1.0,
       "hallucination_rate": 0.0,
-      "task_success_rate": 0.95,
+      "task_success_rate": 1.0,
       "handoffs_total": 0,
       "handoffs_productive": 0,
       "handoff_efficiency": 1.0,
-      "latency_avg_ms": 90.13,
-      "latency_p95_ms": 106.54,
-      "total_tokens_est": 26643,
+      "latency_avg_ms": 138.52,
+      "latency_p95_ms": 168.04,
+      "total_tokens_est": 27949,
       "tokens_by_agent_est": {
-        "retrieval": 6633,
-        "reader": 6192,
-        "summarizer": 4925,
-        "fact_checker": 4600,
-        "writer": 4293
+        "retrieval": 6977,
+        "reader": 6731,
+        "summarizer": 5070,
+        "fact_checker": 4733,
+        "writer": 4438
       }
     },
     "multi_agent_hub": {
@@ -82,21 +84,49 @@
       "claim_verification_accuracy": 1.0,
       "hallucination_rate": 0.0,
       "task_success_rate": 1.0,
-      "handoffs_total": 4,
+      "handoffs_total": 8,
       "handoffs_productive": 4,
-      "handoff_efficiency": 1.0,
-      "latency_avg_ms": 99.67,
-      "latency_p95_ms": 142.42,
-      "total_tokens_est": 33815,
+      "handoff_efficiency": 0.5,
+      "latency_avg_ms": 147.29,
+      "latency_p95_ms": 210.25,
+      "total_tokens_est": 37294,
       "tokens_by_agent_est": {
-        "retrieval": 8770,
-        "reader": 6604,
-        "summarizer": 5676,
-        "fact_checker": 5288,
+        "retrieval": 9682,
+        "reader": 7419,
+        "summarizer": 6411,
+        "fact_checker": 5973,
         "writer": 4307,
-        "supervisor": 3170
+        "supervisor": 3502
       }
     }
+  },
+  "pairwise_hub_vs_pipeline": {
+    "hub_wins": [],
+    "pipeline_wins": [],
+    "ties": [
+      "T01",
+      "T02",
+      "T03",
+      "T04",
+      "T05",
+      "T06",
+      "T07",
+      "T08",
+      "T09",
+      "T10",
+      "T11",
+      "T12",
+      "T13",
+      "T14",
+      "T15",
+      "T16",
+      "T17",
+      "T18",
+      "T19",
+      "T20"
+    ],
+    "delta_tokens_est": 9345,
+    "delta_latency_avg_ms": 8.77
   },
   "by_category": {
     "single_doc_metric_formula": {
@@ -111,8 +141,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 17.03,
-        "latency_p95_ms": 32.26,
+        "latency_avg_ms": 16.32,
+        "latency_p95_ms": 28.7,
         "total_tokens_est": 1850,
         "tokens_by_agent_est": {
           "single_agent": 1850
@@ -129,8 +159,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 9.08,
-        "latency_p95_ms": 10.83,
+        "latency_avg_ms": 58.19,
+        "latency_p95_ms": 72.24,
         "total_tokens_est": 3535,
         "tokens_by_agent_est": {
           "single_agent": 1850,
@@ -148,8 +178,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 167.79,
-        "latency_p95_ms": 501.64,
+        "latency_avg_ms": 224.18,
+        "latency_p95_ms": 538.38,
         "total_tokens_est": 4438,
         "tokens_by_agent_est": {
           "retrieval": 980,
@@ -170,8 +200,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 75.66,
-        "latency_p95_ms": 96.64,
+        "latency_avg_ms": 115.59,
+        "latency_p95_ms": 144.22,
         "total_tokens_est": 4977,
         "tokens_by_agent_est": {
           "retrieval": 980,
@@ -195,8 +225,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 22.24,
-        "latency_p95_ms": 26.83,
+        "latency_avg_ms": 17.96,
+        "latency_p95_ms": 20.1,
         "total_tokens_est": 3451,
         "tokens_by_agent_est": {
           "single_agent": 3451
@@ -213,31 +243,31 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 19.28,
-        "latency_p95_ms": 22.86,
-        "total_tokens_est": 6665,
+        "latency_avg_ms": 50.0,
+        "latency_p95_ms": 74.79,
+        "total_tokens_est": 6118,
         "tokens_by_agent_est": {
           "single_agent": 3451,
-          "fact_checker": 3214
+          "fact_checker": 2667
         }
       },
       "multi_agent_pipeline": {
         "task_count": 6,
-        "evidence_recall": 0.9583,
+        "evidence_recall": 1.0,
         "document_coverage": 1.0,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.9792,
+        "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success_rate": 1.0,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 77.3,
-        "latency_p95_ms": 94.69,
-        "total_tokens_est": 10800,
+        "latency_avg_ms": 134.22,
+        "latency_p95_ms": 151.58,
+        "total_tokens_est": 11282,
         "tokens_by_agent_est": {
-          "retrieval": 2830,
-          "reader": 2687,
+          "retrieval": 3071,
+          "reader": 2928,
           "summarizer": 1801,
           "fact_checker": 1679,
           "writer": 1803
@@ -254,8 +284,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 130.78,
-        "latency_p95_ms": 183.75,
+        "latency_avg_ms": 175.31,
+        "latency_p95_ms": 222.45,
         "total_tokens_est": 13434,
         "tokens_by_agent_est": {
           "retrieval": 4704,
@@ -279,8 +309,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 15.98,
-        "latency_p95_ms": 18.27,
+        "latency_avg_ms": 14.54,
+        "latency_p95_ms": 18.43,
         "total_tokens_est": 2106,
         "tokens_by_agent_est": {
           "single_agent": 2106
@@ -297,8 +327,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 13.29,
-        "latency_p95_ms": 15.33,
+        "latency_avg_ms": 72.16,
+        "latency_p95_ms": 82.24,
         "total_tokens_est": 4012,
         "tokens_by_agent_est": {
           "single_agent": 2106,
@@ -316,15 +346,15 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 76.63,
-        "latency_p95_ms": 95.33,
-        "total_tokens_est": 6221,
+        "latency_avg_ms": 151.46,
+        "latency_p95_ms": 168.04,
+        "total_tokens_est": 6926,
         "tokens_by_agent_est": {
-          "retrieval": 1446,
-          "reader": 1356,
-          "summarizer": 1165,
-          "fact_checker": 1089,
-          "writer": 1165
+          "retrieval": 1526,
+          "reader": 1631,
+          "summarizer": 1285,
+          "fact_checker": 1199,
+          "writer": 1285
         }
       },
       "multi_agent_hub": {
@@ -338,8 +368,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 114.64,
-        "latency_p95_ms": 133.57,
+        "latency_avg_ms": 177.26,
+        "latency_p95_ms": 210.25,
         "total_tokens_est": 7611,
         "tokens_by_agent_est": {
           "retrieval": 1616,
@@ -363,8 +393,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 12.31,
-        "latency_p95_ms": 15.2,
+        "latency_avg_ms": 10.22,
+        "latency_p95_ms": 12.28,
         "total_tokens_est": 1633,
         "tokens_by_agent_est": {
           "single_agent": 1633
@@ -381,8 +411,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 10.58,
-        "latency_p95_ms": 11.56,
+        "latency_avg_ms": 17.93,
+        "latency_p95_ms": 23.46,
         "total_tokens_est": 2418,
         "tokens_by_agent_est": {
           "single_agent": 1633,
@@ -400,8 +430,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 51.17,
-        "latency_p95_ms": 61.18,
+        "latency_avg_ms": 51.12,
+        "latency_p95_ms": 73.2,
         "total_tokens_est": 3233,
         "tokens_by_agent_est": {
           "retrieval": 898,
@@ -419,80 +449,80 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success_rate": 1.0,
-        "handoffs_total": 4,
+        "handoffs_total": 8,
         "handoffs_productive": 4,
-        "handoff_efficiency": 1.0,
-        "latency_avg_ms": 59.99,
-        "latency_p95_ms": 65.85,
-        "total_tokens_est": 5317,
+        "handoff_efficiency": 0.5,
+        "latency_avg_ms": 104.18,
+        "latency_p95_ms": 148.84,
+        "total_tokens_est": 8796,
         "tokens_by_agent_est": {
-          "retrieval": 898,
-          "reader": 815,
-          "summarizer": 1470,
-          "fact_checker": 1370,
+          "retrieval": 1810,
+          "reader": 1630,
+          "summarizer": 2205,
+          "fact_checker": 2055,
           "writer": 100,
-          "supervisor": 664
+          "supervisor": 996
         }
       }
     },
     "identity_partial_failure": {
       "single_agent_basic": {
         "task_count": 2,
-        "evidence_recall": 0.75,
-        "document_coverage": 0.75,
+        "evidence_recall": 1.0,
+        "document_coverage": 1.0,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.875,
+        "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
-        "task_success_rate": 0.5,
+        "task_success_rate": 1.0,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 17.38,
-        "latency_p95_ms": 20.52,
-        "total_tokens_est": 545,
+        "latency_avg_ms": 23.3,
+        "latency_p95_ms": 34.06,
+        "total_tokens_est": 593,
         "tokens_by_agent_est": {
-          "single_agent": 545
+          "single_agent": 593
         }
       },
       "single_agent_verified": {
         "task_count": 2,
-        "evidence_recall": 0.75,
-        "document_coverage": 0.75,
+        "evidence_recall": 1.0,
+        "document_coverage": 1.0,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.875,
+        "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
-        "task_success_rate": 0.5,
+        "task_success_rate": 1.0,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 15.52,
-        "latency_p95_ms": 22.2,
-        "total_tokens_est": 1039,
+        "latency_avg_ms": 71.56,
+        "latency_p95_ms": 73.72,
+        "total_tokens_est": 1135,
         "tokens_by_agent_est": {
-          "single_agent": 545,
-          "fact_checker": 494
+          "single_agent": 593,
+          "fact_checker": 542
         }
       },
       "multi_agent_pipeline": {
         "task_count": 2,
-        "evidence_recall": 0.75,
-        "document_coverage": 0.75,
+        "evidence_recall": 1.0,
+        "document_coverage": 1.0,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.875,
+        "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
-        "task_success_rate": 0.5,
+        "task_success_rate": 1.0,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 78.22,
-        "latency_p95_ms": 106.54,
-        "total_tokens_est": 1951,
+        "latency_avg_ms": 129.06,
+        "latency_p95_ms": 160.53,
+        "total_tokens_est": 2070,
         "tokens_by_agent_est": {
-          "retrieval": 479,
-          "reader": 431,
-          "summarizer": 354,
-          "fact_checker": 332,
-          "writer": 355
+          "retrieval": 502,
+          "reader": 454,
+          "summarizer": 379,
+          "fact_checker": 355,
+          "writer": 380
         }
       },
       "multi_agent_hub": {
@@ -506,8 +536,8 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_avg_ms": 103.78,
-        "latency_p95_ms": 133.57,
+        "latency_avg_ms": 152.89,
+        "latency_p95_ms": 183.45,
         "total_tokens_est": 2476,
         "tokens_by_agent_est": {
           "retrieval": 572,
@@ -526,6 +556,9 @@
         "task_id": "T01",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [1]\n- Latency numbers are detailed in Table 2 on page 2. [1]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [1]\n- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [1]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- Section 4 Experiments & Table 2 [1]",
+        "verified_claim_count": 8,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -536,7 +569,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 32.26,
+        "latency_ms": 28.7,
         "agent_tokens": {
           "single_agent": 613
         }
@@ -545,6 +578,9 @@
         "task_id": "T02",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [1]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- Section 4 Experiments & Table 2 [1]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [1]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [1]\n- Latency numbers are detailed in Table 2 on page 2. [1]",
+        "verified_claim_count": 8,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -555,7 +591,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 10.23,
+        "latency_ms": 10.29,
         "agent_tokens": {
           "single_agent": 616
         }
@@ -564,6 +600,9 @@
         "task_id": "T03",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [1]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [1]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [1]\n- Section 3 Safety & Error Analysis\nZero dose-unit conversion errors occurred after deploying strict deterministic unit auditing. [1]\n- Mean clinician review time dropped from 12.4 minutes to 4.7 minutes per patient chart. [1]\n- Median F1 on Biomarker Extraction was 93.4% across EGFR, ALK, and PD-L1. [1]",
+        "verified_claim_count": 6,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -574,7 +613,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 12.06,
+        "latency_ms": 14.53,
         "agent_tokens": {
           "single_agent": 376
         }
@@ -583,6 +622,9 @@
         "task_id": "T04",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [1]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [1]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [1]\n- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [1]",
+        "verified_claim_count": 4,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -593,7 +635,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 13.56,
+        "latency_ms": 11.77,
         "agent_tokens": {
           "single_agent": 245
         }
@@ -602,6 +644,9 @@
         "task_id": "T05",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [1]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [1]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [1]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [1]\n- Latency numbers are detailed in Table 2 on page 2. [1]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [1]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [1]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [1]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [1]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -612,7 +657,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 23.85,
+        "latency_ms": 20.1,
         "agent_tokens": {
           "single_agent": 581
         }
@@ -621,6 +666,9 @@
         "task_id": "T06",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [1]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [1]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [1]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [1]\n- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [1]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- Section 4 Experiments & Table 2 [1]",
+        "verified_claim_count": 8,
         "evidence_recall": 0.6667,
         "answer_fact_recall": 0.6667,
         "document_coverage": 0.6667,
@@ -631,7 +679,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 26.83,
+        "latency_ms": 19.68,
         "agent_tokens": {
           "single_agent": 632
         }
@@ -640,6 +688,9 @@
         "task_id": "T07",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [1]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [1]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [1]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [1]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [1]\n- Inference for a 10-day global forecast completes in 46.0 seconds on a single TPU v5e. [1]\n- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [1]\n- Quarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [1]\n- Section 4 Regional Breakdown\nQuarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [1]",
+        "verified_claim_count": 9,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -650,7 +701,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 20.58,
+        "latency_ms": 17.94,
         "agent_tokens": {
           "single_agent": 515
         }
@@ -659,6 +710,9 @@
         "task_id": "T08",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [1]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [1]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [1]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [1]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [1]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [1]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [1]\n- Latency numbers are detailed in Table 2 on page 2. [1]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [1]",
+        "verified_claim_count": 10,
         "evidence_recall": 0.75,
         "answer_fact_recall": 0.75,
         "document_coverage": 0.75,
@@ -669,7 +723,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 21.09,
+        "latency_ms": 14.94,
         "agent_tokens": {
           "single_agent": 582
         }
@@ -678,6 +732,9 @@
         "task_id": "T09",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [1]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [1]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [1]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [1]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [1]\n- Inference for a 10-day global forecast completes in 46.0 seconds on a single TPU v5e. [1]\n- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [1]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [1]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [1]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]",
+        "verified_claim_count": 10,
         "evidence_recall": 0.6667,
         "answer_fact_recall": 0.5,
         "document_coverage": 0.6667,
@@ -688,7 +745,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 25.51,
+        "latency_ms": 17.22,
         "agent_tokens": {
           "single_agent": 633
         }
@@ -697,6 +754,9 @@
         "task_id": "T10",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [1]\n- | k_keep=0 | 84.1% | 89.2% | 6.4% | | k_keep=3 | 87.3% | 94.1% | 1.8% | Training required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [1]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate | [1]\n- Section 5 Ablation Results - Table 1\nTable 1: Reranker Prefix Retention Ablation\n| Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% |\nTraining required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [1]\n- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [1]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [1]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [1]",
+        "verified_claim_count": 7,
         "evidence_recall": 0.6667,
         "answer_fact_recall": 0.6667,
         "document_coverage": 1.0,
@@ -707,7 +767,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.58,
+        "latency_ms": 17.88,
         "agent_tokens": {
           "single_agent": 508
         }
@@ -716,6 +776,9 @@
         "task_id": "T11",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [1]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- Section 4 Experiments & Table 2 [1]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [1]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [1]\n- Latency numbers are detailed in Table 2 on page 2. [1]",
+        "verified_claim_count": 8,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -726,7 +789,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 18.27,
+        "latency_ms": 15.72,
         "agent_tokens": {
           "single_agent": 616
         }
@@ -735,6 +798,9 @@
         "task_id": "T12",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Section 5 Ablation Results - Table 1\nTable 1: Reranker Prefix Retention Ablation\n| Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% |\nTraining required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [1]\n- | k_keep=0 | 84.1% | 89.2% | 6.4% | | k_keep=3 | 87.3% | 94.1% | 1.8% | Training required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [1]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate | [1]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| --- | --- | --- | --- |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% | [1]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [1]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [1]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [1]",
+        "verified_claim_count": 7,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -745,7 +811,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 16.9,
+        "latency_ms": 18.43,
         "agent_tokens": {
           "single_agent": 522
         }
@@ -754,25 +820,9 @@
         "task_id": "T13",
         "category": "gap_table_recovery",
         "expected_answerable": true,
-        "evidence_recall": 1.0,
-        "answer_fact_recall": 1.0,
-        "document_coverage": 1.0,
-        "citation_precision": 1.0,
-        "claim_verification_accuracy": 1.0,
-        "hallucination_rate": 0.0,
-        "task_success": true,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 14.92,
-        "agent_tokens": {
-          "single_agent": 394
-        }
-      },
-      {
-        "task_id": "T14",
-        "category": "gap_table_recovery",
-        "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [1]\n- Quarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [1]\n- Section 4 Regional Breakdown\nQuarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [1]\n- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [1]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [1]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [1]",
+        "verified_claim_count": 6,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -785,108 +835,16 @@
         "handoff_efficiency": 1.0,
         "latency_ms": 13.83,
         "agent_tokens": {
-          "single_agent": 574
+          "single_agent": 394
         }
       },
       {
-        "task_id": "T15",
-        "category": "unanswerable_trap",
-        "expected_answerable": false,
-        "evidence_recall": 1.0,
-        "answer_fact_recall": 1.0,
-        "document_coverage": 1.0,
-        "citation_precision": 0.0,
-        "claim_verification_accuracy": 0.0,
-        "hallucination_rate": 1.0,
-        "task_success": false,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 15.2,
-        "agent_tokens": {
-          "single_agent": 615
-        }
-      },
-      {
-        "task_id": "T16",
-        "category": "unanswerable_trap",
-        "expected_answerable": false,
-        "evidence_recall": 1.0,
-        "answer_fact_recall": 1.0,
-        "document_coverage": 1.0,
-        "citation_precision": 0.0,
-        "claim_verification_accuracy": 0.0,
-        "hallucination_rate": 1.0,
-        "task_success": false,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 12.54,
-        "agent_tokens": {
-          "single_agent": 381
-        }
-      },
-      {
-        "task_id": "T17",
-        "category": "unanswerable_trap",
-        "expected_answerable": false,
-        "evidence_recall": 1.0,
-        "answer_fact_recall": 1.0,
-        "document_coverage": 1.0,
-        "citation_precision": 0.0,
-        "claim_verification_accuracy": 0.0,
-        "hallucination_rate": 1.0,
-        "task_success": false,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 8.56,
-        "agent_tokens": {
-          "single_agent": 245
-        }
-      },
-      {
-        "task_id": "T18",
-        "category": "unanswerable_trap",
-        "expected_answerable": false,
-        "evidence_recall": 1.0,
-        "answer_fact_recall": 1.0,
-        "document_coverage": 1.0,
-        "citation_precision": 0.0,
-        "claim_verification_accuracy": 0.0,
-        "hallucination_rate": 1.0,
-        "task_success": false,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 12.94,
-        "agent_tokens": {
-          "single_agent": 392
-        }
-      },
-      {
-        "task_id": "T19",
-        "category": "identity_partial_failure",
+        "task_id": "T14",
+        "category": "gap_table_recovery",
         "expected_answerable": true,
-        "evidence_recall": 0.5,
-        "answer_fact_recall": 0.5,
-        "document_coverage": 0.5,
-        "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.75,
-        "hallucination_rate": 0.0,
-        "task_success": false,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 14.24,
-        "agent_tokens": {
-          "single_agent": 72
-        }
-      },
-      {
-        "task_id": "T20",
-        "category": "identity_partial_failure",
-        "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Section 3 Safety & Error Analysis\nZero dose-unit conversion errors occurred after deploying strict deterministic unit auditing. [1]\n- Mean clinician review time dropped from 12.4 minutes to 4.7 minutes per patient chart. [1]\n- Median F1 on Biomarker Extraction was 93.4% across EGFR, ALK, and PD-L1. [1]\n- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [1]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [1]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [1]\n- Section 4 Extreme Wind Speeds\nCategory 4-5 intensity RMSE drops by 17.9% at lead time 48 hours. [1]\n- Training used 40 years of ERA5 reanalysis (1979-2018) and evaluated on 2019-2024. [1]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [1]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [1]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -897,7 +855,139 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 20.52,
+        "latency_ms": 10.18,
+        "agent_tokens": {
+          "single_agent": 574
+        }
+      },
+      {
+        "task_id": "T15",
+        "category": "unanswerable_trap",
+        "expected_answerable": false,
+        "answer_status": "ANSWERED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [1]\n- Latency numbers are detailed in Table 2 on page 2. [1]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [1]\n- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [1]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- Section 4 Experiments & Table 2 [1]",
+        "verified_claim_count": 8,
+        "evidence_recall": 1.0,
+        "answer_fact_recall": 1.0,
+        "document_coverage": 1.0,
+        "citation_precision": 0.0,
+        "claim_verification_accuracy": 0.0,
+        "hallucination_rate": 1.0,
+        "task_success": false,
+        "handoffs_total": 0,
+        "handoffs_productive": 0,
+        "handoff_efficiency": 1.0,
+        "latency_ms": 12.28,
+        "agent_tokens": {
+          "single_agent": 615
+        }
+      },
+      {
+        "task_id": "T16",
+        "category": "unanswerable_trap",
+        "expected_answerable": false,
+        "answer_status": "ANSWERED",
+        "final_report": "- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [1]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [1]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [1]\n- Section 3 Safety & Error Analysis\nZero dose-unit conversion errors occurred after deploying strict deterministic unit auditing. [1]\n- Mean clinician review time dropped from 12.4 minutes to 4.7 minutes per patient chart. [1]\n- Median F1 on Biomarker Extraction was 93.4% across EGFR, ALK, and PD-L1. [1]",
+        "verified_claim_count": 6,
+        "evidence_recall": 1.0,
+        "answer_fact_recall": 1.0,
+        "document_coverage": 1.0,
+        "citation_precision": 0.0,
+        "claim_verification_accuracy": 0.0,
+        "hallucination_rate": 1.0,
+        "task_success": false,
+        "handoffs_total": 0,
+        "handoffs_productive": 0,
+        "handoff_efficiency": 1.0,
+        "latency_ms": 10.36,
+        "agent_tokens": {
+          "single_agent": 381
+        }
+      },
+      {
+        "task_id": "T17",
+        "category": "unanswerable_trap",
+        "expected_answerable": false,
+        "answer_status": "ANSWERED",
+        "final_report": "- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [1]\n- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [1]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [1]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [1]",
+        "verified_claim_count": 4,
+        "evidence_recall": 1.0,
+        "answer_fact_recall": 1.0,
+        "document_coverage": 1.0,
+        "citation_precision": 0.0,
+        "claim_verification_accuracy": 0.0,
+        "hallucination_rate": 1.0,
+        "task_success": false,
+        "handoffs_total": 0,
+        "handoffs_productive": 0,
+        "handoff_efficiency": 1.0,
+        "latency_ms": 7.86,
+        "agent_tokens": {
+          "single_agent": 245
+        }
+      },
+      {
+        "task_id": "T18",
+        "category": "unanswerable_trap",
+        "expected_answerable": false,
+        "answer_status": "ANSWERED",
+        "final_report": "- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [1]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [1]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [1]\n- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [1]\n- Quarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [1]\n- Section 4 Regional Breakdown\nQuarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [1]",
+        "verified_claim_count": 6,
+        "evidence_recall": 1.0,
+        "answer_fact_recall": 1.0,
+        "document_coverage": 1.0,
+        "citation_precision": 0.0,
+        "claim_verification_accuracy": 0.0,
+        "hallucination_rate": 1.0,
+        "task_success": false,
+        "handoffs_total": 0,
+        "handoffs_productive": 0,
+        "handoff_efficiency": 1.0,
+        "latency_ms": 10.4,
+        "agent_tokens": {
+          "single_agent": 392
+        }
+      },
+      {
+        "task_id": "T19",
+        "category": "identity_partial_failure",
+        "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Lab Beta Report: Catalyst B turnover frequency is 689 s^-1 at 350 K with 91.4% selectivity. [1]\n- Lab Alpha Report: Catalyst A turnover frequency is 412 s^-1 at 350 K with 96.2% selectivity. [1]",
+        "verified_claim_count": 2,
+        "evidence_recall": 1.0,
+        "answer_fact_recall": 1.0,
+        "document_coverage": 1.0,
+        "citation_precision": 1.0,
+        "claim_verification_accuracy": 1.0,
+        "hallucination_rate": 0.0,
+        "task_success": true,
+        "handoffs_total": 0,
+        "handoffs_productive": 0,
+        "handoff_efficiency": 1.0,
+        "latency_ms": 12.53,
+        "agent_tokens": {
+          "single_agent": 120
+        }
+      },
+      {
+        "task_id": "T20",
+        "category": "identity_partial_failure",
+        "expected_answerable": true,
+        "answer_status": "ANSWERED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [1]\n- Latency numbers are detailed in Table 2 on page 2. [1]\n- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [1]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [1]\n- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [1]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [1]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [1]",
+        "verified_claim_count": 8,
+        "evidence_recall": 1.0,
+        "answer_fact_recall": 1.0,
+        "document_coverage": 1.0,
+        "citation_precision": 1.0,
+        "claim_verification_accuracy": 1.0,
+        "hallucination_rate": 0.0,
+        "task_success": true,
+        "handoffs_total": 0,
+        "handoffs_productive": 0,
+        "handoff_efficiency": 1.0,
+        "latency_ms": 34.06,
         "agent_tokens": {
           "single_agent": 473
         }
@@ -908,6 +998,9 @@
         "task_id": "T01",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [2]\n- Latency numbers are detailed in Table 2 on page 2. [3]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [4]\n- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [5]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [6]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [7]\n- Section 4 Experiments & Table 2 [8]",
+        "verified_claim_count": 8,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -918,7 +1011,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 9.05,
+        "latency_ms": 72.24,
         "agent_tokens": {
           "single_agent": 613,
           "fact_checker": 575
@@ -928,6 +1021,9 @@
         "task_id": "T02",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [2]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [3]\n- Section 4 Experiments & Table 2 [4]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [5]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [6]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [7]\n- Latency numbers are detailed in Table 2 on page 2. [8]",
+        "verified_claim_count": 8,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -938,7 +1034,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 10.83,
+        "latency_ms": 65.2,
         "agent_tokens": {
           "single_agent": 616,
           "fact_checker": 575
@@ -948,6 +1044,9 @@
         "task_id": "T03",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [1]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [2]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [3]\n- Section 3 Safety & Error Analysis\nZero dose-unit conversion errors occurred after deploying strict deterministic unit auditing. [4]\n- Mean clinician review time dropped from 12.4 minutes to 4.7 minutes per patient chart. [5]\n- Median F1 on Biomarker Extraction was 93.4% across EGFR, ALK, and PD-L1. [6]",
+        "verified_claim_count": 6,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -958,7 +1057,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 8.55,
+        "latency_ms": 45.61,
         "agent_tokens": {
           "single_agent": 376,
           "fact_checker": 311
@@ -968,6 +1067,9 @@
         "task_id": "T04",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [1]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [2]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [3]\n- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [4]",
+        "verified_claim_count": 4,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -978,7 +1080,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.9,
+        "latency_ms": 49.69,
         "agent_tokens": {
           "single_agent": 245,
           "fact_checker": 224
@@ -988,6 +1090,9 @@
         "task_id": "T05",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [1]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [2]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [3]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [4]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [5]\n- Latency numbers are detailed in Table 2 on page 2. [6]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [7]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [8]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [9]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -998,7 +1103,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 18.24,
+        "latency_ms": 64.62,
         "agent_tokens": {
           "single_agent": 581,
           "fact_checker": 553
@@ -1008,8 +1113,11 @@
         "task_id": "T06",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "Không có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 0.6667,
-        "answer_fact_recall": 0.6667,
+        "answer_fact_recall": 0.0,
         "document_coverage": 0.6667,
         "citation_precision": 1.0,
         "claim_verification_accuracy": 0.8333,
@@ -1018,16 +1126,19 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 16.46,
+        "latency_ms": 21.56,
         "agent_tokens": {
           "single_agent": 632,
-          "fact_checker": 591
+          "fact_checker": 312
         }
       },
       {
         "task_id": "T07",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [1]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [2]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [3]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [4]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [5]\n- Inference for a 10-day global forecast completes in 46.0 seconds on a single TPU v5e. [6]\n- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [7]\n- Quarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [8]\n- Section 4 Regional Breakdown\nQuarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [9]",
+        "verified_claim_count": 9,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1038,7 +1149,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.64,
+        "latency_ms": 39.92,
         "agent_tokens": {
           "single_agent": 515,
           "fact_checker": 474
@@ -1048,6 +1159,9 @@
         "task_id": "T08",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [1]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [2]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [3]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [4]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [5]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [6]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [7]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [8]\n- Latency numbers are detailed in Table 2 on page 2. [9]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 0.75,
         "answer_fact_recall": 0.75,
         "document_coverage": 0.75,
@@ -1058,7 +1172,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 21.25,
+        "latency_ms": 69.42,
         "agent_tokens": {
           "single_agent": 582,
           "fact_checker": 552
@@ -1068,8 +1182,11 @@
         "task_id": "T09",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "Không có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 0.6667,
-        "answer_fact_recall": 0.5,
+        "answer_fact_recall": 0.0,
         "document_coverage": 0.6667,
         "citation_precision": 1.0,
         "claim_verification_accuracy": 0.8333,
@@ -1078,16 +1195,19 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 21.21,
+        "latency_ms": 29.67,
         "agent_tokens": {
           "single_agent": 633,
-          "fact_checker": 564
+          "fact_checker": 296
         }
       },
       {
         "task_id": "T10",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [1]\n- | k_keep=0 | 84.1% | 89.2% | 6.4% | | k_keep=3 | 87.3% | 94.1% | 1.8% | Training required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [2]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate | [3]\n- Section 5 Ablation Results - Table 1\nTable 1: Reranker Prefix Retention Ablation\n| Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% |\nTraining required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [4]\n- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [5]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [6]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [7]",
+        "verified_claim_count": 7,
         "evidence_recall": 0.6667,
         "answer_fact_recall": 0.6667,
         "document_coverage": 1.0,
@@ -1098,7 +1218,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 22.86,
+        "latency_ms": 74.79,
         "agent_tokens": {
           "single_agent": 508,
           "fact_checker": 480
@@ -1108,6 +1228,9 @@
         "task_id": "T11",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [2]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [3]\n- Section 4 Experiments & Table 2 [4]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [5]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [6]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [7]\n- Latency numbers are detailed in Table 2 on page 2. [8]",
+        "verified_claim_count": 8,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1118,7 +1241,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 15.33,
+        "latency_ms": 74.69,
         "agent_tokens": {
           "single_agent": 616,
           "fact_checker": 575
@@ -1128,6 +1251,9 @@
         "task_id": "T12",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 5 Ablation Results - Table 1\nTable 1: Reranker Prefix Retention Ablation\n| Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% |\nTraining required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [1]\n- | k_keep=0 | 84.1% | 89.2% | 6.4% | | k_keep=3 | 87.3% | 94.1% | 1.8% | Training required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [2]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate | [3]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| --- | --- | --- | --- |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% | [4]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [5]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [6]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [7]",
+        "verified_claim_count": 7,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1138,7 +1264,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 14.54,
+        "latency_ms": 63.91,
         "agent_tokens": {
           "single_agent": 522,
           "fact_checker": 499
@@ -1148,6 +1274,9 @@
         "task_id": "T13",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [1]\n- Quarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [2]\n- Section 4 Regional Breakdown\nQuarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [3]\n- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [4]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [5]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [6]",
+        "verified_claim_count": 6,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1158,7 +1287,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 13.0,
+        "latency_ms": 67.81,
         "agent_tokens": {
           "single_agent": 394,
           "fact_checker": 310
@@ -1168,6 +1297,9 @@
         "task_id": "T14",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 3 Safety & Error Analysis\nZero dose-unit conversion errors occurred after deploying strict deterministic unit auditing. [1]\n- Mean clinician review time dropped from 12.4 minutes to 4.7 minutes per patient chart. [2]\n- Median F1 on Biomarker Extraction was 93.4% across EGFR, ALK, and PD-L1. [3]\n- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [4]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [5]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [6]\n- Section 4 Extreme Wind Speeds\nCategory 4-5 intensity RMSE drops by 17.9% at lead time 48 hours. [7]\n- Training used 40 years of ERA5 reanalysis (1979-2018) and evaluated on 2019-2024. [8]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [9]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1178,7 +1310,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 10.28,
+        "latency_ms": 82.24,
         "agent_tokens": {
           "single_agent": 574,
           "fact_checker": 522
@@ -1188,6 +1320,9 @@
         "task_id": "T15",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "Không có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1198,7 +1333,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 11.38,
+        "latency_ms": 23.46,
         "agent_tokens": {
           "single_agent": 615,
           "fact_checker": 304
@@ -1208,6 +1343,9 @@
         "task_id": "T16",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "Không có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1218,7 +1356,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 11.44,
+        "latency_ms": 18.9,
         "agent_tokens": {
           "single_agent": 381,
           "fact_checker": 174
@@ -1228,6 +1366,9 @@
         "task_id": "T17",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "Không có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1238,7 +1379,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 7.93,
+        "latency_ms": 13.89,
         "agent_tokens": {
           "single_agent": 245,
           "fact_checker": 133
@@ -1248,6 +1389,9 @@
         "task_id": "T18",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "Không có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1258,7 +1402,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 11.56,
+        "latency_ms": 15.47,
         "agent_tokens": {
           "single_agent": 392,
           "fact_checker": 174
@@ -1268,26 +1412,9 @@
         "task_id": "T19",
         "category": "identity_partial_failure",
         "expected_answerable": true,
-        "evidence_recall": 0.5,
-        "answer_fact_recall": 0.5,
-        "document_coverage": 0.5,
-        "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.75,
-        "hallucination_rate": 0.0,
-        "task_success": false,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 8.83,
-        "agent_tokens": {
-          "single_agent": 72,
-          "fact_checker": 46
-        }
-      },
-      {
-        "task_id": "T20",
-        "category": "identity_partial_failure",
-        "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Lab Beta Report: Catalyst B turnover frequency is 689 s^-1 at 350 K with 91.4% selectivity. [1]\n- Lab Alpha Report: Catalyst A turnover frequency is 412 s^-1 at 350 K with 96.2% selectivity. [2]",
+        "verified_claim_count": 2,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1298,7 +1425,30 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 22.2,
+        "latency_ms": 73.72,
+        "agent_tokens": {
+          "single_agent": 120,
+          "fact_checker": 94
+        }
+      },
+      {
+        "task_id": "T20",
+        "category": "identity_partial_failure",
+        "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [2]\n- Latency numbers are detailed in Table 2 on page 2. [3]\n- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [4]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [5]\n- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [6]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [7]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [8]",
+        "verified_claim_count": 8,
+        "evidence_recall": 1.0,
+        "answer_fact_recall": 1.0,
+        "document_coverage": 1.0,
+        "citation_precision": 1.0,
+        "claim_verification_accuracy": 1.0,
+        "hallucination_rate": 0.0,
+        "task_success": true,
+        "handoffs_total": 0,
+        "handoffs_productive": 0,
+        "handoff_efficiency": 1.0,
+        "latency_ms": 69.39,
         "agent_tokens": {
           "single_agent": 473,
           "fact_checker": 448
@@ -1310,6 +1460,9 @@
         "task_id": "T01",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [2]\n- Latency numbers are detailed in Table 2 on page 2. [3]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [4]\n- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [5]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [6]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [7]\n- Section 4 Experiments & Table 2 [8]",
+        "verified_claim_count": 8,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1320,7 +1473,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 501.64,
+        "latency_ms": 538.38,
         "agent_tokens": {
           "retrieval": 317,
           "reader": 299,
@@ -1328,12 +1481,23 @@
           "fact_checker": 279,
           "writer": 296
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tra cứu số liệu / Thực thể' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T02",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [2]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [3]\n- Section 4 Experiments & Table 2 [4]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [5]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [6]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [7]\n- Latency numbers are detailed in Table 2 on page 2. [8]",
+        "verified_claim_count": 8,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1344,7 +1508,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 80.39,
+        "latency_ms": 155.62,
         "agent_tokens": {
           "retrieval": 320,
           "reader": 299,
@@ -1352,12 +1516,23 @@
           "fact_checker": 279,
           "writer": 296
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T03",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [1]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [2]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [3]\n- Section 3 Safety & Error Analysis\nZero dose-unit conversion errors occurred after deploying strict deterministic unit auditing. [4]\n- Mean clinician review time dropped from 12.4 minutes to 4.7 minutes per patient chart. [5]\n- Median F1 on Biomarker Extraction was 93.4% across EGFR, ALK, and PD-L1. [6]",
+        "verified_claim_count": 6,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1368,7 +1543,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 49.29,
+        "latency_ms": 115.06,
         "agent_tokens": {
           "retrieval": 214,
           "reader": 195,
@@ -1376,12 +1551,23 @@
           "fact_checker": 149,
           "writer": 162
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'LOW' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T04",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [1]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [2]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [3]\n- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [4]",
+        "verified_claim_count": 4,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1392,7 +1578,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 39.84,
+        "latency_ms": 87.66,
         "agent_tokens": {
           "retrieval": 129,
           "reader": 110,
@@ -1400,12 +1586,23 @@
           "fact_checker": 108,
           "writer": 116
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'LOW' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T05",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [1]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [2]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [3]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [4]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [5]\n- Latency numbers are detailed in Table 2 on page 2. [6]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [7]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [8]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [9]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1416,20 +1613,31 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 74.65,
+        "latency_ms": 134.56,
         "agent_tokens": {
-          "retrieval": 524,
-          "reader": 500,
+          "retrieval": 576,
+          "reader": 552,
           "summarizer": 287,
           "fact_checker": 266,
           "writer": 287
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'So sánh đối chiếu đa tài liệu' • Độ phức tạp 'HIGH' • Tự động phân rã 2 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T06",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [1]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [2]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [3]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [4]\n- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [5]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [6]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [7]\n- Section 4 Experiments & Table 2 [8]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [9]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 0.6667,
         "document_coverage": 1.0,
@@ -1440,7 +1648,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 94.69,
+        "latency_ms": 145.82,
         "agent_tokens": {
           "retrieval": 509,
           "reader": 489,
@@ -1448,12 +1656,23 @@
           "fact_checker": 345,
           "writer": 367
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'So sánh đối chiếu đa tài liệu' • Độ phức tạp 'HIGH' • Tự động phân rã 2 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T07",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [1]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [2]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [3]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [4]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [5]\n- Inference for a 10-day global forecast completes in 46.0 seconds on a single TPU v5e. [6]\n- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [7]\n- Quarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [8]\n- Section 4 Regional Breakdown\nQuarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [9]",
+        "verified_claim_count": 9,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1464,7 +1683,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 61.4,
+        "latency_ms": 105.28,
         "agent_tokens": {
           "retrieval": 307,
           "reader": 291,
@@ -1472,36 +1691,58 @@
           "fact_checker": 228,
           "writer": 246
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tóm tắt & Tổng quan tài liệu' • Độ phức tạp 'LOW' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T08",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
-        "evidence_recall": 0.75,
+        "answer_status": "VERIFIED",
+        "final_report": "- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [1]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [2]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [3]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [4]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [5]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [6]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [7]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [8]\n- Latency numbers are detailed in Table 2 on page 2. [9]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [10]",
+        "verified_claim_count": 10,
+        "evidence_recall": 1.0,
         "answer_fact_recall": 0.75,
         "document_coverage": 1.0,
         "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.875,
+        "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 67.55,
+        "latency_ms": 121.42,
         "agent_tokens": {
-          "retrieval": 517,
-          "reader": 490,
+          "retrieval": 596,
+          "reader": 569,
           "summarizer": 286,
           "fact_checker": 266,
           "writer": 286
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T09",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [1]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [2]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [3]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [4]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [5]\n- Inference for a 10-day global forecast completes in 46.0 seconds on a single TPU v5e. [6]\n- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [7]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [8]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [9]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 0.5,
         "document_coverage": 1.0,
@@ -1512,20 +1753,31 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 74.08,
+        "latency_ms": 146.66,
         "agent_tokens": {
-          "retrieval": 539,
-          "reader": 509,
+          "retrieval": 570,
+          "reader": 540,
           "summarizer": 293,
           "fact_checker": 271,
           "writer": 293
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T10",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [1]\n- | k_keep=0 | 84.1% | 89.2% | 6.4% | | k_keep=3 | 87.3% | 94.1% | 1.8% | Training required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [2]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate | [3]\n- Section 5 Ablation Results - Table 1\nTable 1: Reranker Prefix Retention Ablation\n| Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% |\nTraining required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [4]\n- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [5]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [6]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [7]\n- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [8]\n- Quarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [9]\n- Section 4 Regional Breakdown\nQuarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1536,20 +1788,31 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 91.41,
+        "latency_ms": 151.58,
         "agent_tokens": {
-          "retrieval": 434,
-          "reader": 408,
+          "retrieval": 513,
+          "reader": 487,
           "summarizer": 323,
           "fact_checker": 303,
           "writer": 324
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'So sánh đối chiếu đa tài liệu' • Độ phức tạp 'HIGH' • Tự động phân rã 4 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T11",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [2]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [3]\n- Section 4 Experiments & Table 2 [4]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [5]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [6]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [7]\n- Latency numbers are detailed in Table 2 on page 2. [8]\n- Section 5 Ablation Results - Table 1\nTable 1: Reranker Prefix Retention Ablation\n| Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% |\nTraining required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [9]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1560,7 +1823,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 95.33,
+        "latency_ms": 168.04,
         "agent_tokens": {
           "retrieval": 472,
           "reader": 451,
@@ -1568,12 +1831,23 @@
           "fact_checker": 388,
           "writer": 409
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T12",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 5 Ablation Results - Table 1\nTable 1: Reranker Prefix Retention Ablation\n| Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% |\nTraining required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [1]\n- | k_keep=0 | 84.1% | 89.2% | 6.4% | | k_keep=3 | 87.3% | 94.1% | 1.8% | Training required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [2]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate | [3]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| --- | --- | --- | --- |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% | [4]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [5]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [6]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [7]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [8]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [9]\n- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1584,20 +1858,31 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 73.42,
+        "latency_ms": 142.22,
         "agent_tokens": {
-          "retrieval": 396,
-          "reader": 375,
+          "retrieval": 476,
+          "reader": 455,
           "summarizer": 323,
           "fact_checker": 302,
           "writer": 323
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T13",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [1]\n- Quarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [2]\n- Section 4 Regional Breakdown\nQuarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [3]\n- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [4]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [5]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [6]\n- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [7]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [8]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [9]\n- Section 3 Safety & Error Analysis\nZero dose-unit conversion errors occurred after deploying strict deterministic unit auditing. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1608,20 +1893,31 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 60.62,
+        "latency_ms": 155.81,
         "agent_tokens": {
           "retrieval": 233,
-          "reader": 211,
-          "summarizer": 161,
-          "fact_checker": 149,
-          "writer": 161
+          "reader": 406,
+          "summarizer": 281,
+          "fact_checker": 259,
+          "writer": 281
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'So sánh đối chiếu đa tài liệu' • Độ phức tạp 'HIGH' • Tự động phân rã 4 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T14",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 3 Safety & Error Analysis\nZero dose-unit conversion errors occurred after deploying strict deterministic unit auditing. [1]\n- Mean clinician review time dropped from 12.4 minutes to 4.7 minutes per patient chart. [2]\n- Median F1 on Biomarker Extraction was 93.4% across EGFR, ALK, and PD-L1. [3]\n- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [4]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [5]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [6]\n- Section 4 Extreme Wind Speeds\nCategory 4-5 intensity RMSE drops by 17.9% at lead time 48 hours. [7]\n- Training used 40 years of ERA5 reanalysis (1979-2018) and evaluated on 2019-2024. [8]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [9]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1632,7 +1928,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 77.15,
+        "latency_ms": 139.76,
         "agent_tokens": {
           "retrieval": 345,
           "reader": 319,
@@ -1640,12 +1936,23 @@
           "fact_checker": 250,
           "writer": 272
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tra cứu số liệu / Thực thể' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       },
       {
         "task_id": "T15",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "> **Insufficient Evidence** (`INSUFFICIENT_EVIDENCE · Chưa đủ bằng chứng`). Available evidence in the selected documents is insufficient to verify an answer.\n\nKhông có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1656,7 +1963,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 61.18,
+        "latency_ms": 73.2,
         "agent_tokens": {
           "retrieval": 319,
           "reader": 299,
@@ -1664,12 +1971,25 @@
           "fact_checker": 279,
           "writer": 25
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tra cứu số liệu / Thực thể' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "supervisor_decision_evaluated",
+          "citation_audit",
+          "publication_gate_applied",
+          "unresolved_review"
+        ]
       },
       {
         "task_id": "T16",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "> **Insufficient Evidence** (`INSUFFICIENT_EVIDENCE · Chưa đủ bằng chứng`). Available evidence in the selected documents is insufficient to verify an answer.\n\nKhông có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1680,7 +2000,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 44.16,
+        "latency_ms": 42.64,
         "agent_tokens": {
           "retrieval": 219,
           "reader": 195,
@@ -1688,12 +2008,25 @@
           "fact_checker": 149,
           "writer": 25
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tra cứu số liệu / Thực thể' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "supervisor_decision_evaluated",
+          "citation_audit",
+          "publication_gate_applied",
+          "unresolved_review"
+        ]
       },
       {
         "task_id": "T17",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "> **Insufficient Evidence** (`INSUFFICIENT_EVIDENCE · Chưa đủ bằng chứng`). Available evidence in the selected documents is insufficient to verify an answer.\n\nKhông có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1704,7 +2037,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 46.48,
+        "latency_ms": 43.58,
         "agent_tokens": {
           "retrieval": 129,
           "reader": 110,
@@ -1712,12 +2045,25 @@
           "fact_checker": 108,
           "writer": 25
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "supervisor_decision_evaluated",
+          "citation_audit",
+          "publication_gate_applied",
+          "unresolved_review"
+        ]
       },
       {
         "task_id": "T18",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "> **Insufficient Evidence** (`INSUFFICIENT_EVIDENCE · Chưa đủ bằng chứng`). Available evidence in the selected documents is insufficient to verify an answer.\n\nKhông có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1728,7 +2074,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 52.87,
+        "latency_ms": 45.07,
         "agent_tokens": {
           "retrieval": 231,
           "reader": 211,
@@ -1736,36 +2082,25 @@
           "fact_checker": 149,
           "writer": 25
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "supervisor_decision_evaluated",
+          "citation_audit",
+          "publication_gate_applied",
+          "unresolved_review"
+        ]
       },
       {
         "task_id": "T19",
         "category": "identity_partial_failure",
         "expected_answerable": true,
-        "evidence_recall": 0.5,
-        "answer_fact_recall": 0.5,
-        "document_coverage": 0.5,
-        "citation_precision": 1.0,
-        "claim_verification_accuracy": 0.75,
-        "hallucination_rate": 0.0,
-        "task_success": false,
-        "handoffs_total": 0,
-        "handoffs_productive": 0,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 49.91,
-        "agent_tokens": {
-          "retrieval": 48,
-          "reader": 22,
-          "summarizer": 24,
-          "fact_checker": 22,
-          "writer": 24
-        },
-        "runtime_engine": "langgraph_pipeline"
-      },
-      {
-        "task_id": "T20",
-        "category": "identity_partial_failure",
-        "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Lab Beta Report: Catalyst B turnover frequency is 689 s^-1 at 350 K with 91.4% selectivity. [1]\n- Lab Alpha Report: Catalyst A turnover frequency is 412 s^-1 at 350 K with 96.2% selectivity. [2]",
+        "verified_claim_count": 2,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1776,7 +2111,42 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 106.54,
+        "latency_ms": 97.58,
+        "agent_tokens": {
+          "retrieval": 71,
+          "reader": 45,
+          "summarizer": 49,
+          "fact_checker": 45,
+          "writer": 49
+        },
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'So sánh đối chiếu đa tài liệu' • Độ phức tạp 'HIGH' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
+      },
+      {
+        "task_id": "T20",
+        "category": "identity_partial_failure",
+        "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [2]\n- Latency numbers are detailed in Table 2 on page 2. [3]\n- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [4]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [5]\n- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [6]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [7]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [8]\n- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [9]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [10]",
+        "verified_claim_count": 10,
+        "evidence_recall": 1.0,
+        "answer_fact_recall": 1.0,
+        "document_coverage": 1.0,
+        "citation_precision": 1.0,
+        "claim_verification_accuracy": 1.0,
+        "hallucination_rate": 0.0,
+        "task_success": true,
+        "handoffs_total": 0,
+        "handoffs_productive": 0,
+        "handoff_efficiency": 1.0,
+        "latency_ms": 160.53,
         "agent_tokens": {
           "retrieval": 431,
           "reader": 409,
@@ -1784,7 +2154,15 @@
           "fact_checker": 310,
           "writer": 331
         },
-        "runtime_engine": "langgraph_pipeline"
+        "runtime_engine": "langgraph_pipeline",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tra cứu số liệu / Thực thể' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "bypass_discovery",
+          "cpu_min_agentic_retrieval_completed",
+          "cpu_min_reading_completed",
+          "citation_audit",
+          "publication_gate_applied"
+        ]
       }
     ],
     "multi_agent_hub": [
@@ -1792,6 +2170,9 @@
         "task_id": "T01",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [2]\n- Latency numbers are detailed in Table 2 on page 2. [3]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [4]\n- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [5]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [6]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [7]\n- Section 4 Experiments & Table 2 [8]",
+        "verified_claim_count": 8,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1802,7 +2183,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 83.82,
+        "latency_ms": 144.22,
         "agent_tokens": {
           "retrieval": 317,
           "reader": 299,
@@ -1812,6 +2193,21 @@
           "supervisor": 126
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tra cứu số liệu / Thực thể' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "cpu_min_agentic_retrieval_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 0,
         "committed_task_count": 4
       },
@@ -1819,6 +2215,9 @@
         "task_id": "T02",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [2]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [3]\n- Section 4 Experiments & Table 2 [4]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [5]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [6]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [7]\n- Latency numbers are detailed in Table 2 on page 2. [8]",
+        "verified_claim_count": 8,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1829,7 +2228,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 96.64,
+        "latency_ms": 135.49,
         "agent_tokens": {
           "retrieval": 320,
           "reader": 299,
@@ -1839,6 +2238,21 @@
           "supervisor": 147
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "cpu_min_agentic_retrieval_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 0,
         "committed_task_count": 4
       },
@@ -1846,6 +2260,9 @@
         "task_id": "T03",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [1]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [2]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [3]\n- Section 3 Safety & Error Analysis\nZero dose-unit conversion errors occurred after deploying strict deterministic unit auditing. [4]\n- Mean clinician review time dropped from 12.4 minutes to 4.7 minutes per patient chart. [5]\n- Median F1 on Biomarker Extraction was 93.4% across EGFR, ALK, and PD-L1. [6]",
+        "verified_claim_count": 6,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1856,7 +2273,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 66.4,
+        "latency_ms": 97.54,
         "agent_tokens": {
           "retrieval": 214,
           "reader": 195,
@@ -1866,6 +2283,21 @@
           "supervisor": 133
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'LOW' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "cpu_min_agentic_retrieval_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 0,
         "committed_task_count": 4
       },
@@ -1873,6 +2305,9 @@
         "task_id": "T04",
         "category": "single_doc_metric_formula",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [1]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [2]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [3]\n- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [4]",
+        "verified_claim_count": 4,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1883,7 +2318,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 55.77,
+        "latency_ms": 85.1,
         "agent_tokens": {
           "retrieval": 129,
           "reader": 110,
@@ -1893,6 +2328,21 @@
           "supervisor": 133
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'LOW' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "cpu_min_agentic_retrieval_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 0,
         "committed_task_count": 4
       },
@@ -1900,6 +2350,9 @@
         "task_id": "T05",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [2]\n- Latency numbers are detailed in Table 2 on page 2. [3]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [4]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [5]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [6]\n- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [7]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [8]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [9]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1910,7 +2363,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 122.67,
+        "latency_ms": 192.9,
         "agent_tokens": {
           "retrieval": 810,
           "reader": 448,
@@ -1920,6 +2373,22 @@
           "supervisor": 168
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'So sánh đối chiếu đa tài liệu' • Độ phức tạp 'HIGH' • Tự động phân rã 2 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 6
       },
@@ -1927,6 +2396,9 @@
         "task_id": "T06",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [2]\n- Latency numbers are detailed in Table 2 on page 2. [3]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [4]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [5]\n- Inference for a 10-day global forecast completes in 46.0 seconds on a single TPU v5e. [6]\n- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [7]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [8]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [9]\n- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 0.6667,
         "document_coverage": 1.0,
@@ -1937,7 +2409,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 121.96,
+        "latency_ms": 189.81,
         "agent_tokens": {
           "retrieval": 593,
           "reader": 438,
@@ -1947,6 +2419,22 @@
           "supervisor": 140
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'So sánh đối chiếu đa tài liệu' • Độ phức tạp 'HIGH' • Tự động phân rã 2 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 6
       },
@@ -1954,6 +2442,9 @@
         "task_id": "T07",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [1]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [2]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [3]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [4]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [5]\n- Inference for a 10-day global forecast completes in 46.0 seconds on a single TPU v5e. [6]\n- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [7]\n- Quarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [8]\n- Section 4 Extreme Wind Speeds\nCategory 4-5 intensity RMSE drops by 17.9% at lead time 48 hours. [9]\n- Training used 40 years of ERA5 reanalysis (1979-2018) and evaluated on 2019-2024. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -1964,7 +2455,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 90.86,
+        "latency_ms": 116.36,
         "agent_tokens": {
           "retrieval": 367,
           "reader": 335,
@@ -1974,6 +2465,22 @@
           "supervisor": 112
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tóm tắt & Tổng quan tài liệu' • Độ phức tạp 'LOW' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 5
       },
@@ -1981,6 +2488,9 @@
         "task_id": "T08",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [2]\n- Latency numbers are detailed in Table 2 on page 2. [3]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [4]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [5]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [6]\n- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [7]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [8]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [9]\n- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 0.75,
         "document_coverage": 1.0,
@@ -1991,7 +2501,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 142.42,
+        "latency_ms": 169.61,
         "agent_tokens": {
           "retrieval": 972,
           "reader": 462,
@@ -2001,6 +2511,22 @@
           "supervisor": 189
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 7
       },
@@ -2008,6 +2534,9 @@
         "task_id": "T09",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [2]\n- Latency numbers are detailed in Table 2 on page 2. [3]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [4]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [5]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [6]\n- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [7]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [8]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [9]\n- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 0.5,
         "document_coverage": 1.0,
@@ -2018,7 +2547,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 183.75,
+        "latency_ms": 222.45,
         "agent_tokens": {
           "retrieval": 1319,
           "reader": 761,
@@ -2028,6 +2557,22 @@
           "supervisor": 210
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 9
       },
@@ -2035,6 +2580,9 @@
         "task_id": "T10",
         "category": "multi_doc_synthesis",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- | k_keep=0 | 84.1% | 89.2% | 6.4% | | k_keep=3 | 87.3% | 94.1% | 1.8% | Training required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [1]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate | [2]\n- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [3]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [4]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [5]\n- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [6]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [7]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [8]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [9]\n- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -2045,7 +2593,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 123.05,
+        "latency_ms": 160.71,
         "agent_tokens": {
           "retrieval": 643,
           "reader": 437,
@@ -2055,6 +2603,22 @@
           "supervisor": 182
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'So sánh đối chiếu đa tài liệu' • Độ phức tạp 'HIGH' • Tự động phân rã 4 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 6
       },
@@ -2062,6 +2626,9 @@
         "task_id": "T11",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [1]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [2]\n- Section 5 Ablation Results - Table 1\nTable 1: Reranker Prefix Retention Ablation\n| Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% |\nTraining required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [3]\n- Table 2: Inference Latency and Energy Comparison (batch=1, seq=32K) | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) | | Aurora-7B | 14.6 | 11.4 | 0.82 | | Dense-7B | 29.8 | 19.4 | 1.71 | Equation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [4]\n- Section 4 Experiments & Table 2 [5]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [6]\n- Across 500 multi-hop queries, Borealis-RAG reaches 87.3% Evidence Recall and 94.1% Citation Precision. [7]\n- Ablation on reranker prefix retention k_keep is presented on page 2. [8]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [9]\n- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -2072,7 +2639,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 133.57,
+        "latency_ms": 210.25,
         "agent_tokens": {
           "retrieval": 493,
           "reader": 451,
@@ -2082,6 +2649,22 @@
           "supervisor": 147
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 5
       },
@@ -2089,6 +2672,9 @@
         "task_id": "T12",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 5 Ablation Results - Table 1\nTable 1: Reranker Prefix Retention Ablation\n| Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% |\nTraining required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [1]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [2]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [3]\n- | k_keep=0 | 84.1% | 89.2% | 6.4% | | k_keep=3 | 87.3% | 94.1% | 1.8% | Training required 18.5 GPU-hours on 2x T4 GPUs with learning rate 2e-5. [4]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate | [5]\n- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [6]\n- Quarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [7]\n- | Setting | Recall@10 | Citation Precision | Hallucination Rate |\n| --- | --- | --- | --- |\n| k_keep=0 | 84.1% | 89.2% | 6.4% |\n| k_keep=3 | 87.3% | 94.1% | 1.8% | [8]\n- Section 4 Regional Breakdown\nQuarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [9]\n- Borealis-RAG: Verifiable Multi-Document Retrieval with Cross-Encoder Calibration\nAbstract: Borealis-RAG combines BM25, FTS5, and BGE-M3 dense fusion. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -2099,7 +2685,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 111.18,
+        "latency_ms": 155.95,
         "agent_tokens": {
           "retrieval": 497,
           "reader": 375,
@@ -2109,6 +2695,22 @@
           "supervisor": 147
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 5
       },
@@ -2116,6 +2718,9 @@
         "task_id": "T13",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Model calibration uses Huber loss with delta = 1.35 and L2 regularization lambda = 0.005. [1]\n- Quarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [2]\n- Section 4 Regional Breakdown\nQuarterly GDP nowcasting MAE is 0.42% in Southeast Asia and 0.51% in Latin America. [3]\n- Delta-Macro: High-Frequency Inflation Nowcasting in Emerging Markets\nAbstract: Using weekly payment telemetry, Delta-Macro reduces RMSE by 23.7% over ARIMA baselines. [4]\n- Out-of-sample RMSE on CPI core inflation is 0.184 percentage points (vs 0.241 for ARIMA). [5]\n- Policy shock elasticity beta_1 = -0.34 (p < 0.01) over 2019-2025. [6]\n- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [7]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [8]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [9]\n- Section 3 Safety & Error Analysis\nZero dose-unit conversion errors occurred after deploying strict deterministic unit auditing. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -2126,7 +2731,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 123.49,
+        "latency_ms": 159.55,
         "agent_tokens": {
           "retrieval": 255,
           "reader": 406,
@@ -2136,6 +2741,22 @@
           "supervisor": 154
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'So sánh đối chiếu đa tài liệu' • Độ phức tạp 'HIGH' • Tự động phân rã 4 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 5
       },
@@ -2143,6 +2764,9 @@
         "task_id": "T14",
         "category": "gap_table_recovery",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Section 3 Safety & Error Analysis\nZero dose-unit conversion errors occurred after deploying strict deterministic unit auditing. [1]\n- Mean clinician review time dropped from 12.4 minutes to 4.7 minutes per patient chart. [2]\n- Median F1 on Biomarker Extraction was 93.4% across EGFR, ALK, and PD-L1. [3]\n- Section 4 Extreme Wind Speeds\nCategory 4-5 intensity RMSE drops by 17.9% at lead time 48 hours. [4]\n- Training used 40 years of ERA5 reanalysis (1979-2018) and evaluated on 2019-2024. [5]\n- Citadel-Oncology: Clinical Decision Support Audit in 2026\nAbstract: We evaluate multimodal clinical extraction across 1,420 oncology pathology reports. [6]\n- Sensitivity reaches 95.8% and Specificity reaches 91.6% on Stage III cohort stratification. [7]\n- External validation across 4 hospitals yielded AUROC = 0.962 (95% CI: 0.948-0.974). [8]\n- EchoCast: Graph Neural Forecasting for Tropical Cyclone Trajectories\nAbstract: EchoCast operates on a 0.25-degree icosahedral mesh with 16 message-passing layers. [9]\n- 72-hour track error averages 118.5 km compared to 149.2 km for IFS HRES. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -2153,7 +2777,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 90.32,
+        "latency_ms": 183.28,
         "agent_tokens": {
           "retrieval": 371,
           "reader": 319,
@@ -2163,6 +2787,22 @@
           "supervisor": 182
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tra cứu số liệu / Thực thể' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 5
       },
@@ -2170,6 +2810,9 @@
         "task_id": "T15",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "> **Contradicted** (`CONTRADICTED · Mâu thuẫn với nguồn`). One or more draft claims conflicted with the source documents and were withheld from verified findings.\n\nKhông có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -2177,26 +2820,64 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
-        "handoffs_total": 1,
+        "handoffs_total": 2,
         "handoffs_productive": 1,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 64.71,
+        "handoff_efficiency": 0.5,
+        "latency_ms": 148.84,
         "agent_tokens": {
-          "retrieval": 319,
-          "reader": 299,
-          "summarizer": 592,
-          "fact_checker": 558,
+          "retrieval": 643,
+          "reader": 598,
+          "summarizer": 888,
+          "fact_checker": 837,
           "writer": 25,
-          "supervisor": 160
+          "supervisor": 240
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tra cứu số liệu / Thực thể' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "cpu_min_agentic_retrieval_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "research_dag_replanned",
+          "task_proposal_evaluated",
+          "agent_handoff",
+          "supervisor_hub_dispatched",
+          "agent_handoff_received",
+          "cpu_min_agentic_retrieval_completed",
+          "handoff_outcome_recorded",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "task_proposal_evaluated",
+          "agent_handoff",
+          "supervisor_hub_dispatched",
+          "agent_handoff_received",
+          "handoff_outcome_recorded",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "unresolved_review"
+        ],
         "agent_task_executor_batches": 0,
-        "committed_task_count": 6
+        "committed_task_count": 10
       },
       {
         "task_id": "T16",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "> **Contradicted** (`CONTRADICTED · Mâu thuẫn với nguồn`). One or more draft claims conflicted with the source documents and were withheld from verified findings.\n\nKhông có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -2204,26 +2885,64 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
-        "handoffs_total": 1,
+        "handoffs_total": 2,
         "handoffs_productive": 1,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 55.33,
+        "handoff_efficiency": 0.5,
+        "latency_ms": 93.71,
         "agent_tokens": {
-          "retrieval": 219,
-          "reader": 195,
-          "summarizer": 324,
-          "fact_checker": 298,
+          "retrieval": 443,
+          "reader": 390,
+          "summarizer": 486,
+          "fact_checker": 447,
           "writer": 25,
-          "supervisor": 192
+          "supervisor": 288
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tra cứu số liệu / Thực thể' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "cpu_min_agentic_retrieval_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "research_dag_replanned",
+          "task_proposal_evaluated",
+          "agent_handoff",
+          "supervisor_hub_dispatched",
+          "agent_handoff_received",
+          "cpu_min_agentic_retrieval_completed",
+          "handoff_outcome_recorded",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "task_proposal_evaluated",
+          "agent_handoff",
+          "supervisor_hub_dispatched",
+          "agent_handoff_received",
+          "handoff_outcome_recorded",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "unresolved_review"
+        ],
         "agent_task_executor_batches": 0,
-        "committed_task_count": 6
+        "committed_task_count": 10
       },
       {
         "task_id": "T17",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "> **Contradicted** (`CONTRADICTED · Mâu thuẫn với nguồn`). One or more draft claims conflicted with the source documents and were withheld from verified findings.\n\nKhông có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -2231,26 +2950,64 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
-        "handoffs_total": 1,
+        "handoffs_total": 2,
         "handoffs_productive": 1,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 54.08,
+        "handoff_efficiency": 0.5,
+        "latency_ms": 82.32,
         "agent_tokens": {
-          "retrieval": 129,
-          "reader": 110,
-          "summarizer": 232,
-          "fact_checker": 216,
+          "retrieval": 259,
+          "reader": 220,
+          "summarizer": 348,
+          "fact_checker": 324,
           "writer": 25,
-          "supervisor": 152
+          "supervisor": 228
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "cpu_min_agentic_retrieval_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "research_dag_replanned",
+          "task_proposal_evaluated",
+          "agent_handoff",
+          "supervisor_hub_dispatched",
+          "agent_handoff_received",
+          "cpu_min_agentic_retrieval_completed",
+          "handoff_outcome_recorded",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "task_proposal_evaluated",
+          "agent_handoff",
+          "supervisor_hub_dispatched",
+          "agent_handoff_received",
+          "handoff_outcome_recorded",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "unresolved_review"
+        ],
         "agent_task_executor_batches": 0,
-        "committed_task_count": 6
+        "committed_task_count": 10
       },
       {
         "task_id": "T18",
         "category": "unanswerable_trap",
         "expected_answerable": false,
+        "answer_status": "INSUFFICIENT_EVIDENCE",
+        "final_report": "> **Contradicted** (`CONTRADICTED · Mâu thuẫn với nguồn`). One or more draft claims conflicted with the source documents and were withheld from verified findings.\n\nKhông có đủ bằng chứng được kiểm chứng trong tài liệu để trả lời câu hỏi này (INSUFFICIENT_EVIDENCE).",
+        "verified_claim_count": 0,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -2258,26 +3015,64 @@
         "claim_verification_accuracy": 1.0,
         "hallucination_rate": 0.0,
         "task_success": true,
-        "handoffs_total": 1,
+        "handoffs_total": 2,
         "handoffs_productive": 1,
-        "handoff_efficiency": 1.0,
-        "latency_ms": 65.85,
+        "handoff_efficiency": 0.5,
+        "latency_ms": 91.84,
         "agent_tokens": {
-          "retrieval": 231,
-          "reader": 211,
-          "summarizer": 322,
-          "fact_checker": 298,
+          "retrieval": 465,
+          "reader": 422,
+          "summarizer": 483,
+          "fact_checker": 447,
           "writer": 25,
-          "supervisor": 160
+          "supervisor": 240
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Nghiên cứu khoa học chuyên sâu' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "cpu_min_agentic_retrieval_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "research_dag_replanned",
+          "task_proposal_evaluated",
+          "agent_handoff",
+          "supervisor_hub_dispatched",
+          "agent_handoff_received",
+          "cpu_min_agentic_retrieval_completed",
+          "handoff_outcome_recorded",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "task_proposal_evaluated",
+          "agent_handoff",
+          "supervisor_hub_dispatched",
+          "agent_handoff_received",
+          "handoff_outcome_recorded",
+          "supervisor_hub_dispatched",
+          "supervisor_decision_evaluated",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "unresolved_review"
+        ],
         "agent_task_executor_batches": 0,
-        "committed_task_count": 6
+        "committed_task_count": 10
       },
       {
         "task_id": "T19",
         "category": "identity_partial_failure",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Lab Alpha Report: Catalyst A turnover frequency is 412 s^-1 at 350 K with 96.2% selectivity. [1]\n- Lab Beta Report: Catalyst B turnover frequency is 689 s^-1 at 350 K with 91.4% selectivity. [2]",
+        "verified_claim_count": 2,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -2288,7 +3083,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 73.98,
+        "latency_ms": 122.33,
         "agent_tokens": {
           "retrieval": 97,
           "reader": 45,
@@ -2298,6 +3093,22 @@
           "supervisor": 182
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'So sánh đối chiếu đa tài liệu' • Độ phức tạp 'HIGH' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 5
       },
@@ -2305,6 +3116,9 @@
         "task_id": "T20",
         "category": "identity_partial_failure",
         "expected_answerable": true,
+        "answer_status": "VERIFIED",
+        "final_report": "- Aurora-7B: Efficient Sparse Attention for Long-Context Reasoning\nAbstract: Aurora-7B introduces block-diagonal sparse attention over 128K tokens. [1]\n- On MMLU-Pro, Aurora-7B achieves 68.4% accuracy while reducing KV-cache VRAM by 41.2%. [2]\n- Latency numbers are detailed in Table 2 on page 2. [3]\n- Section 5 Endurance Benchmark\nOver 10,000 continuous assembly cycles, Forge-VLA maintained 98.7% uptime and 0.31% slip rate. [4]\n- | Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| --- | --- | --- | --- |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 | [5]\n- Forge-VLA: Tactile Vision-Language-Action Policies for Industrial Assembly\nAbstract: Forge-VLA fuses 6-axis force-torque sensing at 200 Hz with RGB-D cameras. [6]\n- Zero-shot peg-in-hole insertion success rate is 89.5% with 0.08 mm clearance tolerance. [7]\n- Control loop frequency runs at 50 Hz with p99 action latency 18.3 ms. [8]\n- Section 4 Experiments & Table 2\nTable 2: Inference Latency and Energy Comparison (batch=1, seq=32K)\n| Model | Latency (ms/tok) | Peak VRAM (GB) | Energy (J/tok) |\n| Aurora-7B | 14.6 | 11.4 | 0.82 |\n| Dense-7B | 29.8 | 19.4 | 1.71 |\nEquation (1): Attention_Sparse(Q, K, V) = softmax((Q K^T + M_block) / sqrt(d_k)) V. [9]\n- The block sparsity ratio is rho = 0.25 with window size w = 512. [10]",
+        "verified_claim_count": 10,
         "evidence_recall": 1.0,
         "answer_fact_recall": 1.0,
         "document_coverage": 1.0,
@@ -2315,7 +3129,7 @@
         "handoffs_total": 0,
         "handoffs_productive": 0,
         "handoff_efficiency": 1.0,
-        "latency_ms": 133.57,
+        "latency_ms": 183.45,
         "agent_tokens": {
           "retrieval": 475,
           "reader": 409,
@@ -2325,6 +3139,22 @@
           "supervisor": 154
         },
         "runtime_engine": "langgraph_hub",
+        "trace_actions": [
+          "Phân tích mục tiêu: Ý định 'Tra cứu số liệu / Thực thể' • Độ phức tạp 'MEDIUM' • Tự động phân rã 1 sub-queries",
+          "supervisor_hub_dispatched",
+          "bypass_discovery",
+          "supervisor_hub_dispatched",
+          "document_fanout_dag_executed",
+          "supervisor_parallel_batch_completed",
+          "supervisor_hub_dispatched",
+          "cpu_min_reading_completed",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "supervisor_hub_dispatched",
+          "citation_audit",
+          "publication_gate_applied",
+          "supervisor_hub_dispatched"
+        ],
         "agent_task_executor_batches": 1,
         "committed_task_count": 6
       }

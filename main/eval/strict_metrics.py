@@ -323,9 +323,10 @@ def _normalize_doc_key(doc_id: Any) -> str:
         return ""
     base = os.path.basename(raw.replace("\\", "/"))
     stem, ext = os.path.splitext(base)
-    if ext in _KNOWN_DOC_EXTENSIONS and stem:
-        return stem
-    return base
+    key = stem if (ext in _KNOWN_DOC_EXTENSIONS and stem) else base
+    # Strip deterministic content-hash disambiguation suffix (`__<8hex>`) when comparing against filename-based gold keys
+    key = re.sub(r"__[0-9a-f]{8}$", "", key)
+    return key
 
 
 def _keyword_match_variants(keyword: str) -> List[str]:

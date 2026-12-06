@@ -10,8 +10,8 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=STIX+Two+Text:ital,wght@0,400..700;1,400..700&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
   <link rel="stylesheet" href="assets/vendor/pdf_viewer.min.css">
-  <link rel="stylesheet" href="assets/css/style.css?v=20261204_v28">
-  <link rel="stylesheet" href="assets/css/agent-motion.css?v=20261204_wave30">
+  <link rel="stylesheet" href="assets/css/style.css?v=20261206_v34">
+  <link rel="stylesheet" href="assets/css/agent-motion.css?v=20261205_wave39_hl6">
 </head>
 <body>
   <!-- Antigravity Interactive Background Canvas -->
@@ -155,116 +155,164 @@
     <!-- 2. CENTER CANVAS -->
     <main class="chat-canvas" id="mainCanvas">
 
-      <!-- Floating Segmented Workspace Switcher (Nghiên cứu | Sơ đồ Agent | Diễn hoạt PDF) -->
-      <nav class="workspace-view-switcher" id="researchViewSwitcher" aria-label="Chuyển màn hình làm việc">
-        <button type="button" class="view-switch-btn active" data-workspace-view="research" aria-pressed="true">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
-          <span>Nghiên cứu</span>
-        </button>
-        <button type="button" class="view-switch-btn" data-workspace-view="motion" aria-pressed="false" title="Mở Sơ đồ điều phối đa tác tử (Agent Motion Studio)">
-          <span class="view-switch-live-dot" id="motionNavLiveDot"></span>
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><circle cx="4" cy="6" r="2"/><circle cx="20" cy="6" r="2"/><circle cx="4" cy="18" r="2"/><circle cx="20" cy="18" r="2"/><line x1="6" y1="7" x2="9.5" y2="10"/><line x1="18" y1="7" x2="14.5" y2="10"/><line x1="6" y1="17" x2="9.5" y2="14"/><line x1="18" y1="17" x2="14.5" y2="14"/></svg>
-          <span>Sơ đồ Agent</span>
-          <span class="view-switch-step-badge" id="motionNavStepBadge"></span>
-        </button>
-        <button type="button" class="view-switch-btn" data-workspace-view="theatre" aria-pressed="false" title="Xem các con trỏ Agent cuộn dọc PDF, trích xuất chứng cứ và in báo cáo từng chữ">
-          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
-          <span>Diễn hoạt PDF</span>
-        </button>
-      </nav>
-      
-      <!-- Top-Right Floating Panel Controls (Khối điều khiển bố cục góc cao bên phải) -->
-      <div class="canvas-top-right-bar" id="canvasTopRightBar">
-        <button class="layout-toggle-btn active" id="winterFrostToggleBtn" title="Tuyết nhẹ (1) -> Vừa (2) -> Dày nhanh (3) -> Tắt">
-          <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <line x1="12" y1="2" x2="12" y2="22"></line>
-            <path d="M17 5l-5 4-5-4"></path>
-            <path d="M17 19l-5-4-5 4"></path>
-            <line x1="2" y1="12" x2="22" y2="12"></line>
-            <path d="M5 7l4 5-4 5"></path>
-            <path d="M19 7l-4 5 4 5"></path>
-          </svg>
-          <span class="winter-level-badge" id="winterLevelBadge">1</span>
-        </button>
-        <a class="layout-toggle-btn" href="/log/" target="_blank" rel="noopener noreferrer" title="Mở Terminal Log Hệ Thống (/log/)">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <polyline points="4 17 10 11 4 5"></polyline>
-            <line x1="12" y1="19" x2="20" y2="19"></line>
-          </svg>
-        </a>
-        <button class="layout-toggle-btn active" id="toggleSidebarBtn" title="Đóng/Mở Sidebar Trái (Ctrl+S)">
-          <svg width="18" height="16" viewBox="0 0 20 18" fill="none" class="panel-layout-icon">
-            <path class="panel-fill-left" d="M 1.5 4.5 C 1.5 2.8 2.8 1.5 4.5 1.5 L 7.5 1.5 L 7.5 16.5 L 4.5 16.5 C 2.8 16.5 1.5 15.2 1.5 13.5 Z" fill="currentColor"/>
-            <line x1="7.5" y1="1.5" x2="7.5" y2="16.5" stroke="currentColor" stroke-width="1.8"/>
-            <rect x="1.5" y="1.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/>
-          </svg>
-        </button>
-        <button class="layout-toggle-btn active" id="toggleSidecarBtn" title="Đóng/Mở Bảng Tài Liệu &amp; Báo Cáo Phải (Ctrl+B)">
-          <svg width="18" height="16" viewBox="0 0 20 18" fill="none" class="panel-layout-icon">
-            <path class="panel-fill-right" d="M 12.5 1.5 L 15.5 1.5 C 17.2 1.5 18.5 2.8 18.5 4.5 L 18.5 13.5 C 18.5 15.2 17.2 16.5 15.5 16.5 L 12.5 16.5 Z" fill="currentColor"/>
-            <line x1="12.5" y1="1.5" x2="12.5" y2="16.5" stroke="currentColor" stroke-width="1.8"/>
-            <rect x="1.5" y="1.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/>
-          </svg>
-        </button>
-        <div id="activeScopeChip" style="display: none;"><span id="activeDocName"></span></div>
-        <button type="button" class="action-pill-btn" id="workspaceLogout" hidden>Đăng xuất</button>
-      </div>
+      <!-- Unified Top Canvas Header (Zero overlap at any pane width, prevents text bleed behind tabs) -->
+      <header class="canvas-top-bar" id="canvasTopBar">
+        <!-- Segmented Workspace Switcher (Nghiên cứu | Sơ đồ Agent | Diễn hoạt PDF) -->
+        <nav class="workspace-view-switcher" id="researchViewSwitcher" aria-label="Chuyển màn hình làm việc">
+          <button type="button" class="view-switch-btn active" data-workspace-view="research" aria-pressed="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <span>Nghiên cứu</span>
+          </button>
+          <button type="button" class="view-switch-btn" data-workspace-view="motion" aria-pressed="false" title="Mở Sơ đồ điều phối đa tác tử (Agent Motion Studio)">
+            <span class="view-switch-live-dot" id="motionNavLiveDot"></span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><circle cx="4" cy="6" r="2"/><circle cx="20" cy="6" r="2"/><circle cx="4" cy="18" r="2"/><circle cx="20" cy="18" r="2"/><line x1="6" y1="7" x2="9.5" y2="10"/><line x1="18" y1="7" x2="14.5" y2="10"/><line x1="6" y1="17" x2="9.5" y2="14"/><line x1="18" y1="17" x2="14.5" y2="14"/></svg>
+            <span>Sơ đồ Agent</span>
+            <span class="view-switch-step-badge" id="motionNavStepBadge"></span>
+          </button>
+          <button type="button" class="view-switch-btn" data-workspace-view="theatre" aria-pressed="false" title="Xem các con trỏ Agent cuộn dọc PDF, trích xuất chứng cứ và in báo cáo từng chữ">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span>Diễn hoạt PDF</span>
+          </button>
+        </nav>
+
+        <!-- Top-Right Panel Controls (Khối điều khiển bố cục góc cao bên phải) -->
+        <div class="canvas-top-right-bar" id="canvasTopRightBar">
+          <button class="layout-toggle-btn active" id="winterFrostToggleBtn" title="Tuyết nhẹ (1) -> Vừa (2) -> Dày nhanh (3) -> Tắt">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <line x1="12" y1="2" x2="12" y2="22"></line>
+              <path d="M17 5l-5 4-5-4"></path>
+              <path d="M17 19l-5-4-5 4"></path>
+              <line x1="2" y1="12" x2="22" y2="12"></line>
+              <path d="M5 7l4 5-4 5"></path>
+              <path d="M19 7l-4 5 4 5"></path>
+            </svg>
+            <span class="winter-level-badge" id="winterLevelBadge">1</span>
+          </button>
+          <a class="layout-toggle-btn" href="/log/" target="_blank" rel="noopener noreferrer" title="Mở Terminal Log Hệ Thống (/log/)">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <polyline points="4 17 10 11 4 5"></polyline>
+              <line x1="12" y1="19" x2="20" y2="19"></line>
+            </svg>
+          </a>
+          <button class="layout-toggle-btn active" id="toggleSidebarBtn" title="Đóng/Mở Sidebar Trái (Ctrl+S)">
+            <svg width="18" height="16" viewBox="0 0 20 18" fill="none" class="panel-layout-icon">
+              <path class="panel-fill-left" d="M 1.5 4.5 C 1.5 2.8 2.8 1.5 4.5 1.5 L 7.5 1.5 L 7.5 16.5 L 4.5 16.5 C 2.8 16.5 1.5 15.2 1.5 13.5 Z" fill="currentColor"/>
+              <line x1="7.5" y1="1.5" x2="7.5" y2="16.5" stroke="currentColor" stroke-width="1.8"/>
+              <rect x="1.5" y="1.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/>
+            </svg>
+          </button>
+          <button class="layout-toggle-btn active" id="toggleSidecarBtn" title="Đóng/Mở Bảng Tài Liệu &amp; Báo Cáo Phải (Ctrl+B)">
+            <svg width="18" height="16" viewBox="0 0 20 18" fill="none" class="panel-layout-icon">
+              <path class="panel-fill-right" d="M 12.5 1.5 L 15.5 1.5 C 17.2 1.5 18.5 2.8 18.5 4.5 L 18.5 13.5 C 18.5 15.2 17.2 16.5 15.5 16.5 L 12.5 16.5 Z" fill="currentColor"/>
+              <line x1="12.5" y1="1.5" x2="12.5" y2="16.5" stroke="currentColor" stroke-width="1.8"/>
+              <rect x="1.5" y="1.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/>
+            </svg>
+          </button>
+          <div id="activeScopeChip" style="display: none;"><span id="activeDocName"></span></div>
+          <button type="button" class="action-pill-btn" id="workspaceLogout" hidden>Đăng xuất</button>
+        </div>
+      </header>
 
       <!-- Message History Container (Canvas Free Flow) -->
       <div class="message-feed" id="messageFeed">
         
-        <!-- Welcome Hero Screen (Tiêu chí 14, 15) -->
+        <!-- Welcome Hero Screen (Warm Editorial Academic Design) -->
         <div class="welcome-hero" id="welcomeHero">
-          <div class="hero-glyph">
-            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8">
-              <polygon points="12 2 19 8.5 19 15.5 12 22 5 15.5 5 8.5 12 2"></polygon>
-              <line x1="12" y1="22" x2="12" y2="15.5"></line>
-              <polyline points="19 8.5 12 15.5 5 8.5"></polyline>
-            </svg>
+          <div class="hero-emblem-stack">
+            <div class="hero-glyph" aria-hidden="true">
+              <span class="hero-glyph-ring"></span>
+              <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M12 2.5L20 7.2v9.6L12 21.5 4 16.8V7.2L12 2.5z"></path>
+                <path d="M12 21.5v-9.2"></path>
+                <path d="M20 7.2l-8 5.1-8-5.1"></path>
+                <circle cx="12" cy="12.3" r="1.5" fill="currentColor" stroke="none"></circle>
+              </svg>
+            </div>
+            <div class="hero-eyebrow">
+              <span class="hero-eyebrow-dot" aria-hidden="true"></span>
+              <span>Hệ thống 5 tác tử · Đối soát NLI · Trích dẫn PDF gốc</span>
+            </div>
           </div>
-          <h1 class="hero-title">Bạn muốn nghiên cứu điều gì hôm nay?</h1>
-          <p class="hero-desc">Hệ thống trợ lý học thuật 5 tác tử. Mọi dữ liệu đều được đối soát chéo và trích dẫn chuẩn xác từ trang PDF gốc.</p>
+
+          <h1 class="hero-title">Bạn muốn <em>nghiên cứu</em> điều gì hôm nay?</h1>
+          <p class="hero-desc">Mọi nhận định, công thức và bảng biểu đều được đối soát chéo và khoanh vùng trực tiếp trên từng trang tài liệu nguồn.</p>
           
           <div class="suggestion-grid" id="welcomeSuggestionGrid">
-            <button class="suggestion-card" data-query="Tóm tắt mục tiêu, phương pháp chính và kết quả nổi bật của tài liệu đang chọn.">
-              <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+            <button class="suggestion-card" data-tone="cobalt" data-query="Tóm tắt mục tiêu, phương pháp chính và kết quả nổi bật của tài liệu đang chọn.">
+              <div class="suggestion-card-top">
+                <div class="suggestion-card-icon">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path><polyline points="14 2 14 8 20 8"></polyline><line x1="16" y1="13" x2="8" y2="13"></line><line x1="16" y1="17" x2="8" y2="17"></line></svg>
+                </div>
+                <span class="suggestion-tag">Tóm tắt</span>
+                <span class="suggestion-arrow" aria-hidden="true">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+                </span>
               </div>
               <div class="suggestion-card-content">
-                <span class="suggestion-title">Tóm tắt cốt lõi bài báo đang chọn</span>
-                <span class="suggestion-sub">Đúc kết mục tiêu, phương pháp &amp; số liệu kèm trang PDF gốc</span>
+                <span class="suggestion-title">Tóm tắt cốt lõi bài báo</span>
+                <span class="suggestion-sub">Đúc kết mục tiêu, phương pháp và số liệu kèm trích dẫn từng trang.</span>
               </div>
             </button>
 
-            <button class="suggestion-card" data-query="Hãy lập bảng so sánh cách tiếp cận, kiến trúc và kết quả thực nghiệm giữa các tài liệu đã chọn.">
-              <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"></rect><line x1="3" y1="9" x2="21" y2="9"></line><line x1="9" y1="21" x2="9" y2="9"></line></svg>
+            <button class="suggestion-card" data-tone="teal" data-query="Hãy lập bảng so sánh cách tiếp cận, kiến trúc và kết quả thực nghiệm giữa các tài liệu đã chọn.">
+              <div class="suggestion-card-top">
+                <div class="suggestion-card-icon">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2.5"></rect><line x1="3" y1="9" x2="21" y2="9"></line><line x1="9" y1="21" x2="9" y2="9"></line></svg>
+                </div>
+                <span class="suggestion-tag">Ma trận</span>
+                <span class="suggestion-arrow" aria-hidden="true">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+                </span>
               </div>
               <div class="suggestion-card-content">
-                <span class="suggestion-title">So sánh đa bài báo thành bảng đối chiếu</span>
-                <span class="suggestion-sub">Chọn 2+ PDF ở thanh trái để lập ma trận đối soát chéo</span>
+                <span class="suggestion-title">So sánh đa bài báo</span>
+                <span class="suggestion-sub">Chọn 2+ tài liệu ở thanh trái để lập bảng đối chiếu thực nghiệm.</span>
               </div>
             </button>
 
-            <button class="suggestion-card" data-query="Trích xuất và giải thích đầy đủ các công thức toán học hoặc thuật toán cốt lõi trong bài báo.">
-              <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M4 19h16"></path><path d="M5 15l4-10 4 10"></path><path d="M6.5 11.5h5"></path><path d="M16 9l3 6"></path><path d="M19 9l-3 6"></path></svg>
+            <button class="suggestion-card" data-tone="amber" data-query="Trích xuất và giải thích đầy đủ các công thức toán học hoặc thuật toán cốt lõi trong bài báo.">
+              <div class="suggestion-card-top">
+                <div class="suggestion-card-icon">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19h16"></path><path d="M5 15l4-10 4 10"></path><path d="M6.5 11.5h5"></path><path d="M16 9l3 6"></path><path d="M19 9l-3 6"></path></svg>
+                </div>
+                <span class="suggestion-tag">LaTeX</span>
+                <span class="suggestion-arrow" aria-hidden="true">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+                </span>
               </div>
               <div class="suggestion-card-content">
-                <span class="suggestion-title">Trích xuất công thức toán &amp; thuật toán</span>
-                <span class="suggestion-sub">Hiển thị chuẩn LaTeX/KaTeX và bôi vàng vị trí trên PDF</span>
+                <span class="suggestion-title">Công thức toán &amp; thuật toán</span>
+                <span class="suggestion-sub">Hiển thị chuẩn KaTeX và tô sáng đúng từng dòng công thức gốc.</span>
               </div>
             </button>
 
-            <button class="suggestion-card" data-query="Phân tích hình minh họa chính (Figure 1) hoặc bảng kết quả quan trọng nhất trong bài báo.">
-              <div class="suggestion-card-icon">
-                <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2" ry="2"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
+            <button class="suggestion-card" data-tone="violet" data-query="Phân tích hình minh họa chính (Figure 1) hoặc bảng kết quả quan trọng nhất trong bài báo.">
+              <div class="suggestion-card-top">
+                <div class="suggestion-card-icon">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="18" height="18" rx="2.5"></rect><circle cx="8.5" cy="8.5" r="1.5"></circle><polyline points="21 15 16 10 5 21"></polyline></svg>
+                </div>
+                <span class="suggestion-tag">Vision</span>
+                <span class="suggestion-arrow" aria-hidden="true">
+                  <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><line x1="7" y1="17" x2="17" y2="7"></line><polyline points="7 7 17 7 17 17"></polyline></svg>
+                </span>
               </div>
               <div class="suggestion-card-content">
-                <span class="suggestion-title">Phân tích hình ảnh (Figure) &amp; bảng biểu</span>
-                <span class="suggestion-sub">Trích xuất ảnh gốc và đóng khung đối chiếu trực tiếp trên trang</span>
+                <span class="suggestion-title">Phân tích hình ảnh &amp; bảng biểu</span>
+                <span class="suggestion-sub">Trích xuất Figure gốc và khoanh vùng đối chiếu trực tiếp trên trang.</span>
               </div>
             </button>
+          </div>
+
+          <div class="hero-pipeline-strip" aria-label="Quy trình 5 tác tử">
+            <span class="hero-agent-item"><i style="--dot:#0284c7"></i>Scout</span>
+            <span class="hero-pipe-sep">→</span>
+            <span class="hero-agent-item"><i style="--dot:#0f766e"></i>Retrieval</span>
+            <span class="hero-pipe-sep">→</span>
+            <span class="hero-agent-item"><i style="--dot:#d97706"></i>Reader OCR</span>
+            <span class="hero-pipe-sep">→</span>
+            <span class="hero-agent-item"><i style="--dot:#15803d"></i>Fact-Checker NLI</span>
+            <span class="hero-pipe-sep">→</span>
+            <span class="hero-agent-item"><i style="--dot:#1d4ed8"></i>Writer</span>
           </div>
         </div>
 
@@ -570,6 +618,23 @@
               <span class="pdf-agent-overlay-dot"></span>
               <span>Agent Overlay</span>
             </button>
+          </div>
+        </div>
+
+        <!-- Integrated Live PDF Theatre Presence Strip (Auto-shown only during live run / inline replay) -->
+        <div class="pdf-live-theatre-bar" id="pdfLiveTheatreBar" style="display: none;" aria-live="polite">
+          <div class="pltb-left">
+            <span class="pltb-agent-pill" id="pltbAgentPill">
+              <span class="pltb-agent-dot" id="pltbAgentDot"></span>
+              <span class="pltb-agent-name" id="pltbAgentName">Supervisor</span>
+            </span>
+            <span class="pltb-action-text" id="pltbActionText">Đang quét tài liệu PDF...</span>
+          </div>
+          <div class="pltb-right">
+            <div class="pltb-pages" id="pltbPages"></div>
+            <span class="pltb-nli-badge" id="pltbNliBadge" style="display:none;"></span>
+            <button type="button" class="pltb-follow-btn active" id="pltbFollowBtn" title="Tự động cuộn PDF theo con trỏ Agent">Theo dõi</button>
+            <button type="button" class="pltb-close-btn" id="pltbCloseBtn" title="Ẩn thanh diễn hoạt PDF">×</button>
           </div>
         </div>
 
@@ -1046,7 +1111,7 @@
   <script src="assets/js/winter-frost.js?v=20261204_v28"></script>
   <script src="assets/vendor/pdf.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-  <script src="assets/js/agent-motion.js?v=20261204_wave30"></script>
-  <script src="assets/js/app.js?v=20261204_wave30"></script>
+  <script src="assets/js/agent-motion.js?v=20261205_wave39_hl7"></script>
+  <script src="assets/js/app.js?v=20261205_wave39_hl7"></script>
 </body>
 </html>

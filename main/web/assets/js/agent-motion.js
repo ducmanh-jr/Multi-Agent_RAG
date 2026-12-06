@@ -51,6 +51,7 @@
     "provider_inference",
     "heartbeat",
     "run_manifest",
+    "run_outcome",
     "answer_figures",
   ]);
 
@@ -68,6 +69,11 @@
     const s = String(str ?? "").replace(/\s+/g, " ").trim();
     if (!s) return "";
     return s.length > maxLen ? s.slice(0, maxLen - 1) + "…" : s;
+  }
+
+  function buildPrecisionCursorSvg(color = "#1d3b8b", extraClass = "") {
+    const cls = extraClass ? ` class="${extraClass}"` : "";
+    return `<svg${cls} width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M2.2 1.8L15.4 7.6C16.1 7.9 16.05 8.9 15.32 9.13L9.85 10.85L7.82 15.96C7.54 16.66 6.54 16.62 6.32 15.9L2.2 1.8Z" fill="${color}" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"/></svg>`;
   }
 
   function cleanDocDisplayName(raw) {
@@ -147,15 +153,39 @@
     return "—";
   }
 
+  function humanizeReasonText(rawReason) {
+    const s = String(rawReason || "").trim();
+    if (!s) return "";
+    const low = s.toLowerCase();
+    const reasonMap = {
+      parallel_sub_query_batch: "Truy hồi đa nhánh song song",
+      single_fact_attached: "Tra cứu nhanh trên tài liệu đính kèm",
+      revise_rejected_claims: "Hiệu chỉnh luận điểm chưa đạt NLI",
+      revise_draft: "Hoàn thiện bản thảo trích dẫn",
+      expand_retrieval: "Mở rộng truy hồi bổ sung chứng cứ",
+      missing_attribute: "Bổ sung thuộc tính còn thiếu",
+      evidence_gap: "Bổ sung khoảng trống bằng chứng",
+      cpu_max_deterministic_nli: "Đối chiếu NLI đa tầng",
+      initial_dispatch: "Khởi chạy luồng phân tích",
+      supervisor_policy: "Định tuyến theo chiến lược điều phối",
+      peer_negotiation: "Thương lượng trực tiếp P2P",
+    };
+    if (reasonMap[low]) return reasonMap[low];
+    for (const [k, v] of Object.entries(reasonMap)) {
+      if (low.includes(k)) return v;
+    }
+    return s.replace(/_/g, " ");
+  }
+
   function humanizeActionTitle(rawAction, event) {
     const raw = String(rawAction || "").trim();
     const low = raw.toLowerCase();
     const map = {
-      bypass_discovery: "Bỏ qua Auto-Scout (sử dụng tài liệu đã chọn trong kho)",
+      bypass_discovery: "Bỏ qua Auto-Scout (dùng tài liệu đã chọn trong kho)",
       research_dag_executed: "Thực thi DAG truy hồi đa nhánh song song",
       supervisor_parallel_batch_completed: "Hoàn tất lô tác vụ song song từ Supervisor",
       supervisor_hub_dispatched: "Trung tâm Điều phối phân bổ tác vụ cho Agent",
-      supervisor_decision_evaluated: "Supervisor Gatekeeper thẩm định quyết định chuyển tiếp",
+      supervisor_decision_evaluated: "Supervisor Gatekeeper thẩm định bước chuyển tiếp",
       figure_reading: "Đọc hiểu hình minh họa & tọa độ Figure trên PDF",
       vision_equation_reading: "Nhận diện công thức toán học (Vision Equation OCR)",
       summarized_figure_evidence: "Tổng hợp luận điểm từ bằng chứng hình ảnh",
@@ -163,43 +193,58 @@
       reviewed_abstention: "Kiểm tra điều kiện từ chối khi thiếu chứng cứ",
       citation_audit: "Kiểm toán trích dẫn & ánh xạ nguồn PDF gốc",
       publication_gate_applied: "Áp dụng Cổng Xuất Bản (PublicationGate)",
-      gpu_finetune_reader_completed: "Reader (GPU Finetune) bóc tách cấu trúc PDF & bảng biểu",
-      gpu_finetune_retrieval_completed: "Retrieval (GPU Finetune) truy hồi đa tầng hoàn tất",
-      gpu_finetune_summarization_completed: "Summarizer (GPU Finetune) tổng hợp luận điểm hoàn tất",
-      gpu_finetune_fact_check_completed: "Fact-Checker (GPU Finetune) kiểm chứng NLI hoàn tất",
-      gpu_finetune_report_written: "Writer (GPU Finetune) biên soạn báo cáo học thuật",
+      gpu_finetune_reader_completed: "Reader bóc tách cấu trúc PDF & bảng biểu hoàn tất",
+      gpu_finetune_retrieval_completed: "Retrieval truy hồi đa tầng hoàn tất",
+      gpu_finetune_summarization_completed: "Summarizer tổng hợp luận điểm hoàn tất",
+      gpu_finetune_fact_check_completed: "Fact-Checker hoàn tất kiểm chứng NLI",
+      gpu_finetune_report_written: "Writer biên soạn báo cáo học thuật hoàn tất",
       gemini_retrieval_completed: "Retrieval (Gemini) truy hồi ngữ nghĩa & từ khóa hoàn tất",
       gemini_reading_completed: "Reader (Gemini) đọc hiểu tài liệu PDF hoàn tất",
       gemini_summarization_completed: "Summarizer (Gemini) tổng hợp luận điểm hoàn tất",
       gemini_fact_check_completed: "Fact-Checker (Gemini) đối soát luận điểm hoàn tất",
       gemini_report_written: "Writer (Gemini) biên soạn báo cáo hoàn tất",
-      cpu_min_agentic_retrieval_completed: "Retrieval (CPU Min) truy hồi tài liệu hoàn tất",
-      cpu_min_reading_completed: "Reader (CPU Min) đọc hiểu văn bản & trang PDF hoàn tất",
-      cpu_min_page_summary_completed: "Summarizer (CPU Min) tổng hợp luận điểm hoàn tất",
-      cpu_min_fact_check_completed: "Fact-Checker (CPU Min) đối soát luận điểm hoàn tất",
-      cpu_min_report_written: "Writer (CPU Min) xuất báo cáo hoàn tất",
-      cpu_max_agentic_retrieval_completed: "Retrieval (CPU Max) truy hồi BM25 + FTS5 hoàn tất",
-      cpu_max_reading_completed: "Reader (CPU Max) bóc tách bố cục PDF hoàn tất",
-      cpu_max_page_summary_completed: "Summarizer (CPU Max) tổng hợp trích dẫn sâu hoàn tất",
-      cpu_max_fact_check_completed: "Fact-Checker (CPU Max) kiểm chứng NLI hoàn tất",
-      cpu_max_report_written: "Writer (CPU Max) biên tập báo cáo học thuật hoàn tất",
+      cpu_min_agentic_retrieval_completed: "Retrieval truy hồi tài liệu hoàn tất",
+      cpu_min_reading_completed: "Reader đọc hiểu văn bản & trang PDF hoàn tất",
+      cpu_min_page_summary_completed: "Summarizer tổng hợp luận điểm hoàn tất",
+      cpu_min_fact_check_completed: "Fact-Checker đối soát luận điểm hoàn tất",
+      cpu_min_report_written: "Writer xuất báo cáo hoàn tất",
+      cpu_max_agentic_retrieval_completed: "Retrieval truy hồi BM25 + FTS5 hoàn tất",
+      cpu_max_reading_completed: "Reader bóc tách bố cục PDF hoàn tất",
+      cpu_max_page_summary_completed: "Summarizer tổng hợp trích dẫn sâu hoàn tất",
+      cpu_max_fact_check_completed: "Fact-Checker hoàn tất kiểm chứng NLI đa tầng",
+      cpu_max_report_written: "Writer biên tập báo cáo học thuật hoàn tất",
+      workflow_plan_selected: "Lập chiến lược điều phối động theo mục tiêu câu hỏi",
+      answerability_gate_blocked: "Cổng P0 phát hiện lệch thuộc tính/đơn vị — chặn suy diễn sai",
+      answerability_partial_gap: "Phát hiện thiếu một phần thực thể — giữ chứng cứ đã xác minh",
+      peer_offer_sent: "Gửi đề nghị thương lượng ngang hàng (P2P)",
+      peer_offer_accepted: "Agent tiếp nhận chấp thuận thương lượng P2P",
+      peer_offer_rejected: "Từ chối P2P — chuyển về Supervisor Hub quyết định",
+      peer_handoff_executed: "Thực thi chuyển giao ngang hàng P2P trực tiếp",
+      peer_negotiation_escalated: "Leo thang thương lượng P2P về Supervisor Hub",
     };
     if (map[low]) return map[low];
-    if (low === "agent_handoff") {
+    if (low === "agent_handoff" || low === "peer_handoff_executed") {
       const from = (AGENT_PROFILES[normalizeRoleKey(event?.sender)] || { label: event?.sender || "Agent" }).label;
       const to = (AGENT_PROFILES[normalizeRoleKey(event?.recipient)] || { label: event?.recipient || "Agent" }).label;
-      const reason = event?.reason ? ` (${event.reason})` : "";
-      return `Chuyển giao ${from} → ${to}${reason}`;
+      const reason = event?.reason ? `: ${humanizeReasonText(event.reason)}` : "";
+      const prefix = low === "peer_handoff_executed" ? "P2P trực tiếp" : "Chuyển giao";
+      return `${prefix} ${from} → ${to}${reason}`;
     }
     if (low === "agent_handoff_received") {
       const to = (AGENT_PROFILES[normalizeRoleKey(event?.recipient || event?.agent)] || { label: "Agent" }).label;
       return `${to} tiếp nhận yêu cầu bổ sung`;
     }
     if (low === "handoff_outcome_recorded") {
-      const status = event?.outcome_status ? ` • ${event.outcome_status}` : "";
+      const status = event?.outcome_status ? ` • ${humanizeReasonText(event.outcome_status)}` : "";
       return `Ghi nhận kết quả bàn giao${status}`;
     }
-    return raw.replace(/_/g, " ") || "Thực thi bước điều phối";
+    // Strip ugly internal engine suffixes like (cpu_max_deterministic_nli)
+    const cleaned = raw
+      .replace(/\s*\((?:cpu_max_deterministic_nli|cpu_min_[a-z_]+|gpu_finetune_[a-z_]+)\)/gi, "")
+      .replace(/_/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
+    return cleaned || "Thực thi bước điều phối";
   }
 
   function extractHandoffKind(fromRole, toRole, reasonRaw) {
@@ -241,51 +286,72 @@
     const pool = [];
     const seen = new Set();
 
-    function pushItem(item) {
-      if (!item) return;
+    // Build evidence lookup map FIRST so citation_audit references (`evidence_id: "ev_1"`) inherit exact verbatim quotes!
+    const rawEvidence = runData?.evidence_spans || runData?.evidence || runData?.result?.evidence || [];
+    const evidenceList = Array.isArray(rawEvidence) ? rawEvidence : [];
+    const evidenceById = new Map();
+    const evidenceByPage = new Map();
+    for (const sp of evidenceList) {
+      if (!sp || typeof sp !== "object") continue;
+      if (sp.id) evidenceById.set(String(sp.id), sp);
+      const spPage = parseInt(sp.page ?? sp.page_no ?? sp.page_number, 10);
+      const spQuote = String(sp.quote || sp.text || sp.snippet || sp.excerpt || "").trim();
+      if (Number.isSafeInteger(spPage) && spPage >= 1 && spQuote && !evidenceByPage.has(spPage)) {
+        evidenceByPage.set(spPage, sp);
+      }
+    }
+
+    function pushItem(item, { allowEmptyQuote = false } = {}) {
+      if (!item || typeof item !== "object") return;
       const page = parseInt(item.page ?? item.page_no ?? item.page_number, 10);
       if (!Number.isSafeInteger(page) || page < 1) return;
-      const docId = item.catalog_id || item.document_id || item.doc_id || item.source_id || null;
+      const linkedSpan = (item.evidence_id && evidenceById.get(String(item.evidence_id)))
+        || (!item.quote && !item.text && !item.caption ? evidenceByPage.get(page) : null);
+      const docId = item.catalog_id || item.document_id || item.doc_id || linkedSpan?.doc_id || item.source_id || null;
       const docName = item.source_name || item.document_name || item.title || item.source || item.document_id || item.doc_id || null;
-      const quote = String(item.quote || item.text || item.snippet || item.excerpt || item.caption || "").trim();
-      const bbox = item.normalized_bbox || item.visual_bbox || item.bbox || null;
-      const unitId = String(item.source_unit_id || item.unit_id || "");
-      const key = `${docId || docName || ""}:${page}:${quote.slice(0, 48)}`;
+      const rawQuote = String(
+        item.quote || item.text || item.snippet || item.excerpt || item.caption ||
+        linkedSpan?.quote || linkedSpan?.text || ""
+      ).replace(/\s+/g, " ").trim();
+      const isFigure = Boolean(item.figure_id || item.label || item.image_url);
+      if (!rawQuote && !isFigure && !allowEmptyQuote) return;
+      const bbox = item.normalized_bbox || item.visual_bbox || item.bbox || linkedSpan?.bbox || null;
+      const unitId = String(item.source_unit_id || item.unit_id || linkedSpan?.source_unit_id || "");
+      const key = `${docId || docName || ""}:${page}:${rawQuote.slice(0, 64)}:${isFigure ? "fig" : "txt"}`;
       if (seen.has(key)) return;
       seen.add(key);
       pool.push({
         page,
         docId,
         docName: docName ? String(docName) : null,
-        quote: truncate(quote, 220),
+        quote: rawQuote.slice(0, 320),
         bbox,
         label: item.label || item.figure_label || null,
-        isFigure: Boolean(item.figure_id || item.label || item.image_url),
-        isEquation: unitId.startsWith("vis_eq_") || quote.includes("$$"),
+        isFigure,
+        isEquation: unitId.startsWith("vis_eq_") || rawQuote.includes("$$"),
         raw: item,
       });
     }
 
-    // 1. citation_audit references (highest fidelity)
+    // 1. citation_audit references enriched with verbatim quotes from evidence_spans (highest fidelity)
     for (const ev of traces) {
       if (!ev || typeof ev !== "object") continue;
       if (ev.action === "citation_audit" && ev.citation_audit && Array.isArray(ev.citation_audit.references)) {
-        ev.citation_audit.references.forEach(pushItem);
+        ev.citation_audit.references.forEach(r => pushItem(r));
       }
       if (ev.action === "answer_figures" && Array.isArray(ev.figures)) {
-        ev.figures.forEach(pushItem);
+        ev.figures.forEach(f => pushItem(f, { allowEmptyQuote: true }));
       }
       if (ev.action === "figure_reading" && Array.isArray(ev.figures)) {
-        ev.figures.forEach(pushItem);
+        ev.figures.forEach(f => pushItem(f, { allowEmptyQuote: true }));
       }
     }
 
     // 2. evidence_spans / evidence / figures directly on runData
-    const rawEvidence = runData?.evidence_spans || runData?.evidence || runData?.result?.evidence || [];
-    if (Array.isArray(rawEvidence)) rawEvidence.forEach(pushItem);
+    evidenceList.forEach(sp => pushItem(sp));
 
     const rawFigures = runData?.figures || runData?.result?.figures || [];
-    if (Array.isArray(rawFigures)) rawFigures.forEach(pushItem);
+    if (Array.isArray(rawFigures)) rawFigures.forEach(f => pushItem(f, { allowEmptyQuote: true }));
 
     return pool;
   }
@@ -507,23 +573,37 @@
 
       // 3. Supervisor Hub Dispatch / Gatekeeper
       if (lowAction === "supervisor_hub_dispatched" || lowAction === "supervisor_decision_evaluated") {
+        const rawNextNode = String(ev.next_node || ev.target_agent || "").trim().toLowerCase();
         const targetRole = normalizeRoleKey(ev.next_role || ev.target_agent || ev.next_node);
-        const targetStation = targetRole ? roleToStation(targetRole) : "1";
+        const writerAlreadyRan = steps.some(s => s.station === "5" || s.agentKey === "writer");
+        const isTerminalClose =
+          rawNextNode === "__end__" ||
+          rawNextNode === "end" ||
+          rawNextNode === "finish" ||
+          (!targetRole && writerAlreadyRan);
+        // Do NOT append a redundant internal LangGraph `__end__` router step after Writer already finalized the report!
+        if (isTerminalClose && writerAlreadyRan) {
+          continue;
+        }
+        const targetStation = targetRole ? roleToStation(targetRole) : (isTerminalClose ? "5" : "1");
         const targetProfile = AGENT_PROFILES[targetRole] || null;
         const last = steps[steps.length - 1];
         // Deduplicate consecutive dispatches to the exact same station
         if (last && last.station === "hub" && last.dispatchTarget === targetStation) {
           continue;
         }
-        const reasonStr = ev.reason || ev.proposed_action || ev.policy_source || "Điều phối bước tiếp theo";
+        const prevEvStep = [...steps].reverse().find(s => s.pdfPage);
+        const reasonStr = humanizeReasonText(ev.reason || ev.proposed_action || ev.policy_source || "Điều phối bước tiếp theo");
         steps.push({
           step: steps.length + 1,
           station: "hub",
           agentKey: "supervisor",
           agentLabel: lowAction === "supervisor_decision_evaluated" ? "Supervisor • Gatekeeper" : "Supervisor • Hub",
-          title: targetProfile
-            ? `Điều phối → ${targetProfile.label} (${truncate(reasonStr, 46)})`
-            : humanizeActionTitle(rawAction, ev),
+          title: isTerminalClose
+            ? "Hoàn tất điều phối phiên nghiên cứu"
+            : (targetProfile
+              ? `Điều phối → ${targetProfile.label}: ${truncate(reasonStr, 54)}`
+              : humanizeActionTitle(rawAction, ev)),
           duration: formatDurationLabel(ev, prevIncludedTrace),
           model: String(ev.policy_source || "SupervisorHub"),
           tools: ev.next_node ? `Route → ${ev.next_node}` : `Vòng ${currentRound}`,
@@ -536,12 +616,13 @@
           roundIndex: currentRound,
           dispatchTarget: targetStation,
           dispatchRole: targetRole || null,
+          keepCurrentPdfView: isTerminalClose || !prevEvStep,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
           parallelBranches: 1,
-          pdfPage: null,
-          pdfDocId: null,
+          pdfPage: isTerminalClose ? (prevEvStep?.pdfPage || null) : null,
+          pdfDocId: isTerminalClose ? (prevEvStep?.pdfDocId || null) : null,
           quote: null,
           supportCount: null,
           rejectCount: null,
@@ -590,6 +671,7 @@
           pdfPage: evHit?.page || (documents.length > 0 ? 1 : null),
           pdfDocId: evHit?.docId || null,
           quote: evHit?.quote || null,
+          evidenceBbox: evHit?.bbox || null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
@@ -640,6 +722,7 @@
           pdfPage: evHit?.page || null,
           pdfDocId: evHit?.docId || null,
           quote: evHit?.quote || null,
+          evidenceBbox: evHit?.bbox || null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
@@ -679,6 +762,7 @@
           pdfPage: evHit?.page || null,
           pdfDocId: evHit?.docId || null,
           quote: evHit?.quote || null,
+          evidenceBbox: evHit?.bbox || null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
@@ -713,6 +797,7 @@
           pdfPage: evHit?.page || null,
           pdfDocId: evHit?.docId || null,
           quote: evHit?.quote || null,
+          evidenceBbox: evHit?.bbox || null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
@@ -732,14 +817,19 @@
           steps[steps.length - 1].answerStatus = answerStatus || steps[steps.length - 1].answerStatus;
           continue;
         }
-        const firstRef = citationRefs[0] || evidencePool[0] || null;
+        const firstEvWithQuote = evidencePool.find(e => e && e.quote) || evidencePool[0] || null;
+        const firstRef = firstEvWithQuote || citationRefs[0] || null;
         const refPage = firstRef ? (parseInt(firstRef.page ?? firstRef.page_no, 10) || null) : null;
+        const resolvedQuote = firstRef?.quote
+          || (refPage ? evidencePool.find(e => e && e.page === refPage && e.quote)?.quote : null)
+          || firstEvWithQuote?.quote
+          || null;
         const detailText = typeof ev.details === "string" ? ev.details : "";
         const gateInfo = lowAction === "publication_gate_applied"
           ? `Policy: ${ev.policy || "default"} • Allowed: ${(ev.allowed_claim_ids || []).length} • Blocked: ${(ev.blocked_claim_ids || []).length}`
           : "";
         const auditInfo = lowAction === "citation_audit"
-          ? `Đã kiểm toán ${citationRefs.length} nguồn trích dẫn PDF hợp lệ.`
+          ? `Đã kiểm toán ${citationRefs.length || evidencePool.length} nguồn trích dẫn PDF hợp lệ.`
           : "";
 
         steps.push({
@@ -762,7 +852,8 @@
           citationCount: citationRefs.length || evidencePool.length,
           pdfPage: refPage,
           pdfDocId: firstRef?.catalog_id || firstRef?.document_id || firstRef?.docId || null,
-          quote: firstRef?.quote || null,
+          quote: resolvedQuote,
+          evidenceBbox: firstRef?.bbox || null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
@@ -1104,9 +1195,7 @@
       el.innerHTML = `
         <div class="ams-cursor-pointer-wrap">
           <span class="ams-cursor-ripple" style="border-color:${color}"></span>
-          <svg class="ams-cursor-svg" viewBox="0 0 24 24" fill="${color}" stroke="#ffffff" stroke-width="2" stroke-linejoin="round">
-            <path d="M4 2l16 10-7 2-3 7z"/>
-          </svg>
+          ${buildPrecisionCursorSvg(color, "ams-cursor-svg")}
         </div>
         <div class="ams-cursor-tag-stack">
           <span class="ams-cursor-badge" style="background:${color}">${escapeHtml(label)}</span>
@@ -1229,10 +1318,17 @@
 
     function triggerCursorClick(node) {
       if (!node) return;
+      if (node._clickTimer) {
+        clearTimeout(node._clickTimer);
+        node._clickTimer = null;
+      }
       node.classList.remove("is-clicking");
       void node.offsetWidth;
       node.classList.add("is-clicking");
-      setTimeout(() => node.classList.remove("is-clicking"), 760);
+      node._clickTimer = setTimeout(() => {
+        node._clickTimer = null;
+        node.classList.remove("is-clicking");
+      }, 760);
     }
 
     function positionAllCursorsAtHome(immediate = false) {
@@ -1683,11 +1779,16 @@
       if (!step) return;
       ensureCursorsMounted();
 
-      // Dim inactive cursors, hide parallel burst sub-cursors by default
+      // Dim inactive cursors, hide parallel burst sub-cursors & cancel their in-flight RAFs cleanly
       state.cursorNodes.forEach((node, key) => {
         if (key.startsWith("retrieval_p")) {
+          const pRaf = state.cursorAnimations.get(key);
+          if (pRaf) {
+            cancelAnimationFrame(pRaf);
+            state.cursorAnimations.delete(key);
+          }
           node.classList.add("is-hidden");
-          node.classList.remove("is-parallel", "is-active");
+          node.classList.remove("is-parallel", "is-active", "is-clicking");
         } else {
           node.classList.remove("is-active");
         }
@@ -1781,14 +1882,14 @@
         return;
       }
 
-      // 4. Standard station focus: fly smoothly to an authentic point inside that station
+      // 4. Standard station focus: park pointer cleanly near bottom-right corner so Vietnamese headings stay 100% readable
       const targetAnchorMap = {
-        "0": [0.42, 0.52],
-        "1": [0.46, 0.54],
-        "2": [0.62, 0.64], // right onto the mini PDF Equation OCR / Figure box!
-        "3": [0.46, 0.52],
-        "4": [0.44, 0.46], // right onto SUPPORT / REJECT badges!
-        "5": [0.48, 0.52],
+        "0": [0.80, 0.80],
+        "1": [0.82, 0.80],
+        "2": [0.80, 0.78],
+        "3": [0.82, 0.80],
+        "4": [0.82, 0.76],
+        "5": [0.82, 0.80],
       };
       const [fx, fy] = targetAnchorMap[step.station] || [0.5, 0.5];
       const pt = getAnchorPoint(step.station, fx, fy);
@@ -2058,6 +2159,8 @@
         }
       } else {
         stopPlayback();
+        state.cursorAnimations.forEach(rafId => cancelAnimationFrame(rafId));
+        state.cursorAnimations.clear();
         if (state.particleRaf) {
           cancelAnimationFrame(state.particleRaf);
           state.particleRaf = 0;
@@ -2066,6 +2169,12 @@
     }
 
     function reset() {
+      state.cursorAnimations.forEach(rafId => cancelAnimationFrame(rafId));
+      state.cursorAnimations.clear();
+      if (state.particleRaf) {
+        cancelAnimationFrame(state.particleRaf);
+        state.particleRaf = 0;
+      }
       state.sessionRuns = [];
       state.sessionMeta = {};
       state.selectedRunId = null;
@@ -2144,17 +2253,23 @@
       });
     });
 
-    // Click any Station card -> seek straight to the latest step at that station!
+    // Click any Station card -> seek straight to the latest step at that station (or cycle if already on it)!
     Object.entries(stationEls).forEach(([stKey, el]) => {
       if (!el) return;
       el.addEventListener("click", () => {
         if (!state.storyboard || state.storyboard.steps.length === 0) return;
-        const idx = state.storyboard.steps.findIndex(s => s.station === stKey);
-        if (idx >= 0) {
-          stopPlayback();
-          state.followLive = false;
-          goToStep(idx);
-        }
+        const matchingIndices = [];
+        state.storyboard.steps.forEach((s, i) => {
+          if (s.station === stKey) matchingIndices.push(i);
+        });
+        if (!matchingIndices.length) return;
+        const curPos = matchingIndices.indexOf(state.currentIndex);
+        const idx = curPos >= 0
+          ? matchingIndices[(curPos + 1) % matchingIndices.length]
+          : matchingIndices[matchingIndices.length - 1];
+        stopPlayback();
+        state.followLive = false;
+        goToStep(idx);
       });
     });
 
@@ -2210,20 +2325,153 @@
   }
 
   /* ==================== LIVE PDF AGENT OVERLAY (USER V2 ON REAL #pdfPagesStack) ==================== */
-  function createPdfAgentOverlay() {
-    const toggleBtn = document.getElementById("pdfAgentOverlayBtn");
-    const pdfjsContainer = document.getElementById("pdfjsContainer");
-    const pagesStack = document.getElementById("pdfPagesStack");
+  function createPdfAgentOverlay(callbacks = {}) {
+    const toggleBtn = typeof document !== "undefined" ? document.getElementById("pdfAgentOverlayBtn") : null;
+    const pdfjsContainer = typeof document !== "undefined" ? document.getElementById("pdfjsContainer") : null;
+    const pagesStack = typeof document !== "undefined" ? document.getElementById("pdfPagesStack") : null;
+    const liveBarEl = typeof document !== "undefined" ? document.getElementById("pdfLiveTheatreBar") : null;
+    const liveBarDot = typeof document !== "undefined" ? document.getElementById("pltbAgentDot") : null;
+    const liveBarName = typeof document !== "undefined" ? document.getElementById("pltbAgentName") : null;
+    const liveBarAction = typeof document !== "undefined" ? document.getElementById("pltbActionText") : null;
+    const liveBarPages = typeof document !== "undefined" ? document.getElementById("pltbPages") : null;
+    const liveBarNli = typeof document !== "undefined" ? document.getElementById("pltbNliBadge") : null;
+    const liveBarFollowBtn = typeof document !== "undefined" ? document.getElementById("pltbFollowBtn") : null;
+    const liveBarCloseBtn = typeof document !== "undefined" ? document.getElementById("pltbCloseBtn") : null;
+
+    const computeExactHighlightRects = typeof callbacks.computeExactHighlightRects === "function"
+      ? callbacks.computeExactHighlightRects
+      : null;
+    const getPageSlot = typeof callbacks.getPageSlot === "function" ? callbacks.getPageSlot : null;
+    const getPdfScale = typeof callbacks.getPdfScale === "function" ? callbacks.getPdfScale : () => 1.0;
+    const defaultEnsurePageRendered = typeof callbacks.ensurePageRendered === "function" ? callbacks.ensurePageRendered : null;
+
+    const ROLE_TONE = {
+      supervisor: "blue",
+      scout: "cyan",
+      retrieval: "teal",
+      reader: "amber",
+      summarizer: "violet",
+      fact_checker: "green",
+      writer: "blue",
+    };
 
     const state = {
-      enabled: localStorage.getItem("researchdesk_pdf_agent_overlay") !== "0",
+      enabled: typeof localStorage !== "undefined" ? localStorage.getItem("researchdesk_pdf_agent_overlay") !== "0" : true,
       userTookScrollControl: false,
+      barDismissed: false,
+      knownPages: [],
       cancelScroll: null,
       fadeTimer: null,
+      sweepTimer: null,
+      overlayClearTimer: null,
+      patrolTimer: null,
+      patrolPhase: 0,
+      patrolRole: "retrieval",
+      patrolPage: 1,
+      patrolAction: "",
+      paintToken: 0,
+      lastEvidenceAnchor: null,
       cursorEl: null,
+      secondaryCursorEl: null,
+      scanBeamEl: null,
       currentPage: null,
       lastLiveSignature: "",
+      liveRunId: null,
+      appliedSteps: new Set(),
+      renderedBoxes: [],
+      isLiveRunning: false,
     };
+
+    const isRunningHeaderQuote = (q) => {
+      const s = String(q || "").trim();
+      if (!s) return true;
+      return /^(?:TẠ\s*P\s*CHÍ|TẠP\s+CHÍ|TCNCYH|JOURNAL\s+OF|ISSN|DOI:|Vol\.|Tập\s+\d|Published\s+as\s+a\s+conference\s+paper|Preprint\.?\s+Under\s+review|arXiv:\d|Proceedings\s+of\s+the\s+|IEEE\s+TRANSACTIONS\s+ON|©\s*\d{4}|Copyright\s+©)/i.test(s);
+    };
+
+    function syncFollowButton() {
+      if (!liveBarFollowBtn) return;
+      const following = !state.userTookScrollControl;
+      liveBarFollowBtn.classList.toggle("active", following);
+      liveBarFollowBtn.textContent = following ? "Theo dõi" : "Bám lại";
+    }
+
+    function hideLiveTheatreBar() {
+      if (liveBarEl) liveBarEl.style.display = "none";
+    }
+
+    function updateLiveTheatreBar({ visible = true, roleKey = "supervisor", pageNo = null, actionText = "", pages = null, nliText = null, nliOk = true } = {}) {
+      if (!liveBarEl) return;
+      if (!visible || !state.enabled || state.barDismissed) {
+        liveBarEl.style.display = "none";
+        return;
+      }
+      liveBarEl.style.display = "flex";
+      const prof = AGENT_PROFILES[roleKey] || AGENT_PROFILES.supervisor;
+      if (liveBarDot) liveBarDot.style.background = prof.color;
+      if (liveBarName) {
+        liveBarName.textContent = pageNo ? `${prof.label} • Tr.${pageNo}` : prof.label;
+        liveBarName.style.color = prof.color;
+      }
+      if (liveBarAction) {
+        liveBarAction.textContent = truncate(actionText || `Đang xử lý Trang ${pageNo || 1}`, 56);
+      }
+      if (Array.isArray(pages) && pages.length > 0) {
+        const uniq = Array.from(new Set(pages.map(p => parseInt(p, 10)).filter(n => Number.isSafeInteger(n) && n >= 1)));
+        if (uniq.length > 0) state.knownPages = uniq.slice(0, 6);
+      } else if (pageNo && !state.knownPages.includes(pageNo)) {
+        state.knownPages = [...state.knownPages, pageNo].slice(0, 6);
+      }
+      if (liveBarPages) {
+        const list = state.knownPages;
+        liveBarPages.innerHTML = list.map(p => `
+          <button type="button" class="pltb-page-chip${p === pageNo ? " is-active" : ""}" data-pltb-page="${p}" title="Cuộn tới Trang ${p}">Tr.${p}</button>
+        `).join("");
+        liveBarPages.querySelectorAll(".pltb-page-chip").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const targetP = parseInt(btn.dataset.pltbPage, 10);
+            if (!Number.isSafeInteger(targetP) || !pagesStack || !pdfjsContainer) return;
+            const wEl = pagesStack.querySelector(`.pdf-page-wrapper[data-page="${targetP}"]`);
+            if (wEl) {
+              if (state.cancelScroll) state.cancelScroll();
+              state.cancelScroll = smoothScrollTo(pdfjsContainer, Math.max(0, wEl.offsetTop - 12), 520);
+            }
+          });
+        });
+      }
+      if (liveBarNli) {
+        if (nliText) {
+          liveBarNli.style.display = "inline-flex";
+          liveBarNli.textContent = nliText;
+          liveBarNli.classList.toggle("is-warn", !nliOk);
+        } else {
+          liveBarNli.style.display = "none";
+        }
+      }
+      syncFollowButton();
+    }
+
+    if (liveBarFollowBtn) {
+      liveBarFollowBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.userTookScrollControl = !state.userTookScrollControl;
+        syncFollowButton();
+        if (!state.userTookScrollControl && state.currentPage && pagesStack && pdfjsContainer) {
+          const wEl = pagesStack.querySelector(`.pdf-page-wrapper[data-page="${state.currentPage}"]`);
+          if (wEl) {
+            if (state.cancelScroll) state.cancelScroll();
+            state.cancelScroll = smoothScrollTo(pdfjsContainer, Math.max(0, wEl.offsetTop - 12), 520);
+          }
+        }
+      });
+    }
+    if (liveBarCloseBtn) {
+      liveBarCloseBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.barDismissed = true;
+        hideLiveTheatreBar();
+      });
+    }
 
     function syncToggleButton() {
       if (!toggleBtn) return;
@@ -2231,7 +2479,40 @@
       toggleBtn.setAttribute("aria-pressed", state.enabled ? "true" : "false");
     }
 
-    function clearCursor() {
+    function cancelSweepTimer() {
+      if (state.sweepTimer) {
+        clearTimeout(state.sweepTimer);
+        state.sweepTimer = null;
+      }
+    }
+
+    function stopPatrol() {
+      if (state.patrolTimer) {
+        clearInterval(state.patrolTimer);
+        state.patrolTimer = null;
+      }
+      if (state.scanBeamEl && state.scanBeamEl.parentNode) {
+        state.scanBeamEl.remove();
+      }
+      state.scanBeamEl = null;
+    }
+
+    function clearLiveOverlays() {
+      if (state.overlayClearTimer) {
+        clearTimeout(state.overlayClearTimer);
+        state.overlayClearTimer = null;
+      }
+      state.renderedBoxes = [];
+      state.lastEvidenceAnchor = null;
+      if (pagesStack) {
+        pagesStack.querySelectorAll(".pdf-live-theatre-layer").forEach((el) => el.remove());
+      }
+    }
+
+    function clearCursor({ keepOverlays = false } = {}) {
+      state.paintToken += 1;
+      cancelSweepTimer();
+      stopPatrol();
       if (state.fadeTimer) {
         clearTimeout(state.fadeTimer);
         state.fadeTimer = null;
@@ -2239,8 +2520,15 @@
       if (state.cursorEl && state.cursorEl.parentNode) {
         state.cursorEl.remove();
       }
+      if (state.secondaryCursorEl && state.secondaryCursorEl.parentNode) {
+        state.secondaryCursorEl.remove();
+      }
       state.cursorEl = null;
+      state.secondaryCursorEl = null;
       state.currentPage = null;
+      if (!keepOverlays) {
+        clearLiveOverlays();
+      }
     }
 
     // Respect manual user scroll immediately (same philosophy as smoothMotion.ts!)
@@ -2250,6 +2538,7 @@
         state.cancelScroll = null;
       }
       state.userTookScrollControl = true;
+      syncFollowButton();
     }
 
     if (pdfjsContainer) {
@@ -2262,89 +2551,417 @@
       syncToggleButton();
       toggleBtn.addEventListener("click", () => {
         state.enabled = !state.enabled;
-        localStorage.setItem("researchdesk_pdf_agent_overlay", state.enabled ? "1" : "0");
+        if (typeof localStorage !== "undefined") {
+          localStorage.setItem("researchdesk_pdf_agent_overlay", state.enabled ? "1" : "0");
+        }
         syncToggleButton();
         if (!state.enabled) clearCursor();
       });
     }
 
-    function renderCursorOnPage(pageNo, { xPx = null, yPx = null, xPercent = 48, yPercent = 34, agentLabel = "Agent", actionText = "", color = "#004ac6", autoHideMs = 0, autoScroll = true } = {}) {
+    function getOrCreateTheatreLayer(wrapper) {
+      if (!wrapper) return null;
+      let layer = wrapper.querySelector(".pdf-live-theatre-layer");
+      if (!layer) {
+        layer = document.createElement("div");
+        layer.className = "pdf-live-theatre-layer";
+        wrapper.appendChild(layer);
+      }
+      return layer;
+    }
+
+    function ensureScanBeamOnWrapper(wrapper, color, yPercent = 28) {
+      if (!state.enabled || !wrapper) return;
+      if (!state.scanBeamEl || state.scanBeamEl.parentNode !== wrapper) {
+        if (state.scanBeamEl && state.scanBeamEl.parentNode) state.scanBeamEl.remove();
+        const beam = document.createElement("div");
+        beam.className = "pdf-live-scanbeam";
+        wrapper.appendChild(beam);
+        state.scanBeamEl = beam;
+      }
+      state.scanBeamEl.style.setProperty("--scan-color", color || "#004ac6");
+      state.scanBeamEl.style.top = `${Math.max(6, Math.min(90, yPercent))}%`;
+    }
+
+    function buildCursorDom(isSecondary = false) {
+      const el = document.createElement("div");
+      el.className = isSecondary ? "pdf-agent-cursor is-secondary" : "pdf-agent-cursor";
+      el.innerHTML = `
+        <div class="pdf-agent-cursor-icon-wrap">
+          <span class="pdf-agent-cursor-ping"></span>
+          ${buildPrecisionCursorSvg("#1d3b8b", "rd-cursor-svg")}
+        </div>
+        <div class="pdf-agent-cursor-tags">
+          <span class="pdf-agent-cursor-name"></span>
+          <span class="pdf-agent-cursor-action"></span>
+        </div>
+      `;
+      return el;
+    }
+
+    function renderCursorOnPage(pageNo, { xPx = null, yPx = null, xPercent = 48, yPercent = 34, agentLabel = "Agent", actionText = "", color = "#004ac6", autoHideMs = 0, autoScroll = true, secondary = false } = {}) {
       if (!state.enabled || !pagesStack) return;
       const p = Math.max(1, parseInt(pageNo, 10) || 1);
       const wrapper = pagesStack.querySelector(`.pdf-page-wrapper[data-page="${p}"]`);
       if (!wrapper) return;
 
-      if (state.fadeTimer) {
+      if (!secondary && state.fadeTimer) {
         clearTimeout(state.fadeTimer);
         state.fadeTimer = null;
       }
 
       const w = wrapper.clientWidth || parseFloat(wrapper.style.width) || 460;
       const h = wrapper.clientHeight || parseFloat(wrapper.style.height) || 640;
-      const clampedX = Math.max(12, Math.min(w - 150, xPx !== null ? xPx : (w * xPercent) / 100));
-      const clampedY = Math.max(12, Math.min(h - 56, yPx !== null ? yPx : (h * yPercent) / 100));
+      const clampedX = Math.max(14, Math.min(w - 22, xPx !== null ? xPx : (w * xPercent) / 100));
+      const clampedY = Math.max(14, Math.min(h - 38, yPx !== null ? yPx : (h * yPercent) / 100));
+      const flipLeft = clampedX > w * 0.62;
 
-      if (!state.cursorEl || state.cursorEl.parentNode !== wrapper) {
-        clearCursor();
-        const el = document.createElement("div");
-        el.className = "pdf-agent-cursor";
-        el.innerHTML = `
-          <div class="pdf-agent-cursor-icon-wrap">
-            <span class="pdf-agent-cursor-ping"></span>
-            <svg width="18" height="18" viewBox="0 0 24 24" stroke="#ffffff" stroke-width="2" stroke-linejoin="round" style="position:relative;filter:drop-shadow(0 2px 4px rgba(15,23,42,0.28))">
-              <path d="M4 2l16 10-7 2-3 7z"/>
-            </svg>
-          </div>
-          <div class="pdf-agent-cursor-tags">
-            <span class="pdf-agent-cursor-name"></span>
-            <span class="pdf-agent-cursor-action"></span>
-          </div>
-        `;
-        // Initial subtle glide-in offset
-        el.style.transform = `translate3d(${Math.max(8, Math.round(clampedX - 28))}px, ${Math.max(8, Math.round(clampedY - 18))}px, 0)`;
+      const prop = secondary ? "secondaryCursorEl" : "cursorEl";
+      if (!state[prop] || state[prop].parentNode !== wrapper) {
+        if (state[prop] && state[prop].parentNode) state[prop].remove();
+        const el = buildCursorDom(secondary);
+        el.style.transform = `translate3d(${Math.max(8, Math.round(clampedX - 24))}px, ${Math.max(8, Math.round(clampedY - 14))}px, 0)`;
         wrapper.appendChild(el);
-        state.cursorEl = el;
-        state.currentPage = p;
+        state[prop] = el;
+        if (!secondary) state.currentPage = p;
         void el.offsetWidth;
       }
 
-      const svg = state.cursorEl.querySelector("svg");
-      const ping = state.cursorEl.querySelector(".pdf-agent-cursor-ping");
-      const nameEl = state.cursorEl.querySelector(".pdf-agent-cursor-name");
-      const actEl = state.cursorEl.querySelector(".pdf-agent-cursor-action");
-      if (svg) svg.setAttribute("fill", color);
-      if (ping) ping.style.backgroundColor = color;
+      const targetEl = state[prop];
+      targetEl.style.color = color;
+      targetEl.classList.toggle("is-flipped-left", flipLeft);
+      const pathEl = targetEl.querySelector("path");
+      const ping = targetEl.querySelector(".pdf-agent-cursor-ping");
+      const nameEl = targetEl.querySelector(".pdf-agent-cursor-name");
+      const actEl = targetEl.querySelector(".pdf-agent-cursor-action");
+      if (pathEl) pathEl.setAttribute("fill", color);
+      if (ping) ping.style.borderColor = color;
       if (nameEl) {
         nameEl.textContent = agentLabel;
         nameEl.style.backgroundColor = color;
       }
       if (actEl) {
-        actEl.textContent = actionText || `Đang xử lý Trang ${p}`;
+        actEl.textContent = truncate(actionText || `Đang xử lý Trang ${p}`, 44);
         actEl.style.display = actionText ? "block" : "none";
       }
 
-      state.cursorEl.classList.remove("fading");
-      state.cursorEl.style.transform = `translate3d(${Math.round(clampedX)}px, ${Math.round(clampedY)}px, 0)`;
+      targetEl.classList.remove("fading");
+      targetEl.style.transform = `translate3d(${Math.round(clampedX)}px, ${Math.round(clampedY)}px, 0)`;
 
-      if (autoScroll && pdfjsContainer && !state.userTookScrollControl) {
+      if (!secondary && autoScroll && pdfjsContainer && !state.userTookScrollControl) {
         const targetTop = Math.max(0, wrapper.offsetTop + clampedY - pdfjsContainer.clientHeight * 0.36);
         if (state.cancelScroll) state.cancelScroll();
-        state.cancelScroll = smoothScrollTo(pdfjsContainer, targetTop, 720);
+        state.cancelScroll = smoothScrollTo(pdfjsContainer, targetTop, 680);
       }
 
-      if (autoHideMs > 0) {
+      if (!secondary && autoHideMs > 0) {
         state.fadeTimer = setTimeout(() => {
           if (state.cursorEl) state.cursorEl.classList.add("fading");
-          state.fadeTimer = setTimeout(() => clearCursor(), 320);
+          state.fadeTimer = setTimeout(() => clearCursor({ keepOverlays: true }), 320);
         }, autoHideMs);
       }
     }
 
+    function startLivePatrol(roleKey, pageNo, actionText) {
+      if (!state.enabled || !pagesStack) return;
+      const totalPages = pagesStack.querySelectorAll(".pdf-page-wrapper").length || 1;
+      state.patrolRole = AGENT_PROFILES[roleKey] ? roleKey : "retrieval";
+      state.patrolPage = Math.min(totalPages, Math.max(1, parseInt(pageNo, 10) || 1));
+      state.patrolAction = actionText || "Đang phân tích trực tiếp...";
+      if (state.patrolTimer) return;
+
+      const waypoints = [
+        [24, 24],
+        [62, 34],
+        [30, 52],
+        [58, 66],
+        [36, 42],
+      ];
+      const tick = () => {
+        if (!state.enabled || !state.isLiveRunning || !pagesStack) {
+          stopPatrol();
+          return;
+        }
+        if (pdfjsContainer && pdfjsContainer.style.display === "none") return;
+        const prof = AGENT_PROFILES[state.patrolRole] || AGENT_PROFILES.retrieval;
+        const anchor = state.lastEvidenceAnchor;
+        const hasLockedEvidence = Boolean(
+          anchor &&
+          anchor.pageNo === state.patrolPage &&
+          state.renderedBoxes.length > 0 &&
+          state.renderedBoxes.some(el => el && el.isConnected)
+        );
+        state.patrolPhase += 1;
+
+        if (hasLockedEvidence) {
+          // Gently glide ONLY between start & end of the real locked evidence sentence (zero random yanking, zero scanbeam clutter!)
+          if (state.scanBeamEl && state.scanBeamEl.parentNode) {
+            state.scanBeamEl.remove();
+            state.scanBeamEl = null;
+          }
+          const atEnd = state.patrolPhase % 2 === 1;
+          renderCursorOnPage(state.patrolPage, {
+            xPx: atEnd ? anchor.endX : anchor.startX,
+            yPx: atEnd ? anchor.endY : anchor.startY,
+            agentLabel: `${prof.label} • LIVE`,
+            actionText: state.patrolAction,
+            color: prof.color,
+            autoHideMs: 0,
+            autoScroll: false,
+          });
+          return;
+        }
+
+        const [xPct, yPct] = waypoints[(state.patrolPhase - 1) % waypoints.length];
+        const wrapper = pagesStack.querySelector(`.pdf-page-wrapper[data-page="${state.patrolPage}"]`);
+        if (wrapper) {
+          ensureScanBeamOnWrapper(wrapper, prof.color, yPct);
+        }
+        renderCursorOnPage(state.patrolPage, {
+          xPercent: xPct,
+          yPercent: yPct,
+          agentLabel: `${prof.label} • LIVE`,
+          actionText: state.patrolAction,
+          color: prof.color,
+          autoHideMs: 0,
+          autoScroll: state.patrolPhase === 1,
+        });
+      };
+      tick();
+      state.patrolTimer = setInterval(tick, 1450);
+    }
+
+    async function paintEvidenceOnPdf(target, { roleKey = "reader", actionText = "", tagText = "", ensurePageRendered = null, autoScroll = true } = {}) {
+      if (!state.enabled || !pagesStack || !target) return false;
+      if (pdfjsContainer && pdfjsContainer.style.display === "none") return false;
+      const myToken = ++state.paintToken;
+      cancelSweepTimer();
+
+      const totalPages = pagesStack.querySelectorAll(".pdf-page-wrapper").length || 1;
+      const pageNo = Math.min(totalPages, Math.max(1, parseInt(target.page || target.page_no, 10) || 1));
+      const wrapper = pagesStack.querySelector(`.pdf-page-wrapper[data-page="${pageNo}"]`);
+      if (!wrapper) return false;
+
+      const renderer = ensurePageRendered || defaultEnsurePageRendered;
+      let slot = getPageSlot ? getPageSlot(pageNo) : null;
+      if ((!slot || !slot.rendered) && typeof renderer === "function") {
+        try {
+          const renderedSlot = await renderer(pageNo);
+          if (renderedSlot) slot = renderedSlot;
+        } catch (_) {}
+      }
+      // Abort stale async paint if a newer step / scrub / clearCursor already superseded us!
+      if (myToken !== state.paintToken || !state.enabled || !wrapper.isConnected) return false;
+      if (!slot && getPageSlot) slot = getPageSlot(pageNo);
+
+      const prof = AGENT_PROFILES[roleKey] || AGENT_PROFILES.reader;
+      const tone = ROLE_TONE[roleKey] || "blue";
+
+      let match = { ribbons: [], figureRect: null, clusterBounds: null };
+      if (computeExactHighlightRects && slot && slot.viewport) {
+        const regions = Array.isArray(target.regions) ? target.regions : (
+          Array.isArray(target.bbox) && target.bbox.length >= 4 ? [{ page: pageNo, bbox: target.bbox }] : []
+        );
+        match = computeExactHighlightRects({
+          slot,
+          pageNo,
+          quote: target.quote || target.text || null,
+          regions,
+          figureBox: target.figureBox || target.figure_box || null,
+          scale: getPdfScale ? getPdfScale() : (slot.viewport.scale || 1.0),
+        });
+      }
+
+      const ribbons = Array.isArray(match.ribbons) ? match.ribbons : [];
+      const figureRect = match.figureRect || null;
+      const vpW = slot?.viewport?.width || wrapper.clientWidth || 480;
+      const vpH = slot?.viewport?.height || wrapper.clientHeight || 660;
+      let cursorX = null;
+      let cursorY = null;
+
+      // If this step yielded ZERO match (e.g. an empty figure/metadata step), preserve valid existing highlights
+      // on the SAME page instead of wiping the PDF blank!
+      const hasExistingSamePage = Boolean(
+        state.lastEvidenceAnchor &&
+        state.lastEvidenceAnchor.pageNo === pageNo &&
+        state.renderedBoxes.length > 0 &&
+        state.renderedBoxes.some(el => el && el.isConnected)
+      );
+      if (ribbons.length === 0 && !figureRect && hasExistingSamePage) {
+        if (state.scanBeamEl && state.scanBeamEl.parentNode) {
+          state.scanBeamEl.remove();
+          state.scanBeamEl = null;
+        }
+        renderCursorOnPage(pageNo, {
+          xPx: state.lastEvidenceAnchor.endX,
+          yPx: state.lastEvidenceAnchor.endY,
+          agentLabel: `${prof.label} · Tr.${pageNo}`,
+          actionText: actionText || `Đọc chứng cứ Trang ${pageNo}`,
+          color: prof.color,
+          autoHideMs: 0,
+          autoScroll: false,
+        });
+        return true;
+      }
+
+      // Always clear previous step's live overlays so layers NEVER stack into a muddy tint!
+      clearLiveOverlays();
+      const freshLayer = getOrCreateTheatreLayer(wrapper);
+
+      let sweepStartX = null;
+      let sweepStartY = null;
+
+      if (freshLayer && (ribbons.length > 0 || figureRect)) {
+        const groupEl = document.createElement("div");
+        groupEl.className = `pdf-live-extract-group tone-${tone}`;
+        groupEl.dataset.page = String(pageNo);
+        groupEl.dataset.role = roleKey;
+
+        if (figureRect) {
+          const box = document.createElement("div");
+          box.className = "pdf-live-extract-ribbon is-figure";
+          box.style.left = `${figureRect.left}px`;
+          box.style.top = `${figureRect.top}px`;
+          box.style.width = `${figureRect.width}px`;
+          box.style.height = `${Math.min(figureRect.height, vpH * 0.45)}px`;
+          groupEl.appendChild(box);
+        }
+
+        // Crisp Wave 21 line-level highlights (height <= 38px) — NEVER paint giant full-page chunk boxes!
+        const lineRibbons = ribbons.filter(r => r.height <= 38 && (r.width * r.height) < (vpW * vpH * 0.14));
+        const compactBlocks = ribbons.filter(r => r.height > 38 && r.height <= vpH * 0.30);
+
+        if (lineRibbons.length > 0) {
+          const maxRibs = 28;
+          lineRibbons.slice(0, maxRibs).forEach((r, idx) => {
+            const rib = document.createElement("div");
+            rib.className = "pdf-live-extract-ribbon is-line";
+            rib.style.left = `${r.left}px`;
+            rib.style.top = `${r.top}px`;
+            rib.style.width = `${r.width}px`;
+            rib.style.height = `${r.height}px`;
+            rib.style.animationDelay = `${Math.min(idx * 35, 360)}ms`;
+            groupEl.appendChild(rib);
+          });
+          const firstLn = lineRibbons[0];
+          const lastLn = lineRibbons[Math.min(lineRibbons.length - 1, maxRibs - 1)];
+          sweepStartX = Math.max(12, firstLn.left);
+          sweepStartY = Math.max(12, firstLn.top + firstLn.height * 0.52);
+          cursorX = Math.min(vpW - 22, lastLn.left + lastLn.width + 2);
+          cursorY = Math.min(vpH - 36, lastLn.top + lastLn.height * 0.55);
+        } else if (compactBlocks.length > 0) {
+          const b = compactBlocks[0];
+          const rib = document.createElement("div");
+          rib.className = "pdf-live-extract-ribbon is-block";
+          rib.style.left = `${Math.max(10, b.left)}px`;
+          rib.style.top = `${Math.max(10, b.top)}px`;
+          rib.style.width = `${Math.min(b.width, vpW - b.left - 10)}px`;
+          rib.style.height = `${b.height}px`;
+          groupEl.appendChild(rib);
+          sweepStartX = Math.max(12, b.left);
+          sweepStartY = Math.max(12, b.top + Math.min(b.height * 0.45, 22));
+          cursorX = Math.min(vpW - 22, b.left + Math.min(b.width, vpW - b.left - 24));
+          cursorY = Math.min(vpH - 36, b.top + Math.min(b.height * 0.45, 22));
+        } else if (figureRect) {
+          sweepStartX = Math.max(12, figureRect.left);
+          sweepStartY = Math.max(12, figureRect.top + 14);
+          cursorX = Math.min(vpW - 22, figureRect.left + figureRect.width);
+          cursorY = Math.min(vpH - 36, figureRect.top + 14);
+        }
+
+        if (groupEl.children.length > 0) {
+          freshLayer.appendChild(groupEl);
+          state.renderedBoxes.push(groupEl);
+          if (cursorX !== null && cursorY !== null) {
+            state.lastEvidenceAnchor = {
+              pageNo,
+              startX: sweepStartX !== null ? sweepStartX : cursorX,
+              startY: sweepStartY !== null ? sweepStartY : cursorY,
+              endX: cursorX,
+              endY: cursorY,
+            };
+          }
+        }
+      }
+
+      // Remove live patrol scanbeam once concrete evidence is locked so PDF stays crisp & unobstructed
+      if (state.scanBeamEl && state.scanBeamEl.parentNode) {
+        state.scanBeamEl.remove();
+        state.scanBeamEl = null;
+      }
+
+      // Sweep cursor cleanly from start of sentence to end of highlighted sentence (cancellable + token-guarded!)
+      if (sweepStartX !== null && sweepStartY !== null && cursorX !== null && cursorY !== null) {
+        renderCursorOnPage(pageNo, {
+          xPx: sweepStartX,
+          yPx: sweepStartY,
+          agentLabel: `${prof.label} · Tr.${pageNo}`,
+          actionText: actionText || `Đọc chứng cứ Trang ${pageNo}`,
+          color: prof.color,
+          autoHideMs: 0,
+          autoScroll,
+        });
+        state.sweepTimer = setTimeout(() => {
+          state.sweepTimer = null;
+          if (myToken !== state.paintToken || state.currentPage !== pageNo || !state.enabled) return;
+          renderCursorOnPage(pageNo, {
+            xPx: cursorX,
+            yPx: cursorY,
+            agentLabel: `${prof.label} · Tr.${pageNo}`,
+            actionText: actionText || `Đọc chứng cứ Trang ${pageNo}`,
+            color: prof.color,
+            autoHideMs: 0,
+            autoScroll: false,
+          });
+        }, 120);
+      } else {
+        renderCursorOnPage(pageNo, {
+          xPx: cursorX,
+          yPx: cursorY,
+          xPercent: 46,
+          yPercent: 34,
+          agentLabel: `${prof.label} · Tr.${pageNo}`,
+          actionText: actionText || `Đọc chứng cứ Trang ${pageNo}`,
+          color: prof.color,
+          autoHideMs: 0,
+          autoScroll,
+        });
+      }
+      return true;
+    }
+
+    function markLiveOverlaysVerified(ok = true, badgeText = "") {
+      state.renderedBoxes.forEach((groupEl) => {
+        if (!groupEl || !groupEl.isConnected) return;
+        groupEl.classList.toggle("is-verified", Boolean(ok));
+        groupEl.classList.toggle("is-warning", !ok);
+        const tag = groupEl.querySelector(".pdf-live-extract-tag");
+        if (tag && badgeText) {
+          tag.textContent = badgeText;
+        }
+      });
+    }
+
     function pointAtCitation({ pageNo, scrollTarget = null, agentLabel = "Reader • Trích dẫn", actionText = "", color = "#004ac6" } = {}) {
       if (!state.enabled || !pagesStack) return;
+      state.paintToken += 1;
+      cancelSweepTimer();
+      stopPatrol();
       const p = Math.max(1, parseInt(pageNo, 10) || 1);
       const wrapper = pagesStack.querySelector(`.pdf-page-wrapper[data-page="${p}"]`);
       if (!wrapper) return;
+
+      // Clear stale replay overlays and sync #pdfLiveTheatreBar if open so it never shows an outdated Supervisor step
+      clearLiveOverlays();
+      if (liveBarEl && liveBarEl.style.display !== "none") {
+        updateLiveTheatreBar({
+          visible: true,
+          roleKey: "reader",
+          pageNo: p,
+          actionText: actionText || `Đối chiếu trích dẫn Trang ${p}`,
+          pages: state.knownPages.includes(p) ? state.knownPages : [...state.knownPages, p],
+        });
+      }
 
       let xPx = null;
       let yPx = null;
@@ -2365,40 +2982,191 @@
         actionText: actionText || `Đối chiếu Trang ${p}`,
         color,
         autoHideMs: 2400,
-        autoScroll: false, // citation navigation already scrolls cleanly via Wave 24!
+        autoScroll: false,
       });
     }
 
-    function onLiveRunStart() {
+    function onLiveRunStart(runStub = null) {
       state.userTookScrollControl = false;
+      state.barDismissed = false;
+      state.knownPages = [];
       state.lastLiveSignature = "";
+      state.appliedSteps.clear();
+      state.liveRunId = runStub?.id || null;
+      state.isLiveRunning = true;
+      clearCursor({ keepOverlays: false });
+      updateLiveTheatreBar({
+        visible: true,
+        roleKey: "supervisor",
+        pageNo: 1,
+        actionText: "Khởi chạy điều phối & quét tài liệu PDF...",
+        pages: [1],
+      });
+      if (state.enabled && pagesStack && (!pdfjsContainer || pdfjsContainer.style.display !== "none")) {
+        startLivePatrol("supervisor", 1, "Khởi chạy điều phối & quét tài liệu PDF...");
+      }
     }
 
     function onLiveRunUpdate(runData, { ensurePageRendered } = {}) {
       if (!state.enabled || !runData || !pagesStack) return;
-      if (runData.status === "completed" || runData.status === "failed" || runData.status === "cancelled") {
-        // Land calmly on the primary real evidence page if available, then fade cleanly
-        const sb = compileRunToStoryboard(runData);
-        const firstEv = sb.evidencePool?.[0];
-        if (firstEv && firstEv.page && pagesStack.querySelector(`.pdf-page-wrapper[data-page="${firstEv.page}"]`)) {
-          renderCursorOnPage(firstEv.page, {
-            xPercent: 44,
-            yPercent: 40,
-            agentLabel: "Writer • Hoàn tất",
-            actionText: `Đã xác minh trích dẫn Trang ${firstEv.page}`,
-            color: "#059669",
-            autoHideMs: 2600,
-            autoScroll: false,
+      const status = String(runData.status || "").toLowerCase();
+
+      if (status === "completed" || status === "failed" || status === "cancelled") {
+        state.isLiveRunning = false;
+        stopPatrol();
+        if (state.secondaryCursorEl && state.secondaryCursorEl.parentNode) {
+          state.secondaryCursorEl.remove();
+          state.secondaryCursorEl = null;
+        }
+        if (status === "completed") {
+          const sb = compileRunToStoryboard(runData);
+          const ok = sb.supportCount > 0 || sb.rejectCount === 0;
+          markLiveOverlaysVerified(ok, ok ? `✓ Đã xác minh (${sb.supportCount})` : `⚠ Cần đối chiếu`);
+          const firstEv = sb.evidencePool?.[0];
+          const evPages = (sb.evidencePool || []).map(e => e.page).filter(Boolean);
+          updateLiveTheatreBar({
+            visible: true,
+            roleKey: "writer",
+            pageNo: firstEv?.page || 1,
+            actionText: ok ? `Hoàn tất xác minh (${sb.citationCount || 0} trích dẫn)` : "Cần đối chiếu thêm chứng cứ",
+            pages: evPages.length ? evPages : [1],
+            nliText: `✓${sb.supportCount}${sb.rejectCount ? ` / ✕${sb.rejectCount}` : ""}`,
+            nliOk: ok,
           });
+          if (firstEv && firstEv.page && pagesStack.querySelector(`.pdf-page-wrapper[data-page="${firstEv.page}"]`)) {
+            if (state.renderedBoxes.length === 0) {
+              paintEvidenceOnPdf(firstEv, {
+                roleKey: "writer",
+                actionText: `Đã xác minh trích dẫn Trang ${firstEv.page}`,
+                tagText: `✓ Writer • Tr.${firstEv.page}`,
+                ensurePageRendered,
+                autoScroll: false,
+              });
+            } else {
+              renderCursorOnPage(firstEv.page, {
+                xPercent: 44,
+                yPercent: 40,
+                agentLabel: "Writer • Hoàn tất",
+                actionText: `Đã xác minh trích dẫn Trang ${firstEv.page}`,
+                color: "#059669",
+                autoHideMs: 2800,
+                autoScroll: false,
+              });
+            }
+          } else {
+            clearCursor({ keepOverlays: true });
+          }
+          // Fade live overlays gracefully after completion so manual PDF reading stays crystal clear
+          if (state.overlayClearTimer) clearTimeout(state.overlayClearTimer);
+          state.overlayClearTimer = setTimeout(() => {
+            if (!state.isLiveRunning) {
+              clearLiveOverlays();
+              hideLiveTheatreBar();
+            }
+          }, 5500);
         } else {
-          clearCursor();
+          clearCursor({ keepOverlays: false });
+          hideLiveTheatreBar();
         }
         return;
       }
 
-      // Only animate on PDF when the PDF viewer is actually mounted & visible
       if (!pdfjsContainer || pdfjsContainer.style.display === "none") return;
 
+      if (runData.id && state.liveRunId !== runData.id) {
+        onLiveRunStart(runData);
+      }
+      state.isLiveRunning = true;
+
+      // Priority 1: Real-time structured `live_progress` stream from backend!
+      const lp = runData.live_progress;
+      if (lp && Array.isArray(lp.events) && lp.events.length > 0) {
+        const renderer = ensurePageRendered || defaultEnsurePageRendered;
+        // Pick ONLY the newest unseen event to paint (prevents concurrent async paints racing each other!)
+        let latestPaintEv = null;
+        for (const ev of lp.events) {
+          const stepKey = `${ev.step}:${ev.node}:${ev.role}:${ev.timestamp || ""}`;
+          if (state.appliedSteps.has(stepKey)) continue;
+          state.appliedSteps.add(stepKey);
+          latestPaintEv = ev;
+        }
+
+        if (latestPaintEv) {
+          const ev = latestPaintEv;
+          const roleKey = normalizeRoleKey(ev.role || ev.node) || "retrieval";
+          const roundIdx = Number(ev.round_index ?? lp.round_index ?? 0);
+          const roundTag = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
+          const rawTargets = Array.isArray(ev.targets) && ev.targets.length ? ev.targets : (Array.isArray(lp.targets) ? lp.targets : []);
+          const cleanTargets = rawTargets.filter(t => t && !isRunningHeaderQuote(t.quote || t.text));
+          const targets = cleanTargets.length > 0 ? cleanTargets : rawTargets;
+          const stats = ev.stats || lp.stats || {};
+
+          if (roleKey === "fact_checker") {
+            const sup = Number(stats.support_count || 0);
+            const rej = Number(stats.reject_count || 0);
+            const ok = sup > 0 && rej === 0;
+            markLiveOverlaysVerified(ok, `NLI: ✓${sup}${rej > 0 ? ` / ✕${rej}` : ""}${roundTag}`);
+            if (targets[0]) {
+              paintEvidenceOnPdf(targets[0], {
+                roleKey: "fact_checker",
+                actionText: `Thẩm định NLI (✓${sup}/✕${rej})${roundTag}`,
+                tagText: `A4 • NLI Tr.${targets[0].page || 1}`,
+                ensurePageRendered: renderer,
+                autoScroll: true,
+              });
+            }
+          } else if (targets.length > 0 && roleKey !== "supervisor") {
+            const primaryTarget = targets[0];
+            paintEvidenceOnPdf(primaryTarget, {
+              roleKey,
+              actionText: `${(AGENT_PROFILES[roleKey] || AGENT_PROFILES.retrieval).label} • Trang ${primaryTarget.page || 1}${roundTag}`,
+              tagText: `${(AGENT_PROFILES[roleKey] || AGENT_PROFILES.retrieval).label} • Tr.${primaryTarget.page || 1}`,
+              ensurePageRendered: renderer,
+              autoScroll: true,
+            });
+            const nextRoles = Array.isArray(ev.next_active_roles) ? ev.next_active_roles : [];
+            if (nextRoles.length > 1) {
+              const secRole = normalizeRoleKey(nextRoles[1]) || "reader";
+              const secProf = AGENT_PROFILES[secRole] || AGENT_PROFILES.reader;
+              const secPage = targets[1]?.page || primaryTarget.page || 1;
+              renderCursorOnPage(secPage, {
+                xPercent: 64,
+                yPercent: 58,
+                agentLabel: `${secProf.label} • Song song`,
+                actionText: `Xử lý nhánh #2 (Tr.${secPage})`,
+                color: secProf.color,
+                autoHideMs: 0,
+                autoScroll: false,
+                secondary: true,
+              });
+            }
+          }
+        }
+
+        // Keep live patrol active on the NEXT active role while waiting for Kaggle/Gemini!
+        const nextRoles = Array.isArray(lp.next_active_roles) && lp.next_active_roles.length
+          ? lp.next_active_roles
+          : [lp.events[lp.events.length - 1]?.role || "retrieval"];
+        const nextPrimary = normalizeRoleKey(nextRoles[0]) || "retrieval";
+        const roundIdx = Number(lp.round_index || 0);
+        const roundTag = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
+        const nextPage = (Array.isArray(lp.pages) && lp.pages[0]) || state.patrolPage || 1;
+        const sup = Number(lp.stats?.support_count || 0);
+        const rej = Number(lp.stats?.reject_count || 0);
+        updateLiveTheatreBar({
+          visible: true,
+          roleKey: nextPrimary,
+          pageNo: nextPage,
+          actionText: `${(AGENT_PROFILES[nextPrimary] || AGENT_PROFILES.retrieval).label} đang xử lý${roundTag}...`,
+          pages: Array.isArray(lp.pages) ? lp.pages : [nextPage],
+          nliText: (sup > 0 || rej > 0) ? `✓${sup}${rej > 0 ? ` / ✕${rej}` : ""}` : null,
+          nliOk: rej === 0,
+        });
+        startLivePatrol(nextPrimary, nextPage, `${(AGENT_PROFILES[nextPrimary] || AGENT_PROFILES.retrieval).label} đang xử lý${roundTag}...`);
+        return;
+      }
+
+      // Priority 2: Fallback when live_progress is not yet populated
       const sb = compileRunToStoryboard(runData);
       const lastStep = sb.steps[sb.steps.length - 1];
       if (!lastStep) return;
@@ -2407,42 +3175,150 @@
       if (sig === state.lastLiveSignature) return;
       state.lastLiveSignature = sig;
 
-      const profile = AGENT_PROFILES[lastStep.agentKey] || AGENT_PROFILES.supervisor;
       const totalPages = pagesStack.querySelectorAll(".pdf-page-wrapper").length || 1;
       const targetPage = Math.min(totalPages, Math.max(1, lastStep.pdfPage || 1));
+      updateLiveTheatreBar({
+        visible: true,
+        roleKey: lastStep.agentKey,
+        pageNo: targetPage,
+        actionText: truncate(lastStep.title, 48),
+        pages: (sb.evidencePool || []).map(e => e.page).filter(Boolean),
+      });
+      startLivePatrol(lastStep.agentKey, targetPage, truncate(lastStep.title, 44));
+    }
 
-      if (typeof ensurePageRendered === "function") {
-        try { ensurePageRendered(targetPage); } catch (_) {}
+    async function playStep(step, { ensurePageRendered = null, resetBefore = false, allPages = null, nliText = null, nliOk = true } = {}) {
+      if (!state.enabled || !pagesStack || !step) return;
+      if (pdfjsContainer && pdfjsContainer.style.display === "none") return;
+      stopPatrol();
+      state.isLiveRunning = false;
+      if (resetBefore) {
+        state.barDismissed = false;
+        state.userTookScrollControl = false;
+        clearLiveOverlays();
+      }
+      const roleKey = AGENT_PROFILES[step.agentKey] ? step.agentKey : "supervisor";
+      const prof = AGENT_PROFILES[roleKey] || AGENT_PROFILES.supervisor;
+      const renderer = ensurePageRendered || defaultEnsurePageRendered;
+      const hasRenderedEvidence = state.renderedBoxes.length > 0 && state.renderedBoxes.some(el => el && el.isConnected);
+      const keepCurrentView = Boolean(
+        step.keepCurrentPdfView && hasRenderedEvidence && !step.quote && !step.evidenceBbox && !step.figureBox
+      );
+      const targetPage = keepCurrentView
+        ? (state.currentPage || Math.max(1, parseInt(step.pdfPage, 10) || 1))
+        : Math.max(1, parseInt(step.pdfPage, 10) || (hasRenderedEvidence && roleKey === "supervisor" ? (state.currentPage || 1) : 1));
+      const quote = step.quote || step.evidenceQuote || null;
+      const bbox = step.evidenceBbox || null;
+      const figureBox = step.figureBox || null;
+
+      updateLiveTheatreBar({
+        visible: true,
+        roleKey,
+        pageNo: targetPage,
+        actionText: truncate(step.title || `${prof.label} • Trang ${targetPage}`, 52),
+        pages: Array.isArray(allPages) && allPages.length ? allPages : [targetPage],
+        nliText: nliText || (step.supportCount !== null && step.supportCount !== undefined
+          ? `✓${step.supportCount}${step.rejectCount ? ` / ✕${step.rejectCount}` : ""}`
+          : null),
+        nliOk: nliOk && !(step.rejectCount > 0 && !step.supportCount),
+      });
+
+      if (keepCurrentView || (roleKey === "supervisor" && !step.pdfPage && !quote && !bbox && !figureBox && hasRenderedEvidence)) {
+        // Keep current highlighted evidence intact instead of yanking PDF back to Page 1!
+        return;
       }
 
-      const stageBand = {
-        supervisor: [42, 22],
-        scout: [50, 26],
-        retrieval: [34, 48],
-        reader: [58, 56],
-        summarizer: [44, 62],
-        fact_checker: [38, 44],
-        writer: [48, 38],
-      };
-      const [xPct, yPct] = stageBand[lastStep.agentKey] || [45, 36];
+      if (roleKey === "fact_checker") {
+        const ok = (step.status !== "warning" && step.status !== "error" && !(step.rejectCount > 0 && !step.supportCount));
+        markLiveOverlaysVerified(ok, ok ? `✓ NLI Xác minh (Tr.${targetPage})` : `⚠ Cần bổ sung`);
+      }
 
-      renderCursorOnPage(targetPage, {
-        xPercent: xPct,
-        yPercent: yPct,
-        agentLabel: lastStep.agentLabel,
-        actionText: truncate(lastStep.title, 44),
-        color: profile.color,
-        autoHideMs: 0,
-        autoScroll: true,
+      if (quote || bbox || figureBox || (step.pdfPage && roleKey !== "supervisor")) {
+        await paintEvidenceOnPdf(
+          {
+            page: targetPage,
+            quote,
+            bbox,
+            figureBox,
+            regions: bbox ? [{ page: targetPage, bbox }] : [],
+          },
+          {
+            roleKey,
+            actionText: truncate(step.title || `${prof.label} • Trang ${targetPage}`, 44),
+            tagText: `${prof.label} • Tr.${targetPage}`,
+            ensurePageRendered: renderer,
+            autoScroll: !state.userTookScrollControl,
+          }
+        );
+      } else {
+        state.paintToken += 1;
+        cancelSweepTimer();
+        renderCursorOnPage(targetPage, {
+          xPercent: 42,
+          yPercent: 24,
+          agentLabel: prof.label,
+          actionText: truncate(step.title, 44),
+          color: prof.color,
+          autoHideMs: 0,
+          autoScroll: !state.userTookScrollControl,
+        });
+      }
+    }
+
+    function onReplayComplete(runData = null, finalStep = null) {
+      stopPatrol();
+      state.isLiveRunning = false;
+      if (!state.enabled) return;
+      const sb = runData ? compileRunToStoryboard(runData) : null;
+      const ok = sb ? (sb.supportCount > 0 || sb.rejectCount === 0) : true;
+      const evPages = (sb?.evidencePool || []).map(e => e.page).filter(Boolean);
+      const firstEv = sb?.evidencePool?.find(e => e && e.quote) || sb?.evidencePool?.[0] || null;
+      const pageNo = state.currentPage || finalStep?.pdfPage || firstEv?.page || evPages[0] || 1;
+      const writerProf = AGENT_PROFILES.writer || AGENT_PROFILES.supervisor;
+      updateLiveTheatreBar({
+        visible: true,
+        roleKey: "writer",
+        pageNo,
+        actionText: finalStep?.title || (ok ? "Hoàn tất diễn hoạt & đối chiếu trích dẫn" : "Hoàn tất diễn hoạt"),
+        pages: evPages.length ? evPages : [pageNo],
+        nliText: sb && (sb.supportCount > 0 || sb.rejectCount > 0)
+          ? `✓${sb.supportCount}${sb.rejectCount ? ` / ✕${sb.rejectCount}` : ""}`
+          : null,
+        nliOk: ok,
       });
+      const hasBoxes = state.renderedBoxes.length > 0 && state.renderedBoxes.some(el => el && el.isConnected);
+      if (!hasBoxes && firstEv && firstEv.quote && pagesStack?.querySelector(`.pdf-page-wrapper[data-page="${firstEv.page || pageNo}"]`)) {
+        paintEvidenceOnPdf(firstEv, {
+          roleKey: "writer",
+          actionText: finalStep?.title || `Đã xác minh trích dẫn Trang ${firstEv.page || pageNo}`,
+          tagText: `✓ Writer · Tr.${firstEv.page || pageNo}`,
+          autoScroll: false,
+        });
+      } else if (state.lastEvidenceAnchor && state.lastEvidenceAnchor.pageNo === pageNo) {
+        // Ensure PDF cursor reflects Writer (never stranded as blue Supervisor after closing hub dispatch!)
+        renderCursorOnPage(pageNo, {
+          xPx: state.lastEvidenceAnchor.endX,
+          yPx: state.lastEvidenceAnchor.endY,
+          agentLabel: `${writerProf.label} · Tr.${pageNo}`,
+          actionText: finalStep?.title || `Hoàn tất đối chiếu Trang ${pageNo}`,
+          color: writerProf.color,
+          autoHideMs: 0,
+          autoScroll: false,
+        });
+      }
     }
 
     return {
       isEnabled: () => state.enabled,
       onLiveRunStart,
       onLiveRunUpdate,
+      playStep,
+      onReplayComplete,
+      markLiveOverlaysVerified,
       pointAtCitation,
       clearCursor,
+      clearLiveOverlays,
+      hideLiveTheatreBar,
     };
   }
 
@@ -2822,6 +3698,8 @@
       speed: 1,
       paused: false,
       pdfDoc: null,
+      mountedDocId: null,
+      mountedDocName: "",
       pdfScale: 1.0,
       pdfLayout: "detail", // "detail" (1-col readable) | "overview" (2-col multi-page bird's-eye grid!)
       followAgent: "auto", // "auto" | "scout" | "retrieval" | "reader" | "summarizer" | "fact_checker" | "writer"
@@ -2843,6 +3721,7 @@
       renderedClusters: new Map(), // key -> { pageNo, clusterBounds, ribbons, els[] }
       scrollSyncRaf: 0,
       timers: [],
+      pendingPhaseTasks: [], // { timerId, fn, fireAt, remainingMs, gen } for real Pause/Resume across ALL phases!
       typewriter: null,
       hasStartedForRunId: null,
       choreoGen: 0,
@@ -2873,7 +3752,74 @@
     function clearTimers() {
       state.timers.forEach(t => clearTimeout(t));
       state.timers = [];
+      state.pendingPhaseTasks.forEach(task => {
+        if (task.timerId) clearTimeout(task.timerId);
+      });
+      state.pendingPhaseTasks = [];
       stopLivePatrol();
+    }
+
+    function schedulePhaseTask(delayMs, fn, gen) {
+      const safeDelay = Math.max(0, Math.round(delayMs));
+      const task = {
+        timerId: null,
+        fn,
+        gen,
+        remainingMs: safeDelay,
+        fireAt: performance.now() + safeDelay,
+      };
+      const launch = (ms) => {
+        task.fireAt = performance.now() + ms;
+        task.timerId = setTimeout(() => {
+          task.timerId = null;
+          state.pendingPhaseTasks = state.pendingPhaseTasks.filter(t => t !== task);
+          if (!state.isVisible || state.paused || task.gen !== state.choreoGen) return;
+          task.fn();
+        }, ms);
+      };
+      state.pendingPhaseTasks.push(task);
+      if (!state.paused) {
+        launch(safeDelay);
+      }
+      return task;
+    }
+
+    function pauseTheatre() {
+      if (state.paused) return;
+      state.paused = true;
+      const now = performance.now();
+      state.pendingPhaseTasks.forEach(task => {
+        if (task.timerId) {
+          clearTimeout(task.timerId);
+          task.timerId = null;
+          task.remainingMs = Math.max(16, Math.round(task.fireAt - now));
+        }
+      });
+      if (state.typewriter && !state.typewriter.isDone() && !state.typewriter.isPaused()) {
+        state.typewriter.pause();
+      }
+      if (els.pauseLabel) els.pauseLabel.textContent = "Tiếp tục";
+    }
+
+    function resumeTheatre() {
+      if (!state.paused) return;
+      state.paused = false;
+      const activeTasks = state.pendingPhaseTasks.slice();
+      activeTasks.forEach(task => {
+        if (task.gen !== state.choreoGen) return;
+        const ms = Math.max(16, task.remainingMs || 16);
+        task.fireAt = performance.now() + ms;
+        task.timerId = setTimeout(() => {
+          task.timerId = null;
+          state.pendingPhaseTasks = state.pendingPhaseTasks.filter(t => t !== task);
+          if (!state.isVisible || state.paused || task.gen !== state.choreoGen) return;
+          task.fn();
+        }, ms);
+      });
+      if (state.typewriter && !state.typewriter.isDone() && state.typewriter.isPaused()) {
+        state.typewriter.resume();
+      }
+      if (els.pauseLabel) els.pauseLabel.textContent = "Tạm dừng";
     }
 
     function cancelAllCursorAnims() {
@@ -2939,10 +3885,8 @@
         el.style.color = meta.color;
         el.innerHTML = `
           <div class="pdf-agent-cursor-icon-wrap">
-            <span class="pdf-agent-cursor-ping" style="background:${meta.color}"></span>
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="${meta.color}" stroke="#ffffff" stroke-width="2" stroke-linejoin="round" style="position:relative;filter:drop-shadow(0 2px 4px rgba(28,25,23,0.28))">
-              <path d="M4 2l16 10-7 2-3 7z"/>
-            </svg>
+            <span class="pdf-agent-cursor-ping" style="border-color:${meta.color}"></span>
+            ${buildPrecisionCursorSvg(meta.color, "rd-cursor-svg")}
           </div>
           <div class="pdf-agent-cursor-tags">
             <span class="pdf-agent-cursor-name" style="background:${meta.color}">${escapeHtml(meta.label)}</span>
@@ -3129,7 +4073,7 @@
       if (!node) return;
       state.cursorPos.set(agentKey, { x, y });
       node.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
-      const flipThreshold = state.pdfLayout === "overview" ? 128 : 195;
+      const flipThreshold = state.pdfLayout === "overview" ? 105 : 132;
       node.classList.toggle("flip-left", x > pageRight - flipThreshold);
     }
 
@@ -3491,9 +4435,39 @@
       waitForScroll = false,
       arcSide = 1,
       clusterKey = null,
+      instant = false,
     } = {}) {
       if (!state.pdfDoc || !target) return null;
       const gen = state.choreoGen;
+      // Multi-document Theatre safety: if this target explicitly belongs to another PDF in the session,
+      // automatically switch the Theatre PDF viewer (or skip cross-doc mis-highlighting during parallel fan-out).
+      const targetDocRef = String(target.docId || target.catalog_id || "").trim();
+      if (targetDocRef && state.mountedDocId) {
+        const normRef = targetDocRef.toLowerCase().replace(/\.pdf$/i, "");
+        const normMountedId = String(state.mountedDocId).toLowerCase().replace(/\.pdf$/i, "");
+        const normMountedName = String(state.mountedDocName || "").toLowerCase().replace(/\.pdf$/i, "");
+        const matchesMounted =
+          normRef === normMountedId ||
+          normRef === normMountedName ||
+          (normMountedId && normRef.includes(normMountedId)) ||
+          (normMountedName && (normRef.includes(normMountedName) || normMountedName.includes(normRef)));
+        if (!matchesMounted) {
+          if (waitForScroll && typeof loadPdfForRun === "function" && state.selectedRun) {
+            try {
+              const switched = await loadPdfForRun(state.selectedRun, state.sessionMeta, targetDocRef);
+              if (gen !== state.choreoGen) return null;
+              if (switched && switched.pdfDoc && switched.docId !== state.mountedDocId) {
+                await mountTheatrePdf(switched.pdfDoc, switched.docName || targetDocRef, { docId: switched.docId });
+                if (gen !== state.choreoGen) return null;
+              }
+            } catch (_) {
+              return null;
+            }
+          } else {
+            return null;
+          }
+        }
+      }
       const p = Math.min(state.pdfDoc.numPages, Math.max(1, parseInt(target.page, 10) || 1));
       updatePageIndicator(p);
       const slot = await ensureTheatrePageRendered(p, state.pdfJobId);
@@ -3511,12 +4485,39 @@
 
       const vpW = slot.viewport?.width || 480;
       const vpH = slot.viewport?.height || 660;
-      const ribbons = Array.isArray(match.ribbons) ? match.ribbons : [];
+      // Guard: ONLY highlight & sweep genuine per-line text ribbons (NEVER oversized full-page chunk boxes!)
+      const rawRibbons = Array.isArray(match.ribbons) ? match.ribbons : [];
+      const ribbons = rawRibbons.filter(r => r && r.height > 2 && r.height <= Math.max(48, vpH * 0.24));
       const figureRect = match.figureRect || null;
-      const clusterBounds = match.clusterBounds || null;
+      const clusterBounds = (ribbons.length > 0 || figureRect) ? match.clusterBounds : null;
 
       if (!keepPrevious && slot.extractLayer) {
         slot.extractLayer.innerHTML = "";
+        state.renderedClusters.forEach((rec, key) => {
+          if (rec && rec.pageNo === p) {
+            state.renderedClusters.delete(key);
+            state.activeExtractions.delete(key);
+          }
+        });
+      } else if (clusterBounds && slot.extractLayer) {
+        // Deduplicate overlapping clusters on the SAME sentence so A1/A2/A3/A5 ribbons & pill tags NEVER stack muddily!
+        const bNew = clusterBounds;
+        const newArea = Math.max(1, bNew.width * bNew.height);
+        for (const [oldKey, oldRec] of Array.from(state.renderedClusters.entries())) {
+          if (!oldRec || oldRec.pageNo !== p || !oldRec.clusterBounds) continue;
+          const bOld = oldRec.clusterBounds;
+          const ix = Math.max(0, Math.min(bNew.left + bNew.width, bOld.left + bOld.width) - Math.max(bNew.left, bOld.left));
+          const iy = Math.max(0, Math.min(bNew.top + bNew.height, bOld.top + bOld.height) - Math.max(bNew.top, bOld.top));
+          const inter = ix * iy;
+          const oldArea = Math.max(1, bOld.width * bOld.height);
+          const overlapRatio = inter / Math.min(newArea, oldArea);
+          const sameOrigin = Math.abs(bNew.top - bOld.top) <= 16 && Math.abs(bNew.left - bOld.left) <= 32;
+          if (overlapRatio >= 0.55 || sameOrigin) {
+            (oldRec.els || []).forEach(el => { if (el && el.parentNode) el.remove(); });
+            state.renderedClusters.delete(oldKey);
+            state.activeExtractions.delete(oldKey);
+          }
+        }
       }
 
       const scrollAnchorY = clusterBounds
@@ -3586,9 +4587,36 @@
       }
 
       if (ribbons.length > 0 && slot.extractLayer) {
-        // When a coAgentKey is specified and the quote spans >= 2 lines (e.g. Table 2 or multi-line quote),
-        // split the exact Wave 21 matched lines between BOTH agents so they sweep concurrently side-by-side!
-        if (coAgentKey && ribbons.length >= 2) {
+        if (instant) {
+          if (tagText && !figureRect) {
+            const firstR = ribbons[0];
+            const tag = document.createElement("span");
+            tag.className = "theatre-line-pill";
+            tag.style.left = `${Math.max(4, Math.round(firstR.left))}px`;
+            tag.style.top = `${Math.max(2, Math.round(firstR.top - 18))}px`;
+            tag.style.background = color;
+            tag.textContent = tagText;
+            slot.extractLayer.appendChild(tag);
+            createdEls.push(tag);
+          }
+          ribbons.forEach((r) => {
+            const el = document.createElement("div");
+            el.className = `theatre-hl-ribbon tone-${tone}`;
+            el.style.left = `${Math.round(r.left)}px`;
+            el.style.top = `${Math.round(r.top)}px`;
+            el.style.width = `${Math.round(r.width)}px`;
+            el.style.height = `${Math.round(r.height)}px`;
+            slot.extractLayer.appendChild(el);
+            createdEls.push(el);
+          });
+          const lastR = ribbons[ribbons.length - 1];
+          moveTheatreCursor(agentKey, p, lastR.left + lastR.width, lastR.top + lastR.height * 0.55, {
+            actionText,
+            durationMs: 280,
+            arcSide,
+            roleMode: "active",
+          });
+        } else if (coAgentKey && ribbons.length >= 2) {
           const splitAt = Math.max(1, Math.min(3, Math.ceil(Math.min(ribbons.length, 6) / 2)));
           const topSlice = ribbons.slice(0, splitAt);
           const bottomSlice = ribbons.slice(splitAt, Math.min(ribbons.length, splitAt + 3));
@@ -3677,9 +4705,13 @@
           slot.extractLayer.appendChild(frame);
           createdEls.push(frame);
         }
-        if (Array.isArray(match.ribbons) && match.ribbons.length > 0) {
+        const vpH = slot.viewport?.height || 660;
+        const safeRibbons = Array.isArray(match.ribbons)
+          ? match.ribbons.filter(r => r && r.height > 2 && r.height <= Math.max(48, vpH * 0.24))
+          : [];
+        if (safeRibbons.length > 0) {
           if (item.tagText && !match.figureRect) {
-            const r0 = match.ribbons[0];
+            const r0 = safeRibbons[0];
             const tag = document.createElement("span");
             tag.className = "theatre-line-pill";
             tag.style.left = `${Math.max(4, Math.round(r0.left))}px`;
@@ -3689,7 +4721,7 @@
             slot.extractLayer.appendChild(tag);
             createdEls.push(tag);
           }
-          match.ribbons.forEach((r) => {
+          safeRibbons.forEach((r) => {
             const el = document.createElement("div");
             el.className = `theatre-hl-ribbon tone-${item.tone}${item.verified ? " is-verified" : ""}`;
             el.style.left = `${Math.round(r.left)}px`;
@@ -3700,11 +4732,11 @@
             createdEls.push(el);
           });
         }
-        if (match.clusterBounds) {
+        if ((safeRibbons.length > 0 || match.figureRect) && match.clusterBounds) {
           state.renderedClusters.set(key, {
             pageNo: p,
             clusterBounds: match.clusterBounds,
-            ribbons: match.ribbons,
+            ribbons: safeRibbons,
             figureRect: match.figureRect,
             els: createdEls,
           });
@@ -3756,9 +4788,11 @@
       refreshSpatialAwareness();
     }
 
-    async function mountTheatrePdf(pdfDoc, docName, { forceRebuild = false, recalcAutoScale = false } = {}) {
+    async function mountTheatrePdf(pdfDoc, docName, { forceRebuild = false, recalcAutoScale = false, docId = null } = {}) {
       if (!els.pdfStack || !pdfDoc) return;
       if (els.pdfDocName) els.pdfDocName.textContent = docName || "Tài liệu PDF gốc";
+      if (docId) state.mountedDocId = docId;
+      if (docName) state.mountedDocName = docName;
       if (!forceRebuild && state.pdfDoc === pdfDoc && state.pageSlots.size === pdfDoc.numPages) {
         ensureTheatreCursorsLayer();
         return;
@@ -3778,11 +4812,11 @@
       const page1 = await pdfDoc.getPage(1);
       if (myJob !== state.pdfJobId) return;
       const baseVp = page1.getViewport({ scale: 1.0 });
-      const paneW = Math.max(300, (els.pdfScroll?.clientWidth || 500) - 38);
+      const paneW = Math.max(260, (els.pdfScroll?.clientWidth || 480) - 26);
       if (!forceRebuild || recalcAutoScale) {
         if (state.pdfLayout === "overview") {
-          const colW = Math.max(170, (paneW - 22) / 2);
-          state.pdfScale = Math.min(0.82, Math.max(0.36, Math.round((colW / Math.max(1, baseVp.width)) * 100) / 100));
+          const colW = Math.max(120, Math.floor((paneW - 24) / 2));
+          state.pdfScale = Math.min(0.82, Math.max(0.28, Math.round((colW / Math.max(1, baseVp.width)) * 100) / 100));
         } else {
           state.pdfScale = Math.min(1.55, Math.max(0.62, Math.round((paneW / Math.max(1, baseVp.width)) * 100) / 100));
         }
@@ -3909,9 +4943,12 @@
             try { if (chip.dataset.regions) chipRegions = JSON.parse(chip.dataset.regions); } catch (_) {}
             try { if (chip.dataset.figureBox) chipFig = JSON.parse(chip.dataset.figureBox); } catch (_) {}
             const chipQuote = chip.dataset.quote || null;
-            const fallbackT = targets.find(t => t.page === p && (!chipQuote || t.quote === chipQuote)) || targets.find(t => t.page === p);
+            const chipDocId = chip.dataset.docId || chip.getAttribute("data-doc-id") || null;
+            const fallbackT = targets.find(t => t.page === p && (!chipQuote || t.quote === chipQuote) && (!chipDocId || t.docId === chipDocId))
+              || targets.find(t => t.page === p);
             const target = {
               page: p,
+              docId: chipDocId || fallbackT?.docId || null,
               quote: chipQuote || fallbackT?.quote || null,
               regions: chipRegions.length ? chipRegions : (fallbackT?.regions || []),
               figureBox: chipFig || fallbackT?.figureBox || null,
@@ -3934,7 +4971,7 @@
       const pdfInfo = await loadPdfForRun(run, state.sessionMeta);
       if (gen !== state.choreoGen) return;
       if (pdfInfo && pdfInfo.pdfDoc) {
-        await mountTheatrePdf(pdfInfo.pdfDoc, pdfInfo.docName || sb.documents?.[0]);
+        await mountTheatrePdf(pdfInfo.pdfDoc, pdfInfo.docName || sb.documents?.[0], { docId: pdfInfo.docId || null });
       } else if (els.pdfStack) {
         els.pdfStack.innerHTML = `<div class="ams-empty-state" style="margin-top:40px;"><div class="ams-empty-title">Phiên này chưa gắn tệp PDF cục bộ</div><p class="ams-empty-desc">Báo cáo học thuật vẫn được diễn hoạt gõ từng chữ ở khung bên phải.</p></div>`;
       }
@@ -3968,6 +5005,8 @@
             keepPrevious: false,
             autoScroll: true,
             waitForScroll: true,
+            clusterKey: "skip_primary",
+            instant: true,
           });
         }
         return;
@@ -3978,11 +5017,7 @@
 
       const sMult = 1 / Math.max(0.5, state.speed);
       const schedule = (ms, fn) => {
-        const id = setTimeout(() => {
-          if (!state.isVisible || gen !== state.choreoGen) return;
-          fn();
-        }, Math.round(ms * sMult));
-        state.timers.push(id);
+        schedulePhaseTask(Math.round(ms * sMult), fn, gen);
       };
 
       function buildTraceDrivenPhases(runObj, sbObj, allTargets) {
@@ -3998,16 +5033,38 @@
           }
         }
         if (snapshots.length > 0) {
-          return snapshots.map((snap) => ({
-            role: snap.role || "retrieval",
-            activeRoles: Array.isArray(snap.active_roles) && snap.active_roles.length ? snap.active_roles : [snap.role || "retrieval"],
-            dispatchedTasks: Array.isArray(snap.dispatched_tasks) ? snap.dispatched_tasks : [],
-            roundIndex: Number(snap.round_index || 0),
-            pages: Array.isArray(snap.pages) ? snap.pages : [],
-            targets: Array.isArray(snap.targets) ? snap.targets.map(normalizeLiveTarget) : [],
-            stats: snap.stats || {},
-            durationSec: Number(snap.duration_sec || 0),
-          }));
+          const verifiedByPage = new Map();
+          (Array.isArray(allTargets) ? allTargets : []).forEach((t) => {
+            if (t && t.page && t.quote && !verifiedByPage.has(t.page)) {
+              verifiedByPage.set(t.page, t);
+            }
+          });
+          const looksLikeRunningHeader = (q) => {
+            const s = String(q || "").trim();
+            if (!s) return true;
+            return /^(?:TẠ\s*P\s*CHÍ|TẠP\s+CHÍ|TCNCYH|JOURNAL\s+OF|ISSN|DOI:|Vol\.|Tập\s+\d|Published\s+as\s+a\s+conference\s+paper|Preprint\.?\s+Under\s+review|arXiv:\d|Proceedings\s+of\s+the\s+|IEEE\s+TRANSACTIONS\s+ON|©\s*\d{4}|Copyright\s+©)/i.test(s);
+          };
+          return snapshots.map((snap) => {
+            const rawTargets = Array.isArray(snap.targets) ? snap.targets.map(normalizeLiveTarget) : [];
+            const refinedTargets = rawTargets.map((t) => {
+              if (!t || !t.page) return t;
+              // Replace generic running-header chunk prefixes with the exact verified sentence on that same page!
+              if (looksLikeRunningHeader(t.quote) && verifiedByPage.has(t.page)) {
+                return { ...verifiedByPage.get(t.page), isFigure: t.isFigure || verifiedByPage.get(t.page).isFigure };
+              }
+              return t;
+            });
+            return {
+              role: snap.role || "retrieval",
+              activeRoles: Array.isArray(snap.active_roles) && snap.active_roles.length ? snap.active_roles : [snap.role || "retrieval"],
+              dispatchedTasks: Array.isArray(snap.dispatched_tasks) ? snap.dispatched_tasks : [],
+              roundIndex: Number(snap.round_index || 0),
+              pages: Array.isArray(snap.pages) ? snap.pages : [],
+              targets: refinedTargets,
+              stats: snap.stats || {},
+              durationSec: Number(snap.duration_sec || 0),
+            };
+          });
         }
         return null;
       }
@@ -4446,7 +5503,7 @@
           const pdfInfo = await loadPdfForRun(runData, sessionMeta || state.sessionMeta);
           if (gen !== state.choreoGen) return false;
           if (pdfInfo && pdfInfo.pdfDoc) {
-            await mountTheatrePdf(pdfInfo.pdfDoc, pdfInfo.docName || "Tài liệu PDF gốc");
+            await mountTheatrePdf(pdfInfo.pdfDoc, pdfInfo.docName || "Tài liệu PDF gốc", { docId: pdfInfo.docId || null });
             if (gen !== state.choreoGen) return false;
             state.livePdfDocForRunId = runId;
             return true;
@@ -4524,7 +5581,10 @@
       const safeRole = THEATRE_CURSORS[roleKey] ? roleKey : "retrieval";
       const roundIdx = Number(ev.round_index ?? lp?.round_index ?? 0);
       const roundTag = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
-      const rawTargets = (Array.isArray(ev.targets) && ev.targets.length ? ev.targets : (lp?.targets || [])).map(normalizeLiveTarget);
+      const rawTargetsAll = (Array.isArray(ev.targets) && ev.targets.length ? ev.targets : (lp?.targets || [])).map(normalizeLiveTarget);
+      const isLiveRunningHeader = (q) => /^(?:TẠ\s*P\s*CHÍ|TẠP\s+CHÍ|TCNCYH|JOURNAL\s+OF|ISSN|DOI:|Vol\.|Tập\s+\d|Published\s+as\s+a\s+conference\s+paper|Preprint\.?\s+Under\s+review|arXiv:\d|Proceedings\s+of\s+the\s+|IEEE\s+TRANSACTIONS\s+ON|©\s*\d{4}|Copyright\s+©)/i.test(String(q || "").trim());
+      const nonHeaderTargets = rawTargetsAll.filter(t => t && t.quote && !isLiveRunningHeader(t.quote));
+      const rawTargets = nonHeaderTargets.length > 0 ? nonHeaderTargets : rawTargetsAll;
       const pages = Array.isArray(ev.pages) && ev.pages.length ? ev.pages : rawTargets.map(t => t.page);
       const stats = ev.stats || lp?.stats || null;
 
@@ -4825,8 +5885,13 @@
           state.typewriter.pause();
         }
         if (!state.isLiveStreaming) {
+          const hadPendingPhases = state.pendingPhaseTasks.length > 0 && !state.typewriter;
           clearTimers();
           cancelAllCursorAnims();
+          // If user switched tabs away during Phases 1–4 before typewriter started, allow clean restart on return!
+          if (hadPendingPhases) {
+            state.hasStartedForRunId = null;
+          }
         }
       }
     }
@@ -4917,13 +5982,13 @@
     }
     if (els.pauseBtn) {
       els.pauseBtn.addEventListener("click", () => {
-        if (!state.typewriter || state.typewriter.isDone()) return;
-        if (state.typewriter.isPaused()) {
-          state.typewriter.resume();
-          if (els.pauseLabel) els.pauseLabel.textContent = "Tạm dừng";
+        const hasPendingPhases = state.pendingPhaseTasks.length > 0;
+        const hasActiveTypewriter = Boolean(state.typewriter && !state.typewriter.isDone());
+        if (!hasPendingPhases && !hasActiveTypewriter) return;
+        if (state.paused || (hasActiveTypewriter && state.typewriter.isPaused())) {
+          resumeTheatre();
         } else {
-          state.typewriter.pause();
-          if (els.pauseLabel) els.pauseLabel.textContent = "Tiếp tục";
+          pauseTheatre();
         }
       });
     }
@@ -5025,6 +6090,743 @@
     };
   }
 
+  /* ==================== WAVE 34: WARM EDITORIAL ORBITAL LIVE MOTION STAGE (LEFT RESEARCH TAB) ==================== */
+  function createInlineLiveMotionStage(hostEl, callbacks = {}) {
+    const STATIONS = [
+      {
+        key: "supervisor",
+        code: "Hub",
+        shortLabel: "Điều phối",
+        fullLabel: "Supervisor Hub",
+        idleDesc: "Phân tích câu hỏi & lập chiến lược điều phối đa tác tử",
+        color: "#1d3b8b",
+        icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>',
+      },
+      {
+        key: "retrieval",
+        code: "A1",
+        shortLabel: "Truy hồi",
+        fullLabel: "Agent 1 • Retrieval",
+        idleDesc: "Truy hồi đoạn văn, số liệu & bảng biểu liên quan",
+        color: "#0f766e",
+        icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>',
+      },
+      {
+        key: "reader",
+        code: "A2",
+        shortLabel: "Đọc PDF",
+        fullLabel: "Agent 2 • Reader",
+        idleDesc: "Đọc cấu trúc trang PDF, công thức & tọa độ BBox gốc",
+        color: "#b45309",
+        icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"/><path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"/></svg>',
+      },
+      {
+        key: "summarizer",
+        code: "A3",
+        shortLabel: "Tổng hợp",
+        fullLabel: "Agent 3 • Summarizer",
+        idleDesc: "Tổng hợp luận điểm khoa học kèm liên kết trích dẫn",
+        color: "#6d28d9",
+        icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
+      },
+      {
+        key: "fact_checker",
+        code: "A4",
+        shortLabel: "NLI",
+        fullLabel: "Agent 4 • Fact-Checker",
+        idleDesc: "Thẩm định NLI đa tầng, đối chiếu số liệu & chống bịa số",
+        color: "#059669",
+        icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>',
+      },
+      {
+        key: "writer",
+        code: "A5",
+        shortLabel: "Biên soạn",
+        fullLabel: "Agent 5 • Writer",
+        idleDesc: "Biên soạn báo cáo học thuật & kiểm toán trích dẫn gốc",
+        color: "#1d4ed8",
+        icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>',
+      },
+    ];
+    const STATION_ORDER = STATIONS.map(s => s.key);
+    const STATION_MAP = new Map(STATIONS.map(s => [s.key, s]));
+    const SPEEDS = ["1", "1.5", "2"];
+
+    const state = {
+      runData: null,
+      sessionMeta: {},
+      storyboard: null,
+      isLive: false,
+      isReplaying: false,
+      replayIndex: 0,
+      replayTimer: null,
+      speedKey: "1",
+      activeRoles: ["supervisor"],
+      completedRoles: new Set(),
+      activeHandoff: null,
+      activePage: null,
+      evidenceItems: [],
+      showRawLog: false,
+      destroyed: false,
+    };
+
+    if (!hostEl || typeof document === "undefined") {
+      return {
+        onLiveRunStart: () => {},
+        onLiveRunUpdate: () => {},
+        loadCompletedRun: () => {},
+        startReplay: () => {},
+        stopReplay: () => {},
+        isReplaying: () => false,
+        destroy: () => {},
+      };
+    }
+
+    hostEl.innerHTML = `
+      <div class="inline-live-stage" data-state="idle">
+        <div class="ils-stage-canvas">
+          <div class="ils-top-meta">
+            <div class="ils-meta-left">
+              <span class="ils-status-badge is-live"><span class="ils-status-dot"></span><span class="ils-status-label">LIVE</span></span>
+              <span class="ils-hub-mode">HUB</span>
+              <span class="ils-round-pill" style="display:none;">Vòng 1</span>
+              <span class="ils-handoff-arc" style="display:none;"></span>
+            </div>
+            <div class="ils-meta-right">
+              <span class="ils-step-counter">Bước 1/1</span>
+              <button type="button" class="ils-ext-btn" data-ils-action="open-studio" title="Mở Sơ đồ Agent toàn màn hình">Sơ đồ ↗</button>
+              <button type="button" class="ils-ext-btn" data-ils-action="open-theatre" title="Mở Rạp Diễn hoạt PDF toàn màn hình">Rạp PDF ↗</button>
+            </div>
+          </div>
+
+          <div class="ils-orbit-wrap">
+            <svg class="ils-orbit-svg" viewBox="0 0 600 50" preserveAspectRatio="none" aria-hidden="true">
+              <line class="ils-track-base" x1="50" y1="30" x2="550" y2="30" />
+              <line class="ils-spoke-flow" x1="50" y1="30" x2="50" y2="30" />
+              <path class="ils-handoff-svg-arc" d="" />
+            </svg>
+            <div class="ils-cursor" aria-hidden="true"></div>
+            <div class="ils-orbit-nodes">
+              ${STATIONS.map(s => `
+                <button type="button" class="ils-node" data-role="${s.key}" style="--station-color:${s.color};" title="${s.fullLabel}: ${s.idleDesc}">
+                  <span class="ils-node-circle">
+                    <span class="ils-node-ring"></span>
+                    ${s.icon}
+                    <span class="ils-node-check" aria-hidden="true">✓</span>
+                  </span>
+                  <span class="ils-node-label">${s.shortLabel}</span>
+                </button>
+              `).join("")}
+            </div>
+          </div>
+        </div>
+
+        <div class="ils-spotlight" style="--spot-color:#1d3b8b;">
+          <div class="ils-spotlight-head">
+            <div class="ils-spotlight-agent-wrap">
+              <span class="ils-spotlight-agent">Supervisor Hub</span>
+              <span class="ils-spotlight-dur" style="display:none;">0.2s</span>
+            </div>
+            <div class="ils-spotlight-metrics"></div>
+          </div>
+          <div class="ils-spotlight-title">Phân tích câu hỏi & lập chiến lược điều phối đa tác tử</div>
+          <div class="ils-evidence-chips"></div>
+        </div>
+
+        <div class="ils-playback-bar">
+          <div class="ils-pb-controls">
+            <button type="button" class="ils-pb-btn" data-ils-action="prev" title="Bước trước">◀</button>
+            <button type="button" class="ils-pb-btn ils-pb-play" data-ils-action="replay" title="Phát / Tạm dừng diễn hoạt đồng bộ PDF">
+              <span class="ils-replay-icon">▶</span>
+            </button>
+            <button type="button" class="ils-pb-btn" data-ils-action="next" title="Bước tiếp theo">▶</button>
+          </div>
+          <input type="range" class="ils-scrubber" min="0" max="0" value="0" aria-label="Tua dòng thời gian diễn hoạt Agent">
+          <div class="ils-pb-right">
+            <button type="button" class="ils-pb-chip" data-ils-action="speed" title="Đổi tốc độ phát">1×</button>
+            <button type="button" class="ils-pb-chip ils-log-toggle" data-ils-action="toggle-log" title="Ẩn/Hiện nhật ký chi tiết">Nhật ký ▾</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    const root = hostEl.querySelector(".inline-live-stage");
+    const statusBadge = root.querySelector(".ils-status-badge");
+    const statusLabel = root.querySelector(".ils-status-label");
+    const hubModeEl = root.querySelector(".ils-hub-mode");
+    const roundPill = root.querySelector(".ils-round-pill");
+    const handoffPill = root.querySelector(".ils-handoff-arc");
+    const stepCounterEl = root.querySelector(".ils-step-counter");
+    const spokeFlowEl = root.querySelector(".ils-spoke-flow");
+    const handoffSvgArc = root.querySelector(".ils-handoff-svg-arc");
+    const cursorEl = root.querySelector(".ils-cursor");
+    const spotlightEl = root.querySelector(".ils-spotlight");
+    const spotlightAgentEl = root.querySelector(".ils-spotlight-agent");
+    const spotlightDurEl = root.querySelector(".ils-spotlight-dur");
+    const spotlightMetricsEl = root.querySelector(".ils-spotlight-metrics");
+    const spotlightTitleEl = root.querySelector(".ils-spotlight-title");
+    const chipsEl = root.querySelector(".ils-evidence-chips");
+    const prevBtn = root.querySelector('[data-ils-action="prev"]');
+    const replayBtn = root.querySelector('[data-ils-action="replay"]');
+    const replayIcon = root.querySelector(".ils-replay-icon");
+    const nextBtn = root.querySelector('[data-ils-action="next"]');
+    const scrubberEl = root.querySelector(".ils-scrubber");
+    const speedBtn = root.querySelector('[data-ils-action="speed"]');
+    const openStudioBtn = root.querySelector('[data-ils-action="open-studio"]');
+    const openTheatreBtn = root.querySelector('[data-ils-action="open-theatre"]');
+    const logToggleBtn = root.querySelector('[data-ils-action="toggle-log"]');
+    const nodeEls = new Map();
+    root.querySelectorAll(".ils-node").forEach(el => nodeEls.set(el.dataset.role, el));
+
+    function canonicalRole(raw) {
+      const r = normalizeRoleKey(raw) || String(raw || "").toLowerCase();
+      if (r === "scout") return "retrieval";
+      if (STATION_MAP.has(r)) return r;
+      return "supervisor";
+    }
+
+    function syncRawLogVisibility() {
+      const parentBody = hostEl.closest(".thinking-traces-body");
+      const timeline = parentBody ? parentBody.querySelector(".thinking-timeline") : null;
+      if (timeline) {
+        timeline.style.display = state.showRawLog ? "block" : "none";
+      }
+      if (logToggleBtn) {
+        logToggleBtn.textContent = state.showRawLog ? "Nhật ký ▴" : "Nhật ký ▾";
+        logToggleBtn.classList.toggle("is-active", state.showRawLog);
+      }
+    }
+
+    function updateOrbitVisuals(primaryRole) {
+      if (state.destroyed) return;
+      const roleKey = canonicalRole(primaryRole);
+      const idx = Math.max(0, STATION_ORDER.indexOf(roleKey));
+      const prof = STATION_MAP.get(roleKey) || STATIONS[0];
+      const activeX = (idx + 0.5) * 100;
+
+      if (spokeFlowEl) {
+        spokeFlowEl.setAttribute("x2", String(activeX));
+        spokeFlowEl.style.stroke = prof.color;
+      }
+      if (cursorEl) {
+        const pct = ((idx + 0.5) / STATIONS.length) * 100;
+        cursorEl.style.left = `${pct}%`;
+        cursorEl.style.background = prof.color;
+        cursorEl.style.boxShadow = `0 0 0 3px color-mix(in srgb, ${prof.color} 24%, transparent), 0 2px 6px rgba(28,25,23,0.22)`;
+        cursorEl.classList.toggle("is-visible", state.isLive || state.isReplaying || state.storyboard !== null);
+      }
+
+      if (handoffSvgArc && handoffPill) {
+        if (state.activeHandoff && state.activeHandoff.from && state.activeHandoff.to) {
+          const fromRole = canonicalRole(state.activeHandoff.from);
+          const toRole = canonicalRole(state.activeHandoff.to);
+          const fromIdx = STATION_ORDER.indexOf(fromRole);
+          const toIdx = STATION_ORDER.indexOf(toRole);
+          if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
+            const x1 = (fromIdx + 0.5) * 100;
+            const x2 = (toIdx + 0.5) * 100;
+            const midX = (x1 + x2) / 2;
+            handoffSvgArc.setAttribute("d", `M ${x1} 22 Q ${midX} 2 ${x2} 22`);
+            handoffSvgArc.classList.add("is-visible");
+            handoffSvgArc.classList.toggle("is-p2p", Boolean(state.activeHandoff.isP2P));
+          } else {
+            handoffSvgArc.classList.remove("is-visible");
+          }
+          handoffPill.style.display = "inline-flex";
+          handoffPill.classList.toggle("is-p2p", Boolean(state.activeHandoff.isP2P));
+          const fromL = STATION_MAP.get(fromRole)?.shortLabel || fromRole;
+          const toL = STATION_MAP.get(toRole)?.shortLabel || toRole;
+          handoffPill.textContent = `${state.activeHandoff.isP2P ? "P2P" : "↺"} ${fromL} → ${toL}`;
+        } else {
+          handoffSvgArc.classList.remove("is-visible");
+          handoffPill.style.display = "none";
+        }
+      }
+    }
+
+    function syncActiveNodes(roles) {
+      const cleanRoles = (Array.isArray(roles) && roles.length ? roles : ["supervisor"]).map(canonicalRole);
+      const unique = Array.from(new Set(cleanRoles));
+      state.activeRoles = unique;
+
+      nodeEls.forEach((el, key) => {
+        const isActive = unique.includes(key);
+        const isDone = state.completedRoles.has(key) && !isActive;
+        el.classList.toggle("is-active", isActive);
+        el.classList.toggle("is-pulsing", isActive && (state.isLive || state.isReplaying));
+        el.classList.toggle("is-done", isDone);
+        el.classList.toggle("is-pending", !isActive && !isDone);
+      });
+
+      updateOrbitVisuals(unique[0] || "supervisor");
+      if (typeof callbacks.onLayoutChange === "function") {
+        callbacks.onLayoutChange();
+      }
+    }
+
+    function updateSpotlight({ roleKey = "supervisor", title = "", duration = "", metrics = [] } = {}) {
+      const rk = canonicalRole(roleKey);
+      const st = STATION_MAP.get(rk) || STATIONS[0];
+      if (spotlightEl) spotlightEl.style.setProperty("--spot-color", st.color);
+      if (spotlightAgentEl) {
+        spotlightAgentEl.textContent = st.fullLabel;
+        spotlightAgentEl.style.color = st.color;
+      }
+      if (spotlightDurEl) {
+        const cleanDur = duration && duration !== "—" ? String(duration) : "";
+        spotlightDurEl.style.display = cleanDur ? "inline-flex" : "none";
+        spotlightDurEl.textContent = cleanDur;
+      }
+      if (spotlightTitleEl) {
+        spotlightTitleEl.textContent = title || st.idleDesc;
+      }
+      if (spotlightMetricsEl) {
+        spotlightMetricsEl.innerHTML = (metrics || [])
+          .filter(Boolean)
+          .slice(0, 3)
+          .map(m => `<span class="ils-metric-pill${m.tone ? ` tone-${m.tone}` : ""}">${escapeHtml(m.text)}</span>`)
+          .join("");
+      }
+    }
+
+    function setBadgeMode(mode) {
+      root.dataset.state = mode;
+      statusBadge.classList.toggle("is-live", mode === "live");
+      statusBadge.classList.toggle("is-replay", mode === "replay");
+      statusBadge.classList.toggle("is-done", mode === "done");
+      statusBadge.classList.toggle("is-error", mode === "error");
+      if (mode === "live") statusLabel.textContent = "LIVE";
+      else if (mode === "replay") statusLabel.textContent = "DIỄN HOẠT";
+      else if (mode === "error") statusLabel.textContent = "DỪNG";
+      else statusLabel.textContent = "HOÀN TẤT";
+
+      const isLiveMode = mode === "live";
+      if (replayBtn) {
+        replayBtn.disabled = isLiveMode;
+        if (replayIcon) replayIcon.textContent = state.isReplaying ? "⏸" : "▶";
+      }
+      if (prevBtn) prevBtn.disabled = isLiveMode || !state.storyboard?.steps?.length;
+      if (nextBtn) nextBtn.disabled = isLiveMode || !state.storyboard?.steps?.length;
+      if (scrubberEl) scrubberEl.disabled = isLiveMode || !state.storyboard?.steps?.length;
+    }
+
+    function renderEvidenceChips(targets, activePage = null) {
+      if (!chipsEl) return;
+      const list = Array.isArray(targets) ? targets : [];
+      const uniquePages = [];
+      const seen = new Set();
+      for (const t of list) {
+        const p = parseInt(t?.page || t?.page_no, 10);
+        if (!Number.isSafeInteger(p) || p < 1 || seen.has(p)) continue;
+        seen.add(p);
+        uniquePages.push({
+          page: p,
+          quote: t.quote || t.text || "",
+          bbox: t.bbox || null,
+          docId: t.catalog_id || t.docId || t.doc_id || null,
+        });
+        if (uniquePages.length >= 6) break;
+      }
+      state.evidenceItems = uniquePages;
+      state.activePage = activePage;
+
+      if (uniquePages.length === 0) {
+        chipsEl.innerHTML = `<span class="ils-chip-empty">Đang đối chiếu nguồn PDF gốc...</span>`;
+        return;
+      }
+      chipsEl.innerHTML = `<span class="ils-chips-label">Nguồn PDF:</span>` + uniquePages.map(item => `
+        <button type="button" class="ils-ev-chip${activePage === item.page ? " is-active" : ""}" data-page="${item.page}" title="Đối chiếu Trang ${item.page} trên PDF bên phải">Tr.${item.page}</button>
+      `).join("");
+      chipsEl.querySelectorAll(".ils-ev-chip").forEach((btn, idx) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const item = uniquePages[idx];
+          if (item && typeof callbacks.onJumpToPdfPage === "function") {
+            callbacks.onJumpToPdfPage(item);
+          }
+        });
+      });
+    }
+
+    function syncScrubber(idx, total) {
+      const safeTotal = Math.max(1, total || 1);
+      const safeIdx = Math.max(0, Math.min(safeTotal - 1, idx || 0));
+      if (scrubberEl) {
+        scrubberEl.max = String(Math.max(0, safeTotal - 1));
+        scrubberEl.value = String(safeIdx);
+      }
+      if (stepCounterEl) {
+        stepCounterEl.textContent = state.isLive ? "Trực tiếp" : `Bước ${safeIdx + 1}/${safeTotal}`;
+      }
+    }
+
+    function onLiveRunStart(runStub, sessionMeta = {}) {
+      stopReplay();
+      state.runData = runStub || null;
+      state.sessionMeta = sessionMeta || {};
+      state.storyboard = null;
+      state.isLive = true;
+      state.completedRoles.clear();
+      state.activeHandoff = null;
+      setBadgeMode("live");
+      if (roundPill) roundPill.style.display = "none";
+      if (hubModeEl) hubModeEl.textContent = "HUB";
+      syncScrubber(0, 1);
+      updateSpotlight({
+        roleKey: "supervisor",
+        title: "Đang phân tích câu hỏi & phân công tác vụ cho các Agent...",
+        metrics: [{ text: "Khởi chạy", tone: "blue" }],
+      });
+      renderEvidenceChips([], null);
+      syncRawLogVisibility();
+      syncActiveNodes(["supervisor"]);
+    }
+
+    function onLiveRunUpdate(runData, sessionMeta = {}) {
+      if (state.destroyed || !runData) return;
+      state.runData = runData;
+      if (sessionMeta && Object.keys(sessionMeta).length) state.sessionMeta = sessionMeta;
+      const status = String(runData.status || "").toLowerCase();
+      const sb = compileRunToStoryboard(runData, state.sessionMeta);
+      state.storyboard = sb;
+
+      const traces = Array.isArray(runData.reasoning_trace) ? runData.reasoning_trace : [];
+      const hasP2P = traces.some(t => String(t?.action || "").toLowerCase().startsWith("peer_"));
+      if (hubModeEl) hubModeEl.textContent = hasP2P ? "HYBRID P2P" : "HUB";
+      syncRawLogVisibility();
+
+      if (status === "completed" || status === "failed" || status === "cancelled") {
+        state.isLive = false;
+        const ok = status === "completed";
+        state.completedRoles.clear();
+        STATIONS.forEach(s => {
+          const hit = sb.steps.some(st => canonicalRole(st.agentKey) === s.key);
+          if (hit || (ok && s.key === "supervisor")) state.completedRoles.add(s.key);
+        });
+
+        const handoffStep = [...sb.steps].reverse().find(st => st.handoffFromRole && st.handoffToRole);
+        state.activeHandoff = handoffStep
+          ? {
+              from: handoffStep.handoffFromRole,
+              to: handoffStep.handoffToRole,
+              isP2P: String(handoffStep.action || "").toLowerCase().startsWith("peer_"),
+            }
+          : null;
+
+        const maxR = Math.max(1, ...sb.steps.map(s => Number(s.roundIndex || 1)));
+        if (roundPill) {
+          roundPill.style.display = maxR > 1 ? "inline-flex" : "none";
+          roundPill.textContent = `${maxR} vòng`;
+        }
+
+        const lastStep = ok
+          ? ([...sb.steps].reverse().find(s => canonicalRole(s.agentKey) === "writer") || sb.steps[sb.steps.length - 1])
+          : sb.steps[sb.steps.length - 1];
+        const finalRole = ok ? "writer" : canonicalRole(lastStep?.agentKey || "supervisor");
+        state.replayIndex = Math.max(0, sb.steps.length - 1);
+        setBadgeMode(ok ? "done" : "error");
+        syncScrubber(state.replayIndex, sb.steps.length);
+
+        const metrics = [];
+        if (sb.supportCount > 0 || sb.rejectCount > 0) {
+          metrics.push({
+            text: `✓ ${sb.supportCount}${sb.rejectCount ? ` / ✕ ${sb.rejectCount}` : ""} NLI`,
+            tone: sb.rejectCount > 0 && !sb.supportCount ? "amber" : "green",
+          });
+        }
+        if (sb.citationCount > 0) {
+          metrics.push({ text: `${sb.citationCount} trích dẫn`, tone: "blue" });
+        }
+
+        updateSpotlight({
+          roleKey: finalRole,
+          duration: lastStep?.duration || "",
+          title: ok
+            ? (lastStep?.title || "Hoàn tất thẩm định & biên soạn báo cáo có trích dẫn gốc")
+            : (lastStep?.title || "Phiên nghiên cứu đã dừng"),
+          metrics,
+        });
+        renderEvidenceChips(sb.evidencePool || [], sb.evidencePool?.[0]?.page || null);
+        syncActiveNodes([finalRole]);
+        return;
+      }
+
+      // LIVE streaming state!
+      state.isLive = true;
+      setBadgeMode("live");
+      state.completedRoles.add("supervisor");
+
+      const lp = runData.live_progress;
+      if (lp && Array.isArray(lp.events) && lp.events.length > 0) {
+        const lastEv = lp.events[lp.events.length - 1];
+        const stats = lastEv.stats || lp.stats || {};
+        const roundIdx = Number(lp.round_index ?? lastEv.round_index ?? 0);
+        if (roundPill) {
+          roundPill.style.display = roundIdx > 0 ? "inline-flex" : "none";
+          roundPill.textContent = `Vòng ${roundIdx + 1}`;
+        }
+
+        lp.events.forEach(ev => {
+          const stKey = canonicalRole(ev.role || ev.node);
+          state.completedRoles.add(stKey);
+        });
+
+        const nextRoles = Array.isArray(lp.next_active_roles) && lp.next_active_roles.length
+          ? lp.next_active_roles.map(canonicalRole)
+          : [canonicalRole(lastEv.role || lastEv.node)];
+
+        const prevRole = canonicalRole(lastEv.role || lastEv.node);
+        const primaryNext = nextRoles[0] || "retrieval";
+        const prevIdx = STATION_ORDER.indexOf(prevRole);
+        const nextIdx = STATION_ORDER.indexOf(primaryNext);
+        if (prevIdx >= 0 && nextIdx >= 0 && nextIdx < prevIdx) {
+          state.activeHandoff = { from: prevRole, to: primaryNext, isP2P: hasP2P };
+        } else if (roundIdx === 0) {
+          state.activeHandoff = null;
+        }
+
+        const pageHint = lp.pages?.[0] ? ` (Trang ${lp.pages[0]})` : "";
+        const metrics = [];
+        if (stats.retrieved_count) metrics.push({ text: `${stats.retrieved_count} đoạn`, tone: "teal" });
+        if (stats.source_units_count) metrics.push({ text: `${stats.source_units_count} đơn vị`, tone: "amber" });
+        if (stats.support_count || stats.reject_count) {
+          metrics.push({
+            text: `✓${stats.support_count || 0}${stats.reject_count ? ` / ✕${stats.reject_count}` : ""}`,
+            tone: stats.reject_count ? "amber" : "green",
+          });
+        }
+
+        syncScrubber(lp.events.length - 1, lp.events.length);
+        updateSpotlight({
+          roleKey: primaryNext,
+          title: `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} đang thực thi trực tiếp${pageHint}${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`,
+          metrics,
+        });
+        renderEvidenceChips(lp.targets || lastEv.targets || [], lp.pages?.[0] || null);
+        syncActiveNodes(nextRoles);
+        return;
+      }
+
+      const liveStage = resolveLiveStageIndex(runData);
+      const roleByIdx = ["retrieval", "retrieval", "reader", "summarizer", "fact_checker", "writer"];
+      const activeR = roleByIdx[Math.min(roleByIdx.length - 1, Math.max(0, liveStage.index))] || "retrieval";
+      for (let i = 0; i < STATION_ORDER.indexOf(activeR); i++) {
+        state.completedRoles.add(STATION_ORDER[i]);
+      }
+      syncScrubber(0, 1);
+      updateSpotlight({
+        roleKey: activeR,
+        title: liveStage.text || "Đang xử lý trực tiếp trên tài liệu...",
+      });
+      renderEvidenceChips(sb.evidencePool || [], sb.evidencePool?.[0]?.page || null);
+      syncActiveNodes([activeR]);
+    }
+
+    function loadCompletedRun(runData, sessionMeta = {}) {
+      stopReplay();
+      onLiveRunUpdate(runData, sessionMeta);
+    }
+
+    function stopReplay() {
+      if (state.replayTimer) {
+        clearTimeout(state.replayTimer);
+        state.replayTimer = null;
+      }
+      state.isReplaying = false;
+      if (!state.isLive && state.runData) {
+        const st = String(state.runData.status || "").toLowerCase();
+        setBadgeMode(st === "completed" ? "done" : (st === "failed" || st === "cancelled" ? "error" : "live"));
+      }
+      syncActiveNodes(state.activeRoles);
+    }
+
+    function applyStepAt(idx, { notifyPdf = true } = {}) {
+      if (state.destroyed || !state.storyboard || !state.storyboard.steps?.length) return;
+      const steps = state.storyboard.steps;
+      const safeIdx = Math.max(0, Math.min(steps.length - 1, idx));
+      state.replayIndex = safeIdx;
+      const step = steps[safeIdx];
+      const roleKey = canonicalRole(step.agentKey);
+      const isP2P = String(step.action || "").toLowerCase().startsWith("peer_");
+
+      state.completedRoles.clear();
+      for (let i = 0; i < safeIdx; i++) {
+        state.completedRoles.add(canonicalRole(steps[i].agentKey));
+      }
+
+      const hFrom = step.handoffFromRole || null;
+      const hTo = step.handoffToRole || null;
+      state.activeHandoff = (hFrom && hTo) ? { from: hFrom, to: hTo, isP2P } : null;
+
+      if (roundPill) {
+        const rNum = Number(step.roundIndex || 1);
+        roundPill.style.display = rNum > 1 ? "inline-flex" : "none";
+        roundPill.textContent = `Vòng ${rNum}`;
+      }
+
+      const metrics = [];
+      if (step.pdfPage) metrics.push({ text: `Trang ${step.pdfPage}`, tone: "blue" });
+      if (step.supportCount !== null && step.supportCount !== undefined) {
+        metrics.push({
+          text: `✓ ${step.supportCount}${step.rejectCount ? ` / ✕ ${step.rejectCount}` : ""}`,
+          tone: step.rejectCount && !step.supportCount ? "amber" : "green",
+        });
+      }
+      if (step.parallelBranches > 1) {
+        metrics.push({ text: `${step.parallelBranches} nhánh`, tone: "teal" });
+      }
+
+      syncScrubber(safeIdx, steps.length);
+      updateSpotlight({
+        roleKey,
+        duration: step.duration || "",
+        title: step.title || STATION_MAP.get(roleKey)?.idleDesc || "",
+        metrics,
+      });
+      renderEvidenceChips(state.storyboard.evidencePool || [], step.pdfPage || null);
+      syncActiveNodes([roleKey]);
+
+      if (notifyPdf && typeof callbacks.onReplayStep === "function") {
+        const allPages = (state.storyboard.evidencePool || []).map(e => e.page).filter(Boolean);
+        callbacks.onReplayStep(step, safeIdx, steps.length, allPages);
+      }
+    }
+
+    function runReplayStep(idx) {
+      if (state.destroyed || !root.isConnected || !state.isReplaying || !state.storyboard) return;
+      const steps = state.storyboard.steps || [];
+      if (idx >= steps.length) {
+        stopReplay();
+        if (state.runData) onLiveRunUpdate(state.runData, state.sessionMeta);
+        if (typeof callbacks.onReplayEnd === "function") {
+          const finalWriter = [...steps].reverse().find(s => canonicalRole(s.agentKey) === "writer") || steps[steps.length - 1] || null;
+          callbacks.onReplayEnd(state.runData, finalWriter);
+        }
+        return;
+      }
+      applyStepAt(idx, { notifyPdf: true });
+      const intervalMs = SPEED_INTERVAL_MS[state.speedKey] || 1550;
+      state.replayTimer = setTimeout(() => runReplayStep(idx + 1), intervalMs);
+    }
+
+    function startReplay(startFromIndex = null) {
+      if (state.isLive || !state.runData) return;
+      if (state.isReplaying && startFromIndex === null) {
+        stopReplay();
+        return;
+      }
+      const sb = state.storyboard || compileRunToStoryboard(state.runData, state.sessionMeta);
+      state.storyboard = sb;
+      if (!sb.steps || sb.steps.length === 0) return;
+      if (state.replayTimer) {
+        clearTimeout(state.replayTimer);
+        state.replayTimer = null;
+      }
+      state.isReplaying = true;
+      const startIdx = startFromIndex !== null
+        ? Math.max(0, Math.min(sb.steps.length - 1, startFromIndex))
+        : (state.replayIndex >= sb.steps.length - 1 ? 0 : state.replayIndex);
+      setBadgeMode("replay");
+      if (startIdx === 0 && typeof callbacks.onReplayStart === "function") {
+        callbacks.onReplayStart(state.runData);
+      }
+      runReplayStep(startIdx);
+    }
+
+    if (replayBtn) {
+      replayBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        startReplay(null);
+      });
+    }
+    if (prevBtn) {
+      prevBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.isLive || !state.storyboard?.steps?.length) return;
+        stopReplay();
+        applyStepAt(Math.max(0, state.replayIndex - 1), { notifyPdf: true });
+      });
+    }
+    if (nextBtn) {
+      nextBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.isLive || !state.storyboard?.steps?.length) return;
+        stopReplay();
+        applyStepAt(Math.min(state.storyboard.steps.length - 1, state.replayIndex + 1), { notifyPdf: true });
+      });
+    }
+    if (scrubberEl) {
+      scrubberEl.addEventListener("input", (e) => {
+        e.stopPropagation();
+        if (state.isLive || !state.storyboard?.steps?.length) return;
+        stopReplay();
+        const targetIdx = parseInt(scrubberEl.value, 10) || 0;
+        applyStepAt(targetIdx, { notifyPdf: true });
+      });
+    }
+    if (speedBtn) {
+      speedBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const curIdx = SPEEDS.indexOf(state.speedKey);
+        state.speedKey = SPEEDS[(curIdx + 1) % SPEEDS.length];
+        speedBtn.textContent = `${state.speedKey}×`;
+      });
+    }
+    if (openStudioBtn) {
+      openStudioBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (typeof callbacks.onOpenFullStudio === "function" && state.runData) callbacks.onOpenFullStudio(state.runData);
+      });
+    }
+    if (openTheatreBtn) {
+      openTheatreBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (typeof callbacks.onOpenFullTheatre === "function" && state.runData) callbacks.onOpenFullTheatre(state.runData);
+      });
+    }
+    if (logToggleBtn) {
+      logToggleBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        state.showRawLog = !state.showRawLog;
+        syncRawLogVisibility();
+        if (typeof callbacks.onLayoutChange === "function") callbacks.onLayoutChange();
+      });
+    }
+
+    nodeEls.forEach((el, roleKey) => {
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (state.isLive || !state.storyboard?.steps?.length) return;
+        let matchIdx = -1;
+        for (let i = state.storyboard.steps.length - 1; i >= 0; i--) {
+          if (canonicalRole(state.storyboard.steps[i].agentKey) === roleKey) {
+            matchIdx = i;
+            break;
+          }
+        }
+        if (matchIdx >= 0) {
+          stopReplay();
+          applyStepAt(matchIdx, { notifyPdf: true });
+        }
+      });
+    });
+
+    function destroy() {
+      state.destroyed = true;
+      stopReplay();
+    }
+
+    return {
+      onLiveRunStart,
+      onLiveRunUpdate,
+      loadCompletedRun,
+      startReplay,
+      stopReplay,
+      isReplaying: () => state.isReplaying,
+      destroy,
+    };
+  }
+
   /* ==================== EXPORTS (BROWSER + NODE.JS UNIT TESTS) ==================== */
   const api = {
     AGENT_PROFILES,
@@ -5036,6 +6838,7 @@
     createAgentMotionStudio,
     createAgentTheatre,
     createPdfAgentOverlay,
+    createInlineLiveMotionStage,
     animateLiveAnswerReveal,
   };
 
