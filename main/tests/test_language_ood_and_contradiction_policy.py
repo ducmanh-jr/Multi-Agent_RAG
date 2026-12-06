@@ -26,6 +26,7 @@ from core.tools import load_or_parse_selected_pdf
 from eval.blind_holdout_dataset import (
     DEFAULT_HOLDOUT_PATH,
     DEFAULT_HOLDOUT_V2_PATH,
+    holdout_pdfs_available,
     load_holdout_dataset,
     resolve_case_pdf_paths,
 )
@@ -131,6 +132,28 @@ def test_repro_bh22_bh23_bh25_bh26_traps_and_zero_over_refusal_on_21_natural_cas
     ds_v1 = load_holdout_dataset(DEFAULT_HOLDOUT_PATH)
     ds_v2 = load_holdout_dataset(DEFAULT_HOLDOUT_V2_PATH)
     cases_by_id = {c["id"]: c for c in ds_v1["cases"]}
+
+    if not holdout_pdfs_available(ds_v1):
+        # Lightweight CI checkout has gitignored main/uploads/: still guard all 4 trap queries on in-memory corpus excerpts.
+        in_mem_traps = {
+            "bh22_trap_brazil2026_bitcoin_en": [
+                {"text": "Monetary Policy Forecast Errors and Inflation Compensation under Sovereign Stress in Brazil. Banco Central do Brasil (Relatório de Inflação, São Paulo, 2026)."},
+            ],
+            "bh23_trap_clinical2025_mri_vi": [
+                {"text": "Clinical Trial Survival Analysis using Cox proportional hazards models and Kaplan-Meier estimators across patient cohorts."},
+            ],
+            "bh25_trap_finrl_solana_vi": [
+                {"text": "Table 2 reports FinRL portfolio performance across Dow 30 equities and SPY with Sharpe ratio 1.49."},
+            ],
+            "bh26_trap_adam_tpu_v5_en": [
+                {"text": "Adam: A Method for Stochastic Optimization evaluated on MNIST, CIFAR-10, and IMDB benchmarks using stepsize alpha=0.001."},
+            ],
+        }
+        for trap_id, mock_units in in_mem_traps.items():
+            tc = cases_by_id[trap_id]
+            is_ood, reason = check_out_of_domain(tc["question"], mock_units)
+            assert is_ood is True, f"{trap_id} failed offline OOD guard (reason={reason})"
+        pytest.skip("Real 11-PDF holdout corpus under main/uploads/ is gitignored in lightweight CI checkouts")
 
     # 1. Exact bh22 reproduction on BOTH full PDF and actual 7 retrieved chunks
     c22 = cases_by_id["bh22_trap_brazil2026_bitcoin_en"]

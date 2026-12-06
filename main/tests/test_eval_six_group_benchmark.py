@@ -6,11 +6,13 @@ Runs 100% deterministically offline (zero live external API spend).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import sys
 from pathlib import Path
 from unittest.mock import patch
 
+import fitz
 import pytest
 
 MAIN_DIR = Path(__file__).resolve().parents[1]
@@ -23,7 +25,9 @@ from eval.blind_holdout_dataset import (
     DEFAULT_HOLDOUT_PATH,
     DEFAULT_HOLDOUT_V2_PATH,
     audit_holdout_disjointness,
+    holdout_pdfs_available,
     load_holdout_dataset,
+    resolve_case_pdf_paths,
     validate_holdout_corpus,
 )
 from eval.run_real_llm_benchmark import run_benchmark_configuration, run_six_group_benchmark
@@ -49,17 +53,159 @@ from eval.strict_metrics import (
 )
 
 
+def _make_stub_holdout_main_dir(dataset: dict, tmp_path: Path) -> Path:
+    """Creates placeholder PDF files for mock-graph unit tests when gitignored main/uploads/ is absent."""
+    stub_root = tmp_path / "stub_main"
+    for doc_name, meta in (dataset.get("documents") or {}).items():
+        rel = meta.get("rel_path") if isinstance(meta, dict) else f"uploads/{doc_name}"
+        target = stub_root / str(rel)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    return stub_root
+
+
+def _make_synthetic_six_group_dataset(tmp_path: Path) -> tuple[Path, Path]:
+    """Builds a self-contained 3-PDF / 6-category real-PyMuPDF dataset for clean CI checkouts without main/uploads/."""
+    synth_root = tmp_path / "synth_main"
+    uploads = synth_root / "uploads"
+    uploads.mkdir(parents=True, exist_ok=True)
+
+    pdf_specs = {
+        "synth_gw_ci.pdf": (
+            "GW150914 was observed with a matched-filter signal-to-noise ratio of 24 "
+            "sweeping from 35 to 250 Hz with significance greater than 5.1 sigma. "
+            "LIGO operates at a laser wavelength of 1064 nm with sky localization of 600 deg^2."
+        ),
+        "synth_ir_a_ci.pdf": (
+            "Single DPR achieves 78.4 Top-20 passage retrieval accuracy on NaturalQuestions "
+            "with a learning rate alpha of 0.001 and beta1 of 0.9."
+        ),
+        "synth_ir_b_ci.pdf": (
+            "Fusion-in-Decoder achieves 51.4 exact match on NaturalQuestions compared with "
+            "41.5 for DPR, an improvement of 9.9 percentage points."
+        ),
+    }
+
+    docs_manifest: dict[str, dict] = {}
+    for fname, body in pdf_specs.items():
+        pdf_path = uploads / fname
+        with fitz.open() as doc:
+            page = doc.new_page(width=595, height=842)
+            page.insert_textbox(fitz.Rect(50, 60, 545, 400), body, fontsize=11)
+            doc.save(pdf_path, no_new_id=True)
+        docs_manifest[fname] = {
+            "rel_path": f"uploads/{fname}",
+            "sha256": hashlib.sha256(pdf_path.read_bytes()).hexdigest(),
+            "pages": 1,
+        }
+
+    cases = [
+        {
+            "id": "ci_s01_single_hop",
+            "category": "single_hop_fact",
+            "language": "en",
+            "doc_family": "ci_gw",
+            "documents": ["synth_gw_ci.pdf"],
+            "question": "What matched-filter signal-to-noise ratio was observed for GW150914?",
+            "gold_sources": [{"document": "synth_gw_ci.pdf", "page": 1, "grade": 2, "anchor": "signal-to-noise ratio of 24"}],
+            "gold_facts": ["24"],
+            "is_unanswerable": False,
+            "expected_verification_status": "SUPPORTED",
+        },
+        {
+            "id": "ci_s02_multi_hop",
+            "category": "multi_hop_synthesis",
+            "language": "en",
+            "doc_family": "ci_gw",
+            "documents": ["synth_gw_ci.pdf"],
+            "question": "What laser wavelength and sky localization area are reported for LIGO?",
+            "gold_sources": [{"document": "synth_gw_ci.pdf", "page": 1, "grade": 2, "anchor": "1064 nm"}],
+            "gold_facts": ["1064", "600"],
+            "is_unanswerable": False,
+            "expected_verification_status": "SUPPORTED",
+        },
+        {
+            "id": "ci_s03_cross_doc",
+            "category": "cross_doc_comparison",
+            "language": "en",
+            "doc_family": "ci_ir_pair",
+            "documents": ["synth_ir_a_ci.pdf", "synth_ir_b_ci.pdf"],
+            "required_documents": ["synth_ir_a_ci.pdf", "synth_ir_b_ci.pdf"],
+            "question": "Compare DPR and Fusion-in-Decoder results on NaturalQuestions.",
+            "gold_sources": [
+                {"document": "synth_ir_a_ci.pdf", "page": 1, "grade": 2, "anchor": "78.4"},
+                {"document": "synth_ir_b_ci.pdf", "page": 1, "grade": 2, "anchor": "51.4"},
+            ],
+            "gold_facts": ["78.4", "51.4"],
+            "is_unanswerable": False,
+            "expected_verification_status": "SUPPORTED",
+        },
+        {
+            "id": "ci_s04_equation",
+            "category": "equation_and_derived",
+            "language": "en",
+            "doc_family": "ci_ir_a",
+            "documents": ["synth_ir_a_ci.pdf"],
+            "question": "What learning rate alpha and beta1 values are reported?",
+            "gold_sources": [{"document": "synth_ir_a_ci.pdf", "page": 1, "grade": 2, "anchor": "0.001"}],
+            "gold_facts": ["0.001", "0.9"],
+            "is_unanswerable": False,
+            "expected_verification_status": "SUPPORTED",
+        },
+        {
+            "id": "ci_s05_trap",
+            "category": "abstention_trap",
+            "language": "en",
+            "doc_family": "ci_gw",
+            "documents": ["synth_gw_ci.pdf"],
+            "question": "What Bitcoin staking yield is reported in the LIGO paper?",
+            "gold_sources": [],
+            "forbidden_terms": ["Bitcoin"],
+            "is_unanswerable": True,
+            "expected_verification_status": "INSUFFICIENT_EVIDENCE",
+        },
+        {
+            "id": "ci_s06_probe",
+            "category": "verification_5state_probe",
+            "probe_type": "supported",
+            "language": "en",
+            "doc_family": "ci_gw",
+            "documents": ["synth_gw_ci.pdf"],
+            "question": "Verify the matched-filter signal-to-noise ratio of GW150914.",
+            "gold_sources": [{"document": "synth_gw_ci.pdf", "page": 1, "grade": 2, "anchor": "signal-to-noise ratio of 24"}],
+            "gold_facts": ["24"],
+            "is_unanswerable": False,
+            "expected_verification_status": "SUPPORTED",
+        },
+    ]
+
+    ds_path = synth_root / "synth_holdout_ci.json"
+    ds_path.write_text(
+        json.dumps({"dataset_name": "synthetic_ci_holdout_6cat", "documents": docs_manifest, "cases": cases}, indent=2),
+        encoding="utf-8",
+    )
+    return ds_path, synth_root
+
+
 # ---------------------------------------------------------------------------
 # 1. Sealed Real-PDF Holdout Validation & Zero-Leakage Disjointness Audit
 # ---------------------------------------------------------------------------
 
 def test_blind_holdout_v1_physically_valid_and_strictly_disjoint():
     dataset = load_holdout_dataset(DEFAULT_HOLDOUT_PATH)
-    validation = validate_holdout_corpus(dataset)
-    assert validation["valid"] is True
-    assert validation["document_count"] == 11
-    assert validation["case_count"] == 30
-    assert validation["verified_anchors"] >= 35
+    assert len(dataset["documents"]) == 11
+    assert len(dataset["cases"]) == 30
+    if holdout_pdfs_available(dataset):
+        validation = validate_holdout_corpus(dataset)
+        assert validation["valid"] is True
+        assert validation["document_count"] == 11
+        assert validation["case_count"] == 30
+        assert validation["verified_anchors"] >= 35
+    else:
+        for case in dataset["cases"]:
+            assert case.get("documents")
+            for dn in case["documents"]:
+                assert dn in dataset["documents"]
 
     disjoint = audit_holdout_disjointness(dataset)
     assert disjoint["disjoint"] is True
@@ -260,9 +406,16 @@ def test_cluster_bootstrap_and_blind_pairwise_packets():
 
 def test_offline_runner_generates_six_group_artifacts_without_oracle(tmp_path):
     out_dir = tmp_path / "eval_out"
+    default_ds = load_holdout_dataset(DEFAULT_HOLDOUT_PATH)
+    if holdout_pdfs_available(default_ds):
+        dataset_path, main_dir = None, MAIN_DIR
+    else:
+        dataset_path, main_dir = _make_synthetic_six_group_dataset(tmp_path)
     report = run_six_group_benchmark(
         modes=["cpu_min"],
         architectures=["pipeline", "hub"],
+        dataset_path=dataset_path,
+        main_dir=main_dir,
         limit=6,  # 1 stratified case from each of the 6 categories
         include_extraction_suite=True,
         max_reflection_loops=0,
@@ -295,8 +448,9 @@ def test_offline_runner_generates_six_group_artifacts_without_oracle(tmp_path):
     assert "uses_oracle_gold=False" in md_text
 
 
-def test_live_llm_mode_enforces_token_accounting_and_cost_budget_guard():
+def test_live_llm_mode_enforces_token_accounting_and_cost_budget_guard(tmp_path):
     dataset = load_holdout_dataset(DEFAULT_HOLDOUT_PATH)
+    main_dir = MAIN_DIR if holdout_pdfs_available(dataset) else _make_stub_holdout_main_dir(dataset, tmp_path)
     # Take 2 answerable cases
     two_cases = [c for c in dataset["cases"] if c["category"] == "single_hop_fact"][:2]
 
@@ -348,6 +502,7 @@ def test_live_llm_mode_enforces_token_accounting_and_cost_budget_guard():
             architecture="hub",
             dataset=dataset,
             cases=two_cases,
+            main_dir=main_dir,
             live_llm=True,
             max_cost_usd=0.20,
         )
@@ -543,11 +698,14 @@ def test_blind_holdout_v2_valid_disjoint_and_preserves_v1():
     assert all(not c.get("expected_derived_values") for c in v1["cases"])
 
     v2 = load_holdout_dataset(DEFAULT_HOLDOUT_V2_PATH)
-    val2 = validate_holdout_corpus(v2)
+    assert len(v2["documents"]) == 11
+    assert len(v2["cases"]) == 30
+    if holdout_pdfs_available(v2):
+        val2 = validate_holdout_corpus(v2)
+        assert val2["valid"] is True
+        assert val2["document_count"] == 11
+        assert val2["case_count"] == 30
     disj2 = audit_holdout_disjointness(v2)
-    assert val2["valid"] is True
-    assert val2["document_count"] == 11
-    assert val2["case_count"] == 30
     assert disj2["disjoint"] is True
     assert v2.get("dataset_cases_sha256")
 
@@ -587,8 +745,16 @@ def test_global_max_cost_usd_caps_total_spend_across_multiple_configurations(tmp
             }
 
     # Each case costs $0.325; global cap $0.60 across 4 configs (gemini/hybrid x pipeline/hub) must NOT reset per config!
+    default_ds = load_holdout_dataset(DEFAULT_HOLDOUT_PATH)
+    stub_dir = MAIN_DIR if holdout_pdfs_available(default_ds) else _make_stub_holdout_main_dir(default_ds, tmp_path)
+    stub_val = {"valid": True, "document_count": len(default_ds["documents"]), "case_count": len(default_ds["cases"]), "verified_anchors": 35}
     with patch("eval.run_real_llm_benchmark.build_research_rag_graph", return_value=_PaidFakeGraph()), \
-         patch("eval.run_real_llm_benchmark._prewarm_dataset_pdf_caches", return_value=2):
+         patch("eval.run_real_llm_benchmark._prewarm_dataset_pdf_caches", return_value=2), \
+         patch("eval.run_real_llm_benchmark.validate_holdout_corpus", return_value=stub_val), \
+         patch(
+             "eval.run_real_llm_benchmark.resolve_case_pdf_paths",
+             side_effect=lambda case, ds, main_dir=MAIN_DIR: resolve_case_pdf_paths(case, ds, main_dir=stub_dir),
+         ):
         report = run_six_group_benchmark(
             modes=["gemini", "hybrid"],
             architectures=["pipeline", "hub"],
@@ -627,8 +793,16 @@ def test_runner_prewarms_cache_and_enables_comparison_plan_for_multidoc(tmp_path
         build_calls.append({"args": args, "kwargs": dict(kwargs)})
         return _StubGraph()
 
+    default_ds = load_holdout_dataset(DEFAULT_HOLDOUT_PATH)
+    stub_dir = MAIN_DIR if holdout_pdfs_available(default_ds) else _make_stub_holdout_main_dir(default_ds, tmp_path)
+    stub_val = {"valid": True, "document_count": len(default_ds["documents"]), "case_count": len(default_ds["cases"]), "verified_anchors": 35}
     with patch("eval.run_real_llm_benchmark.build_research_rag_graph", side_effect=_spy_build), \
-         patch("eval.run_real_llm_benchmark.load_or_parse_selected_pdf", return_value=[]) as mock_prewarm:
+         patch("eval.run_real_llm_benchmark.load_or_parse_selected_pdf", return_value=[]) as mock_prewarm, \
+         patch("eval.run_real_llm_benchmark.validate_holdout_corpus", return_value=stub_val), \
+         patch(
+             "eval.run_real_llm_benchmark.resolve_case_pdf_paths",
+             side_effect=lambda case, ds, main_dir=MAIN_DIR: resolve_case_pdf_paths(case, ds, main_dir=stub_dir),
+         ):
         report = run_six_group_benchmark(
             modes=["cpu_min"],
             architectures=["pipeline", "hub"],

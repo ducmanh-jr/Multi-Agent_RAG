@@ -773,6 +773,26 @@ def load_holdout_dataset(
     return data
 
 
+def holdout_pdfs_available(
+    dataset: Mapping[str, Any],
+    *,
+    main_dir: Path = MAIN_DIR,
+) -> bool:
+    """Returns True iff every PDF declared in `dataset['documents']` exists on disk."""
+    docs_manifest = dataset.get("documents") if isinstance(dataset.get("documents"), Mapping) else {}
+    if not docs_manifest:
+        return False
+    for meta in docs_manifest.values():
+        if not isinstance(meta, Mapping):
+            continue
+        rel = meta.get("rel_path")
+        abs_p = meta.get("abs_path")
+        pdf_path = (main_dir / str(rel)).resolve() if rel else Path(str(abs_p)).resolve()
+        if not pdf_path.is_file():
+            return False
+    return True
+
+
 def resolve_case_pdf_paths(
     case: Mapping[str, Any],
     dataset: Mapping[str, Any],
