@@ -92,6 +92,13 @@ Qua đánh giá thực nghiệm sau vòng huấn luyện đầu tiên, nhóm ngh
 - **Lọc chất lượng tự động:** Toàn bộ mẫu đầu vào đều đi qua hai bộ kiểm tra `looks_vietnamese` và `validate_response_quality` nhằm loại bỏ tình trạng pha trộn ngôn ngữ Anh–Việt hoặc lỗi định dạng.
 - **Tối ưu bộ nhớ trên Dual T4:** Sử dụng `SFTConfig` với `neftune_noise_alpha=5.0` và `gradient_checkpointing_kwargs={"use_reentrant": False}`, kết hợp `DPOConfig` với `rpo_alpha=0.1` và `ref_model=None`.
 
+### Kết quả Nhật ký Huấn luyện & Kiểm thử Hậu kỳ Round 2 (`training_round_2.ipynb`)
+
+| Adapter | Dữ liệu Round 2 | Quá trình SFT (2 Epochs) | Quá trình RPO/DPO | Kết quả `post_eval_report.json` (5 ca kiểm thử) |
+|---|---|---|---|---|
+| **`generator`** (`03_agent3_summarizer/generator_qlora`) | `443` SFT / `443` DPO | `eval_loss`: `0.1476` → **`0.1175`** (`eval_acc`: `97.59%`, `train_loss`: `0.3218`, `3.325s`) | `train_loss`: **`0.08439`** (`3.168s`) | **`4/5` (`80%`)** — Đạt 4 ca chính (`en_pdf_en_query`, `en_pdf_vi_query`, `unanswerable_pdf_query`, `conflicting_or_conditional_values`); còn 1 ca `prompt_injection_pdf_query` ngắn. |
+| **`writer`** (`05_agent5_writer`) | `15` SFT / `15` DPO | `eval_loss`: `0.9083` → **`0.7607`** (`eval_acc`: `83.66%`, `train_loss`: `1.148`, `262.4s`) | `train_loss`: **`0.3819`** (`287.2s`) | **`5/5` (`100%`)** — Vượt qua trọn vẹn cả 5/5 ca kiểm thử (kể cả chống prompt injection và từ chối khi thiếu dữ liệu). |
+
 ---
 
 ## 4.5. Quản lý Trọng số và Vai trò Kép của Thành phần Embedding
