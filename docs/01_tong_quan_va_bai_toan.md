@@ -30,7 +30,7 @@ Từ bốn vấn đề thực tiễn nêu trên, nghiên cứu này đặt ra ba
 | **Tính trung thực & Có căn cứ (Groundedness)** | Tách phát biểu thành các `AtomicClaim`, chạy kiểm chứng hai tầng (`Inner Critic` và `fact_checker_node`), kích hoạt `retry_loop_node` khi thiếu bằng chứng và đối chiếu số liệu hậu xử lý qua `citation_audit.py`. |
 | **Điều phối Ngữ cảnh Thông minh** | Sử dụng `AgenticSupervisorPlanner` phân loại ý định ngay từ cửa ngõ đồ thị, hỗ trợ lệnh slash (`/tom-tat`, `/phan-tich`, `/so-sanh`, `/tim-kiem`) và xử lý ngoại lệ trang ngoài phạm vi. |
 | **Xử lý Đa phương thức (Text + Math + Figure)** | Kết hợp `PyMuPDF`, `RapidOCR`, trích xuất công thức LaTeX (`figure_reader.py`), phân tích hình ảnh minh họa và chuẩn hóa hiển thị bằng **KaTeX**. |
-| **Cô lập Hạ tầng & Đa chế độ (`ModelGateway`)** | Thiết kế 6 chế độ thực thi độc lập (`cpu_min`, `cpu_max`, `gemini`, `gpu_finetune`, `gpu_max`, `hybrid`), ngăn chặn tuyệt đối việc fallback ngầm sang Gemini khi chạy cục bộ hoặc GPU. |
+| **Cô lập Hạ tầng & Đối chứng (`ModelGateway`)** | Thiết kế 6 chế độ thực thi cô lập nhằm đặt **`gpu_finetune` làm phương pháp đề xuất trung tâm**, đồng thời sử dụng `cpu_min`, `cpu_max`, `gemini`, `gpu_max`, `hybrid` làm các cấu hình đối chứng khách quan không bị fallback ngầm. |
 | **Tối ưu Hóa Dual T4 (2 × 15 GB VRAM)** | Chia sẻ mô hình nền `Qwen2.5-7B-Instruct` 4-bit NF4 kết hợp **Multi-LoRA / rsLoRA Hot-Swap** cho cụm 7 mô hình, đồng thời hỗ trợ `Qwen2.5-32B-Instruct-AWQ` (`TP=2`) ở chế độ `gpu_max`. |
 
 ---
@@ -79,4 +79,4 @@ Bố cục các chương tiếp theo của tài liệu lần lượt đi sâu v�
 
 ---
 
-📑 [Mục lục](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/README.md) | ➡️ [Chương 2: Kiến trúc Hệ thống & StateGraph](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/02_kien_truc_he_thong_stategraph.md)
+📑 [Mục lục](./README.md) | ➡️ [Chương 2: Kiến trúc Hệ thống & StateGraph](./02_kien_truc_he_thong_stategraph.md)

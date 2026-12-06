@@ -2,8 +2,8 @@
 
 ## 7.1. Phương pháp Luận và Thiết lập Thực nghiệm
 
-Để đánh giá hệ thống một cách toàn diện từ tầng thuật toán truy xuất cho tới trải nghiệm người dùng cuối, quá trình thực nghiệm được thiết kế theo ba lớp kiểm chứng bổ trợ lẫn nhau:
-1. **Đánh giá End-to-End 3 Chế độ trên Giao diện Thực tế:** So sánh trực tiếp ba đại diện kiến trúc khác nhau hoàn toàn về hạ tầng — `CPU Min` (trích xuất cục bộ), `Gemini API` (mô hình đám mây tổng quát), và `GPU Finetune` (cụm 7 mô hình chuyên biệt trên Kaggle Dual T4) — trên cùng một bộ 4 truy vấn chuẩn (`B1`–`B4`).
+Để chứng minh giá trị vượt trội của phương pháp đề xuất **`gpu_finetune`** (cụm 7 mô hình chuyên biệt trên Kaggle Dual T4) trước các cấu hình đối chứng, quá trình thực nghiệm được thiết kế theo ba lớp kiểm chứng bổ trợ lẫn nhau:
+1. **Đánh giá End-to-End 3 Chế độ trên Giao diện Thực tế:** Đặt **`gpu_finetune`** đối chứng trực tiếp với hai baseline đại diện cho hai thái cực phổ biến hiện nay là `CPU Min` (trích xuất cục bộ siêu nhẹ) và `Gemini API` (mô hình đám mây tổng quát), trên cùng một bộ 4 truy vấn chuẩn (`B1`–`B4`). *(Ghi chú: Các chế độ còn lại như `gpu_max` 32B-AWQ và `hybrid` đã hoàn thiện ở mức kiến trúc/triển khai và sẽ được bổ sung số liệu chạy đối chứng mở rộng ở đợt thực nghiệm kế tiếp).*
 2. **Kiểm thử Chuyên sâu Đa lĩnh vực & Toán học:** Đánh giá độ ổn định trên 10 chủ đề đa ngành và năng lực xử lý công thức toán học dày đặc trên bộ 6 bài toán của tạp chí *Toán học & Tuổi trẻ* (`THTT 572`), kèm đo đạc mức tiêu thụ VRAM thực tế trên Dual T4.
 3. **Nghiên cứu Triệt tiêu (Ablation Study `A1`–`A4`):** Cô lập đóng góp của từng thành phần truy xuất và tái xếp hạng trên tập 100 truy vấn đa ngành từ nhánh huấn luyện `origin/experiment/model-training`.
 
@@ -61,6 +61,15 @@ Thứ hai, **tính kỷ luật ở các trường hợp biên (`B4`)**: Trên c�
 
 Thứ ba, **độ sạch khi phân tách ký tự `$` trong cấu hình kỹ thuật và công thức toán**: Khi tài liệu chứa các biến shell/NGINX như `$remote_addr` hoặc `$scheme`, chế độ trích xuất thô `CPU Min` để lọt thành 3 node `.katex` giả, trong khi `Gemini API` và `GPU Finetune` bọc khối mã nguồn hợp lệ nên không mắc lỗi này.
 
+### Bảng Tổng hợp Lợi thế của Phương pháp Đề xuất (`gpu_finetune`) so với Baselines
+
+| Tiêu chí Đánh giá | `CPU Min` *(Baseline cục bộ)* | `Gemini API` *(Baseline Cloud LLM)* | **`gpu_finetune` *(Phương pháp Đề xuất)*** |
+|---|---|---|---|
+| **Kiểm soát ngoại lệ biên (`B4`: Trang 0)** | Bỏ sót (tóm tắt cả 5 trang) | Bỏ sót (tóm tắt cả 5 trang, mất `7.3s`) | **Từ chối chính xác tức thì (`0.7s`)** |
+| **Độ sạch Toán học KaTeX (`B1`, `B2`, `THTT 572`)** | `0` KaTeX toán; dính `3` lỗi `$` giả trên NGINX | Render tốt nhưng thiếu `$$` ở công thức block `B1` | **Render KaTeX đầy đủ, `0` `.katex-error`** (đạt 36–45 node trên `THTT 572`) |
+| **So sánh đa tài liệu (`B3`)** | Liệt kê rời rạc, không tổng hợp | Tổng hợp tốt theo 3 trục | **Cân bằng nhờ lấy mẫu vòng tròn (round-robin)** |
+| **Chủ động hạ tầng & Bảo mật dữ liệu** | Chạy offline 100% | Phụ thuộc API ngoài, giới hạn quota/ngày | **Tự chủ hoàn toàn trên Dual T4 (`12.80 / 30 GB` VRAM)** |
+
 ---
 
 ## 7.4. Thực nghiệm Mở rộng: Đa ngành, Toán học `THTT 572` và VRAM Dual T4
@@ -72,9 +81,9 @@ Ngoài 4 truy vấn chuẩn, hệ thống được kiểm thử trên hai kịch
 
 ---
 
-## 7.5. Nghiên cứu Triệt tiêu (Ablation Study `A1`–`A4`) trên Nhánh Huấn luyện
+## 7.5. Nghiên cứu Triệt tiêu (Ablation Study `A1`–`A4`) trên Tầng Truy xuất
 
-Để định lượng đóng góp riêng lẻ của từng kỹ thuật trong tầng truy xuất, bảng dưới đây trình bày kết quả nghiên cứu triệt tiêu trên 100 truy vấn của tập `Multi-Domain Universal Research Corpus` (ghi nhận tại `ablation_benchmark_results.json` trên nhánh `origin/experiment/model-training`):
+*(Lưu ý về phạm vi đo: Khác với Mục 7.2 đo độ trễ End-to-End toàn bộ đồ thị 12 nút qua mạng Cloudflare Tunnel, các chỉ số dưới đây đo cô lập hiệu năng tầng truy xuất trên tập 100 truy vấn của `Multi-Domain Universal Research Corpus` từ `ablation_benchmark_results.json` trên nhánh `origin/experiment/model-training` — lý giải vì sao độ trễ tính theo mili-giây khác với thời gian phản hồi End-to-End trên Web UI).*
 
 | Giai đoạn | Cấu hình Truy xuất | `Recall@10` | `nDCG@10` | `MRR@10` | Độ trễ (ms) | Cải thiện `nDCG@10` |
 |---|---|---:|---:|---:|---:|---:|
@@ -87,4 +96,4 @@ Số liệu triệt tiêu cho thấy một quy luật nhất quán: việc kết
 
 ---
 
-⬅️ [Chương 6: Giao diện Người dùng](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/06_giao_dien_nguoi_dung_va_trai_nghiem.md) | 📑 [Mục lục](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/README.md) | ➡️ [Chương 8: Kết luận & Hướng phát triển](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/08_han_che_va_huong_phat_trien.md)
+⬅️ [Chương 6: Giao diện Người dùng](./06_giao_dien_nguoi_dung_va_trai_nghiem.md) | 📑 [Mục lục](./README.md) | ➡️ [Chương 8: Kết luận & Hướng phát triển](./08_han_che_va_huong_phat_trien.md)

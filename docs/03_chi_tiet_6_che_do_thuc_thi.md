@@ -4,7 +4,7 @@
 
 Trong thực tế triển khai các ứng dụng AI đa mô hình, một lỗi thiết kế khá phổ biến là cho phép hệ thống tự động "fallback ngầm" sang API đám mây mỗi khi mô hình cục bộ gặp sự cố hoặc quá tải. Thoạt nhìn, cơ chế này có vẻ giúp tăng độ ổn định, nhưng về mặt kỹ thuật và vận hành lại kéo theo hai hệ quả nghiêm trọng: thứ nhất, dữ liệu tài liệu nhạy cảm của người dùng có thể bị gửi ra ngoài đám mây trái với ý muốn ban đầu; thứ hai, kết quả đo đạc hiệu năng giữa các cấu hình mô hình trở nên sai lệch vì không còn rạch ròi đâu là năng lực thực sự của mô hình cục bộ.
 
-Để giải quyết tận gốc vấn đề này, dự án xây dựng tầng kiểm soát tập trung tại [model_gateway.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/model_gateway.py#L20-L168) xoay quanh lớp `ModelGateway` và tập **6 chế độ thực thi chính thức (`OFFICIAL_EXECUTION_MODES`)**: `cpu_min`, `cpu_max`, `gemini`, `gpu_finetune`, `gpu_max`, và `hybrid`.
+Để giải quyết tận gốc vấn đề này, dự án xây dựng tầng kiểm soát tập trung tại [model_gateway.py](../main/core/model_gateway.py#L20-L168) xoay quanh lớp `ModelGateway` và tập **6 chế độ thực thi chính thức (`OFFICIAL_EXECUTION_MODES`)**: `cpu_min`, `cpu_max`, `gemini`, `gpu_finetune`, `gpu_max`, và `hybrid`.
 
 ```mermaid
 flowchart TD
@@ -23,9 +23,9 @@ Nguyên tắc bất biến của `ModelGateway` được thực thi ở cấp đ
 
 ---
 
-## 3.2. Phân tích Đối sánh 6 Chế độ Thực thi
+## 3.2. Phân tích Đối sánh: `gpu_finetune` (Phương pháp Đề xuất) và Các Chế độ Đối chứng
 
-Sáu chế độ thực thi được thiết kế để phủ trọn dải nhu cầu từ máy tính cá nhân không có GPU, môi trường doanh nghiệp yêu cầu chạy offline, cho tới môi trường nghiên cứu cần suy luận chuyên sâu trên GPU từ xa:
+Trong kiến trúc 6 chế độ của hệ thống, **`gpu_finetune` là phương pháp trọng tâm được thiết kế và tối ưu toàn diện nhất**, còn các chế độ khác đóng vai trò **cấu hình đối chứng (baselines)** hoặc phương án dự phòng theo phần cứng:
 
 | Chế độ (`mode`) | Hạ tầng Vận hành | Kiến trúc Mô hình / Thuật toán | Kết nối Ngoài | Đặc tính & Ngữ cảnh Phù hợp |
 |---|---|---|---|---|
@@ -40,7 +40,7 @@ Sáu chế độ thực thi được thiết kế để phủ trọn dải nhu c
 
 ## 3.3. Cơ chế Định tuyến Động trong Chế độ `hybrid`
 
-Khác với năm chế độ đơn lẻ, chế độ `hybrid` được thiết kế như một chiến lược thích ứng theo trạng thái thực tế của hạ tầng từ xa (`capabilities`) và từng giai đoạn suy luận (`stage`), được hiện thực hóa qua hàm `get_hybrid_backend_chain` ([model_gateway.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/model_gateway.py#L135-L165)):
+Khác với năm chế độ đơn lẻ, chế độ `hybrid` được thiết kế như một chiến lược thích ứng theo trạng thái thực tế của hạ tầng từ xa (`capabilities`) và từng giai đoạn suy luận (`stage`), được hiện thực hóa qua hàm `get_hybrid_backend_chain` ([model_gateway.py](../main/core/model_gateway.py#L135-L165)):
 
 ```mermaid
 flowchart LR
@@ -61,10 +61,10 @@ Bên cạnh việc tách biệt mô hình ở cấp hạ tầng, mỗi chế đ�
 
 1. **Kiểm soát trang ngoài phạm vi tại `retrieval.py`:** Trước khi kích hoạt truy xuất ngữ nghĩa tốn thời gian, tác tử kiểm tra chỉ số trang người dùng yêu cầu. Những câu hỏi bất hợp lệ như *"Tóm tắt trang 0"* hoặc vượt quá tổng số trang PDF được phát hiện và phản hồi từ chối tự nhiên ngay tức thì (~`0.7s`), tránh lãng phí chu kỳ GPU.
 2. **Phân bổ vòng tròn đa tài liệu (Multi-Document Round-Robin):** Khi người dùng chọn cùng lúc nhiều PDF (chẳng hạn so sánh hai bài báo khoa học), bộ truy xuất thực hiện lấy mẫu vòng tròn giữa các tài liệu thay vì xếp hạng thuần túy trên một tập chung, nhờ đó ngăn chặn tình trạng một tài liệu dài chiếm lĩnh toàn bộ ngữ cảnh đầu vào.
-3. **Đồng nhất ngôn ngữ đầu ra (`summarizer.py`) và làm sạch KaTeX (`writer.py`):** Dựa trên cờ `force_vietnamese=is_vi_query`, bộ tổng hợp bảo đảm câu trả lời bằng tiếng Việt ngay cả khi tài liệu gốc viết bằng tiếng Anh; sau đó `writer.py` gọi `sanitize_answer_prose` ([prose_style.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/agents/agent3_summarizer/components/prose_style.py)) để loại bỏ các thẻ LaTeX không tương thích với KaTeX (như `\tag{...}`) và khử các gạch đầu dòng trùng lặp.
+3. **Đồng nhất ngôn ngữ đầu ra (`summarizer.py`) và làm sạch KaTeX (`writer.py`):** Dựa trên cờ `force_vietnamese=is_vi_query`, bộ tổng hợp bảo đảm câu trả lời bằng tiếng Việt ngay cả khi tài liệu gốc viết bằng tiếng Anh; sau đó `writer.py` gọi `sanitize_answer_prose` ([prose_style.py](../main/agents/agent3_summarizer/components/prose_style.py)) để loại bỏ các thẻ LaTeX không tương thích với KaTeX (như `\tag{...}`) và khử các gạch đầu dòng trùng lặp.
 
 Ngoài chuyển đổi đồng bộ cả hệ thống, backend FastAPI còn cho phép cấu hình **chế độ riêng cho từng tác tử độc lập** (`retrieval`, `reader`, `summarizer`, `factchecker`, `writer`) thông qua `settings.set_agent_mode` và `POST /api/config/agents`, tạo điều kiện thuận lợi cho các thử nghiệm phối hợp lai trong nghiên cứu.
 
 ---
 
-⬅️ [Chương 2: Kiến trúc StateGraph](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/02_kien_truc_he_thong_stategraph.md) | 📑 [Mục lục](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/README.md) | ➡️ [Chương 4: Huấn luyện & Cụm 7 Mô hình](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/04_huan_luyen_va_cum_7_mo_hinh_kaggle.md)
+⬅️ [Chương 2: Kiến trúc StateGraph](./02_kien_truc_he_thong_stategraph.md) | 📑 [Mục lục](./README.md) | ➡️ [Chương 4: Huấn luyện & Cụm 7 Mô hình](./04_huan_luyen_va_cum_7_mo_hinh_kaggle.md)

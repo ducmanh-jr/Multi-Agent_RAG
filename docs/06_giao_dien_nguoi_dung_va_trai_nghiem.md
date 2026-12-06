@@ -2,9 +2,9 @@
 
 ## 6.1. Triết lý Thiết kế Monochrome và Nguyên tắc Human-in-the-Loop
 
-Đối với một hệ thống RAG đa tác tử phục vụ nghiên cứu, giao diện người dùng không chỉ đóng vai trò khung nhập câu hỏi và hiển thị văn bản trả lời, mà còn phải truyền tải được **trạng thái suy luận** và **bằng chứng kiểm chứng** một cách trực quan, giảm thiểu gánh nặng nhận thức cho người đọc. Xuất phát từ nguyên tắc đó, giao diện Web SPA của dự án ([index.html](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/web/index.html), [style.css](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/web/assets/css/style.css), [app.js](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/web/assets/js/app.js)) được thiết kế theo phong cách **Monochrome tối giản (Đen – Trắng – Xám trung tính)**.
+Đối với một hệ thống RAG đa tác tử phục vụ nghiên cứu, giao diện người dùng không chỉ đóng vai trò khung nhập câu hỏi và hiển thị văn bản trả lời, mà còn phải truyền tải được **trạng thái suy luận** và **bằng chứng kiểm chứng** một cách trực quan, giảm thiểu gánh nặng nhận thức cho người đọc. Xuất phát từ nguyên tắc đó, giao diện Web SPA của dự án ([index.html](../main/web/index.html), [style.css](../main/web/assets/css/style.css), [app.js](../main/web/assets/js/app.js)) được thiết kế theo phong cách **Monochrome tối giản (Đen – Trắng – Xám trung tính)**.
 
-Bảng màu đơn sắc có độ tương phản cao giúp làm nổi bật những thành phần thực sự quan trọng trong nghiên cứu: cấu trúc đề mục, công thức toán học **KaTeX**, khối mã nguồn và thẻ trích dẫn nguồn theo trang. Bố cục gồm hai khu vực rõ ràng: thanh bên trái (Sidebar) quản lý lịch sử phiên chat (`chat_sessions`), danh sách tài liệu PDF hỗ trợ chọn nhiều tệp cùng lúc, cùng liên kết tới trang giám sát nhật ký `/web/log`; và không gian làm việc trung tâm (Workspace) dành cho đối thoại nghiên cứu, đi kèm hiệu ứng nền tuyết rơi nhẹ nhàng ([bg-effects.js](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/web/assets/js/bg-effects.js)) không gây phân tâm khi đọc tài liệu dài.
+Bảng màu đơn sắc có độ tương phản cao giúp làm nổi bật những thành phần thực sự quan trọng trong nghiên cứu: cấu trúc đề mục, công thức toán học **KaTeX**, khối mã nguồn và thẻ trích dẫn nguồn theo trang. Bố cục gồm hai khu vực rõ ràng: thanh bên trái (Sidebar) quản lý lịch sử phiên chat (`chat_sessions`), danh sách tài liệu PDF hỗ trợ chọn nhiều tệp cùng lúc, cùng liên kết tới trang giám sát nhật ký `/web/log`; và không gian làm việc trung tâm (Workspace) dành cho đối thoại nghiên cứu, đi kèm hiệu ứng nền tuyết rơi nhẹ nhàng ([bg-effects.js](../main/web/assets/js/bg-effects.js)) không gây phân tâm khi đọc tài liệu dài.
 
 ---
 
@@ -43,4 +43,4 @@ Các tính năng tương tác trọng yếu được thiết kế nhằm hỗ tr
 
 ---
 
-⬅️ [Chương 5: Backend & Pipeline Dữ liệu](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/05_backend_pipeline_du_lieu_va_pdf.md) | 📑 [Mục lục](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/README.md) | ➡️ [Chương 7: Thực nghiệm & Benchmark](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/07_thuc_nghiem_benchmark_va_danh_gia.md)
+⬅️ [Chương 5: Backend & Pipeline Dữ liệu](./05_backend_pipeline_du_lieu_va_pdf.md) | 📑 [Mục lục](./README.md) | ➡️ [Chương 7: Thực nghiệm & Benchmark](./07_thuc_nghiem_benchmark_va_danh_gia.md)

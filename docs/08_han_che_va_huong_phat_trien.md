@@ -53,4 +53,4 @@ flowchart LR
 
 ---
 
-⬅️ [Chương 7: Thực nghiệm & Benchmark](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/07_thuc_nghiem_benchmark_va_danh_gia.md) | 📑 [Mục lục](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/README.md)
+⬅️ [Chương 7: Thực nghiệm & Benchmark](./07_thuc_nghiem_benchmark_va_danh_gia.md) | 📑 [Mục lục](./README.md)

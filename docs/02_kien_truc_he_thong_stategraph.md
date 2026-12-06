@@ -4,7 +4,7 @@
 
 Trong các thiết kế RAG cổ điển, luồng xử lý thường đi theo một đường thẳng cố định: *nhận câu hỏi → tìm kiếm đoạn văn → ghép prompt → sinh câu trả lời*. Cách tiếp cận tuyến tính này bộc lộ sự mong manh rõ rệt khi gặp các tình huống thực tế đa dạng: một câu chào hỏi thông thường lại bị ép đi qua bước tìm kiếm PDF tốn kém, một câu hỏi mơ hồ không được yêu cầu làm rõ mà vẫn ép mô hình đoán mò, hoặc một bản tóm tắt thiếu số liệu vẫn đi thẳng tới người dùng cuối.
 
-Để khắc phục triệt để những hạn chế đó, hệ thống **Multi-Agent RAG** mô hình hóa toàn bộ quá trình suy luận dưới dạng một **đồ thị trạng thái có hướng và có chu trình phản hồi (`LangGraph StateGraph`)**, được cài đặt tại [graph.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/graph.py#L694-L956). Kiến trúc đồ thị này mang lại ba năng lực cốt lõi:
+Để khắc phục triệt để những hạn chế đó, hệ thống **Multi-Agent RAG** mô hình hóa toàn bộ quá trình suy luận dưới dạng một **đồ thị trạng thái có hướng và có chu trình phản hồi (`LangGraph StateGraph`)**, được cài đặt tại [graph.py](../main/core/graph.py#L694-L956). Kiến trúc đồ thị này mang lại ba năng lực cốt lõi:
 1. **Phân nhánh sớm theo ý định:** Ngay tại nút đầu vào, hệ thống nhận diện bản chất truy vấn để chọn đường đi tối ưu (trả lời trực tiếp, gọi công cụ, phản hồi mẫu, tìm nguồn mới hoặc truy xuất PDF cục bộ), tránh lãng phí tài nguyên cho những tác vụ không cần RAG.
 2. **Kiểm chứng phân tầng (Two-Tier Verification):** Mọi câu trả lời nghiên cứu đều phải đi qua hai cửa kiểm soát độc lập trước khi được phép biên tập thành báo cáo cuối cùng.
 3. **Tự phục hồi có kiểm soát và cơ chế Fail-Closed:** Khi bằng chứng chưa đủ, đồ thị cho phép quay lại truy xuất bổ sung qua vòng lặp thử lại; nhưng khi chạm giới hạn hoặc gặp lỗi kiểm chứng kỹ thuật, hệ thống chủ động dừng an toàn và xuất cảnh báo minh bạch thay vì che giấu rủi ro.
@@ -82,13 +82,13 @@ Nhìn vào sơ đồ trên, có thể chia 12 nút thành ba nhóm chức năng 
 ### Nhóm 3: Tự phục hồi, Fail-Closed và Biên tập Cuối
 - **`retry_loop_node`:** Nút điều phối vòng lặp khi một trong hai tầng kiểm chứng phát hiện thiếu bằng chứng (`EvidenceGap`) và số lần thử lại vẫn nằm trong giới hạn cho phép.
 - **`escalation_node`:** Cơ chế bảo vệ cuối cùng khi vòng lặp chạm ngưỡng tối đa hoặc khi gặp lỗi kỹ thuật kiểm chứng (`VERIFICATION_FAILED`). Trong trường hợp `VERIFICATION_FAILED`, hệ thống tuân thủ nguyên tắc *fail-closed*: gắn nhãn `confidence = "low"`, `processing_status = "VERIFICATION_FAILED"` và xuất báo cáo kèm cảnh báo rõ ràng để người dùng không nhầm lẫn với kết quả đã được xác minh.
-- **`writer_node`:** Đảm nhận khâu hoàn thiện văn phong học thuật, chuẩn hóa trích dẫn theo trang/tài liệu và chạy kiểm toán hậu xử lý `write_with_citation_audit` ([citation_audit.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/citation_audit.py#L693)) trước khi trả kết quả cuối cùng về cho người dùng.
+- **`writer_node`:** Đảm nhận khâu hoàn thiện văn phong học thuật, chuẩn hóa trích dẫn theo trang/tài liệu và chạy kiểm toán hậu xử lý `write_with_citation_audit` ([citation_audit.py](../main/core/citation_audit.py#L693)) trước khi trả kết quả cuối cùng về cho người dùng.
 
 ---
 
 ## 2.3. Hợp đồng Trạng thái `AgentState` và Tính Toàn vẹn Dữ liệu
 
-Để 12 nút có thể phối hợp mà không làm rò rỉ hoặc ghi đè sai dữ liệu của nhau, toàn bộ thông tin luân chuyển được chuẩn hóa trong cấu trúc `AgentState` (`TypedDict`) tại [state.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/state.py). Trong đó, tính truy nguyên nguồn gốc (provenance) được bảo đảm nhờ bốn kiểu dữ liệu trung tâm:
+Để 12 nút có thể phối hợp mà không làm rò rỉ hoặc ghi đè sai dữ liệu của nhau, toàn bộ thông tin luân chuyển được chuẩn hóa trong cấu trúc `AgentState` (`TypedDict`) tại [state.py](../main/core/state.py). Trong đó, tính truy nguyên nguồn gốc (provenance) được bảo đảm nhờ bốn kiểu dữ liệu trung tâm:
 - **`SourceUnit`:** Đại diện cho một đơn vị bằng chứng đã được chuẩn hóa (`doc_id`, `page_no`, `text`), đi kèm `context_hash` (`compute_context_hash`) và `content_hash` (`compute_content_hash`). Nhờ hai mã băm này, hàm `deduplicate_and_merge_source_units` loại bỏ hoàn toàn tình trạng trùng lặp văn bản khi hệ thống gộp kết quả từ nhiều lượt truy xuất.
 - **`EvidenceSpan`:** Trỏ trực tiếp tới một trích đoạn cụ thể bên trong `SourceUnit`, đóng vai trò cầu nối giữa dữ liệu thô và phát biểu của mô hình.
 - **`AtomicClaim` & `ClaimCheckResult`:** Mỗi câu trả lời phức hợp được phân rã thành các mệnh đề nguyên tử để `fact_checker_node` đánh giá riêng lẻ từng phát biểu là được hỗ trợ, mâu thuẫn hay thiếu thông tin.
@@ -128,8 +128,8 @@ sequenceDiagram
     end
 ```
 
-Chính vì vậy, `retry_loop_node` gọi hàm `build_attempt_reset_state()` ([state.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/state.py#L543)) để xóa sạch toàn bộ các trường trung gian được liệt kê trong `ATTEMPT_STATE_RESET_FIELDS`, trong khi vẫn bảo toàn `seen_chunks` (thông qua `merge_seen_chunks`) và tăng bộ đếm `retry_count`. Song song đó, `AgenticSupervisorPlanner` ([supervisor.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/supervisor.py#L101)) sử dụng `build_gap_requeries` để sinh ra các truy vấn mục tiêu mới nhắm thẳng vào phần thông tin còn thiếu. Cơ chế hai mặt này vừa bảo đảm tính sạch sẽ của ngữ cảnh suy luận ở mỗi vòng, vừa giúp vòng lặp hội tụ nhanh và dừng đúng ngưỡng an toàn.
+Chính vì vậy, `retry_loop_node` gọi hàm `build_attempt_reset_state()` ([state.py](../main/core/state.py#L543)) để xóa sạch toàn bộ các trường trung gian được liệt kê trong `ATTEMPT_STATE_RESET_FIELDS`, trong khi vẫn bảo toàn `seen_chunks` (thông qua `merge_seen_chunks`) và tăng bộ đếm `retry_count`. Song song đó, `AgenticSupervisorPlanner` ([supervisor.py](../main/core/supervisor.py#L101)) sử dụng `build_gap_requeries` để sinh ra các truy vấn mục tiêu mới nhắm thẳng vào phần thông tin còn thiếu. Cơ chế hai mặt này vừa bảo đảm tính sạch sẽ của ngữ cảnh suy luận ở mỗi vòng, vừa giúp vòng lặp hội tụ nhanh và dừng đúng ngưỡng an toàn.
 
 ---
 
-⬅️ [Chương 1: Tổng quan & Đặt Bài toán](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/01_tong_quan_va_bai_toan.md) | 📑 [Mục lục](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/README.md) | ➡️ [Chương 3: Chi tiết 6 Chế độ Thực thi](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/03_chi_tiet_6_che_do_thuc_thi.md)
+⬅️ [Chương 1: Tổng quan & Đặt Bài toán](./01_tong_quan_va_bai_toan.md) | 📑 [Mục lục](./README.md) | ➡️ [Chương 3: Chi tiết 6 Chế độ Thực thi](./03_chi_tiet_6_che_do_thuc_thi.md)

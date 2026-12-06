@@ -2,7 +2,7 @@
 
 ## 5.1. Tầng Phục vụ API (`FastAPI`)
 
-Nếu `LangGraph` và cụm mô hình Kaggle là phần lõi suy luận, thì tầng Backend FastAPI đóng vai trò cầu nối vận hành toàn bộ vòng đời dữ liệu — từ khâu tiếp nhận tài liệu PDF, quản lý phiên hội thoại, điều phối luồng chạy bất đồng bộ/streaming cho tới giám sát trạng thái hệ thống. Toàn bộ các điểm cuối (endpoints) được tổ chức tập trung trong [app.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/api/app.py) và [routes_sessions.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/api/routes_sessions.py), phân thành 6 nhóm chức năng:
+Nếu `LangGraph` và cụm mô hình Kaggle là phần lõi suy luận, thì tầng Backend FastAPI đóng vai trò cầu nối vận hành toàn bộ vòng đời dữ liệu — từ khâu tiếp nhận tài liệu PDF, quản lý phiên hội thoại, điều phối luồng chạy bất đồng bộ/streaming cho tới giám sát trạng thái hệ thống. Toàn bộ các điểm cuối (endpoints) được tổ chức tập trung trong [app.py](../main/api/app.py) và [routes_sessions.py](../main/api/routes_sessions.py), phân thành 6 nhóm chức năng:
 
 | Nhóm API | Các Endpoint Tiêu biểu | Vai trò trong Hệ thống |
 |---|---|---|
@@ -17,7 +17,7 @@ Nếu `LangGraph` và cụm mô hình Kaggle là phần lõi suy luận, thì t�
 
 ## 5.2. Mô hình Lưu trữ Bền vững trên SQLite (`data/workspace.db`)
 
-Để bảo đảm tính gọn nhẹ khi triển khai cục bộ nhưng vẫn lưu trữ đầy đủ dấu vết kiểm chứng cho từng lượt suy luận, hệ thống sử dụng cơ sở dữ liệu quan hệ **SQLite** gồm 5 bảng được khởi tạo trong [db.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/db.py#L75-L205):
+Để bảo đảm tính gọn nhẹ khi triển khai cục bộ nhưng vẫn lưu trữ đầy đủ dấu vết kiểm chứng cho từng lượt suy luận, hệ thống sử dụng cơ sở dữ liệu quan hệ **SQLite** gồm 5 bảng được khởi tạo trong [db.py](../main/core/db.py#L75-L205):
 
 ```mermaid
 erDiagram
@@ -104,15 +104,15 @@ flowchart LR
     FIG --> SU
 ```
 
-Cụ thể, ở giai đoạn tiền xử lý và đọc hiểu ([tools.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/tools.py), [figure_reader.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/figure_reader.py)):
+Cụ thể, ở giai đoạn tiền xử lý và đọc hiểu ([tools.py](../main/core/tools.py), [figure_reader.py](../main/core/figure_reader.py)):
 - Hàm `load_or_parse_selected_pdf` trích xuất văn bản theo từng trang kèm bộ nhớ đệm (`clear_pdf_cache`). Nếu gặp trang PDF scan không có lớp văn bản, `_ocr_scanned_pages_cached` tự động kích hoạt **RapidOCR** (`_get_rapidocr`, `_recognize_rapidocr`) để khôi phục nội dung.
 - Đối với tài liệu toán học và khoa học, `extract_page_latex_equations` và `read_page_equations_latex` kết hợp `_get_latexocr` cùng bộ lọc `_is_clean_latex` chuyển đổi vùng công thức sang chuỗi LaTeX chuẩn. Đồng thời, `read_figure` chọn nhà cung cấp thị giác phù hợp với chế độ hiện hành (`_resolve_vision_provider`) để diễn giải biểu đồ và sơ đồ trong tài liệu.
 
-Ở giai đoạn hậu kiểm trước khi xuất bản ([citation_audit.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/core/citation_audit.py), [domain_guard.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/main/utils/domain_guard.py#L58-L90)):
+Ở giai đoạn hậu kiểm trước khi xuất bản ([citation_audit.py](../main/core/citation_audit.py), [domain_guard.py](../main/utils/domain_guard.py#L58-L90)):
 - **`audit_claim_citations`** chuẩn hóa biểu thức văn bản và toán học (`_normalized`, `_math_normalized`, `_canonical_num_str`), sau đó đối chiếu các giá trị số (`_numeric_literals`, `_missing_numeric_literals`) xuất hiện trong từng mệnh đề (`claim_text`) với nguồn gốc (`evidence_quote`, `citation_source_units`) để phát hiện sớm hiện tượng sai lệch con số.
 - **`write_with_citation_audit` và `_verify_post_writer_prose`** rà soát lại toàn bộ văn bản sau bước biên tập của `writer_node`, bảo đảm mọi trích dẫn trỏ đúng về `doc_id` và `page_no` thực tế (`citation_location`).
 - **`domain_guard.py`** sử dụng hàm `_has_phrase` với fallback không dấu có điều kiện (`len(words) >= 2`), giúp giữ độ chính xác khi khớp cụm từ tiếng Việt mà không gây nhận diện nhầm trên các từ đơn ngắn.
 
 ---
 
-⬅️ [Chương 4: Huấn luyện & Cụm 7 Mô hình](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/04_huan_luyen_va_cum_7_mo_hinh_kaggle.md) | 📑 [Mục lục](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/README.md) | ➡️ [Chương 6: Giao diện Người dùng](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/06_giao_dien_nguoi_dung_va_trai_nghiem.md)
+⬅️ [Chương 4: Huấn luyện & Cụm 7 Mô hình](./04_huan_luyen_va_cum_7_mo_hinh_kaggle.md) | 📑 [Mục lục](./README.md) | ➡️ [Chương 6: Giao diện Người dùng](./06_giao_dien_nguoi_dung_va_trai_nghiem.md)

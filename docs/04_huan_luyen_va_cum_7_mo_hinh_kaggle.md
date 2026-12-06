@@ -12,7 +12,7 @@ Việc xây dựng một hệ thống đa tác tử thực sự chuyên sâu đ�
 Để biến ý tưởng "một hệ thống đa tác tử chuyên biệt" thành hiện thực trên phần cứng phổ thông, dự án áp dụng đồng thời ba giải pháp kỹ thuật:
 1. **Chia sẻ một mô hình nền lượng tử hóa 4-bit NF4:** Toàn bộ bốn vai trò sinh ngôn ngữ (`Router`, `Summarizer Generator`, `Summarizer Critic`, `Writer`) cùng chia sẻ duy nhất một mô hình nền `Qwen/Qwen2.5-7B-Instruct` nạp bằng `BitsAndBytes` 4-bit NF4, kết hợp cơ chế chú ý hiệu quả bộ nhớ `sdpa` (`attn_implementation="sdpa"`) phù hợp với kiến trúc Turing (`sm_75`) của Tesla T4.
 2. **Multi-LoRA / rsLoRA Hot-Swap:** Thay vì nhân bản mô hình gốc, mỗi tác tử chỉ là một bộ adapter **LoRA / Rank-Stabilized LoRA (`use_rslora=True`)** gọn nhẹ được hoán đổi động trên cùng xương sống 7B.
-3. **Phân bổ bất đối xứng trên hai GPU (`max_memory_per_gpu="14.0GiB"`):** Khi triển khai suy luận (`load_hf_dual_gpu_cluster` trong [finetune_server.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/kaggle/workers/finetune_server.py#L379)), `GPU_0` gánh mô hình nền 7B 4-bit cùng các adapter LoRA (`11.62 / 15.0 GB`), trong khi `GPU_1` đảm nhận các mô hình encoder/NLI/bố cục nhẹ hơn (`1.18 / 15.0 GB`). Nhờ đó, toàn bộ cụm 7 mô hình vận hành ổn định trong tổng mức tiêu thụ chỉ `12.80 / 30.0 GB` VRAM.
+3. **Phân bổ bất đối xứng trên hai GPU (`max_memory_per_gpu="14.0GiB"`):** Khi triển khai suy luận (`load_hf_dual_gpu_cluster` trong [finetune_server.py](../kaggle/workers/finetune_server.py#L379)), `GPU_0` gánh mô hình nền 7B 4-bit cùng các adapter LoRA (`11.62 / 15.0 GB`), trong khi `GPU_1` đảm nhận các mô hình encoder/NLI/bố cục nhẹ hơn (`1.18 / 15.0 GB`). Nhờ đó, toàn bộ cụm 7 mô hình vận hành ổn định trong tổng mức tiêu thụ chỉ `12.80 / 30.0 GB` VRAM.
 
 ---
 
@@ -96,7 +96,7 @@ Qua đánh giá thực nghiệm sau vòng huấn luyện đầu tiên, nhóm ngh
 
 ## 4.5. Quản lý Trọng số và Vai trò Kép của Thành phần Embedding
 
-Sau huấn luyện, toàn bộ trọng số được đóng gói và xác thực toàn vẹn (SHA256, kích thước, GPU đích, endpoint) trong [weights_manifest.json](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/kaggle/config/weights_manifest.json) (phiên bản `2.1.0`), đồng thời khai báo mô hình `Qwen/Qwen2.5-32B-Instruct-AWQ` (`tensor_parallel_size = 2`) cho chế độ `gpu_max`.
+Sau huấn luyện, toàn bộ trọng số được đóng gói và xác thực toàn vẹn (SHA256, kích thước, GPU đích, endpoint) trong [weights_manifest.json](../kaggle/config/weights_manifest.json) (phiên bản `2.1.0`), đồng thời khai báo mô hình `Qwen/Qwen2.5-32B-Instruct-AWQ` (`tensor_parallel_size = 2`) cho chế độ `gpu_max`.
 
 Một điểm kiến trúc đáng lưu tâm là sự hiện diện của thành phần Embedding ở cả phía huấn luyện (`06_embed_bge_m3`) lẫn mã nguồn ứng dụng `main/`. Điều này xuất phát từ hai yêu cầu bắt buộc: thứ nhất, tại thời điểm suy luận, tài liệu mới tải lên phải được mã hóa trong **cùng một không gian vector** với mô hình `BGE-M3` đã tinh chỉnh để bảo toàn độ chính xác cosine similarity; thứ hai, kiến trúc Client–Server đa chế độ đòi hỏi `finetune_server.py` giữ trọng số nặng trên GPU qua endpoint `/api/embed` khi chạy `gpu_finetune`, còn `main/` vẫn phải duy trì lớp trừu tượng hóa để tự chạy embedding cục bộ khi chuyển sang `cpu_min`, `cpu_max` hoặc `hybrid` (offline).
 
@@ -104,7 +104,7 @@ Một điểm kiến trúc đáng lưu tâm là sự hiện diện của thành 
 
 ## 4.6. Hạ tầng Gateway, Worker Manager và Cloudflare Tunnel
 
-Toàn bộ cụm dịch vụ trên Kaggle được khởi chạy tự động qua 4 bước bởi [boot.sh](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/kaggle/boot.sh) và [run_kaggle.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/kaggle/run_kaggle.py), kết nối về máy trạm cục bộ thông qua Cloudflare Tunnel:
+Toàn bộ cụm dịch vụ trên Kaggle được khởi chạy tự động qua 4 bước bởi [boot.sh](../kaggle/boot.sh) và [run_kaggle.py](../kaggle/run_kaggle.py), kết nối về máy trạm cục bộ thông qua Cloudflare Tunnel:
 
 ```mermaid
 sequenceDiagram
@@ -128,8 +128,8 @@ sequenceDiagram
     WM->>MAX: Khởi chạy tiến trình mới trên Dual T4
 ```
 
-Ở lớp cổng vào, [supervisor_gateway.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/kaggle/gateway/supervisor_gateway.py#L99-L140) tách biệt rạch ròi quyền quản trị (`verify_admin_auth` cho `/api/admin/status`, `/api/admin/switch_mode`, `/api/admin/logs`) và quyền suy luận (`verify_inference_auth` kèm `check_inference_rate_limit`). Khi người dùng chuyển đổi qua lại giữa `gpu_finetune` và `gpu_max`, `WorkerManager` ([worker_manager.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/kaggle/gateway/worker_manager.py#L47-L279)) sử dụng `kill_process_group` và `GPUVRAMProbe` để xác nhận VRAM đã được giải phóng hoàn toàn trước khi nạp tiến trình mới, ngăn ngừa các lỗi `VRAMReclaimError` hoặc `DrainTimeoutAbortError`.
+Ở lớp cổng vào, [supervisor_gateway.py](../kaggle/gateway/supervisor_gateway.py#L99-L140) tách biệt rạch ròi quyền quản trị (`verify_admin_auth` cho `/api/admin/status`, `/api/admin/switch_mode`, `/api/admin/logs`) và quyền suy luận (`verify_inference_auth` kèm `check_inference_rate_limit`). Khi người dùng chuyển đổi qua lại giữa `gpu_finetune` và `gpu_max`, `WorkerManager` ([worker_manager.py](../kaggle/gateway/worker_manager.py#L47-L279)) sử dụng `kill_process_group` và `GPUVRAMProbe` để xác nhận VRAM đã được giải phóng hoàn toàn trước khi nạp tiến trình mới, ngăn ngừa các lỗi `VRAMReclaimError` hoặc `DrainTimeoutAbortError`.
 
 ---
 
-⬅️ [Chương 3: Chi tiết 6 Chế độ Thực thi](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/03_chi_tiet_6_che_do_thuc_thi.md) | 📑 [Mục lục](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/README.md) | ➡️ [Chương 5: Backend & Pipeline Dữ liệu](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/docs/05_backend_pipeline_du_lieu_va_pdf.md)
+⬅️ [Chương 3: Chi tiết 6 Chế độ Thực thi](./03_chi_tiet_6_che_do_thuc_thi.md) | 📑 [Mục lục](./README.md) | ➡️ [Chương 5: Backend & Pipeline Dữ liệu](./05_backend_pipeline_du_lieu_va_pdf.md)
