@@ -52,12 +52,6 @@ case "$REPO_URL" in
     *) REPO_URL="$(resolve_repo "$REPO_URL")" ;;
 esac
 
-echo "=========================================================================="
-echo "[KAGGLE BOOT] Repo: $REPO_URL"
-echo "[KAGGLE BOOT] Branch: $BRANCH"
-echo "[KAGGLE BOOT] Dir: $TARGET_DIR"
-echo "=========================================================================="
-
 if [ ! -d "$TARGET_DIR/.git" ]; then
     if [ -e "$TARGET_DIR" ]; then
         rm -rf "$TARGET_DIR"
@@ -77,6 +71,6 @@ if [ ! -f "kaggle/run_kaggle.py" ]; then
     exit 1
 fi
 
-echo "[INFO] Active commit: $(git rev-parse --short HEAD)"
-echo "=========================================================================="
+echo "Multi-Agent RAG · Kaggle Worker ($BRANCH @ $(git rev-parse --short HEAD))"
+echo "-------------------------------------------------------------------"
 exec python3 -u kaggle/run_kaggle.py

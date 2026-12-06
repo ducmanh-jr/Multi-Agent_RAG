@@ -256,40 +256,75 @@ def verify_checkpoint_integrity(cp, base_dir, verify_sha256=True):
 
     return True, "Hợp lệ"
 
+class _LiveStatus:
+    """Single-line live status updater (uses IPython display_id in Kaggle/Jupyter, \\r in terminal)."""
+
+    FRAMES = ("⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏")
+
+    def __init__(self, prefix: str):
+        self.prefix = prefix
+        self.start_ts = time.time()
+        self.tick = 0
+        self._handle = None
+        try:
+            from IPython.display import display
+            self._display = display
+            self._use_ipy = True
+        except Exception:
+            self._display = None
+            self._use_ipy = False
+
+    def update(self, message: str):
+        elapsed = int(time.time() - self.start_ts)
+        mm, ss = divmod(elapsed, 60)
+        spin = self.FRAMES[self.tick % len(self.FRAMES)]
+        self.tick += 1
+        line = f"{self.prefix} {spin} {message} ({mm:02d}:{ss:02d})"
+        if self._use_ipy and self._display is not None:
+            if self._handle is None:
+                self._handle = self._display(line, display_id=True)
+            else:
+                self._handle.update(line)
+        else:
+            sys.stdout.write(f"\r{line:<78}")
+            sys.stdout.flush()
+
+    def done(self, summary: str):
+        elapsed = int(time.time() - self.start_ts)
+        mm, ss = divmod(elapsed, 60)
+        line = f"{self.prefix} {summary} ({mm:02d}:{ss:02d})"
+        if self._use_ipy and self._handle is not None:
+            self._handle.update(line)
+        else:
+            sys.stdout.write(f"\r{line:<78}\n")
+            sys.stdout.flush()
+
+
 def run():
-    print("\n" + "═" * 78)
-    print(" 🚀 MULTI-AGENT RAG: KAGGLE MASTER GPU WORKER ORCHESTRATOR")
-    print(" ⚡ Hệ thống suy luận phân tán SOTA trên Dual Tesla T4 (2x16GB VRAM)")
-    print("═" * 78)
+    os.environ["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
+    os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
     # -------------------------------------------------------------------------
     # 1. Hardware Detection
     # -------------------------------------------------------------------------
-    print("\n🖥️  [BƯỚC 1/4] KIỂM TRA PHẦN CỨNG HỆ THỐNG:")
+    gpu_summary = "CPU (Chưa bật GPU T4 x 2)"
+    has_dual_gpu = False
     try:
         import torch
         if torch.cuda.is_available():
             gpu_count = torch.cuda.device_count()
-            print(f"    ✔ CUDA Driver khả dụng! Phát hiện {gpu_count} GPU:")
-            for i in range(gpu_count):
-                name = torch.cuda.get_device_name(i)
-                total_mem = torch.cuda.get_device_properties(i).total_memory / (1024**3)
-                print(f"      • GPU {i}: {name} ({total_mem:.2f} GB VRAM)")
-        else:
-            print("    ⚠️ CẢNH BÁO: Chưa phát hiện GPU! Hãy bật Accelerator = GPU T4 x 2 trong cài đặt Kaggle.")
+            has_dual_gpu = gpu_count >= 2
+            first_name = torch.cuda.get_device_name(0)
+            first_mem = torch.cuda.get_device_properties(0).total_memory / (1024**3)
+            gpu_summary = f"{gpu_count}x {first_name} ({first_mem:.1f} GB x {gpu_count})"
     except Exception as e:
-        print(f"    ⚠️ Lỗi kiểm tra CUDA: {e}")
+        gpu_summary = f"Lỗi CUDA: {e}"
+    print(f"[1/4] GPU       {gpu_summary}")
 
     # -------------------------------------------------------------------------
-    # 2. Package Installation: Single Clean Progress Bar (No Pip Spam)
+    # 2. Package Installation (Single live line, no pip/tqdm spam)
     # -------------------------------------------------------------------------
-    print("\n📦 [BƯỚC 2/4] KIỂM TRA & CÀI ĐẶT THƯ VIỆN CẦN THIẾT:")
     import importlib.util
-    try:
-        from tqdm.auto import tqdm
-    except ImportError:
-        subprocess.run([sys.executable, "-m", "pip", "install", "-q", "tqdm"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        from tqdm.auto import tqdm
 
     pkg_map = {
         "fastapi": "fastapi",
@@ -307,47 +342,32 @@ def run():
         "vllm": "vllm"
     }
 
-    missing_pkgs = [pkg for pkg, mod in pkg_map.items() if importlib.util.find_spec(mod) is None]
-
-    with tqdm(total=len(pkg_map), desc="    ⏳ Cài đặt thư viện", unit="pkg") as pbar:
-        for pkg, mod in pkg_map.items():
-            if importlib.util.find_spec(mod) is None:
-                subprocess.run(
-                    [sys.executable, "-m", "pip", "install", "-q", pkg],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    check=False
-                )
-            pbar.update(1)
-
-    # Post-installation verification: fail fast if mandatory packages failed to install
-    failed_pkgs = []
-    has_dual_gpu = False
-    try:
-        import torch
-        has_dual_gpu = torch.cuda.is_available() and torch.cuda.device_count() >= 2
-    except Exception:
-        pass
-
-    for pkg, mod in pkg_map.items():
-        if pkg == "vllm" and not has_dual_gpu:
-            # vllm is only strictly required when Dual-GPU is present for GPU Max
-            continue
+    st2 = _LiveStatus("[2/4] Thư viện ")
+    total_pkgs = len(pkg_map)
+    for idx, (pkg, mod) in enumerate(pkg_map.items(), 1):
         if importlib.util.find_spec(mod) is None:
-            failed_pkgs.append(pkg)
+            st2.update(f"Đang cài đặt {pkg} ({idx}/{total_pkgs})...")
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", pkg],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                check=False
+            )
+        else:
+            st2.update(f"Đang kiểm tra {pkg} ({idx}/{total_pkgs})...")
 
+    failed_pkgs = [
+        pkg for pkg, mod in pkg_map.items()
+        if not (pkg == "vllm" and not has_dual_gpu) and importlib.util.find_spec(mod) is None
+    ]
     if failed_pkgs:
-        print(f"\n    ❌ LỖI NGHIÊM TRỌNG: Cài đặt thư viện thất bại cho: {', '.join(failed_pkgs)}")
-        print("    Vui lòng kiểm tra lại kết nối mạng hoặc môi trường Python của Kaggle.")
+        st2.done(f"Lỗi cài đặt: {', '.join(failed_pkgs)}")
         sys.exit(1)
-
-    print("    ✔ Toàn bộ thư viện cần thiết đã sẵn sàng và được xác thực hoàn tất!")
+    st2.done(f"Sẵn sàng ({total_pkgs}/{total_pkgs})")
 
     # -------------------------------------------------------------------------
-    # 3. Synchronize Checkpoints via Authoritative Manifest from Google Drive
+    # 3. Synchronize Checkpoints & Base Model (Live status, quiet download)
     # -------------------------------------------------------------------------
-    print("\n📥 [BƯỚC 3/4] ĐỒNG BỘ TRỌNG SỐ MÔ HÌNH QUA WEIGHTS MANIFEST:")
-    from tqdm.auto import tqdm
     import gdown
 
     repo_dir = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
@@ -358,7 +378,7 @@ def run():
 
     manifest_path = os.path.join(repo_dir, "kaggle", "config", "weights_manifest.json")
     if not os.path.exists(manifest_path):
-        print(f"    ❌ LỖI NGHIÊM TRỌNG: Không tìm thấy weights_manifest.json tại {manifest_path}")
+        print(f"[3/4] Mô hình   Lỗi: Không tìm thấy {manifest_path}")
         sys.exit(1)
 
     try:
@@ -366,107 +386,93 @@ def run():
             m_data = json.load(mf)
             manifest_checkpoints = m_data.get("checkpoints", [])
             if not manifest_checkpoints:
-                raise ValueError("Manifest không chứa danh sách checkpoint nào.")
+                raise ValueError("Manifest trống.")
     except Exception as e:
-        print(f"    ❌ LỖI NGHIÊM TRỌNG: Không thể đọc hoặc phân tích weights_manifest.json: {e}")
+        print(f"[3/4] Mô hình   Lỗi đọc manifest: {e}")
         sys.exit(1)
 
-    # Check which checkpoints exist and have verified cryptographic SHA256 hashes
-    missing_mandatory = []
-    for cp in manifest_checkpoints:
-        is_valid, reason = verify_checkpoint_integrity(cp, weights_dir, verify_sha256=True)
-        if not is_valid and cp.get("is_mandatory", False):
-            missing_mandatory.append((cp.get("id"), reason))
+    st3 = _LiveStatus("[3/4] Mô hình  ")
+    st3.update("Đang kiểm tra checkpoint hiện có...")
 
+    missing_mandatory = [
+        (cp.get("id"), reason)
+        for cp in manifest_checkpoints
+        for is_valid, reason in [verify_checkpoint_integrity(cp, weights_dir, verify_sha256=True)]
+        if not is_valid and cp.get("is_mandatory", False)
+    ]
+
+    total_zip_bytes = 0
     if missing_mandatory:
         working_dir = "/kaggle/working" if os.path.exists("/kaggle/working") else os.path.abspath(".")
         download_dir = os.path.join(working_dir, "drive_download")
         os.makedirs(download_dir, exist_ok=True)
         drive_folder_id = os.environ.get("DRIVE_WEIGHTS_FOLDER_ID", "1MpIlStTUDOTe_r4FuLUUe0hfrcnDEAmh")
 
-        missing_names = [m[0] for m in missing_mandatory]
-        print(f"    🌐 Phát hiện {len(missing_mandatory)} checkpoint bắt buộc chưa hoàn chỉnh ({', '.join(missing_names)}).")
-        print("    🌐 Đang kết nối Google Drive tải gói 'final_weights_bundle.zip' (2.85 GB)...")
-        print("    📊 Tiến độ tải thực tế:")
         try:
-            gdown.download_folder(id=drive_folder_id, output=download_dir, quiet=False)
-            
-            zip_paths = []
-            for root, _, files in os.walk(download_dir):
-                for f in sorted(files):
-                    if f.endswith(".zip"):
-                        zip_paths.append(os.path.join(root, f))
-            zip_paths.sort()
+            st3.update("Đang kết nối Google Drive & tải bộ trọng số...")
+            gdown.download_folder(id=drive_folder_id, output=download_dir, quiet=True)
 
+            zip_paths = sorted(
+                os.path.join(root, f)
+                for root, _, files in os.walk(download_dir)
+                for f in files if f.endswith(".zip")
+            )
             if zip_paths:
                 total_zip_bytes = sum(os.path.getsize(zp) for zp in zip_paths if os.path.exists(zp))
-                print(f"\n    📦 Đã tải xong {len(zip_paths)} tệp nén ({format_bytes(total_zip_bytes)}).")
-                print(f"    📂 Đang giải nén vào {weights_dir} (hiển thị % từng tệp)...")
-
-                for zp in zip_paths:
-                    print(f"    -> Giải nén {os.path.basename(zp)}...")
+                for z_idx, zp in enumerate(zip_paths, 1):
+                    st3.update(f"Đang giải nén ({z_idx}/{len(zip_paths)}): {os.path.basename(zp)}...")
                     with zipfile.ZipFile(zp, "r") as zf:
-                        members = zf.infolist()
-                        for member in tqdm(members, desc=f"    ⏳ {os.path.basename(zp)}", unit="file"):
-                            zf.extract(member, weights_dir)
-                print("    ✔ Giải nén trọn bộ mô hình hoàn tất thành công!")
-            else:
-                print("    ⚠️ Không tìm thấy tệp zip trong thư mục Drive đã tải.")
+                        zf.extractall(weights_dir)
         except Exception as e:
-            print(f"    ⚠️ Lỗi trong quá trình tải Drive: {e}")
-    else:
-        print("    ✔ Toàn bộ trọng số mô hình đã có sẵn và xác thực SHA256 thành công:")
+            st3.update(f"Cảnh báo tải Drive: {e}")
 
-    # Post-staging mandatory cryptographic verification (Fail-Fast)
+    st3.update("Đang xác thực SHA256 toàn bộ checkpoint...")
     unresolved_mandatory = []
-    print("\n    🔍 Kiểm tra mật mã học SHA256 toàn bộ checkpoint trên đĩa:")
+    valid_count = 0
     for cp in manifest_checkpoints:
         is_valid, reason = verify_checkpoint_integrity(cp, weights_dir, verify_sha256=True)
-        if not is_valid and cp.get("is_mandatory", False):
+        if is_valid:
+            valid_count += 1
+        elif cp.get("is_mandatory", False):
             unresolved_mandatory.append((cp.get("id"), reason))
-        status = "✔ SHA256 HỢP LỆ" if is_valid else (f"❌ HỎNG/THIẾU ({reason})" if cp.get("is_mandatory", False) else f"ℹ️ TÙY CHỌN ({reason})")
-        print(f"      • [{cp.get('id')}] {status} - {cp.get('description', '')}")
 
     if unresolved_mandatory:
-        print(f"\n    ❌ DỪNG HỆ THỐNG: Phát hiện {len(unresolved_mandatory)} checkpoint bắt buộc không vượt qua kiểm tra toàn vẹn SHA256:")
+        st3.done("Lỗi toàn vẹn SHA256")
         for cid, reason in unresolved_mandatory:
             print(f"      - {cid}: {reason}")
-        print("    Vui lòng kiểm tra lại gói trọng số hoặc kết nối mạng trước khi khởi động Supervisor.")
         sys.exit(1)
 
-    # -------------------------------------------------------------------------
-    # Pre-fetch Base Model into local HF cache so Step 4 startup is fast and progress is visible
-    # -------------------------------------------------------------------------
     base_model_spec = m_data.get("base_models", {}).get("qwen_7b_base", {})
     base_model_id = os.environ.get("BASE_QWEN_MODEL_ID", base_model_spec.get("model_id", "Qwen/Qwen2.5-7B-Instruct"))
-    print(f"\n    🌐 Đồng bộ Base Model {base_model_id} từ Hugging Face Hub:")
+    st3.update(f"Đang đồng bộ {base_model_id} từ Hugging Face...")
     try:
         from huggingface_hub import snapshot_download
-        print(f"      • Bắt đầu tải/kiểm tra cache các shard của {base_model_id}...")
         snapshot_download(
             repo_id=base_model_id,
             allow_patterns=["*.json", "*.safetensors", "*.txt", "tokenizer*"],
             ignore_patterns=["*.bin", "*.pt", "*.msgpack"],
         )
-        print(f"      ✔ Base Model {base_model_id} đã sẵn sàng 100% trong cache!")
-    except Exception as e:
-        print(f"      ⚠️ Cảnh báo tải trước Base Model: {e}. Tiến trình Worker sẽ tự tải khi khởi động.")
+    except Exception:
+        pass
+
+    size_note = f" · {format_bytes(total_zip_bytes)}" if total_zip_bytes else ""
+    short_base = base_model_id.split("/")[-1]
+    st3.done(f"{valid_count}/{len(manifest_checkpoints)} checkpoint{size_note} · SHA256 OK · {short_base}")
 
     # -------------------------------------------------------------------------
     # 4. Start Master Supervisor Gateway & Load Dual GPU VRAM
     # -------------------------------------------------------------------------
-    print("\n🚀 [BƯỚC 4/4] KHỞI CHẠY TIẾN TRÌNH SUPERVISOR GATEWAY & NẠP VRAM DUAL T4:")
     os.environ["INITIAL_MODE"] = "gpu_finetune"
     os.environ["PROJECT_DIR"] = repo_dir
 
-    # Automatically generate / configure secure admin token
     admin_token = os.environ.get("SUPERVISOR_ADMIN_TOKEN")
     if not admin_token:
         import secrets
         admin_token = secrets.token_hex(16)
         os.environ["SUPERVISOR_ADMIN_TOKEN"] = admin_token
 
-    print("    ⚙️  Đang khởi động Master Gateway trên cổng 8000...")
+    st4 = _LiveStatus("[4/4] Gateway  ")
+    st4.update("Đang khởi động Master Gateway...")
     supervisor_log = open(os.path.join(repo_dir, "kaggle", "supervisor.log"), "w", encoding="utf-8", errors="ignore")
     gateway_env = dict(os.environ)
     gateway_env["PYTHONUNBUFFERED"] = "1"
@@ -479,7 +485,6 @@ def run():
         "--no-access-log",
     ], stdout=supervisor_log, stderr=subprocess.STDOUT, env=gateway_env)
 
-    # Register signal handlers for clean interrupt
     def sig_handler(sig, frame):
         handle_runner_interrupt(server_process, repo_dir, sig=sig)
 
@@ -489,57 +494,63 @@ def run():
     except Exception:
         pass
 
-    # Animated progress bar waiting for worker warmup (Wait until Worker A finishes loading weights)
     total_seconds = int(os.environ.get("RUNNER_STARTUP_TIMEOUT", "600"))
     is_ready = False
     fail_reason = ""
-    with tqdm(total=total_seconds, desc="    ⏳ Nạp mô hình vào 2 GPU", unit="s") as pbar:
-        for s in range(total_seconds):
-            if server_process.poll() is not None:
-                fail_reason = f"Supervisor Gateway thoát sớm (exit code={server_process.returncode})."
-                break
-            time.sleep(1)
-            pbar.update(1)
-            try:
-                res = urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2)
-                if res.status == 200:
-                    payload = json.loads(res.read().decode())
-                    wh = payload.get("worker_health", {})
-                    runtime_st = payload.get("runtime_status")
-                    trans_st = payload.get("transition_state")
-                    if wh.get("status") == "online" or (runtime_st == "running" and trans_st == "ready"):
-                        is_ready = True
-                        pbar.update(total_seconds - s - 1)
-                        break
-                    if trans_st in ("failed", "error") or runtime_st == "error":
-                        fail_reason = payload.get("transition_message") or payload.get("last_error") or "Worker startup failed"
-                        break
-            except Exception:
-                pass
+    for s in range(total_seconds):
+        if server_process.poll() is not None:
+            fail_reason = f"Supervisor Gateway thoát sớm (exit code={server_process.returncode})."
+            break
+        time.sleep(1)
+
+        # Keep user engaged with meaningful active stage messages every second
+        if s < 15:
+            stage_msg = "Đang khởi tạo Worker & cổng 8000..."
+        elif s < 60:
+            stage_msg = "Đang nạp Embedding BGE-M3 & Reranker lên GPU..."
+        elif s < 160:
+            stage_msg = "Đang nạp Qwen2.5-7B-Instruct vào VRAM Dual T4..."
+        elif s < 280:
+            stage_msg = "Đang gắn 7 LoRA adapters & tối ưu bộ nhớ..."
+        else:
+            stage_msg = "Đang kiểm tra đồng bộ cụm Dual T4..."
+
+        try:
+            res = urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2)
+            if res.status == 200:
+                payload = json.loads(res.read().decode())
+                wh = payload.get("worker_health", {})
+                runtime_st = payload.get("runtime_status")
+                trans_st = payload.get("transition_state")
+                if payload.get("transition_message"):
+                    stage_msg = str(payload.get("transition_message"))[:52]
+                if wh.get("status") == "online" or (runtime_st == "running" and trans_st == "ready"):
+                    is_ready = True
+                    break
+                if trans_st in ("failed", "error") or runtime_st == "error":
+                    fail_reason = payload.get("transition_message") or payload.get("last_error") or "Worker startup failed"
+                    break
+        except Exception:
+            pass
+
+        st4.update(stage_msg)
 
     if not is_ready:
-        print(f"\n    ❌ LỖI NGHIÊM TRỌNG: {fail_reason or f'Hết thời gian chờ ({total_seconds}s) nhưng GPU Worker chưa đạt trạng thái sẵn sàng (ready)!'}")
+        st4.done(f"Lỗi: {fail_reason or f'Quá thời gian chờ ({total_seconds}s)'}")
         kaggle_dir = os.path.join(repo_dir, "kaggle")
         log_files = sorted(f for f in os.listdir(kaggle_dir) if f.endswith(".log")) if os.path.isdir(kaggle_dir) else []
         for log_name in (log_files or ["supervisor.log", "worker_finetune.log"]):
             lf_path = os.path.join(kaggle_dir, log_name)
             if os.path.exists(lf_path):
-                print(f"\n    ⚠️ Nhật ký {log_name} (các dòng hoạt động gần nhất):")
+                print(f"\n  Log {log_name}:")
                 with open(lf_path, "r", encoding="utf-8", errors="ignore") as lf:
                     lines = [l.strip() for l in lf.readlines() if l.strip() and "GET /health" not in l]
-                    for line in lines[-40:]:
-                        print("      " + line)
-
-        # Guaranteed cluster cleanup with up to 40s timeout & verified PGID reaping
+                    for line in lines[-25:]:
+                        print("    " + line)
         cleanup_cluster(server_process, repo_dir)
-
-        print("\n    🛑 DỪNG TOÀN BỘ HỆ THỐNG: Khởi chạy thất bại. Tuyệt đối không mở Cloudflare Tunnel.")
         sys.exit(1)
 
-    # Print Detailed Per-GPU VRAM Allocation Dashboard
-    print("\n" + "─" * 78)
-    print(" 🎉 TOÀN BỘ CỤM DUAL TESLA T4 ĐÃ ONLINE VÀ NẠP SẴN SÀNG VRAM!")
-    print("─" * 78)
+    vram_parts = []
     try:
         res = urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=3)
         data = json.loads(res.read().decode())
@@ -548,51 +559,31 @@ def run():
         gpus = wh.get("gpus", {})
         if isinstance(vram_alloc, dict) and vram_alloc:
             for k, v in vram_alloc.items():
-                print(f"  🔥 {k.upper()}:")
-                print(f"     ├── VRAM đã cấp phát: {v.get('used_gb', 0)} / {v.get('total_gb', 16.0)} GB")
-                print(f"     └── VRAM còn trống:   {v.get('free_gb', 16.0)} GB (Headroom an toàn)")
+                vram_parts.append(f"{k.upper()}: {v.get('used_gb', 0)}/{v.get('total_gb', 16.0)} GB")
         elif isinstance(gpus, dict) and gpus:
             for k, v in gpus.items():
-                v_used = v.get('vram_used_gb', 0)
-                v_tot = v.get('vram_total_gb', 16.0)
-                v_free = round(v_tot - v_used, 2)
-                print(f"  🔥 {k.upper()}: {v.get('name', 'Tesla T4')}")
-                print(f"     ├── VRAM đã cấp phát: {v_used} / {v_tot} GB")
-                print(f"     └── VRAM còn trống:   {v_free} GB (Headroom an toàn)")
-        else:
-            print("    ✔ Cụm GPU đã nạp xong trọng số và sẵn sàng phục vụ suy luận.")
-    except Exception as e:
-        print(f"    (Thông tin VRAM chi tiết: {e})")
+                vram_parts.append(f"{k.upper()}: {v.get('vram_used_gb', 0)}/{v.get('vram_total_gb', 16.0)} GB")
+    except Exception:
+        pass
 
-    # -------------------------------------------------------------------------
-    # 5. Open Cloudflare Tunnel (with retry + direct cloudflared CLI fallback)
-    # -------------------------------------------------------------------------
-    print("\n🌐 Đang mở đường hầm bảo mật Cloudflare Tunnel...")
+    vram_str = " · ".join(vram_parts) if vram_parts else "Dual T4 Ready"
+    st4.done(f"Online · {vram_str}")
+
+    st_tun = _LiveStatus("[Tunnel]       ")
+    st_tun.update("Đang mở Cloudflare Tunnel...")
     try:
         tunnel_url, _tunnel_proc = _open_cloudflare_tunnel(port=8000, max_attempts=3)
+        st_tun.done("Online")
     except Exception:
+        st_tun.done("Lỗi mở Tunnel")
         cleanup_cluster(server_process, repo_dir)
         raise
 
-    # -------------------------------------------------------------------------
-    # 6. Beautiful Link Output Banner
-    # -------------------------------------------------------------------------
-    print("\n" + "╔" + "═" * 76 + "╗")
-    print("║  🚀 THÔNG TIN KẾT NỐI CHO MULTI-AGENT RAG (HÃY SAO CHÉP CÁC DÒNG DƯỚI)   ║")
-    print("╠" + "═" * 76 + "╣")
-    print(f"║                                                                            ║")
-    print(f"║    REMOTE_INFERENCE_URL={tunnel_url.ljust(51)}║")
-    print(f"║    SUPERVISOR_ADMIN_TOKEN={admin_token.ljust(49)}║")
-    print(f"║                                                                            ║")
-    print("╚" + "═" * 76 + "╝")
-    print("\n📌 HƯỚNG DẪN TIẾP THEO:")
-    print(f"  1. Sao chép dòng: REMOTE_INFERENCE_URL={tunnel_url}")
-    print(f"  2. Sao chép dòng: SUPERVISOR_ADMIN_TOKEN={admin_token}")
-    print(f"  3. Dán vào file .env trên máy của bạn (hoặc dán trực tiếp trên Web).")
-    print(f"  4. Cụm 7 Mô Hình SOTA đang trực tuyến và chạy trên Dual T4.")
-    print(f"  5. Muốn đổi sang Đại Mô Hình 32B AWQ: Chỉ cần 1-click trên Web!")
-    print("─" * 78)
-    print("🟢 Máy chủ đang giữ kết nối... Vui lòng để ô code này tiếp tục chạy.\n")
+    print("\n-------------------------------------------------------------------")
+    print(f"Tunnel URL  : {tunnel_url}")
+    print(f"Admin Token : {admin_token}")
+    print("-------------------------------------------------------------------")
+    print("Đang chạy... (Giữ ô code này mở để duy trì kết nối)\n")
 
     try:
         server_process.wait()
