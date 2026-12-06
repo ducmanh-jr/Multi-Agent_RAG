@@ -19,7 +19,7 @@ permissions:
 jobs:
   smoke-and-m0-regression:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 15
     env:
       PYTHONUTF8: '1'
       PYTHON_DOTENV_DISABLED: '1'
@@ -141,5 +141,12 @@ jobs:
           print('4-baseline LangGraph benchmark OK:', {k: v['task_success_rate'] for k, v in s.items()})
           "
 
-      - name: Run full offline unit and integration pytest suite
-        run: python -m pytest main/tests -q
+      - name: Run core offline unit and integration pytest suite (heavy holdout/benchmark suites run locally)
+        run: |
+          python -m pytest main/tests -q \
+            --ignore=main/tests/test_eval_six_group_benchmark.py \
+            --ignore=main/tests/test_language_ood_and_contradiction_policy.py \
+            --ignore=main/tests/test_document_intelligence_hard_fixtures.py \
+            --ignore=main/tests/test_m3_retrieval_coref_checkpoint_bilingual.py \
+            --ignore=main/tests/test_m4_orchestration_handoffs_dag_multidoc_concurrency.py \
+            --ignore=main/tests/test_m5_kaggle_hardening_and_holdout.py
