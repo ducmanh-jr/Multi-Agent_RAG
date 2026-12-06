@@ -14,13 +14,13 @@ Mối liên kết giữa thao tác của người dùng trên trình duyệt và
 
 ```mermaid
 flowchart TD
-    USER["Người dùng trên Web UI (SPA)"] --> SB["Sidebar: Phiên Chat & Multi-PDF Select"]
-    USER --> POP["Agent Popover (2 Tab): Mode / Tunnel URL / Quota"]
-    USER --> INPUT["Ô nhập liệu + Lệnh Slash (/tom-tat, /so-sanh...) + Phím tắt"]
+    USER["Người dùng trên Web UI (SPA)"] --> SB["Sidebar: Phiên Chat và Multi-PDF Select"]
+    USER --> POP["Agent Popover (2 Tab): Mode, Tunnel URL, Quota"]
+    USER --> INPUT["Ô nhập liệu + Lệnh Slash (/tom-tat, /so-sanh) + Phím tắt"]
     INPUT -->|"POST /api/research/stream"| API["FastAPI Backend"]
-    API -->|Trạng thái từng node| TRAIN["Thanh tiến trình 3-Dots Sliding Train"]
-    API -->|Kết quả hoàn chỉnh| WS["Workspace: KaTeX + Figure Card + Nguồn trích dẫn"]
-    WS -->|Toggle Clean View| CLEAN["stripCitationsForCleanView()"]
+    API -->|"Trạng thái từng node"| TRAIN["Thanh tiến trình 3-Dots Sliding Train"]
+    API -->|"Kết quả hoàn chỉnh"| WS["Workspace: KaTeX + Figure Card + Nguồn trích dẫn"]
+    WS -->|"Toggle Clean View"| CLEAN["stripCitationsForCleanView()"]
 ```
 
 Các tính năng tương tác trọng yếu được thiết kế nhằm hỗ trợ tối đa cho người nghiên cứu và công tác kiểm thử:

@@ -9,7 +9,7 @@
 
 Việc xây dựng một hệ thống đa tác tử thực sự chuyên sâu đặt ra một nghịch lý rõ rệt về tài nguyên: nếu mỗi tác tử (định tuyến, đọc bố cục, tóm tắt, phê bình, kiểm chứng, biên tập, nhúng và tái xếp hạng) đều sử dụng một mô hình 7 tỷ tham số độc lập ở độ chính xác FP16, tổng dung lượng VRAM cần thiết sẽ tiệm cận 100 GB — vượt xa giới hạn thực tế của hạ tầng **Kaggle Dual NVIDIA Tesla T4** (2 GPU, mỗi GPU 15 GB khả dụng).
 
-Để biến ý tưởng "một hội đồng tác tử chuyên biệt" thành hiện thực trên phần cứng phổ thông, luận án áp dụng đồng thời ba giải pháp kỹ thuật:
+Để biến ý tưởng "một hệ thống đa tác tử chuyên biệt" thành hiện thực trên phần cứng phổ thông, dự án áp dụng đồng thời ba giải pháp kỹ thuật:
 1. **Chia sẻ một mô hình nền lượng tử hóa 4-bit NF4:** Toàn bộ bốn vai trò sinh ngôn ngữ (`Router`, `Summarizer Generator`, `Summarizer Critic`, `Writer`) cùng chia sẻ duy nhất một mô hình nền `Qwen/Qwen2.5-7B-Instruct` nạp bằng `BitsAndBytes` 4-bit NF4, kết hợp cơ chế chú ý hiệu quả bộ nhớ `sdpa` (`attn_implementation="sdpa"`) phù hợp với kiến trúc Turing (`sm_75`) của Tesla T4.
 2. **Multi-LoRA / rsLoRA Hot-Swap:** Thay vì nhân bản mô hình gốc, mỗi tác tử chỉ là một bộ adapter **LoRA / Rank-Stabilized LoRA (`use_rslora=True`)** gọn nhẹ được hoán đổi động trên cùng xương sống 7B.
 3. **Phân bổ bất đối xứng trên hai GPU (`max_memory_per_gpu="14.0GiB"`):** Khi triển khai suy luận (`load_hf_dual_gpu_cluster` trong [finetune_server.py](file:///c:/Users/Admin/.ng/.m/.Multi-Agent_RAG/kaggle/workers/finetune_server.py#L379)), `GPU_0` gánh mô hình nền 7B 4-bit cùng các adapter LoRA (`11.62 / 15.0 GB`), trong khi `GPU_1` đảm nhận các mô hình encoder/NLI/bố cục nhẹ hơn (`1.18 / 15.0 GB`). Nhờ đó, toàn bộ cụm 7 mô hình vận hành ổn định trong tổng mức tiêu thụ chỉ `12.80 / 30.0 GB` VRAM.
@@ -41,18 +41,18 @@ Tổng thể quy trình huấn luyện từ mô hình nền, các mô hình chuy
 flowchart TD
     BASE["Base LLM: Qwen/Qwen2.5-7B-Instruct (4-bit NF4 + SDPA + NEFTune 5.0)"]
     BASE --> A1["01_agent1_router: SFT + rsLoRA (r=64, max_seq=2048)"]
-    BASE --> A3G["03_agent3_summarizer Generator: SFT -> DPO (dpo_beta=0.1, max_seq=1536)"]
+    BASE --> A3G["03_agent3_summarizer Generator: SFT then DPO (dpo_beta=0.1, max_seq=1536)"]
     BASE --> A3C["03_agent3_summarizer Critic: critic_sft đối nghịch (r=32, max_seq=1536)"]
-    BASE --> A5["05_agent5_writer: SFT -> RPO/DPO (rpo_alpha=0.1, dpo_beta=0.1, max_seq=1536)"]
+    BASE --> A5["05_agent5_writer: SFT then RPO/DPO (rpo_alpha=0.1, dpo_beta=0.1, max_seq=1536)"]
 
     SPEC["Các Mô hình Chuyên biệt Độc lập"]
     SPEC --> A2["02_agent2_reader: LayoutLMv3 trên DocLayNet 11 nhãn (max_seq=512)"]
-    SPEC --> A4["04_agent4_factchecker: BAAI/bge-reranker-v2-m3 NLI 3 lớp (class_weights=[1.0,1.35,1.15], label_smoothing=0.05)"]
+    SPEC --> A4["04_agent4_factchecker: BAAI/bge-reranker-v2-m3 NLI 3 lớp (class_weights 1.0/1.35/1.15, label_smoothing=0.05)"]
     SPEC --> A6["06_embed_bge_m3: BAAI/bge-m3 + CachedMultipleNegativesRankingLoss (MRR@10 / Recall@10)"]
     SPEC --> A7["07_reranker_bge_large: BAAI/bge-reranker-v2-m3 + MarginRankingLoss (nDCG@10)"]
 
     R2["Training Round 2: retrain_lora_t4x2.py"]
-    FILT["Lọc dữ liệu: looks_vietnamese & validate_response_quality"] --> R2
+    FILT["Lọc dữ liệu: looks_vietnamese và validate_response_quality"] --> R2
     R2 -->|"SFTConfig + DPOConfig (rpo_alpha=0.1, ref_model=None)"| A3G
     R2 -->|"SFTConfig + DPOConfig (rpo_alpha=0.1, ref_model=None)"| A5
 ```
@@ -97,20 +97,20 @@ Toàn bộ cụm dịch vụ trên Kaggle được khởi chạy tự động qu
 
 ```mermaid
 sequenceDiagram
-    participant Client as Local Backend (main/)
-    participant CF as Cloudflare Tunnel (trycloudflare.com)
-    participant GW as Supervisor Gateway (:8000)
+    participant Client as Local Backend (main)
+    participant CF as Cloudflare Tunnel
+    participant GW as Supervisor Gateway (8000)
     participant WM as WorkerManager
     participant W as Worker (gpu_finetune / gpu_max)
 
     Client->>CF: POST /api/summarize/generator (Bearer Token)
     CF->>GW: Forward request
-    GW->>GW: verify_inference_auth() & check_inference_rate_limit()
-    GW->>W: proxy_all() -> Worker local port
-    W-->>GW: JSON Response (Adapter: generator)
+    GW->>GW: verify_inference_auth() và check_inference_rate_limit()
+    GW->>W: proxy_all() tới Worker local port
+    W-->>GW: JSON Response (Adapter generator)
     GW-->>Client: JSON Response
 
-    Note over Client,W: Khi chuyển chế độ giữa gpu_finetune và gpu_max:
+    Note over Client,W: Khi chuyển chế độ giữa gpu_finetune và gpu_max
     Client->>GW: POST /api/admin/switch_mode (X-Admin-Token)
     GW->>WM: Switch mode
     WM->>W: kill_process_group() + GPUVRAMProbe (giải phóng VRAM)

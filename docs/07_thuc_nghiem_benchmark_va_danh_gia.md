@@ -44,7 +44,7 @@ Bộ 4 truy vấn chuẩn (`B1`–`B4`) được thiết kế để thử thách
 ```mermaid
 xychart-beta
     title "Độ trễ Phản hồi trên 4 Truy vấn Chuẩn B1-B4 (giây)"
-    x-axis ["B1 (Vaswani)", "B2 (NGINX)", "B3 (Multi-Doc)", "B4 (Trang 0)"]
+    x-axis ["B1 Vaswani", "B2 NGINX", "B3 Multi-Doc", "B4 Trang 0"]
     y-axis "Thời gian (s)" 0 --> 40
     bar [1.1, 0.7, 1.6, 0.7]
     bar [5.4, 6.7, 5.3, 7.3]

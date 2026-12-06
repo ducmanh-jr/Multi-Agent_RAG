@@ -17,35 +17,35 @@ Trong các thiết kế RAG cổ điển, luồng xử lý thường đi theo m�
 
 ```mermaid
 flowchart TD
-    START([START]) --> ORCH[orchestrator_router]
+    N_START(["Bắt đầu"]) --> ORCH["orchestrator_router"]
 
-    ORCH -->|CHAT / GENERAL_QA| DIRECT[direct_assistant_node]
-    ORCH -->|TOOL_TASK| TASK[task_execution_node]
-    ORCH -->|REJECT / CLARIFY| TMPL[template_response_node]
-    ORCH -->|Need external/new source| SCOUT[scout_node]
-    ORCH -->|LOCAL_PDF / Selected PDFs| RET[retrieval_node]
+    ORCH -->|"CHAT / GENERAL_QA"| DIRECT["direct_assistant_node"]
+    ORCH -->|"TOOL_TASK"| TASK["task_execution_node"]
+    ORCH -->|"REJECT / CLARIFY"| TMPL["template_response_node"]
+    ORCH -->|"Need external or new source"| SCOUT["scout_node"]
+    ORCH -->|"LOCAL_PDF / Selected PDFs"| RET["retrieval_node"]
 
-    DIRECT --> END_NODE([END])
-    TASK --> END_NODE
-    TMPL --> END_NODE
+    DIRECT --> N_END(["Kết thúc"])
+    TASK --> N_END
+    TMPL --> N_END
 
-    SCOUT -->|Found valid source| RET
-    SCOUT -->|REJECT / CLARIFY / Error| TMPL
+    SCOUT -->|"Found valid source"| RET
+    SCOUT -->|"REJECT / CLARIFY / Error"| TMPL
 
-    RET --> READ[reader_node]
-    READ --> SUM[summarizer_node]
+    RET --> READ["reader_node"]
+    READ --> SUM["summarizer_node"]
 
-    SUM -->|Pass Tier 1| FC[fact_checker_node]
-    SUM -->|Missing evidence & retries left| RETRY[retry_loop_node]
-    SUM -->|VERIFICATION_FAILED / Max retries| ESC[escalation_node]
+    SUM -->|"Pass Tier 1"| FC["fact_checker_node"]
+    SUM -->|"Missing evidence + retries left"| RETRY["retry_loop_node"]
+    SUM -->|"VERIFICATION_FAILED / Max retries"| ESC["escalation_node"]
 
-    FC -->|Pass Tier 2| WRITER[writer_node]
-    FC -->|Not enough info & retries left| RETRY
-    FC -->|Max retries / Failed| ESC
+    FC -->|"Pass Tier 2"| WRITER["writer_node"]
+    FC -->|"Not enough info + retries left"| RETRY
+    FC -->|"Max retries / Failed"| ESC
 
     RETRY --> RET
-    WRITER --> END_NODE
-    ESC --> END_NODE
+    WRITER --> N_END
+    ESC --> N_END
 ```
 
 Nhìn vào sơ đồ trên, có thể chia 12 nút thành ba nhóm chức năng rõ rệt:
@@ -94,16 +94,16 @@ sequenceDiagram
     participant ESC as escalation_node
 
     SUM->>SUM: Inner Critic kiểm tra bằng chứng
-    alt Thiếu bằng chứng & còn lượt retry
+    alt Thiếu bằng chứng và còn lượt retry
         SUM->>RETRY: route_after_summarizer()
-        RETRY->>RETRY: build_attempt_reset_state() (giữ seen_chunks)
+        RETRY->>RETRY: build_attempt_reset_state() giữ seen_chunks
         RETRY->>SUP: build_gap_requeries()
         SUP-->>RET: Truy vấn bù thiếu mới
-    else Lỗi kiểm chứng (VERIFICATION_FAILED)
-        SUM->>ESC: route_after_summarizer() -> Fail-Closed
+    else Lỗi kiểm chứng VERIFICATION_FAILED
+        SUM->>ESC: route_after_summarizer() tới Fail-Closed
     else Đạt Tier 1
         SUM->>FC: Kiểm chứng từng AtomicClaim
-        alt Chưa đủ bằng chứng & còn lượt retry
+        alt Chưa đủ bằng chứng và còn lượt retry
             FC->>RETRY: route_after_fact_check()
             RETRY->>RET: Thử lại với truy vấn mới
         else Hết lượt retry

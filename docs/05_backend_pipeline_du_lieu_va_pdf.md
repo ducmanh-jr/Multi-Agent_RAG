@@ -74,7 +74,7 @@ erDiagram
     }
 ```
 
-Thiết kế lược đồ này phục vụ đồng thời ba mục tiêu: thứ nhất, bảng `documents` tự động đồng bộ với thư mục upload (`sync_uploads_to_db`); thứ hai, bảng `chat_sessions` và `research_runs` lưu trọn vẹn cả câu trả lời (`final_report`) lẫn dữ liệu kiểm chứng (`verified_claims`, `rejected_claims`, `evidence_spans`, `reasoning_trace`) giúp người dùng hoặc hội đồng có thể kiểm toán lại bất kỳ phiên chạy nào; thứ ba, hai bảng `llm_cache` và `api_usage_logs` hỗ trợ tái sử dụng phản hồi theo `prompt_hash` và kiểm soát hạn mức gọi API đám mây.
+Thiết kế lược đồ này phục vụ đồng thời ba mục tiêu: thứ nhất, bảng `documents` tự động đồng bộ với thư mục upload (`sync_uploads_to_db`); thứ hai, bảng `chat_sessions` và `research_runs` lưu trọn vẹn cả câu trả lời (`final_report`) lẫn dữ liệu kiểm chứng (`verified_claims`, `rejected_claims`, `evidence_spans`, `reasoning_trace`) giúp người dùng hoặc nhóm đánh giá kỹ thuật có thể kiểm toán lại bất kỳ phiên chạy nào; thứ ba, hai bảng `llm_cache` và `api_usage_logs` hỗ trợ tái sử dụng phản hồi theo `prompt_hash` và kiểm soát hạn mức gọi API đám mây.
 
 ---
 
@@ -85,10 +85,12 @@ Vòng đời của một tài liệu PDF kể từ khi được nạp vào hệ 
 ```mermaid
 flowchart LR
     PDF["Tệp PDF đầu vào"] --> PARSE["load_or_parse_selected_pdf()"]
-    PARSE -->|Có text layer| TEXT["Trích xuất văn bản theo trang"]
-    PARSE -->|Trang ảnh scan| OCR["_ocr_scanned_pages_cached() (RapidOCR)"]
-    PARSE -->|Chứa biểu đồ / công thức| FIG["read_figure() & extract_page_latex_equations()"]
-    TEXT & OCR & FIG --> SU["Chuẩn hóa SourceUnit (hash + page_no)"]
+    PARSE -->|"Có text layer"| TEXT["Trích xuất văn bản theo trang"]
+    PARSE -->|"Trang ảnh scan"| OCR["_ocr_scanned_pages_cached() (RapidOCR)"]
+    PARSE -->|"Chứa biểu đồ / công thức"| FIG["read_figure() & extract_page_latex_equations()"]
+    TEXT --> SU["Chuẩn hóa SourceUnit (hash + page_no)"]
+    OCR --> SU
+    FIG --> SU
     SU --> AUDIT["audit_claim_citations() & write_with_citation_audit()"]
     AUDIT --> OUT["Báo cáo cuối cùng (Verified Citations + KaTeX)"]
 ```

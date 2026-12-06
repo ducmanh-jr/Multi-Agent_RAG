@@ -41,13 +41,13 @@ Xét trên bình diện toàn hệ thống, **Multi-Agent RAG** được tổ ch
 
 ```mermaid
 flowchart LR
-    UI["Web UI Monochrome (SPA + KaTeX)"] <-->|REST & SSE| API["Backend FastAPI + SQLite (workspace.db)"]
+    UI["Web UI Monochrome (SPA + KaTeX)"] <-->|"REST & SSE"| API["Backend FastAPI + SQLite (workspace.db)"]
     API --> GRAPH["LangGraph StateGraph (12 Nodes + Supervisor)"]
     GRAPH --> GW["ModelGateway (6 Execution Modes)"]
-    GW -->|cpu_min / cpu_max| CPU["Local CPU Pipeline (PDF/OCR/BM25)"]
-    GW -->|gemini| GEM["Google Gemini Cloud API"]
-    GW -->|gpu_finetune / gpu_max| CF["Cloudflare Tunnel -> Kaggle Dual T4 (7 Models / 32B-AWQ)"]
-    GW -->|hybrid| HYB["Chuỗi ưu tiên: gpu_finetune -> gpu_max -> cpu_max"]
+    GW -->|"cpu_min / cpu_max"| CPU["Local CPU Pipeline (PDF, OCR, BM25)"]
+    GW -->|"gemini"| GEM["Google Gemini Cloud API"]
+    GW -->|"gpu_finetune / gpu_max"| CF["Cloudflare Tunnel to Kaggle Dual T4 (7 Models / 32B-AWQ)"]
+    GW -->|"hybrid"| HYB["Hybrid Chain: gpu_finetune, gpu_max, cpu_max"]
 ```
 
 Trong kiến trúc này, mỗi phân hệ đảm nhận một trách nhiệm chuyên biệt nhưng gắn kết chặt chẽ với nhau:

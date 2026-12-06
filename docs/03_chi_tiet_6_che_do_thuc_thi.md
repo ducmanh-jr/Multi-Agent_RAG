@@ -10,13 +10,13 @@ Trong thực tế triển khai các ứng dụng AI đa mô hình, một lỗi t
 flowchart TD
     IN["Yêu cầu thực thi từ Agent"] --> VAL["validate_execution_mode(mode)"]
     VAL --> GATE{"mode == gemini?"}
-    GATE -->|Có| ALLOW["GEMINI_ALLOWED_MODES: Cho phép Gemini API"]
-    GATE -->|Không| NON["NON_GEMINI_MODES: Chặn tuyệt đối Gemini (ProviderPolicyError)"]
+    GATE -->|"Có"| ALLOW["GEMINI_ALLOWED_MODES: Cho phép Gemini API"]
+    GATE -->|"Không"| NON["NON_GEMINI_MODES: Chặn tuyệt đối Gemini (ProviderPolicyError)"]
     NON --> SPLIT{"Phân nhánh chế độ cục bộ / Kaggle"}
-    SPLIT -->|cpu_min / cpu_max| CPU["Local CPU Inference"]
-    SPLIT -->|gpu_finetune| FN["Kaggle 7-Model Multi-LoRA"]
-    SPLIT -->|gpu_max| MAX["Kaggle Qwen2.5-32B-AWQ"]
-    SPLIT -->|hybrid| HYB["get_hybrid_backend_chain(): gpu_finetune -> gpu_max -> cpu_max"]
+    SPLIT -->|"cpu_min / cpu_max"| CPU["Local CPU Inference"]
+    SPLIT -->|"gpu_finetune"| FN["Kaggle 7-Model Multi-LoRA"]
+    SPLIT -->|"gpu_max"| MAX["Kaggle Qwen2.5-32B-AWQ"]
+    SPLIT -->|"hybrid"| HYB["Hybrid Chain: gpu_finetune, gpu_max, cpu_max"]
 ```
 
 Nguyên tắc bất biến của `ModelGateway` được thực thi ở cấp độ mã nguồn: chỉ duy nhất chế độ `gemini` (`GEMINI_ALLOWED_MODES`) được phép giao tiếp với Google Gemini API thông qua kiểm tra `assert_provider_allowed` và `is_gemini_allowed`. Mọi chế độ còn lại đều nằm trong `NON_GEMINI_MODES`; nếu bất kỳ thành phần nào cố tình gọi Gemini khi đang ở chế độ khác, hệ thống lập tức chặn đứng bằng ngoại lệ `ProviderPolicyError`. Nhờ vậy, tính cô lập về dữ liệu và tính minh bạch trong đánh giá thực nghiệm luôn được bảo toàn.
@@ -44,11 +44,11 @@ Khác với năm chế độ đơn lẻ, chế độ `hybrid` được thiết k
 
 ```mermaid
 flowchart LR
-    REQ[Yêu cầu từ Agent Node] --> CHECK_FN{gpu_finetune online?}
-    CHECK_FN -->|Có| USE_FN[Dùng gpu_finetune]
-    CHECK_FN -->|Không| CHECK_STAGE{stage là summarizer / fact_checker / general?}
-    CHECK_STAGE -->|Có & gpu_max online| USE_MAX[Dùng gpu_max 32B-AWQ]
-    CHECK_STAGE -->|Không hoặc gpu_max offline| USE_CPU[Dùng cpu_max Local]
+    REQ["Yêu cầu từ Agent Node"] --> CHECK_FN{"gpu_finetune online?"}
+    CHECK_FN -->|"Có"| USE_FN["Dùng gpu_finetune"]
+    CHECK_FN -->|"Không"| CHECK_STAGE{"stage là summarizer, fact_checker hoặc general?"}
+    CHECK_STAGE -->|"Có và gpu_max online"| USE_MAX["Dùng gpu_max 32B-AWQ"]
+    CHECK_STAGE -->|"Không hoặc gpu_max offline"| USE_CPU["Dùng cpu_max Local"]
 ```
 
 Cách sắp xếp chuỗi ưu tiên này xuất phát từ hai cân nhắc kỹ thuật: đầu tiên, khi `gpu_finetune` đang trực tuyến, các adapter LoRA chuyên biệt cho từng tác tử thường cho kết quả bám sát định dạng trích dẫn của hệ thống nhất nên được xếp ở vị trí số một. Thứ hai, nếu `gpu_finetune` tạm ngưng nhưng `gpu_max` (vLLM 32B) đang sẵn sàng, hệ thống chỉ chuyển các tác vụ suy luận ngôn ngữ nặng (`summarizer`, `fact_checker`, `general`) sang `gpu_max`, còn `cpu_max` luôn đóng vai trò chốt chặn cuối cùng (`chain.append("cpu_max")`) để bảo đảm dịch vụ không bao giờ bị treo khi tunnel Kaggle gián đoạn.
