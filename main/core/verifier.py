@@ -2351,6 +2351,92 @@ def _local_check(claim: dict[str, Any], units: list[dict[str, Any]]) -> dict[str
                 detail = ", ".join(b_miss or b_miss_ents)
                 return _result(claim, "CONTRADICT", "Không khớp thực thể–số liệu trong cùng đoạn nguồn: " + detail)
 
+    # 5.5. High-precision grounded paraphrase certification (deterministic fallback when neural NLI
+    # is unavailable, e.g. Hybrid mode on CPU laptop): only certifies a single bound unit that
+    # ALREADY passed negation/polarity, math/domain, table-cell, numeric/date, and entity-value
+    # guards AND exhibits high content-token containment without introducing unseen entities.
+    _PARAPHRASE_STOPWORDS = frozenset({
+        "the", "and", "for", "with", "that", "this", "from", "were", "was", "are", "been",
+        "have", "has", "had", "into", "than", "also", "such", "their", "these", "those",
+        "của", "và", "các", "là", "trong", "cho", "với", "được", "một", "những", "này",
+        "khi", "theo", "trên", "tại", "đến", "cũng", "như", "tuy", "nhiên", "nhưng", "về",
+        "để", "hay", "hoặc", "giữa", "hiện", "thể", "chung", "đạt", "mức", "độ", "thang",
+        "điểm", "người", "bệnh", "sàng", "lọc", "chẩn", "đoán",
+    })
+
+    def _content_tokens(s: str) -> list[str]:
+        norm = _normalized_quote(s)
+        toks = re.findall(r"[0-9a-zà-ỹ]+", norm, re.IGNORECASE)
+        return [t for t in toks if len(t) >= 2 and t not in _PARAPHRASE_STOPWORDS]
+
+    claim_toks = _content_tokens(text)
+    claim_tok_set = set(claim_toks)
+    claim_nums = extract_numbers_and_years(text)
+    claim_bigrams = set(zip(claim_toks, claim_toks[1:])) if len(claim_toks) >= 2 else set()
+    # Require explicit uppercase acronyms/proper entities in claim (len >= 3) to appear in candidate unit
+    # unless introduced as an inline acronym whose expansion is already in the unit (e.g. "Aphasia Rapid Test (ART)").
+    inline_acronyms = {
+        m.group(1)
+        for m in re.finditer(r"\(([A-Z][A-Z0-9-]{1,8})\)", text)
+    }
+    strict_acronyms = {
+        tok
+        for tok in re.findall(r"\b[A-Z][A-Z0-9-]{2,}\b", text)
+        if tok not in inline_acronyms
+    }
+
+    cand_pool = bound_units if bound_ids else units
+    best_para_unit: Optional[dict[str, Any]] = None
+    best_para_score = 0.0
+    if len(claim_tok_set) >= 3 and cand_pool:
+        for u in cand_pool:
+            u_txt = str(u.get("text") or u.get("content") or "")
+            if not u_txt.strip():
+                continue
+            # Single-unit strict safety re-check
+            u_sem_ok, _, _ = check_sentence_entailment_guards(text, u_txt)
+            if not u_sem_ok:
+                continue
+            u_math_ok, _ = check_math_and_domain_consistency(text, u_txt)
+            if not u_math_ok:
+                continue
+            u_num_ok, u_date_ok, _ = check_numerical_and_date_consistency(text, u_txt)
+            if not u_num_ok or not u_date_ok:
+                continue
+            u_ent_ok, _ = check_entity_value_binding(text, u_txt)
+            if not u_ent_ok:
+                continue
+            if strict_acronyms:
+                u_upper_toks = set(re.findall(r"\b[A-Z][A-Z0-9-]{2,}\b", u_txt))
+                if not strict_acronyms.issubset(u_upper_toks):
+                    continue
+
+            u_toks = _content_tokens(u_txt)
+            u_tok_set = set(u_toks)
+            if not u_tok_set:
+                continue
+            overlap_cnt = len(claim_tok_set & u_tok_set)
+            containment = overlap_cnt / len(claim_tok_set)
+            u_bigrams = set(zip(u_toks, u_toks[1:])) if len(u_toks) >= 2 else set()
+            bigram_overlap = (len(claim_bigrams & u_bigrams) / len(claim_bigrams)) if claim_bigrams else 0.0
+
+            if claim_nums:
+                passed = (containment >= 0.62 and overlap_cnt >= 3)
+            else:
+                passed = (containment >= 0.72 and overlap_cnt >= 5 and bigram_overlap >= 0.45)
+
+            if passed and containment > best_para_score:
+                best_para_score = containment
+                best_para_unit = u
+
+    if best_para_unit is not None:
+        return _result(
+            claim,
+            "SUPPORT",
+            "Đã đối chiếu nhất quán số liệu, thực thể và ngữ nghĩa với đoạn nguồn.",
+            best_para_unit,
+        )
+
     return _result(claim, "NOT_ENOUGH_INFO", "Chưa có bằng chứng trực tiếp cho phát biểu này.")
 
 
