@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import inspect
 import os
+import re
 import time
 import uuid
 from contextlib import aclosing
@@ -338,6 +339,32 @@ def _match_source_catalog_id(raw_doc: Any, sources: list[dict[str, Any]]) -> str
     return sources[0]["id"] if len(sources) == 1 else None
 
 
+_LIVE_RUNNING_HEADER_RE = re.compile(
+    r"^\s*(?:"
+    r"TẠ\s*P\s*CHÍ[^\n]{0,80}(?:\n+|\s{2,})|"
+    r"TẠP\s+CHÍ\s+(?:NGHIÊN\s+CỨU\s+Y\s+HỌC|KHOA\s+HỌC[^\n]{0,60})(?:\n+|\s+)|"
+    r"TCNCYH\s+\d+[^\n]{0,40}(?:\n+|\s+)|"
+    r"Published\s+as\s+a\s+conference\s+paper[^\n]{0,80}(?:\n+|\s+)|"
+    r"Preprint\.?\s+Under\s+review\.?(?:\n+|\s+)|"
+    r"arXiv:\d{4}\.\d+(?:v\d+)?(?:\s*\[[^\]]+\])?(?:\s+\d{1,2}\s+\w+\s+\d{4})?(?:\n+|\s+)|"
+    r"Proceedings\s+of\s+the\s+[^\n]{0,90}(?:\n+|\s{2,})|"
+    r"IEEE\s+TRANSACTIONS\s+ON\s+[^\n]{0,90}(?:\n+|\s{2,})|"
+    r"(?:ISSN|DOI)\s*[:.]\s*\S+(?:\n+|\s+)"
+    r")+",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_live_quote(raw_text: Any, *, max_chars: int = 240) -> str:
+    txt = str(raw_text or "").strip()
+    if not txt:
+        return ""
+    stripped = _LIVE_RUNNING_HEADER_RE.sub("", txt).strip()
+    if len(stripped) >= 24:
+        txt = stripped
+    return " ".join(txt.split())[:max_chars]
+
+
 def _extract_live_pdf_targets(
     state: dict[str, Any],
     output: dict[str, Any],
@@ -370,7 +397,8 @@ def _extract_live_pdf_targets(
             continue
         if page < 1:
             continue
-        quote = " ".join(str(item.get("quote") or item.get("text") or item.get("content") or "").split())[:200]
+        raw_q = item.get("quote") or item.get("text") or item.get("content") or ""
+        quote = _sanitize_live_quote(raw_q, max_chars=320 if is_cited else 240)
         doc_ref = item.get("source_path") or item.get("doc_id") or item.get("document_id") or item.get("title") or ""
         cat_id = _match_source_catalog_id(doc_ref, sources)
         sig = (page, str(cat_id or doc_ref), quote[:48])
@@ -383,7 +411,11 @@ def _extract_live_pdf_targets(
             try:
                 nums = [round(float(raw_bbox[i]), 2) for i in range(4)]
                 if nums[2] > nums[0] and nums[3] > nums[1]:
-                    bbox = nums
+                    h = nums[3] - nums[1]
+                    is_norm = max(abs(v) for v in nums) <= 1.5
+                    # Reject giant full-page chunk bboxes so frontend never paints an entire page!
+                    if (is_norm and h <= 0.36) or (not is_norm and h <= 300.0):
+                        bbox = nums
             except (TypeError, ValueError):
                 bbox = None
         targets.append({
