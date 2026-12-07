@@ -42,11 +42,26 @@ from utils.bilingual import expand_bilingual_tokens
 from utils.logger import logger
 
 
-def extract_searchable_figure_chunks(pdf_paths: Iterable[str | None]) -> list[dict[str, Any]]:
+_FIGURE_CHUNKS_LOCK = threading.RLock()
+_FIGURE_CHUNKS_CACHE: OrderedDict[tuple[Any, ...], list[dict[str, Any]]] = OrderedDict()
+
+
+def clear_figure_chunks_cache() -> None:
+    with _FIGURE_CHUNKS_LOCK:
+        _FIGURE_CHUNKS_CACHE.clear()
+
+
+def extract_searchable_figure_chunks(
+    pdf_paths: Iterable[str | None],
+    *,
+    already_ocr_pages: dict[str, set[int]] | None = None,
+) -> list[dict[str, Any]]:
     """
     Indexes PDF figures that carry meaningful captions or embedded axis/legend labels
     as searchable retrieval units (unit_type='figure') so data questions can locate
     relevant charts/diagrams even without explicitly naming 'Figure X'.
+    Skips redundant full-page scan OCR for pages already OCR-indexed by `load_or_parse_selected_pdf`,
+    and caches per-file outputs so follow-up retrieval rounds run in 0ms.
     """
     chunks: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
@@ -54,44 +69,83 @@ def extract_searchable_figure_chunks(pdf_paths: Iterable[str | None]) -> list[di
         path = str(raw_path)
         if not path.lower().endswith(".pdf") or not os.path.isfile(path):
             continue
+        c_path = canonical_doc_path(path)
+        skip_pages = frozenset((already_ocr_pages or {}).get(c_path, ()))
+        try:
+            st = os.stat(path)
+            fig_cache_key: tuple[Any, ...] | None = (
+                c_path,
+                int(st.st_mtime_ns),
+                int(st.st_size),
+                id(extract_pdf_figures),
+                skip_pages,
+            )
+        except OSError:
+            fig_cache_key = None
+
+        if fig_cache_key is not None:
+            with _FIGURE_CHUNKS_LOCK:
+                cached_list = _FIGURE_CHUNKS_CACHE.get(fig_cache_key)
+                if cached_list is not None:
+                    _FIGURE_CHUNKS_CACHE.move_to_end(fig_cache_key)
+                    for item in cached_list:
+                        cid_c = item.get("id")
+                        if cid_c not in seen_ids:
+                            seen_ids.add(cid_c)
+                            chunks.append(dict(item))
+                    continue
+
         try:
             figures = extract_pdf_figures(path)
         except Exception as exc:
             logger.debug("[SemanticPipeline] Skipping figure indexing for %s: %s", path, exc)
             continue
-        for fig in figures:
-            caption = (fig.get("caption") or "").strip()
-            embedded = (fig.get("embedded_text") or "").strip()
-            ocr_text = ""
-            if fig.get("kind") == "scan" and not embedded:
-                try:
-                    import fitz
-                    from core.pdf_ingest import compute_file_sha256, ocr_pdf_page_if_needed
 
-                    sha = compute_file_sha256(path)
-                    with fitz.open(path) as doc:
-                        p_idx = int(fig["page_no"]) - 1
-                        if 0 <= p_idx < len(doc):
-                            ocr_res = ocr_pdf_page_if_needed(doc[p_idx], doc_sha256=sha, page_no=int(fig["page_no"]))
-                            ocr_text = str(ocr_res.get("text") or "").strip()
-                except Exception:
-                    ocr_text = ""
-            combined = " ".join(part for part in (caption, embedded, ocr_text) if part).strip()
-            if len(combined) < 8:
-                continue
-            fid = fig["figure_id"]
-            cid = f"{fid}:caption" if caption else (f"{fid}:ocr_scan" if ocr_text else f"{fid}:embedded_text")
-            if cid in seen_ids:
-                continue
-            seen_ids.add(cid)
-            chunks.append(
-                {
+        file_chunks: list[dict[str, Any]] = []
+        scan_doc = None
+        doc_sha = ""
+        try:
+            for fig in figures:
+                caption = (fig.get("caption") or "").strip()
+                embedded = (fig.get("embedded_text") or "").strip()
+                p_no = int(fig["page_no"])
+                ocr_text = ""
+                if fig.get("kind") == "scan" and not embedded:
+                    if p_no in skip_pages:
+                        # Page already has an `ocr_scan` chunk from `load_or_parse_selected_pdf`;
+                        # avoid duplicate full-page OCR and duplicate scan chunks.
+                        if not caption:
+                            continue
+                    else:
+                        try:
+                            import fitz
+                            from core.pdf_ingest import compute_file_sha256, ocr_pdf_page_if_needed
+
+                            if not doc_sha:
+                                doc_sha = compute_file_sha256(path)
+                            if scan_doc is None:
+                                scan_doc = fitz.open(path)
+                            p_idx = p_no - 1
+                            if 0 <= p_idx < len(scan_doc):
+                                ocr_res = ocr_pdf_page_if_needed(scan_doc[p_idx], doc_sha256=doc_sha, page_no=p_no)
+                                ocr_text = str(ocr_res.get("text") or "").strip()
+                        except Exception:
+                            ocr_text = ""
+                combined = " ".join(part for part in (caption, embedded, ocr_text) if part).strip()
+                if len(combined) < 8:
+                    continue
+                fid = fig["figure_id"]
+                cid = f"{fid}:caption" if caption else (f"{fid}:ocr_scan" if ocr_text else f"{fid}:embedded_text")
+                if cid in seen_ids:
+                    continue
+                seen_ids.add(cid)
+                entry = {
                     "id": cid,
                     "chunk_id": cid,
                     "doc_id": fig["doc_id"],
                     "title": fig["doc_id"],
-                    "page_no": fig["page_no"],
-                    "page": fig["page_no"],
+                    "page_no": p_no,
+                    "page": p_no,
                     "text": combined[:1800],
                     "content": combined[:1800],
                     "sentences": [s for s in (caption, embedded, ocr_text) if s],
@@ -101,7 +155,21 @@ def extract_searchable_figure_chunks(pdf_paths: Iterable[str | None]) -> list[di
                     "figure_id": fid,
                     "bbox": list(fig.get("caption_bbox") or fig["bbox"]),
                 }
-            )
+                file_chunks.append(entry)
+                chunks.append(entry)
+        finally:
+            if scan_doc is not None:
+                try:
+                    scan_doc.close()
+                except Exception:
+                    pass
+
+        if fig_cache_key is not None:
+            with _FIGURE_CHUNKS_LOCK:
+                _FIGURE_CHUNKS_CACHE[fig_cache_key] = [dict(c) for c in file_chunks]
+                _FIGURE_CHUNKS_CACHE.move_to_end(fig_cache_key)
+                while len(_FIGURE_CHUNKS_CACHE) > 24:
+                    _FIGURE_CHUNKS_CACHE.popitem(last=False)
     return chunks
 
 
@@ -154,7 +222,17 @@ def build_cached_pdf_lexical_pool(
     pdf_chunks: list[dict[str, Any]] = []
     for c_list in per_doc_lists:
         pdf_chunks.extend(c_list)
-    figure_chunks = extract_searchable_figure_chunks(valid_paths)
+    already_ocr_pages: dict[str, set[int]] = {}
+    for ch in pdf_chunks:
+        if isinstance(ch, dict) and (
+            str(ch.get("unit_type") or "").lower() == "ocr_scan"
+            or str(ch.get("extraction_method") or "").startswith("ocr_")
+        ):
+            ch_src = canonical_doc_path(ch.get("source_path"))
+            ch_pno = ch.get("page_no") or ch.get("page")
+            if ch_src and isinstance(ch_pno, int) and ch_pno >= 1:
+                already_ocr_pages.setdefault(ch_src, set()).add(ch_pno)
+    figure_chunks = extract_searchable_figure_chunks(valid_paths, already_ocr_pages=already_ocr_pages)
     if figure_chunks:
         pdf_chunks.extend(figure_chunks)
     if not pdf_chunks:
@@ -313,7 +391,16 @@ def resolve_scoped_retrieval_pool(
 
     if include_figures:
         raise_if_task_cancelled("scoped_retrieval_figure_chunks")
-        figure_chunks = extract_searchable_figure_chunks(selected)
+        already_ocr_pages: dict[str, set[int]] = {}
+        for ch in pdf_chunks:
+            if not isinstance(ch, dict):
+                continue
+            if str(ch.get("unit_type") or "").lower() == "ocr_scan" or str(ch.get("extraction_method") or "").startswith("ocr_"):
+                ch_src = canonical_doc_path(ch.get("source_path"))
+                ch_pno = ch.get("page_no") or ch.get("page")
+                if ch_src and isinstance(ch_pno, int) and ch_pno >= 1:
+                    already_ocr_pages.setdefault(ch_src, set()).add(ch_pno)
+        figure_chunks = extract_searchable_figure_chunks(selected, already_ocr_pages=already_ocr_pages)
         if figure_chunks:
             existing_cids = {c.get("id") for c in pdf_chunks if isinstance(c, dict)}
             added_figs = [fc for fc in figure_chunks if fc.get("id") not in existing_cids]
@@ -915,6 +1002,148 @@ def boost_entities_tables_and_equations(
                 covered |= _doc_ents(promoted)
 
     return selected
+
+
+_EXPLICIT_PAGE_REF_RE = re.compile(
+    r"(?:(?<!\w)(?:trang|page|pages|tr\.)\s*)(\d{1,5})"
+    r"(?:\s*(?:[-–]|đến|tới|to)\s*(\d{1,5}))?",
+    re.IGNORECASE,
+)
+_EXPLICIT_PAGE_LIST_RE = re.compile(
+    r"(?:(?<!\w)(?:trang|page|pages|tr\.)\s*)(\d{1,5})"
+    r"((?:\s*(?:,|và|va|and|&)\s*\d{1,5})+)",
+    re.IGNORECASE,
+)
+
+
+def extract_explicit_page_targets(query: str) -> set[int]:
+    """
+    Extracts explicit page numbers requested by the user (e.g., `"trang 12"`, `"page 5"`,
+    `"trang 12-13"`, `"pages 4 and 5"`), ignoring huge journal page spans (> 5 pages).
+    """
+    q = str(query or "").strip()
+    if not q:
+        return set()
+    pages: set[int] = set()
+    for m in _EXPLICIT_PAGE_REF_RE.finditer(q):
+        try:
+            start_p = int(m.group(1))
+        except ValueError:
+            continue
+        if start_p < 1 or start_p > 5000:
+            continue
+        end_raw = m.group(2)
+        if end_raw:
+            try:
+                end_p = int(end_raw)
+            except ValueError:
+                end_p = start_p
+            if start_p <= end_p <= start_p + 5:
+                pages.update(range(start_p, end_p + 1))
+            else:
+                # Ignore bibliographic page spans like "50-58" unless single explicit page
+                continue
+        else:
+            pages.add(start_p)
+    for m_list in _EXPLICIT_PAGE_LIST_RE.finditer(q):
+        try:
+            p0 = int(m_list.group(1))
+            if 1 <= p0 <= 5000:
+                pages.add(p0)
+        except ValueError:
+            pass
+        for extra in re.findall(r"\d{1,5}", m_list.group(2) or ""):
+            try:
+                pe = int(extra)
+                if 1 <= pe <= 5000:
+                    pages.add(pe)
+            except ValueError:
+                pass
+    return pages
+
+
+def _has_printed_page_marker(text: str, page_no: int) -> bool:
+    """Checks whether the header/footer lines of a chunk carry the standalone printed page number `page_no`."""
+    if not text or page_no < 1:
+        return False
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    if not lines:
+        return False
+    edge_lines = lines[:2] + lines[-3:]
+    pat = re.compile(rf"(?:^|\s){page_no}(?:\s|$)")
+    for ln in edge_lines:
+        if len(ln) <= 75 and pat.search(ln):
+            # Avoid matching equation numbers like "(12)" or scores like "12%"
+            if re.search(rf"(?:^|\s){page_no}(?:\s+(?:toán|tạp\s+chí|số|page|trang)|$)", ln, re.IGNORECASE):
+                return True
+            if re.fullmatch(rf"{page_no}", ln):
+                return True
+    return False
+
+
+def find_explicit_page_chunks(
+    active_pool: list[dict[str, Any]],
+    target_pages: set[int],
+    query: str = "",
+    *,
+    max_chunks: int = 12,
+) -> list[dict[str, Any]]:
+    """
+    Locates chunks in `active_pool` belonging to explicitly requested page(s) (`trang X` / `page X`),
+    including nearby pages (`[p-2, p+4]`) whose printed header/footer carries page `p` (handling cover-page offsets
+    in magazines/journals/books). Prioritizes intact page/text/ocr_scan/table chunks over tiny equation snippets.
+    """
+    if not active_pool or not target_pages:
+        return []
+
+    # Strip the `"trang X"` / `"page X"` phrase before extracting content keywords so the page digit
+    # doesn't accidentally boost unrelated equations containing the number `X`.
+    content_q = _EXPLICIT_PAGE_REF_RE.sub(" ", str(query or "")).lower()
+    q_terms = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", content_q) if len(w) >= 2}
+
+    direct_hits: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
+    printed_hits: list[tuple[tuple[int, int, int, int], dict[str, Any]]] = []
+
+    for idx, ch in enumerate(active_pool):
+        if not isinstance(ch, dict):
+            continue
+        pno = ch.get("page_no") or ch.get("page")
+        if type(pno) is not int or pno < 1:
+            continue
+        txt = str(ch.get("text") or ch.get("content") or "")
+        u_type = str(ch.get("unit_type") or "text").lower()
+        method = str(ch.get("extraction_method") or "").lower()
+        # Full page text / OCR / table units rank ahead of fragmented regex equation snippets
+        type_rank = (
+            3 if u_type in {"text", "ocr_scan", "table"} and method != "equation_ocr_regex"
+            else (2 if u_type == "figure" else 1)
+        )
+        txt_l = txt.lower()
+        lex_hits = sum(1 for t in q_terms if t in txt_l)
+        len_rank = min(len(txt), 2000)
+
+        if pno in target_pages:
+            direct_hits.append(((type_rank, lex_hits, len_rank, -idx), ch))
+        elif any((p - 2) <= pno <= (p + 4) and _has_printed_page_marker(txt, p) for p in target_pages):
+            printed_hits.append(((type_rank, lex_hits, len_rank, -idx), ch))
+
+    direct_hits.sort(key=lambda item: item[0], reverse=True)
+    printed_hits.sort(key=lambda item: item[0], reverse=True)
+
+    ordered: list[dict[str, Any]] = []
+    seen_ids: set[Any] = set()
+    # Keep top direct PDF-page chunks AND any detected printed-page-offset chunks together so both
+    # PDF page X and printed page X (when cover offset exists) are available to Reader/Vision.
+    for bucket in (direct_hits[: max(4, max_chunks // 2)], printed_hits[: max(3, max_chunks // 2)], direct_hits[max(4, max_chunks // 2) :]):
+        for _, ch in bucket:
+            cid = ch.get("id") or ch.get("chunk_id")
+            if cid in seen_ids:
+                continue
+            seen_ids.add(cid)
+            ordered.append(ch)
+            if len(ordered) >= max_chunks:
+                return ordered
+    return ordered
 
 
 def rescue_structural_anchors(

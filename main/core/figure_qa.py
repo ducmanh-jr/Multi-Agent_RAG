@@ -10,9 +10,14 @@ from core.claim_semantics import (
     extract_directed_entity_pairs,
     extract_entity_quantity_bindings,
 )
-from core.figure_reader import _resolve_vision_provider, read_figure, read_page_equations_latex
+from core.figure_reader import (
+    _resolve_vision_provider,
+    read_figure,
+    read_page_equations_latex,
+    read_scanned_page_vision,
+)
 from core.pdf_figures import extract_pdf_figures, figure_reference, render_pdf_figure
-from core.pdf_ingest import compute_file_sha256, get_cached_page_ocr
+from core.pdf_ingest import compute_file_sha256, get_cached_page_ocr, is_garbled_ocr_text
 from core.state import AgentState, AtomicClaim, EvidenceSpan, SourceUnit
 from core.verifier import check_numerical_and_date_consistency, extract_numbers_and_years
 from utils.bilingual import expand_bilingual_tokens
@@ -1191,6 +1196,212 @@ def add_vision_equation_evidence(state: AgentState, update: dict, mode: str) -> 
                 "action": "vision_equation_reading",
                 "pages": scanned_pages,
                 "equations_extracted": len(new_units),
+            },
+        ],
+    }
+
+
+def add_vision_scanned_page_evidence(state: AgentState, update: dict, mode: str) -> dict:
+    """
+    When Vision is enabled for the active mode (e.g., Hybrid / Gemini with `FIGURE_VISION_PROVIDER=auto`)
+    and the retrieved pages are image-only scans with garbled OCR (such as English-only WinRT OCR on
+    Vietnamese/math scanned PDFs) or explicitly targeted scanned pages (`trang X` / `page X`),
+    transcribes up to 3 targeted scanned pages cleanly via Gemini Vision (automatically resolving
+    magazine/book printed-page offsets like PDF p12 -> printed p10 => printed p12 = PDF p14)
+    and replaces the corrupted OCR units on those pages. Strictly a no-op on native-text PDFs
+    and in offline/local-only modes.
+    """
+    from agents.agent1_retrieval.tools.semantic_pipeline import extract_explicit_page_targets
+    from core.config import get_run_settings
+
+    if _resolve_vision_provider(get_run_settings().FIGURE_VISION_PROVIDER, mode) != "gemini":
+        return update
+
+    schema = dict(update.get("document_schema") or state.get("document_schema") or {})
+    if schema.get("vision_scan_pages_done"):
+        return update
+
+    paths = state.get("pdf_paths") or ([state.get("pdf_path")] if state.get("pdf_path") else [])
+    valid_paths = [
+        str(p) for p in paths
+        if isinstance(p, str) and p.strip() and Path(p).suffix.lower() == ".pdf" and Path(p).is_file()
+    ]
+    if not valid_paths:
+        return update
+
+    query = str(state.get("resolved_query") or state.get("query") or "")
+    explicit_pages = extract_explicit_page_targets(query)
+    units = list(update.get("source_units") or state.get("source_units") or [])
+    path_by_stem = {Path(p).stem: p for p in valid_paths}
+
+    # Collect candidate scanned pages that either were explicitly requested or carry garbled OCR
+    candidate_pages: list[tuple[int, str, str, int]] = []  # (priority, spath, doc_id, pno)
+    seen_page_keys: set[tuple[str, int]] = set()
+
+    def _add_candidate(priority: int, spath: str, doc_id: str, pno: int) -> None:
+        if type(pno) is not int or pno < 1:
+            return
+        pk = (spath, pno)
+        if pk in seen_page_keys:
+            return
+        seen_page_keys.add(pk)
+        candidate_pages.append((priority, spath, doc_id, pno))
+
+    for u in units:
+        if not isinstance(u, dict):
+            continue
+        pno = u.get("page_no")
+        if type(pno) is not int or pno < 1:
+            continue
+        spath = str(u.get("source_path") or "")
+        doc_id = str(u.get("doc_id") or "")
+        if not spath or not Path(spath).is_file():
+            spath = path_by_stem.get(doc_id) or valid_paths[0]
+        if not doc_id:
+            doc_id = Path(spath).stem
+        txt = str(u.get("text") or "")
+        u_type = str(u.get("unit_type") or "").lower()
+        method = str(u.get("extraction_method") or "").lower()
+        conf = float(u.get("confidence") if isinstance(u.get("confidence"), (int, float)) else 0.9)
+        is_ocr_unit = u_type == "ocr_scan" or method.startswith("ocr_") or method == "equation_ocr_regex"
+        if pno in explicit_pages:
+            _add_candidate(3, spath, doc_id, pno)
+        elif is_ocr_unit and (is_garbled_ocr_text(txt) or conf <= 0.55):
+            _add_candidate(2, spath, doc_id, pno)
+
+    if explicit_pages and not candidate_pages:
+        default_path = valid_paths[0]
+        default_doc = next((str(u.get("doc_id") or "") for u in units if isinstance(u, dict) and u.get("doc_id")), "") or Path(default_path).stem
+        for ep in sorted(explicit_pages)[:2]:
+            _add_candidate(3, default_path, default_doc, ep)
+
+    if not candidate_pages:
+        return update
+
+    candidate_pages.sort(key=lambda item: (-item[0], item[3]))
+    import fitz
+
+    # Filter strictly to genuine image-only/scanned PDF pages (< 40 native text chars)
+    scanned_queue: list[tuple[str, str, int]] = []
+    doc_page_counts: dict[str, int] = {}
+    for _, spath, doc_id, pno in candidate_pages:
+        if len(scanned_queue) >= 2:
+            break
+        try:
+            with fitz.open(spath) as doc:
+                doc_page_counts[spath] = len(doc)
+                if 1 <= pno <= len(doc) and len((doc[pno - 1].get_text("text") or "").strip()) < 40:
+                    scanned_queue.append((spath, doc_id, pno))
+        except Exception:
+            continue
+
+    if not scanned_queue:
+        return update
+
+    new_units: list[dict] = []
+    replaced_pages: set[tuple[str, int]] = set()
+    transcribed_pages: list[int] = []
+    printed_match_units: list[dict] = []
+
+    idx = 0
+    while idx < len(scanned_queue) and len(transcribed_pages) < 3:
+        spath, doc_id, pno = scanned_queue[idx]
+        idx += 1
+        try:
+            with fitz.open(spath) as doc:
+                total_p = len(doc)
+                if pno < 1 or pno > total_p:
+                    continue
+                if len((doc[pno - 1].get_text("text") or "").strip()) >= 40:
+                    continue
+                png = doc[pno - 1].get_pixmap(dpi=150).tobytes("png")
+            res = read_scanned_page_vision(png, query, mode)
+            trans = str(res.get("transcription") or "").strip()
+            if not trans:
+                continue
+            printed_raw = str(res.get("printed_page") or "").strip()
+            header_prefix = f"[Trang PDF {pno}" + (f" | Trang in {printed_raw}" if printed_raw else "") + "]\n"
+            su = SourceUnit(
+                id=f"vis_scan_{doc_id}_p{pno}",
+                text=header_prefix + trans,
+                doc_id=doc_id,
+                page_no=pno,
+                unit_type="ocr_scan",
+                source_path=spath,
+                extraction_method="figure_vision",
+                confidence=0.92,
+                metadata={
+                    "extraction_method": "figure_vision",
+                    "printed_page": printed_raw,
+                    "engine": str(res.get("engine") or ""),
+                },
+            ).to_dict()
+            transcribed_pages.append(pno)
+            replaced_pages.add((doc_id, pno))
+
+            printed_int = int(printed_raw) if printed_raw.isdigit() else None
+            if printed_int is not None and printed_int in explicit_pages:
+                printed_match_units.append(su)
+            else:
+                new_units.append(su)
+
+            # Auto-resolve printed-page cover offset (e.g. PDF p12 prints "10" => printed p12 is PDF p14)
+            if (
+                printed_int is not None
+                and pno in explicit_pages
+                and printed_int != pno
+                and abs(pno - printed_int) <= 12
+                and len(scanned_queue) < 3
+            ):
+                offset_pdf_pno = pno + (pno - printed_int)
+                if (
+                    1 <= offset_pdf_pno <= total_p
+                    and (spath, offset_pdf_pno) not in {(s, p) for s, _, p in scanned_queue}
+                ):
+                    scanned_queue.append((spath, doc_id, offset_pdf_pno))
+        except Exception as exc:
+            logger.warning("Vision scanned-page transcription skipped for p%s (%s)", pno, type(exc).__name__)
+
+    schema["vision_scan_pages_done"] = True
+    schema["vision_scan_pages"] = transcribed_pages
+    if not (printed_match_units or new_units):
+        return {**update, "document_schema": schema}
+
+    # Drop corrupted WinRT/regex OCR units for pages we just cleanly transcribed via Vision
+    cleaned_existing = [
+        u for u in units
+        if not (
+            isinstance(u, dict)
+            and (str(u.get("doc_id") or ""), u.get("page_no")) in replaced_pages
+            and (
+                str(u.get("unit_type") or "").lower() == "ocr_scan"
+                or str(u.get("extraction_method") or "").lower() in {"ocr_windows_winrt", "equation_ocr_regex", "ocr_fallback"}
+            )
+        )
+    ]
+    # Also drop garbled OCR units from unrelated pages when explicit target pages succeeded cleanly
+    if explicit_pages and (printed_match_units or new_units):
+        cleaned_existing = [
+            u for u in cleaned_existing
+            if not (
+                isinstance(u, dict)
+                and u.get("page_no") not in set(transcribed_pages)
+                and is_garbled_ocr_text(str(u.get("text") or ""))
+            )
+        ]
+
+    ordered_new = [*printed_match_units, *new_units]
+    return {
+        **update,
+        "document_schema": schema,
+        "source_units": [*ordered_new, *cleaned_existing],
+        "reasoning_trace": [
+            *(update.get("reasoning_trace") or []),
+            {
+                "agent": "reader",
+                "action": "vision_scan_reading",
+                "pages": transcribed_pages,
+                "units_transcribed": len(ordered_new),
             },
         ],
     }

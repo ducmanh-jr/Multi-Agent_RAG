@@ -27,22 +27,78 @@ MAX_TABLE_SHARD_TOKENS = 380  # Strictly below worker 512-token ceiling for BGE-
 
 _SCAN_OCR_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _INGEST_MANIFEST_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
+_SHA256_CACHE: OrderedDict[tuple[str, int, int], str] = OrderedDict()
 _INGEST_LOCK = threading.Lock()
 _MAX_CACHE = 32
+_MAX_OCR_CACHE = 512
 
 
 def clear_ingest_caches() -> None:
     with _INGEST_LOCK:
         _SCAN_OCR_CACHE.clear()
         _INGEST_MANIFEST_CACHE.clear()
+        _SHA256_CACHE.clear()
+    try:
+        from agents.agent1_retrieval.tools.semantic_pipeline import clear_figure_chunks_cache
+
+        clear_figure_chunks_cache()
+    except Exception:
+        pass
 
 
 def compute_file_sha256(path: str | Path) -> str:
+    abs_path = os.path.abspath(str(path))
+    stat_key: tuple[str, int, int] | None = None
+    try:
+        st = os.stat(abs_path)
+        stat_key = (abs_path, int(st.st_mtime_ns), int(st.st_size))
+        with _INGEST_LOCK:
+            cached = _SHA256_CACHE.get(stat_key)
+            if cached is not None:
+                _SHA256_CACHE.move_to_end(stat_key)
+                return cached
+    except OSError:
+        stat_key = None
     h = hashlib.sha256()
     with open(path, "rb") as f:
         for block in iter(lambda: f.read(1 << 20), b""):
             h.update(block)
-    return h.hexdigest()
+    digest = h.hexdigest()
+    if stat_key is not None:
+        with _INGEST_LOCK:
+            if len(_SHA256_CACHE) >= 128:
+                _SHA256_CACHE.popitem(last=False)
+            _SHA256_CACHE[stat_key] = digest
+    return digest
+
+
+# Non-Vietnamese Western European diacritics produced when an English-only OCR engine
+# misreads Vietnamese tone/vowel marks (e.g. `không` -> `khöng`, `xảy` -> `xåy`, `thức` -> `thüc`).
+_GARBLED_VI_OCR_DIACRITIC_RE = re.compile(r"[åäöüøñçÅÄÖÜØÑÇ]")
+_GARBLED_OCR_WORD_DIGIT_RE = re.compile(r"\b(?:c6|s6|d6|l6|t6|n6|v6i|lqi|duqc|dtrqc|khöng|xåy|tnr&ng)\b", re.IGNORECASE)
+
+
+def is_garbled_ocr_text(text: str) -> bool:
+    """
+    Detects heavily corrupted OCR output (typically English-only WinRT OCR run on Vietnamese
+    scanned pages or dense math scans) so downstream Vision-enabled readers can re-read the page cleanly.
+    """
+    s = (text or "").strip()
+    if len(s) < 20:
+        return False
+    bad_diacritics = len(_GARBLED_VI_OCR_DIACRITIC_RE.findall(s))
+    bad_words = len(_GARBLED_OCR_WORD_DIGIT_RE.findall(s))
+    if bad_diacritics >= 3 or (bad_diacritics >= 2 and bad_words >= 1) or bad_words >= 3:
+        return True
+    tokens = re.findall(r"\S+", s)
+    if len(tokens) >= 8:
+        weird_mixed = sum(
+            1 for tok in tokens
+            if re.search(r"[a-zà-ỹ][0-9&•Ø][a-zà-ỹ]", tok, re.IGNORECASE)
+        )
+        if weird_mixed >= 3 and (weird_mixed / len(tokens)) >= 0.08:
+            return True
+    return False
 
 
 # =====================================================================
@@ -367,6 +423,21 @@ def get_cached_page_ocr(doc_sha256: str, page_no: int) -> dict[str, Any] | None:
         return _SCAN_OCR_CACHE.get(f"{doc_sha256}:p{page_no}")
 
 
+def _upload_ocr_sidecar_path(page: fitz.Page) -> Path | None:
+    """Returns a persistent sidecar JSON path ONLY for real uploaded PDFs inside UPLOAD_DIR."""
+    try:
+        pdf_name = str(getattr(getattr(page, "parent", None), "name", "") or "").strip()
+        if not pdf_name or not os.path.isfile(pdf_name):
+            return None
+        pdf_resolved = Path(pdf_name).resolve()
+        upload_dir = Path(get_run_settings().UPLOAD_DIR).resolve()
+        if pdf_resolved.parent != upload_dir:
+            return None
+        return Path(f"{pdf_resolved}.ocr_cache.json")
+    except Exception:
+        return None
+
+
 def ocr_pdf_page_if_needed(page: fitz.Page, *, doc_sha256: str, page_no: int) -> dict[str, Any]:
     """Renders a scanned/image-only PDF page at ~180 DPI and runs cached calibrated bilingual OCR."""
     cache_key = f"{doc_sha256}:p{page_no}"
@@ -374,6 +445,27 @@ def ocr_pdf_page_if_needed(page: fitz.Page, *, doc_sha256: str, page_no: int) ->
         if cache_key in _SCAN_OCR_CACHE:
             _SCAN_OCR_CACHE.move_to_end(cache_key)
             return _SCAN_OCR_CACHE[cache_key]
+
+    sidecar_path = _upload_ocr_sidecar_path(page)
+    if sidecar_path is not None and sidecar_path.is_file():
+        try:
+            import json as _json
+
+            cached_doc = _json.loads(sidecar_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(cached_doc, dict)
+                and cached_doc.get("sha256") == doc_sha256
+                and isinstance(cached_doc.get("pages"), dict)
+            ):
+                page_hit = cached_doc["pages"].get(str(page_no))
+                if isinstance(page_hit, dict) and isinstance(page_hit.get("text"), str):
+                    with _INGEST_LOCK:
+                        if len(_SCAN_OCR_CACHE) >= _MAX_OCR_CACHE:
+                            _SCAN_OCR_CACHE.popitem(last=False)
+                        _SCAN_OCR_CACHE[cache_key] = page_hit
+                    return page_hit
+        except Exception:
+            pass
 
     vis_rect = page.rect
     max_dim = max(float(vis_rect.width), float(vis_rect.height), 1.0)
@@ -434,6 +526,9 @@ def ocr_pdf_page_if_needed(page: fitz.Page, *, doc_sha256: str, page_no: int) ->
         engine=engine_name,
         raw_scores=raw_scores or None,
     )
+    garbled = is_garbled_ocr_text(ordered_text)
+    if garbled:
+        calibrated_conf = min(calibrated_conf, 0.45)
 
     out = {
         "engine": engine_name,
@@ -442,11 +537,25 @@ def ocr_pdf_page_if_needed(page: fitz.Page, *, doc_sha256: str, page_no: int) ->
         "lines": mapped_lines,
         "bbox": union_bbox,
         "confidence": calibrated_conf,
+        "garbled_ocr": garbled,
     }
     with _INGEST_LOCK:
-        if len(_SCAN_OCR_CACHE) >= _MAX_CACHE:
+        if len(_SCAN_OCR_CACHE) >= _MAX_OCR_CACHE:
             _SCAN_OCR_CACHE.popitem(last=False)
         _SCAN_OCR_CACHE[cache_key] = out
+        if sidecar_path is not None and ordered_text:
+            try:
+                import json as _json
+
+                disk_data: dict[str, Any] = {"sha256": doc_sha256, "pages": {}}
+                if sidecar_path.is_file():
+                    prev = _json.loads(sidecar_path.read_text(encoding="utf-8"))
+                    if isinstance(prev, dict) and prev.get("sha256") == doc_sha256 and isinstance(prev.get("pages"), dict):
+                        disk_data = prev
+                disk_data["pages"][str(page_no)] = out
+                sidecar_path.write_text(_json.dumps(disk_data, ensure_ascii=False), encoding="utf-8")
+            except Exception:
+                pass
     return out
 
 

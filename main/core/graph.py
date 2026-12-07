@@ -39,7 +39,8 @@ from core.coordination import (
 )
 from core.evidence_store import EvidenceStore
 from core.figure_qa import (
-    add_figure_evidence, add_vision_equation_evidence, attach_answer_figures, check_visual_answer,
+    add_figure_evidence, add_vision_equation_evidence, add_vision_scanned_page_evidence,
+    attach_answer_figures, check_visual_answer,
     draft_visual_answer, figure_context, write_visual_answer,
 )
 from core.handoff_inputs import prepare_handoff_input
@@ -1034,6 +1035,7 @@ def build_research_rag_graph(
             if budget:
                 budget.remaining()
             update = add_figure_evidence(inputs, update, reader_mode)
+            update = add_vision_scanned_page_evidence(inputs, update, reader_mode)
             update = add_vision_equation_evidence(inputs, update, reader_mode)
         return update
 
@@ -1587,6 +1589,7 @@ def build_research_rag_graph(
 
         if role == "reader" and comparison is None:
             update = add_figure_evidence(inputs, update, reader_mode)
+            update = add_vision_scanned_page_evidence(inputs, update, reader_mode)
             update = add_vision_equation_evidence(inputs, update, reader_mode)
         if role == "reader" and comparison is None and state.get("retry_count") and state.get("source_units"):
             # A corrective read supplements the evidence already gathered for this question.
@@ -2133,6 +2136,7 @@ def build_research_rag_graph(
                 out = run_agents["reader"](scoped_in)
                 if not comparison_enabled:
                     out = add_figure_evidence(scoped_in, out, reader_mode)
+                    out = add_vision_scanned_page_evidence(scoped_in, out, reader_mode)
                     out = add_vision_equation_evidence(scoped_in, out, reader_mode)
                 schema = {
                     **(scoped_in.get("document_schema") or {}),

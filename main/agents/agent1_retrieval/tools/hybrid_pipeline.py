@@ -33,6 +33,8 @@ from agents.agent1_retrieval.tools.semantic_pipeline import (
     build_retrieval_scope_metadata,
     enhance_with_dense_and_rerank,
     evaluate_retrieval_coverage,
+    extract_explicit_page_targets,
+    find_explicit_page_chunks,
     prefer_distinct_pages,
     rescue_coverage_gaps,
     rescue_math_equations_and_list_continuations,
@@ -272,22 +274,62 @@ def run_unified_hybrid_retrieval(
 
     candidate_limit = 2 * top_k if config.page_diverse else top_k
 
-    # 2. Alpha-weighted Sparse FTS5 + BM25 + RRF
-    sparse_fused = weighted_sparse_rrf_search(
-        search_queries,
-        primary_query=clean_eff_q,
-        alpha=config.alpha,
-        active_fts=active_fts,
-        active_bm25=active_bm25,
-        top_k=candidate_limit,
-        search_fn=sparse_search_fn,
+    # 1.5 Explicit page-number targeting (`trang 12`, `page 5`, `trang 12-13`):
+    # When the user explicitly points to specific page(s), lock retrieval onto those target page(s)
+    # (plus any cover-offset printed page matches) so bare page digits never match unrelated pages.
+    explicit_pages = extract_explicit_page_targets(clean_eff_q)
+    explicit_page_chunks = (
+        find_explicit_page_chunks(active_pool, explicit_pages, clean_eff_q, max_chunks=max(top_k, 8))
+        if explicit_pages and active_pool
+        else []
     )
-    if not sparse_fused and active_pool and config.allow_empty_sparse_pool_fallback:
-        # Only fall back to raw pool when dense is disabled or pool is non-empty;
-        # when dense IS enabled, keep `sparse_fused` empty so dense results are ranked cleanly
-        # and `admitted_passages` accurately reflects dense-only admissions.
-        if not (config.enable_kaggle_dense or config.enable_gemini_dense):
-            sparse_fused = [ensure_chunk_score_and_hash(c) for c in active_pool[: min(candidate_limit, len(active_pool))]]
+    if explicit_page_chunks:
+        allowed_explicit_pages = {
+            int(c.get("page_no") or c.get("page") or 0)
+            for c in explicit_page_chunks
+            if isinstance(c, dict)
+        }
+        sparse_fused = [
+            ensure_chunk_score_and_hash(c, fallback_score=round(1.0 / (10 + idx + 1), 5))
+            for idx, c in enumerate(explicit_page_chunks)
+        ]
+        # Merge any same-page hits from sparse search without pulling unrelated pages
+        if sparse_search_fn is not None or active_fts is not None or active_bm25 is not None:
+            raw_sparse = weighted_sparse_rrf_search(
+                search_queries,
+                primary_query=clean_eff_q,
+                alpha=config.alpha,
+                active_fts=active_fts,
+                active_bm25=active_bm25,
+                top_k=candidate_limit,
+                search_fn=sparse_search_fn,
+            )
+            seen_ep_ids = {c.get("id") for c in sparse_fused}
+            for item in raw_sparse:
+                if (
+                    isinstance(item, dict)
+                    and int(item.get("page_no") or item.get("page") or 0) in allowed_explicit_pages
+                    and item.get("id") not in seen_ep_ids
+                ):
+                    sparse_fused.append(ensure_chunk_score_and_hash(item))
+                    seen_ep_ids.add(item.get("id"))
+    else:
+        # 2. Alpha-weighted Sparse FTS5 + BM25 + RRF
+        sparse_fused = weighted_sparse_rrf_search(
+            search_queries,
+            primary_query=clean_eff_q,
+            alpha=config.alpha,
+            active_fts=active_fts,
+            active_bm25=active_bm25,
+            top_k=candidate_limit,
+            search_fn=sparse_search_fn,
+        )
+        if not sparse_fused and active_pool and config.allow_empty_sparse_pool_fallback:
+            # Only fall back to raw pool when dense is disabled or pool is non-empty;
+            # when dense IS enabled, keep `sparse_fused` empty so dense results are ranked cleanly
+            # and `admitted_passages` accurately reflects dense-only admissions.
+            if not (config.enable_kaggle_dense or config.enable_gemini_dense):
+                sparse_fused = [ensure_chunk_score_and_hash(c) for c in active_pool[: min(candidate_limit, len(active_pool))]]
 
     # 3. Structural Table/Theorem Anchor Rescue (before page diversity so structured units win page slots)
     rescued_anchor_count = 0
@@ -302,7 +344,7 @@ def run_unified_hybrid_retrieval(
 
     # 4. Bounded 1-shot Local Entity/Numeric Coverage Gap Rescue (before Dense/Rerank; 0 remote calls)
     rescued_coverage_count = 0
-    if config.enable_coverage_rescue and active_pool and sparse_fused:
+    if config.enable_coverage_rescue and active_pool and sparse_fused and not explicit_page_chunks:
         sparse_fused, rescued_coverage_count = rescue_coverage_gaps(
             boost_q,
             sparse_fused,
@@ -318,6 +360,7 @@ def run_unified_hybrid_retrieval(
     if (
         config.respect_structural_pre_diversity
         and sparse_fused
+        and not explicit_page_chunks
         and any(str(d.get("unit_type") or "") in {"equation", "table", "figure", "ocr_scan"} for d in sparse_fused)
     ):
         sparse_fused = boost_entities_tables_and_equations(
@@ -335,18 +378,24 @@ def run_unified_hybrid_retrieval(
     # 5. Adaptive Dense Fusion (Kaggle BGE-M3/Qwen3 primary, Gemini secondary) + Page Diversity + Guarded Rerank
     dense_query = clean_eff_q or query
     semantic_top_k = max(top_k + 2, 6) if config.merge_seen_into_output else top_k
+    use_explicit_pool_only = bool(explicit_page_chunks) and not (config.enable_kaggle_dense or config.enable_gemini_dense or config.enable_rerank)
+    effective_keep_prefix = (
+        max(config.rerank_keep_prefix, min(len(explicit_page_chunks), max(1, top_k - 1)))
+        if explicit_page_chunks
+        else config.rerank_keep_prefix
+    )
     fused, dense_trace, rerank_trace = enhance_with_dense_and_rerank(
         dense_query,
         sparse_fused,
-        active_pool,
+        explicit_page_chunks if use_explicit_pool_only else active_pool,
         top_k=semantic_top_k,
         http_client=http_client,
         dense_retriever=dense_retriever,
         enable_kaggle_dense=config.enable_kaggle_dense,
         enable_gemini_dense=config.enable_gemini_dense,
         enable_rerank=config.enable_rerank,
-        keep_prefix=config.rerank_keep_prefix,
-        page_diverse=config.page_diverse,
+        keep_prefix=effective_keep_prefix,
+        page_diverse=(False if explicit_page_chunks else config.page_diverse),
         dense_weight=config.dense_weight,
         dense_rrf_k=config.dense_rrf_k,
         seen_ids=seen_ids,
@@ -354,7 +403,7 @@ def run_unified_hybrid_retrieval(
     )
 
     # 6. Post-semantic Math Equation & Enumeration Continuation Rescue (when dense/rerank didn't strictly pin)
-    if config.enable_math_and_list_rescue and active_pool and fused:
+    if config.enable_math_and_list_rescue and active_pool and fused and not explicit_page_chunks:
         fused, math_list_added = rescue_math_equations_and_list_continuations(
             boost_q,
             active_pool,
@@ -365,7 +414,7 @@ def run_unified_hybrid_retrieval(
         rescued_anchor_count += math_list_added
 
     # 7. Entity + Numeric + Structural Boost (never scramble a validated live Cross-Encoder Rerank order)
-    if fused and rerank_trace.get("status") != "used":
+    if fused and rerank_trace.get("status") != "used" and not explicit_page_chunks:
         if dense_trace.get("status") != "used":
             boost_limit = max(top_k, len(fused[: top_k + 3])) if config.merge_seen_into_output else top_k
             fused = boost_entities_tables_and_equations(boost_q, fused, required_entities, boost_limit)
