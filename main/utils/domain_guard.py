@@ -145,22 +145,22 @@ def check_out_of_domain(query: str, source_units: list[dict[str, Any]]) -> Tuple
         matched_quotes = [q for q in substantive_quotes if _has_phrase(q, doc_l, doc_unaccent, query_has_accents)]
         if not matched_quotes:
             return True, f"quoted_entities_absent: {substantive_quotes}"
-    # 2. Summary / Overview / Comparison commands are always in-domain (meta-document queries)
+    # 2. Summary / Overview / Comparison commands are in-domain only when no specific absent tech/entity is targeted
     is_slash_cmd = clean_q.startswith("/")
-    is_doc_structural_query = bool(
+    is_page_or_table_ref = bool(
         re.search(
-            r"\b(?:trang|page|bảng|table|hình|figure|mục|phần|section)\s*\d*\b|\btrong\s+(?:tài\s+liệu|bài\s+báo|file|pdf)\b",
+            r"\b(?:trang|page|bảng|table|hình|figure|mục|phần|section)\s*\d+\b",
             clean_q,
             re.IGNORECASE,
         )
     )
     is_general_summary = (
         is_slash_cmd
-        or is_doc_structural_query
+        or is_page_or_table_ref
         or any(
             kw in clean_q.lower()
             for kw in [
-                "tóm tắt", "tổng quan", "nội dung chính", "nội dung", "/tom-tat", "/so-sanh",
+                "tóm tắt", "tổng quan", "nội dung chính", "/tom-tat", "/so-sanh",
                 "so sánh", "đóng góp", "/dong-gop", "điểm mới", "ưu nhược điểm", "tom-tat",
                 "tổng hợp", "tương đồng", "khác biệt", "giống nhau", "khác nhau", "đối chiếu"
             ]

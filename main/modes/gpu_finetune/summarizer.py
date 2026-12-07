@@ -88,7 +88,22 @@ def _prioritize_units_for_query(query: str, source_units: list[Any]) -> list[Any
         table_boost = 6 if (wants_table and "|" in txt and "---" in txt) else 0
         has_code_or_math = 1 if any(m in low for m in ("proxy_pass", "server_name", "upstream", "softmax", "attention(", "$$", "listen 80")) else 0
         has_param_eq = 15 if (any(k in low_q for k in ("d_k", "d_v", "dk", "dv", "tham số")) and any(m in low for m in ("dk = dv", "h = 8", "parallel attention"))) else 0
-        return (-is_task_table, exact_label_boost + table_boost + has_param_eq + hits * 3 + has_code_or_math * 2, -page_no)
+        has_primary_results = (
+            40
+            if (
+                any(k in low_q for k in ("kết quả", "result", "huyết áp", "systolic", "placebo", "tuần", "week"))
+                and any(m in low for m in ("least-squares mean", "between-group difference", "primary and secondary", "results of the", "findings in this randomized"))
+            )
+            else (
+                12
+                if (
+                    any(k in low_q for k in ("kết quả", "result", "huyết áp", "systolic", "placebo", "tuần", "week"))
+                    and any(m in low for m in ("results ", "main outcomes", "primary outcome", "mm hg"))
+                )
+                else 0
+            )
+        )
+        return (-is_task_table, exact_label_boost + table_boost + has_param_eq + has_primary_results + hits * 3 + has_code_or_math * 2, -page_no)
 
     ranked = sorted(source_units, key=_score, reverse=True)
     if is_overview_q or len(ranked) <= 4:
@@ -108,8 +123,8 @@ def _prioritize_units_for_query(query: str, source_units: list[Any]) -> list[Any
     return primary + overflow
 
 
-def _format_clean_context(units: list[Any], max_chars: int = 6000) -> str:
-    """Format prioritized units cleanly as [1] (Trang X): ... preserving full top-3 chunks/tables within budget."""
+def _format_clean_context(units: list[Any], max_chars: int = 7500) -> str:
+    """Format prioritized units cleanly as [1] (Trang X): ... preserving full top chunks and tables within budget."""
     valid_units = [u for u in units if ((u.get("text") if isinstance(u, dict) else getattr(u, "text", "")) or "").strip()]
     if not valid_units:
         return ""
@@ -117,16 +132,21 @@ def _format_clean_context(units: list[Any], max_chars: int = 6000) -> str:
     total = 0
     for idx, u in enumerate(valid_units, 1):
         txt = (u.get("text") if isinstance(u, dict) else getattr(u, "text", "")) or ""
+        txt = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", txt)
         txt = re.sub(r"[ \t]+\n", "\n", txt)
         txt = re.sub(r"\n{3,}", "\n\n", txt).strip()
-        # Give top-2 units up to 1350 chars and remaining units 750 chars so 6-7 diverse pages fit within budget
-        unit_cap = 1350 if idx <= 2 else 750
+        is_table_unit = ("|" in txt and "---" in txt)
+        unit_cap = 2600 if is_table_unit else (2200 if idx <= 4 else 1200)
         remaining = max_chars - total - 40
         if remaining <= 200 and parts:
             break
         cap = min(unit_cap, max(200, remaining))
         if len(txt) > cap:
-            txt = txt[:cap].rsplit(" ", 1)[0].strip() + "..."
+            if is_table_unit:
+                cut_lines = txt[:cap].rsplit("\n", 1)[0].strip()
+                txt = (cut_lines if cut_lines else txt[:cap].rsplit(" ", 1)[0].strip()) + "\n..."
+            else:
+                txt = txt[:cap].rsplit(" ", 1)[0].strip() + "..."
         page = (u.get("page_no") or u.get("page") or 1) if isinstance(u, dict) else 1
         block = f"[{idx}] (Trang {page}):\n{txt}"
         if total + len(block) > max_chars and parts:
@@ -367,8 +387,8 @@ class GPUFinetuneSummarizerAgent(BaseAgent):
                     same_pg_units = [u for u in source_units if ((u.get("page_no") or u.get("page")) if isinstance(u, dict) else getattr(u, "page_no", None)) == top_pg]
                     other_units = [u for u in prioritized_units if ((u.get("page_no") or u.get("page")) if isinstance(u, dict) else getattr(u, "page_no", None)) != top_pg]
                     prioritized_units = same_pg_units + other_units
-        _, _, context_coverage = pack_context_with_coverage(prioritized_units, max_tokens=2200)
-        context_str = _format_clean_context(prioritized_units, max_chars=3800)
+        _, _, context_coverage = pack_context_with_coverage(prioritized_units, max_tokens=3600)
+        context_str = _format_clean_context(prioritized_units, max_chars=7500)
 
         # On-demand LaTeX OCR for scanned math PDF pages when answering math/word problems
         pdf_candidate = state.get("pdf_path") or (state.get("pdf_paths") or [None])[0]

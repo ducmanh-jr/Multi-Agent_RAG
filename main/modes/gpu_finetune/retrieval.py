@@ -239,10 +239,11 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
             for k in (
                 "tóm tắt", "tổng quan", "summary", "overview", "/tom-tat",
                 "tác giả", "năm xuất bản", "xuất bản", "author", "published", "year", "tổ chức", "affiliation", "tiêu đề", "title",
+                "kết quả chính", "phát hiện chính", "primary outcome", "main outcome", "key findings",
             )
         )
         if is_head_query and pdf_chunks:
-            head_chunks = [c for c in pdf_chunks if int(c.get("page_no") or 1) in (1, 2)][:2]
+            head_chunks = [c for c in pdf_chunks if int(c.get("page_no") or 1) in (1, 2)][:5]
             existing_ids = {d.get("id") for d in fused_docs}
             for hc in reversed(head_chunks):
                 if hc.get("id") not in existing_ids:
@@ -287,11 +288,15 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                 txt_l = str(c.get("text") or "").lower()
                 hits = sum(1 for m in target_markers if m.lower() in txt_l)
                 if hits > 0:
+                    is_caption = 1 if any(
+                        re.search(rf"(?:^|\n|\.\s+){re.escape(m.lower())}\s*[:.\-]", txt_l)
+                        for m in target_markers
+                    ) else 0
                     has_md_tbl = 1 if ("|" in txt_l and "---" in txt_l) else 0
-                    marker_hits.append((hits, has_md_tbl, c))
+                    marker_hits.append((is_caption, hits, has_md_tbl, c))
             if marker_hits:
-                marker_hits.sort(key=lambda x: (x[0], x[1]), reverse=True)
-                pinned = [c for _, _, c in marker_hits[:3]]
+                marker_hits.sort(key=lambda x: (x[0], x[1], x[2]), reverse=True)
+                pinned = [c for _, _, _, c in marker_hits[:3]]
                 # Also include any extracted Markdown table on the same page(s) as the matching caption
                 pinned_pages = {int(c.get("page_no") or 0) for c in pinned if c.get("page_no")}
                 for c in pdf_chunks:
@@ -311,10 +316,27 @@ class GPUFinetuneRetrievalAgent(BaseAgent):
                 if len(same_page_chunks) > 1:
                     same_ids = {c.get("id") for c in same_page_chunks}
                     fused_docs = same_page_chunks + [d for d in fused_docs if d.get("id") not in same_ids]
-                    top_k = max(top_k, len(same_page_chunks) + 3)
+                    top_k = max(top_k, len(same_page_chunks) + 5)
                     self.logger.info(
                         f"[GPU Finetune Retrieval] Expanded {len(same_page_chunks)} same-page chunks from top page {top_page}"
                     )
+            if is_head_query:
+                head_chunks = [
+                    c for c in pdf_chunks
+                    if int(c.get("page_no") or 1) in (1, 2)
+                ]
+                # Prioritize Page 2 abstract/results chunks ahead of Page 1 cover/author lists
+                head_chunks.sort(
+                    key=lambda c: (
+                        1 if any(k in str(c.get("text") or "").lower() for k in ("results", "main outcomes", "mm hg", "placebo")) else 0,
+                        1 if int(c.get("page_no") or 1) == 2 else 0,
+                    ),
+                    reverse=True,
+                )
+                head_chunks = head_chunks[:6]
+                head_ids = {hc.get("id") for hc in head_chunks}
+                fused_docs = head_chunks + [d for d in fused_docs if d.get("id") not in head_ids]
+                top_k = max(top_k, 14)
 
         # Deduplicate seen chunks via shared seen_chunks engine
         dedup_res = apply_seen_chunks_dedup(

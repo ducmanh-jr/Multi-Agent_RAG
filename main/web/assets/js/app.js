@@ -2302,14 +2302,17 @@ document.addEventListener("DOMContentLoaded", () => {
           .replace(/(?:^|\n)\s*Trích dẫn\s+\[\d+\][\s\S]*$/i, "")
           .replace(/(?:^|\n)\s*Trích dẫn\s*:[\s\S]*$/i, "")
           .replace(/(?:^|\n)\s*(?:>\s*)?(?:\*\*|#{1,4}\s*)?Hình ảnh trích xuất:(?:\*\*)?[^\n]*\n*/gi, "\n")
-          .replace(/,?\s*(?:như|theo)\s+mô tả trong[^.\n]*?\bcủa\s+\[\d+\](?:\s*(?:,|và)\s*\[\d+\])*\s*/gi, "")
-          .replace(/\s*\bcủa\s+\[\d+\](?:\s*(?:,|và)\s*\[\d+\])*/gi, "")
-          .replace(/(?<![=a-zA-Z0-9])\s*\[(?:\d{1,2}(?:\s*,\s*\d{1,2})*)\]/g, "")
+          .replace(/,?\s*(?:như|theo)\s+mô tả trong[^.\n]*?\bcủa\s+\[\d+\](?:\s*(?:,|và|hoặc)\s*\[\d+\])*\s*/gi, "")
+          .replace(/\s*\b(?:của|tại|trong|xem|theo)\s+\[\d+\](?:\s*(?:,|và|hoặc)\s*\[\d+\])*/gi, "")
+          .replace(/\s*\b(?:hoặc|và)\s+\[\d+\](?:\s*(?:,|và|hoặc)\s*\[\d+\])*(?=\s*[.,;:!?]|$)/gi, "")
+          .replace(/(?<![=a-zA-Z0-9])\s*\[(?:\d{1,2}(?:\s*,\s*\d{1,2})*)\](?:\s*(?:,|và|hoặc)\s*\[(?:\d{1,2}(?:\s*,\s*\d{1,2})*)\])*/g, "")
           .replace(/\[\s*Nguồn\s*:\s*\]/gi, "")
           .replace(/\(\s*Nguồn\s*:\s*\)/gi, "")
           .replace(/[ \t]{2,}/g, " ")
           .replace(/[ \t]+([.,;:!?])/g, "$1")
-          .replace(/,\s*\./g, ".")
+          .replace(/,\s*(?:,\s*)+/g, ", ")
+          .replace(/[,;:]+\s*\./g, ".")
+          .replace(/\b(?:hoặc|và)\s*\./gi, ".")
           .replace(/\n{3,}/g, "\n\n")
           .trim();
         return s;
@@ -3392,17 +3395,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
       let pdfDocToUse = currentPdfUrl === docFileUrl ? currentPdfDoc : null;
       if (!pdfDocToUse) {
-        if (!pdfDocCache.has(docFileUrl)) {
-          const pagesStack = document.getElementById("pdfPagesStack");
-          if (pagesStack && pageWrapper) {
-            Array.from(pagesStack.children).forEach(child => {
-              if (child !== pageWrapper) child.remove();
-            });
-          }
-          const initCtx = canvas.getContext("2d");
-          if (initCtx) initCtx.clearRect(0, 0, canvas.width, canvas.height);
-          textLayerDiv.innerHTML = "";
+        const pageIndLoading = document.getElementById("pdfPageIndicator");
+        if (pageIndLoading) pageIndLoading.textContent = "Đang tải...";
+        const pagesStack = document.getElementById("pdfPagesStack");
+        if (pagesStack && pageWrapper) {
+          Array.from(pagesStack.children).forEach(child => {
+            if (child !== pageWrapper) child.remove();
+          });
         }
+        const initCtx = canvas.getContext("2d");
+        if (initCtx) initCtx.clearRect(0, 0, canvas.width, canvas.height);
+        textLayerDiv.innerHTML = "";
         currentPdfDoc = null;
         userZoomOverride = false;
         pdfDocToUse = await getOrLoadPdfDocument(docFileUrl);
@@ -4019,11 +4022,10 @@ document.addEventListener("DOMContentLoaded", () => {
       e.preventDefault();
       e.stopPropagation();
       const now = Date.now();
-      if (now - _lastSendTriggerTs < 350) return;
+      if (now - _lastSendTriggerTs < 250) return;
       _lastSendTriggerTs = now;
       handleSendBtnClick();
     };
-    sendBtn.addEventListener("mousedown", triggerSendAction);
     sendBtn.addEventListener("click", triggerSendAction);
   }
 

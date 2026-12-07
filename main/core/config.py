@@ -52,7 +52,7 @@ class Settings:
         default_factory=lambda: os.getenv("FIGURE_OCR_LANGUAGE", "eng+vie")
     )
     FIGURE_VISION_PROVIDER: str = field(
-        default_factory=lambda: os.getenv("FIGURE_VISION_PROVIDER", "").strip().lower()
+        default_factory=lambda: os.getenv("FIGURE_VISION_PROVIDER", "auto").strip().lower()
     )
     FIGURE_VISION_MODEL: str = field(
         default_factory=lambda: os.getenv("FIGURE_VISION_MODEL", "").strip()

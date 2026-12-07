@@ -11,10 +11,10 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from core.config import settings as _settings
+from core.config import settings as _settings
 get_run_settings = lambda: _settings
 from core.db import get_cached_llm, set_cached_llm
-def metered_post(fn, url, provider=None, operation=None, protocol=None, **kwargs):
+def metered_post(fn, url, provider=None, operation=None, protocol=None, **kwargs):
     return fn(url, **kwargs)
 from core.figure_geometry import read_bar_comparison
 from utils.json_repair import extract_and_parse_json
@@ -490,21 +490,26 @@ def _vision(png: bytes, question: str, provider: str) -> tuple[str, str] | tuple
 
 
 def _resolve_vision_provider(configured: str, mode: str) -> str:
-    """Resolves explicit vision provider ('gemini', 'ollama', or 'auto'). Empty stays local-only."""
-    if not configured:
+    """Resolves vision provider ('gemini', 'ollama', 'kaggle_vlm', or '')."""
+    clean = (configured or "").strip().lower()
+    if not clean:
         return ""
     settings = get_run_settings()
     from core.model_gateway import is_gemini_allowed
 
-    if configured == "auto":
+    if clean == "auto":
         if is_gemini_allowed(mode) and settings.GEMINI_API_KEY:
             return "gemini"
-        if mode in {"cpu_max", "hybrid"} and settings.FIGURE_VISION_MODEL:
+        if mode in {"cpu_max", "hybrid", "gpu_finetune", "gpu_max"} and settings.FIGURE_VISION_MODEL:
             return "ollama"
+        if mode in {"gpu_finetune", "gpu_max", "hybrid"} and getattr(settings, "REMOTE_INFERENCE_URL", ""):
+            return "kaggle_vlm"
         return ""
-    if configured == "ollama":
+    if clean == "ollama":
         return "ollama"
-    if configured == "gemini" and is_gemini_allowed(mode):
+    if clean in {"kaggle", "kaggle_vlm"}:
+        return "kaggle_vlm" if getattr(settings, "REMOTE_INFERENCE_URL", "") else ""
+    if clean == "gemini" and is_gemini_allowed(mode):
         return "gemini"
     return ""
 
@@ -546,20 +551,166 @@ def read_figure(png: bytes, question: str, mode: str = "cpu_min") -> dict[str, s
     return unavailable
 
 
+def _parse_equations_json(raw_out: str, engine: str) -> list[dict[str, str]]:
+    """Parses JSON equation output from any VLM and repairs LaTeX control-char collisions."""
+    if not raw_out or not raw_out.strip():
+        return []
+    parsed = extract_and_parse_json(raw_out)
+    raw_eqs = parsed.get("equations") if isinstance(parsed, dict) else None
+    if not isinstance(raw_eqs, list):
+        return []
+    cleaned: list[dict[str, str]] = []
+    for item in raw_eqs[:6]:
+        if not isinstance(item, dict):
+            continue
+        ltx = str(item.get("latex") or "")
+        ltx = (
+            ltx.replace("\t", "\\t")
+            .replace("\f", "\\f")
+            .replace("\b", "\\b")
+            .replace("\r", "\\r")
+        )
+        ltx = ltx.strip("$").strip()
+        if len(ltx) < 3:
+            continue
+        cleaned.append({
+            "name": str(item.get("name") or "").strip()[:120],
+            "equation_number": str(item.get("equation_number") or "").strip()[:24],
+            "latex": ltx[:800],
+            "symbols": str(item.get("symbols") or "").strip()[:300],
+            "engine": engine,
+        })
+    return cleaned
+
+
+def _read_equations_ollama(png: bytes, image_data: str, prompt: str, question: str, settings) -> list[dict[str, str]]:
+    """Transcribes page equations via a local Ollama Vision model."""
+    model = (settings.FIGURE_VISION_MODEL or "").strip()
+    base = (getattr(settings, "LOCAL_CPU_URL", "") or "").rstrip("/")
+    if not model or urlsplit(base).hostname not in {"localhost", "127.0.0.1", "::1"}:
+        return []
+    cache_enabled = bool(getattr(settings, "LLM_CACHE_ENABLED", True))
+    img_sha = hashlib.sha256(png).hexdigest()
+    eq_cache_key = hashlib.sha256(
+        json.dumps(["equation_vision", "ollama", img_sha, question[:400], model], ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    if cache_enabled:
+        cached_eq = get_cached_llm(eq_cache_key)
+        if cached_eq:
+            try:
+                parsed_cached = json.loads(cached_eq)
+                if isinstance(parsed_cached, list):
+                    return parsed_cached
+            except ValueError:
+                pass
+    try:
+        with httpx.Client(timeout=45, trust_env=False) as client:
+            capabilities = client.post(base + "/api/show", json={"model": model})
+            capabilities.raise_for_status()
+            if "vision" not in capabilities.json().get("capabilities", []):
+                return []
+            response = metered_post(
+                client.post,
+                base + "/api/chat",
+                provider="ollama",
+                operation="equation_vision",
+                protocol="ollama",
+                json={
+                    "model": model,
+                    "stream": False,
+                    "format": "json",
+                    "options": {"temperature": 0, "num_predict": 1500},
+                    "messages": [{"role": "user", "content": prompt, "images": [image_data]}],
+                },
+            )
+            response.raise_for_status()
+            raw_out = (response.json().get("message") or {}).get("content") or ""
+        cleaned = _parse_equations_json(raw_out, f"ollama/{model}")
+        if cleaned and cache_enabled:
+            set_cached_llm(eq_cache_key, question[:400], json.dumps(cleaned, ensure_ascii=False))
+        return cleaned
+    except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError):
+        return []
+
+
+def _read_equations_kaggle_vlm(png: bytes, image_data: str, prompt: str, question: str, settings) -> list[dict[str, str]]:
+    """Transcribes page equations via a remote Kaggle VLM endpoint when available."""
+    remote_base = (getattr(settings, "REMOTE_INFERENCE_URL", "") or "").rstrip("/")
+    if not remote_base:
+        return []
+    cache_enabled = bool(getattr(settings, "LLM_CACHE_ENABLED", True))
+    img_sha = hashlib.sha256(png).hexdigest()
+    eq_cache_key = hashlib.sha256(
+        json.dumps(["equation_vision", "kaggle_vlm", img_sha, question[:400]], ensure_ascii=False).encode("utf-8")
+    ).hexdigest()
+    if cache_enabled:
+        cached_eq = get_cached_llm(eq_cache_key)
+        if cached_eq:
+            try:
+                parsed_cached = json.loads(cached_eq)
+                if isinstance(parsed_cached, list):
+                    return parsed_cached
+            except ValueError:
+                pass
+    headers = {"Content-Type": "application/json"}
+    admin_token = (getattr(settings, "SUPERVISOR_ADMIN_TOKEN", "") or "").strip()
+    if admin_token:
+        headers["X-Admin-Token"] = admin_token
+        headers["Authorization"] = f"Bearer {admin_token}"
+    payload = {
+        "prompt": prompt,
+        "image_base64": image_data,
+        "mime_type": "image/png",
+        "temperature": 0,
+        "max_tokens": 1500,
+        "json_mode": True,
+    }
+    for ep in ("/vision", "/api/vision"):
+        try:
+            with httpx.Client(timeout=45) as client:
+                response = metered_post(
+                    client.post,
+                    f"{remote_base}{ep}",
+                    provider="kaggle_vlm",
+                    operation="equation_vision",
+                    protocol="http",
+                    headers=headers,
+                    json=payload,
+                )
+            if response.status_code in {404, 405, 501}:
+                continue
+            response.raise_for_status()
+            body = response.json()
+            raw_out = (
+                body if isinstance(body, str)
+                else (body.get("text") or body.get("response") or body.get("output") or json.dumps(body, ensure_ascii=False))
+            )
+            cleaned = _parse_equations_json(str(raw_out), "kaggle/vlm")
+            if cleaned and cache_enabled:
+                set_cached_llm(eq_cache_key, question[:400], json.dumps(cleaned, ensure_ascii=False))
+            return cleaned
+        except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError):
+            continue
+    return []
+
+
 def read_page_equations_latex(png: bytes, question: str, mode: str = "cpu_min") -> list[dict[str, str]]:
     """
     Transcribes mathematical equations visibly typeset on a rendered PDF page PNG into exact
-    standard LaTeX using Gemini Vision when explicitly enabled for the active mode.
+    standard LaTeX using the resolved Vision provider ('gemini', 'ollama', or 'kaggle_vlm').
     Returns [] cleanly when Vision is unavailable, disallowed by mode isolation, or no equations appear.
     """
     if not png or not png.startswith(b"\x89PNG\r\n\x1a\n") or len(png) < 24 or len(png) > 16_000_000:
         return []
     settings = get_run_settings()
-    if _resolve_vision_provider(settings.FIGURE_VISION_PROVIDER, mode) != "gemini" or not settings.GEMINI_API_KEY:
+    provider = _resolve_vision_provider(settings.FIGURE_VISION_PROVIDER, mode)
+    if not provider:
+        return []
+    if provider == "gemini" and not settings.GEMINI_API_KEY:
         return []
 
-    effective_http_timeout = lambda t: t
-    make_cancellable_post = lambda client: client.post
+    effective_http_timeout = lambda t: t
+    make_cancellable_post = lambda client: client.post
     raise_if_task_cancelled = lambda _tag=None: None
     from utils.llm_client import llm_client
 
@@ -579,6 +730,10 @@ def read_page_equations_latex(png: bytes, question: str, mode: str = "cpu_min") 
         f"User question: {question[:400]}"
     )
     image_data = base64.b64encode(png).decode("ascii")
+    if provider == "ollama":
+        return _read_equations_ollama(png, image_data, prompt, question, settings)
+    if provider == "kaggle_vlm":
+        return _read_equations_kaggle_vlm(png, image_data, prompt, question, settings)
     candidate_models = list(dict.fromkeys(
         m.strip()
         for m in (
@@ -659,32 +814,9 @@ def read_page_equations_latex(png: bytes, question: str, mode: str = "cpu_min") 
             raw_out = "".join(part.get("text", "") for part in parts if isinstance(part, dict) and not part.get("thought"))
             if not raw_out.strip():
                 continue
-            parsed = extract_and_parse_json(raw_out)
-            raw_eqs = parsed.get("equations") if isinstance(parsed, dict) else None
-            if not isinstance(raw_eqs, list):
+            cleaned = _parse_equations_json(raw_out, f"gemini/{model}")
+            if not cleaned:
                 continue
-            cleaned: list[dict[str, str]] = []
-            for item in raw_eqs[:6]:
-                if not isinstance(item, dict):
-                    continue
-                ltx = str(item.get("latex") or "").strip()
-                # Repair JSON control-char collisions on LaTeX commands (\t -> \text/\top/\times, \f -> \frac, \b -> \beta, \r -> \right)
-                ltx = (
-                    ltx.replace("\t", "\\t")
-                    .replace("\f", "\\f")
-                    .replace("\b", "\\b")
-                    .replace("\r", "\\r")
-                )
-                ltx = ltx.strip("$").strip()
-                if len(ltx) < 3:
-                    continue
-                cleaned.append({
-                    "name": str(item.get("name") or "").strip()[:120],
-                    "equation_number": str(item.get("equation_number") or "").strip()[:24],
-                    "latex": ltx[:800],
-                    "symbols": str(item.get("symbols") or "").strip()[:300],
-                    "engine": f"gemini/{model}",
-                })
             if cache_enabled:
                 set_cached_llm(eq_cache_key, question[:400], json.dumps(cleaned, ensure_ascii=False))
             return cleaned

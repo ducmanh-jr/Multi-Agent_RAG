@@ -150,7 +150,10 @@ def _select(query: str, catalog: list[dict], *, planner_requires_figure: bool | 
         not numbers
         and (
             len(q_cf) > 100
-            or re.search(r"\b(?:bài toán|thí dụ|vận tốc|khoảng cách|thời gian|chiều dài|làm thế nào)\b", q_cf)
+            or re.search(
+                r"\b(?:bài toán|thí dụ|vận tốc|khoảng cách|thời gian|chiều dài|làm thế nào|giải phương trình|phương trình|bất phương trình|hệ phương trình|chứng minh|xác suất)\b|\bbài\s+[a-z]*\d+/\d+",
+                q_cf,
+            )
         )
     )
     if numbers:
@@ -940,7 +943,23 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
         for translation in expand_bilingual_tokens(query, set()):
             terms.update(_tokens(translation))
         spans = state.get("evidence_spans") or []
-        matched = [f for f in figures if _illustrates_answer(f, spans, terms)][:1]
+        span_pages_set = {
+            s.get("page_no") or s.get("page")
+            for s in spans
+            if isinstance(s, dict) and isinstance(s.get("page_no") or s.get("page"), int)
+        }
+        is_eq_query = is_math_equation_query(query)
+        def _is_valid_attach_fig(f: dict) -> bool:
+            if is_eq_query and f.get("kind") == "scan" and not (f.get("label") or f.get("caption")):
+                return False
+            return True
+
+        matched = [
+            f for f in figures
+            if _is_valid_attach_fig(f)
+            and _illustrates_answer(f, spans, terms)
+            and (not span_pages_set or f.get("page_no") in span_pages_set)
+        ][:1]
         if not matched and any(
             k in folded_vis_q
             for k in ("hinh ve", "nhu hinh", "anh hinh", "so do", "bieu do", "hinh minh hoa", "figure", "diagram")
@@ -961,7 +980,9 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
             page_rank = {pno: idx for idx, pno in enumerate(span_pages_list)}
             scan_figs = [
                 f for f in figures
-                if f.get("kind") == "scan" and (not span_pages or f.get("page_no") in span_pages)
+                if f.get("kind") == "scan"
+                and _is_valid_attach_fig(f)
+                and (not span_pages or f.get("page_no") in span_pages)
             ]
             pdf_candidates = state.get("pdf_paths") or [state.get("pdf_path")]
             pdf_candidates = [str(p) for p in pdf_candidates if p and Path(str(p)).is_file()]
@@ -971,7 +992,9 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
                         all_pdf_figs = extract_pdf_figures(p)
                         scan_figs.extend(
                             f for f in all_pdf_figs
-                            if f.get("kind") == "scan" and f.get("page_no") in span_pages
+                            if f.get("kind") == "scan"
+                            and _is_valid_attach_fig(f)
+                            and f.get("page_no") in span_pages
                         )
                     except Exception:
                         continue
@@ -1009,8 +1032,6 @@ def attach_answer_figures(state: AgentState, result: dict) -> dict:
                     except Exception:
                         continue
                 captioned = [f for f in all_figs if f.get("label") and (not span_pages or f.get("page_no") in span_pages)]
-                if not captioned:
-                    captioned = [f for f in all_figs if f.get("label")]
                 if captioned:
                     matched = captioned[:1]
         figures = matched
@@ -1063,7 +1084,8 @@ def add_vision_equation_evidence(state: AgentState, update: dict, mode: str) -> 
     query = str(state.get("query") or "")
     if not is_math_equation_query(query):
         return update
-    if _resolve_vision_provider(get_run_settings().FIGURE_VISION_PROVIDER, mode) != "gemini":
+    vision_provider = _resolve_vision_provider(get_run_settings().FIGURE_VISION_PROVIDER, mode)
+    if vision_provider not in {"gemini", "ollama", "kaggle_vlm"}:
         return update
 
     schema = dict(update.get("document_schema") or state.get("document_schema") or {})

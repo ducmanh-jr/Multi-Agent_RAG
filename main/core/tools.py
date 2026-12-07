@@ -163,6 +163,7 @@ def load_or_parse_selected_pdf(
                 scanned_indices: list[int] = []
                 for page_idx, page in enumerate(pdf_doc):
                     raw_text = page.get_text("text") or ""
+                    raw_text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]+", " ", raw_text)
                     clean_text = re.sub(r"[ \t]+", " ", raw_text).strip()
                     if clean_text:
                         page_texts[page_idx + 1] = clean_text
@@ -403,8 +404,19 @@ def extract_table_or_equations_tool(pdf_path: Optional[str], page_number: int = 
                 for _bbox, rows in bt_tables:
                     if not rows or len(rows) < 2:
                         continue
-                    # Flatten 2-row grouped headers (e.g. | Country | | Tributaries | | Mainstream | | TOTAL | + | | N | AS | ...)
+                    # Flatten 2-row or 3-row grouped headers (e.g. BLEU / Model / EN-DE EN-FR)
                     norm_rows = [list(r) for r in rows]
+                    if (
+                        len(norm_rows) >= 4
+                        and sum(1 for c in norm_rows[1] if str(c or "").strip()) == 1
+                        and not any(re.match(r"^\d[\d\s.,]*$", str(c or "").strip()) for c in norm_rows[1] if str(c or "").strip())
+                        and any(str(c or "").strip() == "" for c in norm_rows[0])
+                    ):
+                        for ci, val in enumerate(norm_rows[1]):
+                            v = str(val or "").strip()
+                            if v and not str(norm_rows[0][ci] or "").strip():
+                                norm_rows[0][ci] = v
+                        norm_rows.pop(1)
                     if (
                         len(norm_rows) >= 3
                         and len(norm_rows[0]) == len(norm_rows[1])
@@ -414,12 +426,16 @@ def extract_table_or_equations_tool(pdf_path: Optional[str], page_number: int = 
                         r0 = [str(c or "").strip() for c in norm_rows[0]]
                         r1 = [str(c or "").strip() for c in norm_rows[1]]
                         merged_hdr = []
+                        last_grp = ""
                         for i in range(len(r0)):
                             grp = r0[i]
-                            if not grp and i + 1 < len(r0) and r0[i + 1] and r1[i]:
-                                grp = r0[i + 1]
-                            elif not grp and i > 0 and r0[i - 1] and r1[i]:
-                                grp = r0[i - 1]
+                            if grp:
+                                last_grp = grp
+                            elif r1[i]:
+                                if i + 1 < len(r0) and r0[i + 1]:
+                                    grp = r0[i + 1]
+                                elif last_grp and i > 0 and r1[i - 1]:
+                                    grp = last_grp
                             sub = r1[i]
                             if grp and sub and grp != sub:
                                 merged_hdr.append(f"{grp} ({sub})")

@@ -2122,6 +2122,11 @@ async def create_run(req: CreateRunRequest):
     if not prompt:
         raise HTTPException(status_code=400, detail="Question cannot be empty.")
 
+    from modes.registry import normalize_mode
+
+    raw_mode = req.mode or req.model or settings.EXECUTION_MODE
+    run_mode = normalize_mode(raw_mode)
+
     run_id = f"run_{uuid.uuid4().hex[:10]}"
     target_doc_ids = []
     if req.document_ids:
@@ -2156,6 +2161,7 @@ async def create_run(req: CreateRunRequest):
             status="completed",
             document_id=doc_id,
             session_id=req.session_id,
+            execution_mode=run_mode,
         )
         trace_item = {
             "node": "SupervisorPlanner",
@@ -2187,6 +2193,7 @@ async def create_run(req: CreateRunRequest):
         status="processing",
         document_id=doc_id,
         session_id=req.session_id,
+        execution_mode=run_mode,
     )
 
     # Asynchronously execute graph with live per-node streaming and SQLite updates
@@ -2195,11 +2202,8 @@ async def create_run(req: CreateRunRequest):
             import time
 
             def _run_streaming():
-                from modes.registry import normalize_mode
                 from core.graph import build_research_rag_graph
 
-                raw_mode = req.mode or req.model or settings.EXECUTION_MODE
-                run_mode = normalize_mode(raw_mode)
                 logger.info(f"[RunExecution] Dispatching run {run_id} strictly under mode='{run_mode}'.")
 
                 initial_state = {
@@ -2263,6 +2267,7 @@ async def create_run(req: CreateRunRequest):
                 rejected_claims=final_res.get("rejected_claims", []),
                 evidence_spans=final_res.get("evidence_spans", []),
                 reasoning_trace=accumulated_traces or final_res.get("reasoning_trace", []),
+                execution_mode=run_mode,
             )
         except asyncio.CancelledError:
             logger.info(f"[RunCancel] Async task for run {run_id} cancelled.")

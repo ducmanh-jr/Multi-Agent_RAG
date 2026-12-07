@@ -134,7 +134,9 @@ def _create_tables(conn: sqlite3.Connection):
 
             document_id TEXT,
 
-            session_id TEXT
+            session_id TEXT,
+
+            execution_mode TEXT
 
         );
     """)
@@ -144,6 +146,10 @@ def _create_tables(conn: sqlite3.Connection):
         pass
     try:
         cursor.execute("ALTER TABLE research_runs ADD COLUMN session_id TEXT")
+    except Exception:
+        pass
+    try:
+        cursor.execute("ALTER TABLE research_runs ADD COLUMN execution_mode TEXT")
     except Exception:
         pass
 
@@ -451,6 +457,34 @@ def sync_uploads_to_db(upload_dir: Optional[str] = None) -> int:
 
 
 
+def _infer_execution_mode_from_traces(traces: list[Any]) -> Optional[str]:
+    """Best-effort inference of execution_mode from reasoning_trace for legacy runs."""
+    if not traces:
+        return None
+    for t in traces:
+        if not isinstance(t, dict):
+            continue
+        act = str(t.get("action") or "").lower()
+        for m_prefix in ("gpu_finetune", "gpu_max", "cpu_min", "cpu_max", "hybrid", "gemini"):
+            if act.startswith(m_prefix):
+                return m_prefix
+    return None
+
+
+def _deserialize_run_row(row: sqlite3.Row) -> dict[str, Any]:
+    """Converts a research_runs SQLite row into a normalized dictionary."""
+    d = dict(row)
+    d["verified_claims"] = json.loads(d.get("verified_claims") or "[]")
+    d["rejected_claims"] = json.loads(d.get("rejected_claims") or "[]")
+    d["evidence_spans"] = json.loads(d.get("evidence_spans") or "[]")
+    d["reasoning_trace"] = json.loads(d.get("reasoning_trace") or "[]")
+    if not d.get("execution_mode"):
+        inferred = _infer_execution_mode_from_traces(d["reasoning_trace"])
+        if inferred:
+            d["execution_mode"] = inferred
+    return d
+
+
 def save_run(
     run_id: str,
     question: str,
@@ -463,6 +497,7 @@ def save_run(
     error: Optional[str] = None,
     document_id: Optional[str] = None,
     session_id: Optional[str] = None,
+    execution_mode: Optional[str] = None,
 ) -> dict[str, Any]:
     conn = get_db_connection()
     cursor = conn.cursor()
@@ -490,8 +525,8 @@ def save_run(
     cursor.execute("""
         INSERT OR REPLACE INTO research_runs (
             id, question, status, created_at, final_report,
-            verified_claims, rejected_claims, evidence_spans, reasoning_trace, error, document_id, session_id
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            verified_claims, rejected_claims, evidence_spans, reasoning_trace, error, document_id, session_id, execution_mode
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         run_id,
         question,
@@ -505,6 +540,7 @@ def save_run(
         error,
         document_id,
         session_id,
+        execution_mode,
     ))
 
     conn.commit()
@@ -534,6 +570,8 @@ def update_run_result(
 
     error: Optional[str] = None,
 
+    execution_mode: Optional[str] = None,
+
 ):
 
     conn = get_db_connection()
@@ -556,7 +594,9 @@ def update_run_result(
 
             reasoning_trace = ?,
 
-            error = ?
+            error = ?,
+
+            execution_mode = COALESCE(?, execution_mode)
 
         WHERE id = ?
 
@@ -575,6 +615,8 @@ def update_run_result(
         json.dumps(reasoning_trace or [], ensure_ascii=False),
 
         error,
+
+        execution_mode,
 
         run_id,
 
@@ -604,17 +646,7 @@ def get_run(run_id: str) -> Optional[dict[str, Any]]:
 
         return None
 
-    d = dict(row)
-
-    d["verified_claims"] = json.loads(d.get("verified_claims") or "[]")
-
-    d["rejected_claims"] = json.loads(d.get("rejected_claims") or "[]")
-
-    d["evidence_spans"] = json.loads(d.get("evidence_spans") or "[]")
-
-    d["reasoning_trace"] = json.loads(d.get("reasoning_trace") or "[]")
-
-    return d
+    return _deserialize_run_row(row)
 
 
 
@@ -632,23 +664,7 @@ def list_runs() -> list[dict[str, Any]]:
 
     conn.close()
 
-    result = []
-
-    for row in rows:
-
-        d = dict(row)
-
-        d["verified_claims"] = json.loads(d.get("verified_claims") or "[]")
-
-        d["rejected_claims"] = json.loads(d.get("rejected_claims") or "[]")
-
-        d["evidence_spans"] = json.loads(d.get("evidence_spans") or "[]")
-
-        d["reasoning_trace"] = json.loads(d.get("reasoning_trace") or "[]")
-
-        result.append(d)
-
-    return result
+    return [_deserialize_run_row(row) for row in rows]
 
 
 
@@ -788,15 +804,7 @@ def get_session_runs(session_id: str) -> list[dict[str, Any]]:
     cursor.execute("SELECT * FROM research_runs WHERE session_id = ? ORDER BY created_at ASC", (session_id,))
     rows = cursor.fetchall()
     conn.close()
-    result = []
-    for row in rows:
-        d = dict(row)
-        d["verified_claims"] = json.loads(d.get("verified_claims") or "[]")
-        d["rejected_claims"] = json.loads(d.get("rejected_claims") or "[]")
-        d["evidence_spans"] = json.loads(d.get("evidence_spans") or "[]")
-        d["reasoning_trace"] = json.loads(d.get("reasoning_trace") or "[]")
-        result.append(d)
-    return result
+    return [_deserialize_run_row(row) for row in rows]
 
 
 # ==================== LLM CACHE OPERATIONS ====================

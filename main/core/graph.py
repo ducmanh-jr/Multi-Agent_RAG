@@ -760,12 +760,23 @@ def build_research_rag_graph(
                 logger.warning(f"[FigureQA] Reader figure/equation enrichment skipped: {fig_exc}")
         return res
 
+    def _use_visual_qa(state: AgentState) -> bool:
+        from core.figure_qa import figure_context
+
+        ctx = figure_context(state)
+        if not ctx.get("explicit"):
+            return False
+        # Only hijack text synthesis when figures were matched or no text units exist to answer from.
+        if ctx.get("figures"):
+            return True
+        return not bool(state.get("source_units"))
+
     def _summarizer_node(state: AgentState) -> dict[str, Any]:
         if not (agent_overrides and "summarizer" in agent_overrides):
             try:
-                from core.figure_qa import draft_visual_answer, figure_context
+                from core.figure_qa import draft_visual_answer
 
-                if figure_context(state).get("explicit"):
+                if _use_visual_qa(state):
                     return draft_visual_answer(state, mode=norm_mode)
             except Exception as fig_exc:
                 logger.warning(f"[FigureQA] Visual summarizer skipped: {fig_exc}")
@@ -774,9 +785,9 @@ def build_research_rag_graph(
     def _fact_checker_node(state: AgentState) -> dict[str, Any]:
         if not (agent_overrides and "fact_checker" in agent_overrides):
             try:
-                from core.figure_qa import check_visual_answer, figure_context
+                from core.figure_qa import check_visual_answer
 
-                if figure_context(state).get("explicit"):
+                if _use_visual_qa(state):
                     return check_visual_answer(state)
             except Exception as fig_exc:
                 logger.warning(f"[FigureQA] Visual fact-checker skipped: {fig_exc}")
@@ -786,9 +797,9 @@ def build_research_rag_graph(
         writer_fn = local_agents["writer"].run
         if not (agent_overrides and "writer" in agent_overrides):
             try:
-                from core.figure_qa import figure_context, write_visual_answer
+                from core.figure_qa import write_visual_answer
 
-                if figure_context(state).get("explicit"):
+                if _use_visual_qa(state):
                     writer_fn = write_visual_answer
             except Exception as fig_exc:
                 logger.warning(f"[FigureQA] Visual writer selection skipped: {fig_exc}")

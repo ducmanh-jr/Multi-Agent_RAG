@@ -190,7 +190,7 @@ def build_academic_report(
         clean_ans = re.sub(r"[ \t]+([,\.])", r"\1", clean_ans)
 
         # Ensure numbered sections (e.g. 1. **Mục tiêu, 2. **Kiến trúc, 3. Cấu hình) start on a fresh paragraph (never splitting headers like ## 1.)
-        clean_ans = re.sub(r"([a-z0-9à-ỹ\.\)\]\>])[ \t]*([0-9]+\.\s+(?:\*\*|[A-ZÀ-ỸĐ]))", r"\1\n\n\2", clean_ans, flags=re.IGNORECASE)
+        clean_ans = re.sub(r"([.!?:)\]])[ \t]+([1-9][0-9]{0,2}\.[ \t]+(?:\*\*|[A-ZÀ-ỸĐ]))", r"\1\n\n\2", clean_ans)
         # Ensure bullet points (- , * , •) start on their own lines
         clean_ans = re.sub(r"([a-z0-9à-ỹ\.\)\]\>])[ \t]+([-\*•]\s+)", r"\1\n\2", clean_ans, flags=re.IGNORECASE)
 

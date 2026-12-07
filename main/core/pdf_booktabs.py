@@ -150,14 +150,38 @@ def _infer_column_bands(
     table_width: float,
 ) -> list[tuple[float, float]]:
     """Projects non-spanning cells onto X-axis to discover aligned column intervals."""
+    # Exclude spanning header cells (overlapping >=2 cells in another row) so grouped headers
+    # like 'BLEU' or 'Training Cost (FLOPs)' never bridge distinct sub-columns.
+    spanning_cells: set[tuple[int, int]] = set()
+    for r_idx, row_cells in enumerate(row_cell_lists):
+        for c_idx, (cx0, cx1, _) in enumerate(row_cells):
+            for o_idx, other_cells in enumerate(row_cell_lists):
+                if o_idx == r_idx:
+                    continue
+                overlaps = sum(
+                    1
+                    for ox0, ox1, _ in other_cells
+                    if min(cx1, ox1) - max(cx0, ox0) > 1.0
+                )
+                if overlaps >= 2:
+                    spanning_cells.add((r_idx, c_idx))
+                    break
+
     intervals: list[tuple[float, float]] = []
     max_single_col_w = max(table_width * 0.58, 60.0)
-    for row_cells in row_cell_lists:
+    for r_idx, row_cells in enumerate(row_cell_lists):
         if len(row_cells) < 2:
             continue
-        for cx0, cx1, _ in row_cells:
+        for c_idx, (cx0, cx1, _) in enumerate(row_cells):
+            if (r_idx, c_idx) in spanning_cells:
+                continue
             if (cx1 - cx0) <= max_single_col_w:
                 intervals.append((cx0, cx1))
+    if not intervals:
+        for r_idx, row_cells in enumerate(row_cell_lists):
+            for c_idx, (cx0, cx1, _) in enumerate(row_cells):
+                if (r_idx, c_idx) not in spanning_cells:
+                    intervals.append((cx0, cx1))
     if not intervals:
         for row_cells in row_cell_lists:
             for cx0, cx1, _ in row_cells:

@@ -728,7 +728,14 @@ def ensure_inline_citations(
         }
         for p in paragraphs:
             p_strip = p.strip()
-            if len(p_strip) > 35 and not p_strip.startswith("#") and not p_strip.startswith("|"):
+            if (
+                len(p_strip) > 35
+                and not p_strip.startswith("#")
+                and not p_strip.startswith("|")
+                and not p_strip.startswith("```")
+                and not p_strip.endswith("```")
+                and "```" not in p_strip
+            ):
                 best_u = find_best_supporting_unit(p_strip, candidate_units)
                 if best_u is not None:
                     u_text = str(best_u.get("text") or best_u.get("content") or "")
@@ -747,7 +754,7 @@ def ensure_inline_citations(
         text_out = "\n\n".join(updated_paras)
 
     # Ensure numbered sections and bullet items start on fresh lines (never splitting headers like ## 1.)
-    text_out = re.sub(r"([a-z0-9à-ỹ\.\)\]\>])[ \t]*([0-9]+\.\s+(?:\*\*|[A-ZÀ-ỸĐ]))", r"\1\n\n\2", text_out, flags=re.IGNORECASE)
+    text_out = re.sub(r"([.!?:)\]])[ \t]+([1-9][0-9]{0,2}\.[ \t]+(?:\*\*|[A-ZÀ-ỸĐ]))", r"\1\n\n\2", text_out)
     text_out = re.sub(r"([a-z0-9à-ỹ\.\)\]\>])[ \t]+([-\*•]\s+)", r"\1\n\2", text_out, flags=re.IGNORECASE)
 
     return re.sub(r"[,;\s]*\[\s*$", "", text_out).strip()
