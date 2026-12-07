@@ -17,6 +17,7 @@ from threading import Event, Lock
 from types import MappingProxyType
 from typing import Any, Protocol, runtime_checkable
 
+from core.motion_events import utc_iso_now
 from core.research_tasks import DependencyStatus, ResearchPlan, ResearchTask, TaskStatus
 
 
@@ -1099,6 +1100,16 @@ class TaskOutcome:
 
 
 TaskExecutor = Callable[[ResearchTask, Mapping[str, TaskOutcome]], Awaitable[Any]]
+TaskLifecycleCallback = Callable[[dict[str, Any]], None]
+
+
+def _emit_lifecycle(callback: TaskLifecycleCallback | None, payload: dict[str, Any]) -> None:
+    if callback is None:
+        return
+    try:
+        callback(payload)
+    except Exception:
+        pass
 
 
 async def _execute(
@@ -1107,6 +1118,7 @@ async def _execute(
     *,
     run_deadline_monotonic: float | None = None,
     schedule_control: _AttemptControl | None = None,
+    on_lifecycle_event: TaskLifecycleCallback | None = None,
 ) -> TaskOutcome:
     execution = asyncio.current_task()
     clock = asyncio.get_running_loop().time
@@ -1116,11 +1128,26 @@ async def _execute(
         attempt_counts[task.id] = attempt
         deadline = asyncio.timeout(policy.timeout_seconds)
         now_mono = time.monotonic()
+        attempt_start_epoch = time.time()
+        started_iso = utc_iso_now(attempt_start_epoch)
         attempt_dl = (now_mono + policy.timeout_seconds) if policy.timeout_seconds is not None else None
         if attempt_dl is not None and run_deadline_monotonic is not None:
             effective_dl: float | None = min(attempt_dl, run_deadline_monotonic)
         else:
             effective_dl = attempt_dl if attempt_dl is not None else run_deadline_monotonic
+
+        _emit_lifecycle(
+            on_lifecycle_event,
+            {
+                "task_id": task.id,
+                "event_type": "task_started" if attempt == 1 else "task_retried",
+                "status": "running" if attempt == 1 else "retrying",
+                "attempt": attempt,
+                "started_at": started_iso,
+                "finished_at": None,
+                "duration_ms": None,
+            },
+        )
 
         control = _AttemptControl(deadline_monotonic=effective_dl, parent=schedule_control)
         control_token = _CURRENT_ATTEMPT_CONTROL.set(control)
@@ -1148,13 +1175,60 @@ async def _execute(
             _CURRENT_ATTEMPT_CONTROL.reset(control_token)
         if execution is not None and execution.cancelling():
             raise asyncio.CancelledError
+        finished_epoch = time.time()
+        finished_iso = utc_iso_now(finished_epoch)
+        duration_ms = max(0, int(round((time.monotonic() - now_mono) * 1000)))
         expires_at = deadline.when()
-        if deadline.expired() or (expires_at is not None and clock() >= expires_at):
+        timed_out = deadline.expired() or (expires_at is not None and clock() >= expires_at)
+        if timed_out:
             error = TaskTimeoutError(f"Task {task.id!r} attempt {attempt} timed out.")
         if error is None:
+            _emit_lifecycle(
+                on_lifecycle_event,
+                {
+                    "task_id": task.id,
+                    "event_type": "task_completed",
+                    "status": "completed",
+                    "attempt": attempt,
+                    "started_at": started_iso,
+                    "finished_at": finished_iso,
+                    "duration_ms": duration_ms,
+                    "output": output,
+                },
+            )
             return TaskOutcome(TaskStatus.COMPLETED, output=output, attempts=attempt)
-        if attempt > policy.max_retries or not isinstance(error, policy.retry_on):
+        will_retry = attempt <= policy.max_retries and isinstance(error, policy.retry_on)
+        if not will_retry:
+            _emit_lifecycle(
+                on_lifecycle_event,
+                {
+                    "task_id": task.id,
+                    "event_type": "task_timed_out" if (timed_out or isinstance(error, TimeoutError)) else "task_failed",
+                    "status": "timed_out" if (timed_out or isinstance(error, TimeoutError)) else "failed",
+                    "attempt": attempt,
+                    "started_at": started_iso,
+                    "finished_at": finished_iso,
+                    "duration_ms": duration_ms,
+                    "error": f"{type(error).__name__}: {error}",
+                },
+            )
             return TaskOutcome(TaskStatus.FAILED, error=error, attempts=attempt)
+
+        # Record failed attempt before retrying so UI shows every retry attempt truthfully
+        _emit_lifecycle(
+            on_lifecycle_event,
+            {
+                "task_id": task.id,
+                "event_type": "task_timed_out" if (timed_out or isinstance(error, TimeoutError)) else "task_failed",
+                "status": "retrying",
+                "attempt": attempt,
+                "started_at": started_iso,
+                "finished_at": finished_iso,
+                "duration_ms": duration_ms,
+                "error": f"{type(error).__name__}: {error}",
+                "will_retry": True,
+            },
+        )
 
         # Never start an overlapping retry while a worker thread from the previous attempt is still active.
         drain_elapsed = 0.0
@@ -1169,12 +1243,26 @@ async def _execute(
             drained = await asyncio.to_thread(control.wait_for_workers, drain_budget)
             drain_elapsed = time.monotonic() - drain_t0
             if not drained:
+                err_overlap = TaskTimeoutError(
+                    f"Task {task.id!r} attempt {attempt} timed out and previous worker thread is still active; "
+                    "refusing overlapping retry."
+                )
+                _emit_lifecycle(
+                    on_lifecycle_event,
+                    {
+                        "task_id": task.id,
+                        "event_type": "task_timed_out",
+                        "status": "timed_out",
+                        "attempt": attempt,
+                        "started_at": started_iso,
+                        "finished_at": utc_iso_now(),
+                        "duration_ms": max(0, int(round((time.monotonic() - now_mono) * 1000))),
+                        "error": str(err_overlap),
+                    },
+                )
                 return TaskOutcome(
                     TaskStatus.FAILED,
-                    error=TaskTimeoutError(
-                        f"Task {task.id!r} attempt {attempt} timed out and previous worker thread is still active; "
-                        "refusing overlapping retry."
-                    ),
+                    error=err_overlap,
                     attempts=attempt,
                 )
 
@@ -1200,12 +1288,14 @@ class TaskScheduler:
         task_policies: Mapping[str, TaskPolicy] | None = None,
         run_timeout_seconds: float | None = None,
         concurrency_limiter: ConcurrencyLimiter | None = None,
+        on_lifecycle_event: TaskLifecycleCallback | None = None,
     ):
         if type(max_concurrency) is not int or max_concurrency < 1:
             raise ValueError("max_concurrency must be a positive integer.")
         self._plan = ResearchPlan(tasks)
         self._max_concurrency = max_concurrency
         self._concurrency_limiter = concurrency_limiter
+        self._on_lifecycle_event = on_lifecycle_event
         self._default_policy = TaskPolicy()
         self._task_policies = dict(task_policies or {})
         self._run_timeout = (
@@ -1351,6 +1441,17 @@ class TaskScheduler:
                         check = self._plan.check_dependencies(task_id)
                         if check.status == DependencyStatus.BLOCKED:
                             self._record(task_id, TaskOutcome(TaskStatus.SKIPPED, blocked_by=check.blocked_by))
+                            _emit_lifecycle(
+                                self._on_lifecycle_event,
+                                {
+                                    "task_id": task_id,
+                                    "event_type": "task_skipped",
+                                    "status": "skipped",
+                                    "attempt": 0,
+                                    "finished_at": utc_iso_now(),
+                                    "blocked_by": list(check.blocked_by),
+                                },
+                            )
                             del pending[task_id]
                             skipped = True
                         elif check.status == DependencyStatus.READY and len(active) < self._max_concurrency:
@@ -1375,6 +1476,7 @@ class TaskScheduler:
                                             attempt_counts,
                                             run_deadline_monotonic=run_deadline_mono,
                                             schedule_control=schedule_control,
+                                            on_lifecycle_event=self._on_lifecycle_event,
                                         )
                                 return await _execute(
                                     executor,
@@ -1384,6 +1486,7 @@ class TaskScheduler:
                                     attempt_counts,
                                     run_deadline_monotonic=run_deadline_mono,
                                     schedule_control=schedule_control,
+                                    on_lifecycle_event=self._on_lifecycle_event,
                                 )
 
                             future = group.create_task(_run_guarded())
@@ -1426,6 +1529,16 @@ class TaskScheduler:
                     if not task.status.is_terminal:
                         self._record(
                             task.id, TaskOutcome(TaskStatus.CANCELLED, attempts=attempt_counts.get(task.id, 0)),
+                        )
+                        _emit_lifecycle(
+                            self._on_lifecycle_event,
+                            {
+                                "task_id": task.id,
+                                "event_type": "task_cancelled",
+                                "status": "cancelled",
+                                "attempt": attempt_counts.get(task.id, 0),
+                                "finished_at": utc_iso_now(),
+                            },
                         )
             finally:
                 self._run_lock.release()

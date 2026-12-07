@@ -33,6 +33,12 @@ from core.agent_protocol import (
 )
 from core.comparison_plan import run_coro_sync
 from core.evidence_store import EvidenceStore
+from core.motion_events import (
+    build_claim_verifications,
+    build_motion_event,
+    emit_motion_event,
+    utc_iso_now,
+)
 from core.research_dag import merge_parallel_branch_results
 from core.research_tasks import ResearchTask, TaskStatus
 from core.task_scheduler import (
@@ -268,6 +274,7 @@ class AgentExecutionBatchResult:
     terminal_task_id: str | None = None
     terminal_output: dict[str, Any] = field(default_factory=dict)
     scoped_context_stats: dict[str, Any] = field(default_factory=dict)
+    lifecycle_events: list[dict[str, Any]] = field(default_factory=list)
 
 
 # =====================================================================
@@ -774,6 +781,7 @@ class AgentTaskExecutor:
         external_task_statuses: Mapping[str, TaskStatus | str] | None = None,
         now_epoch: float | None = None,
         on_task_committed: Callable[[AgentTask, AgentResult, dict[str, Any]], None] | None = None,
+        on_motion_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> AgentExecutionBatchResult:
         commit_store: dict[str, dict[str, Any]] = {
             str(k): dict(v)
@@ -797,11 +805,138 @@ class AgentTaskExecutor:
             return batch_result
 
         round_idx = int(state.get("retry_count") or 0)
+        run_id_val = str(
+            state.get("run_id")
+            or next((t.run_id for t in adapted.ordered_tasks if t.run_id), "")
+            or ""
+        ).strip() or None
         task_depths = _compute_task_depths(adapted.ordered_tasks)
         commit_lock = threading.Lock()
         live_outputs: dict[str, dict[str, Any]] = {}
         executed_ids: list[str] = []
         scoped_stats_by_task: dict[str, dict[str, Any]] = {}
+        lifecycle_events: list[dict[str, Any]] = []
+
+        def _extract_task_doc_id(atask: AgentTask) -> str | None:
+            meta = atask.metadata or {}
+            raw_doc = str(meta.get("target_doc_id") or meta.get("target_pdf") or "").strip()
+            return os.path.basename(raw_doc) if raw_doc else None
+
+        def _extract_output_evidence_refs(atask: AgentTask, output_payload: Any) -> list[dict[str, Any]]:
+            if not isinstance(output_payload, Mapping):
+                return []
+            refs: list[dict[str, Any]] = []
+            seen_keys: set[tuple[str, int, str]] = set()
+            for bucket_key in ("evidence_spans", "source_units", "retrieved_docs"):
+                items = output_payload.get(bucket_key)
+                if not isinstance(items, list):
+                    continue
+                for item in items[:6]:
+                    if not isinstance(item, Mapping):
+                        continue
+                    meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+                    raw_p = item.get("page") or item.get("page_no") or meta.get("page") or meta.get("page_no")
+                    try:
+                        page_no = int(raw_p)
+                    except (TypeError, ValueError):
+                        continue
+                    if page_no < 1:
+                        continue
+                    doc_ref = str(
+                        item.get("catalog_id")
+                        or item.get("document_id")
+                        or item.get("doc_id")
+                        or meta.get("doc_id")
+                        or _extract_task_doc_id(atask)
+                        or ""
+                    ).strip() or None
+                    ev_id = str(item.get("evidence_id") or item.get("id") or "").strip() or None
+                    unit_id = str(item.get("source_unit_id") or item.get("unit_id") or "").strip() or None
+                    quote = str(item.get("quote") or item.get("text") or item.get("content") or "").strip()[:220]
+                    k = (doc_ref or "", page_no, ev_id or unit_id or quote[:32])
+                    if k in seen_keys:
+                        continue
+                    seen_keys.add(k)
+                    refs.append({
+                        "evidence_id": ev_id,
+                        "source_unit_id": unit_id,
+                        "document_id": doc_ref,
+                        "page": page_no,
+                        "quote": quote,
+                        "bbox": item.get("bbox") if isinstance(item.get("bbox"), list) else None,
+                        "verification_state": "retrieved",
+                    })
+                    if len(refs) >= 6:
+                        return refs
+            return refs
+
+        def _record_and_emit(ev: dict[str, Any]) -> None:
+            with commit_lock:
+                lifecycle_events.append(ev)
+            emit_motion_event(ev, run_id=run_id_val)
+            if on_motion_event is not None:
+                try:
+                    on_motion_event(ev)
+                except Exception:
+                    pass
+
+        # Emit `task_created` (`status="queued"`) for every pending task entering TaskScheduler
+        for rtask in adapted.research_tasks:
+            atask = adapted.task_by_id.get(rtask.id)
+            if atask is None or rtask.status != TaskStatus.PENDING:
+                continue
+            created_ev = build_motion_event(
+                run_id=atask.run_id or run_id_val,
+                task_id=atask.task_id,
+                parent_task_id=atask.parent_task_id,
+                role=atask.role,
+                event_type="task_created",
+                status="queued",
+                activity_source="queued",
+                document_id=_extract_task_doc_id(atask),
+                started_at=None,
+                finished_at=None,
+                duration_ms=None,
+                round_index=atask.round_index,
+                detail=str(atask.objective or f"Queued {atask.role}"),
+            )
+            _record_and_emit(created_ev)
+
+        def _on_scheduler_lifecycle(raw_ev: dict[str, Any]) -> None:
+            tid = str(raw_ev.get("task_id") or "")
+            atask = adapted.task_by_id.get(tid)
+            if atask is None:
+                return
+            out_payload = raw_ev.get("output")
+            ev_refs = _extract_output_evidence_refs(atask, out_payload) if raw_ev.get("event_type") == "task_completed" else []
+            claim_vers: list[dict[str, Any]] = []
+            if atask.role == "fact_checker" and isinstance(out_payload, Mapping):
+                claim_vers = build_claim_verifications(
+                    verified_claims=out_payload.get("verified_claims"),
+                    rejected_claims=out_payload.get("rejected_claims"),
+                    unverified_claims=out_payload.get("unverified_claims"),
+                )
+            motion_ev = build_motion_event(
+                run_id=atask.run_id or run_id_val,
+                task_id=atask.task_id,
+                parent_task_id=atask.parent_task_id,
+                role=atask.role,
+                event_type=str(raw_ev.get("event_type") or "task_started"),
+                status=str(raw_ev.get("status") or "running"),
+                activity_source="actual",
+                document_id=_extract_task_doc_id(atask) or (ev_refs[0].get("document_id") if ev_refs else None),
+                evidence_refs=ev_refs,
+                claim_verifications=claim_vers,
+                started_at=raw_ev.get("started_at"),
+                finished_at=raw_ev.get("finished_at"),
+                duration_ms=raw_ev.get("duration_ms"),
+                attempt=raw_ev.get("attempt"),
+                round_index=atask.round_index,
+                detail=str(atask.objective or f"{atask.role}: {raw_ev.get('event_type')}"),
+                error=raw_ev.get("error"),
+                extra={"will_retry": bool(raw_ev.get("will_retry"))} if raw_ev.get("will_retry") else None,
+            )
+            _record_and_emit(motion_ev)
 
         # Rehydrate outputs from already-committed tasks so downstream tasks & merge see prior evidence without re-running
         for tid in adapted.skipped_committed_ids:
@@ -821,6 +956,7 @@ class AgentTaskExecutor:
             task_policies=adapted.policies,
             run_timeout_seconds=self._run_timeout_seconds,
             concurrency_limiter=self._concurrency_limiter,
+            on_lifecycle_event=_on_scheduler_lifecycle,
         )
 
         async def _exec(rtask: ResearchTask, deps: Mapping[str, TaskOutcome]) -> dict[str, Any]:
@@ -1049,6 +1185,7 @@ class AgentTaskExecutor:
 
         batch_result.executed_task_ids = executed_ids
         batch_result.executed_roles = executed_roles
+        batch_result.lifecycle_events = lifecycle_events
         batch_result.merged_state_update = merged_update
         return batch_result
 
@@ -1061,6 +1198,7 @@ class AgentTaskExecutor:
         external_task_statuses: Mapping[str, TaskStatus | str] | None = None,
         now_epoch: float | None = None,
         on_task_committed: Callable[[AgentTask, AgentResult, dict[str, Any]], None] | None = None,
+        on_motion_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> AgentExecutionBatchResult:
         """Synchronous wrapper around `execute_tasks_async`."""
         return run_coro_sync(
@@ -1071,5 +1209,6 @@ class AgentTaskExecutor:
                 external_task_statuses=external_task_statuses,
                 now_epoch=now_epoch,
                 on_task_committed=on_task_committed,
+                on_motion_event=on_motion_event,
             )
         )
