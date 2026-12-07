@@ -335,6 +335,36 @@ def format_bytes(size):
     return f"{size:.2f} PB"
 
 
+def evaluate_gateway_health_for_startup(
+    payload: dict | None,
+    server_returncode: int | None = None,
+) -> tuple[str, str]:
+    """
+    Evaluate Master Gateway `/health` status during Step 4 boot wait.
+    Returns:
+      - ("ready", "") when the GPU worker is online and ready
+      - ("failed", reason) when Supervisor exited early or WorkerManager transitioned to terminal error
+      - ("pending", "") while still starting up
+    """
+    if server_returncode is not None:
+        return "failed", f"Master Supervisor Gateway đã thoát sớm (exit code={server_returncode})."
+    if not isinstance(payload, dict):
+        return "pending", ""
+    wh = payload.get("worker_health") if isinstance(payload.get("worker_health"), dict) else {}
+    runtime_st = str(payload.get("runtime_status") or "").strip().lower()
+    trans_st = str(payload.get("transition_state") or "").strip().lower()
+    if wh.get("status") == "online" or (runtime_st == "running" and trans_st == "ready"):
+        return "ready", ""
+    if trans_st == "error" or runtime_st == "degraded":
+        msg = (
+            payload.get("transition_message")
+            or payload.get("switch_message")
+            or "Worker startup failed"
+        )
+        return "failed", f"GPU Worker khởi động thất bại (transition_state={trans_st or 'error'}): {msg}"
+    return "pending", ""
+
+
 def cleanup_cluster(server_process, repo_dir):
     """
     Guaranteed cluster cleanup (P0 fix):
@@ -767,26 +797,35 @@ def run():
     # Animated progress bar waiting for worker warmup (Wait until Worker A finishes loading weights)
     total_seconds = int(os.environ.get("RUNNER_STARTUP_TIMEOUT", "600"))
     is_ready = False
+    startup_failure_reason = ""
     with tqdm(total=total_seconds, desc="    ⏳ Nạp mô hình vào 2 GPU", unit="s") as pbar:
         for s in range(total_seconds):
             time.sleep(1)
             pbar.update(1)
+            proc_rc = server_process.poll()
+            if proc_rc is not None:
+                _, startup_failure_reason = evaluate_gateway_health_for_startup(None, server_returncode=proc_rc)
+                break
             try:
                 res = urllib.request.urlopen("http://127.0.0.1:8000/health", timeout=2)
                 if res.status == 200:
                     payload = json.loads(res.read().decode())
-                    wh = payload.get("worker_health", {})
-                    runtime_st = payload.get("runtime_status")
-                    trans_st = payload.get("transition_state")
-                    if wh.get("status") == "online" or (runtime_st == "running" and trans_st == "ready"):
+                    state, reason = evaluate_gateway_health_for_startup(payload, server_returncode=None)
+                    if state == "ready":
                         is_ready = True
                         pbar.update(total_seconds - s - 1)
+                        break
+                    if state == "failed":
+                        startup_failure_reason = reason
                         break
             except Exception:
                 pass
 
     if not is_ready:
-        print(f"\n    ❌ LỖI NGHIÊM TRỌNG: Hết thời gian chờ ({total_seconds}s) nhưng GPU Worker chưa đạt trạng thái sẵn sàng (ready)!")
+        if startup_failure_reason:
+            print(f"\n    ❌ LỖI NGHIÊM TRỌNG (Fail-Fast): {startup_failure_reason}")
+        else:
+            print(f"\n    ❌ LỖI NGHIÊM TRỌNG: Hết thời gian chờ ({total_seconds}s) nhưng GPU Worker chưa đạt trạng thái sẵn sàng (ready)!")
         for log_name in ["supervisor.log", "worker_finetune.log"]:
             lf_path = os.path.join(repo_dir, "kaggle", log_name)
             if os.path.exists(lf_path):

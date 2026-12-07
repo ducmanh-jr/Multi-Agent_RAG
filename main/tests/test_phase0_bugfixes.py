@@ -867,6 +867,88 @@ def test_hybrid_sota_max_profile_and_t4_prequantized_loader():
     assert "config" not in kw_plain
 
 
+def test_kaggle_hub_revision_falls_back_on_missing_pinned_revision_and_runner_fails_fast(monkeypatch, tmp_path):
+    """Regression test: dead 404 pinned SHAs must fall back to valid Hub revision, and runner must fail-fast."""
+    import sys
+    import types
+
+    srv = importlib.import_module("kaggle.kaggle_finetune_server")
+    rk = importlib.import_module("kaggle.run_kaggle")
+
+    # 1. Verify production manifest no longer pins the known-404 Qwen2.5 commit SHAs
+    manifest_path = Path(__file__).resolve().parents[2] / "kaggle" / "weights_manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    qwen7_rev = manifest["base_models"]["qwen_7b_base"]["revision"]
+    qwen32_rev = manifest["base_models"]["qwen_32b_awq"]["revision"]
+    assert qwen7_rev != "d4094e97c9b83b6b15802fb8ce335a9f6d4d14b4"
+    assert qwen32_rev != "e4630a845173361405b0b2326ec588e388ffc0b2"
+    assert qwen7_rev == "a09a35458c702b33eeacc393d103063234e8bc28"
+    assert qwen32_rev == "5c7cb76a268fc6cfbb9c4777eb24ba6e27f9ee6c"
+
+    # 2. Verify _hub_revision falls back to default Hub SHA when pinned revision raises RemoteEntryNotFoundError
+    class RemoteEntryNotFoundError(Exception):
+        pass
+
+    valid_sha = "a09a35458c702b33eeacc393d103063234e8bc28"
+    dead_sha = "d4094e97c9b83b6b15802fb8ce335a9f6d4d14b4"
+    snap_cfg = tmp_path / "snapshots" / valid_sha / "config.json"
+    snap_cfg.parent.mkdir(parents=True, exist_ok=True)
+    snap_cfg.write_text("{}", encoding="utf-8")
+
+    calls: list[dict] = []
+
+    def fake_hf_hub_download(repo_id, filename, **kwargs):
+        calls.append(dict(kwargs))
+        if kwargs.get("revision") == dead_sha:
+            raise RemoteEntryNotFoundError("404 Client Error: Invalid rev id")
+        return str(snap_cfg)
+
+    fake_hf_mod = types.ModuleType("huggingface_hub")
+    fake_hf_mod.hf_hub_download = fake_hf_hub_download
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf_mod)
+
+    resolved = srv._hub_revision("Qwen/Qwen2.5-7B-Instruct", revision=dead_sha)
+    assert resolved == valid_sha
+    assert any(c.get("revision") == dead_sha for c in calls)
+    assert any("revision" not in c for c in calls)
+
+    # 3. If both pinned (404) and unpinned fallback fail, never return the dead SHA
+    def fake_hf_always_missing(repo_id, filename, **kwargs):
+        raise RemoteEntryNotFoundError("404 Client Error: Invalid rev id")
+
+    fake_hf_mod.hf_hub_download = fake_hf_always_missing
+    assert srv._hub_revision("Qwen/Qwen2.5-7B-Instruct", revision=dead_sha) is None
+
+    # 4. Transient timeout on a valid pinned revision still preserves the pinned SHA (offline cache friendly)
+    def fake_hf_timeout(repo_id, filename, **kwargs):
+        raise TimeoutError("transient network timeout")
+
+    fake_hf_mod.hf_hub_download = fake_hf_timeout
+    assert srv._hub_revision("Qwen/Qwen2.5-7B-Instruct", revision=valid_sha) == valid_sha
+
+    # 5. Verify run_kaggle startup health evaluator fails fast instead of waiting 600s
+    st_pending, _ = rk.evaluate_gateway_health_for_startup(
+        {"runtime_status": "running", "transition_state": "spawning", "worker_health": {"status": "starting_or_offline"}}
+    )
+    assert st_pending == "pending"
+
+    st_ready, _ = rk.evaluate_gateway_health_for_startup(
+        {"runtime_status": "running", "transition_state": "ready", "worker_health": {"status": "online"}}
+    )
+    assert st_ready == "ready"
+
+    st_err, reason_err = rk.evaluate_gateway_health_for_startup(
+        {"runtime_status": "degraded", "transition_state": "error", "transition_message": "RevisionNotFoundError"}
+    )
+    assert st_err == "failed"
+    assert "RevisionNotFoundError" in reason_err
+
+    st_exit, reason_exit = rk.evaluate_gateway_health_for_startup(None, server_returncode=1)
+    assert st_exit == "failed"
+    assert "exit code=1" in reason_exit
+
+
+
 
 
 

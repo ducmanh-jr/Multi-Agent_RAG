@@ -199,6 +199,30 @@ def _checkpoint_sha256(directory: Path, *, adapter: bool = False) -> str | None:
         return None
 
 
+def _is_missing_revision_error(exc: Exception) -> bool:
+    name = type(exc).__name__
+    if name in {
+        "RevisionNotFoundError",
+        "RemoteEntryNotFoundError",
+        "EntryNotFoundError",
+        "RepositoryNotFoundError",
+    }:
+        return True
+    msg = str(exc or "").lower()
+    return any(
+        needle in msg
+        for needle in ("invalid rev id", "revision not found", "404 client error", "entry not found")
+    )
+
+
+def _extract_snapshot_commit(path_str: str) -> str | None:
+    config = Path(path_str)
+    commit = config.parent.name
+    if config.parent.parent.name == "snapshots" and re.fullmatch(r"[a-f0-9]{40}", commit):
+        return commit
+    return None
+
+
 def _hub_revision(model_id: str, *, revision: str | None = None) -> str | None:
     from huggingface_hub import hf_hub_download
 
@@ -206,12 +230,26 @@ def _hub_revision(model_id: str, *, revision: str | None = None) -> str | None:
         dl_kwargs: dict[str, Any] = {"etag_timeout": 5}
         if revision:
             dl_kwargs["revision"] = revision
-        config = Path(hf_hub_download(model_id, "config.json", **dl_kwargs))
-        commit = config.parent.name
-        if config.parent.parent.name == "snapshots" and re.fullmatch(r"[a-f0-9]{40}", commit):
+        commit = _extract_snapshot_commit(hf_hub_download(model_id, "config.json", **dl_kwargs))
+        if commit:
             return commit
     except Exception as exc:
         print(f"[Worker WARNING] Base model revision unavailable ({type(exc).__name__})")
+        if revision and _is_missing_revision_error(exc):
+            print(
+                f"[Worker WARNING] Pinned revision '{revision}' for '{model_id}' not found on Hugging Face Hub; "
+                "falling back to Hub default revision..."
+            )
+            for fallback_kwargs in ({"etag_timeout": 5}, {"local_files_only": True}):
+                try:
+                    commit = _extract_snapshot_commit(
+                        hf_hub_download(model_id, "config.json", **fallback_kwargs)
+                    )
+                    if commit:
+                        return commit
+                except Exception:
+                    continue
+            return None
     return revision
 
 
@@ -324,7 +362,7 @@ def load_qwen_lora_cluster():
     bnb_config = get_bnb_config()
     local_base = Path(model_id).is_dir()
     pinned_rev = None if local_base else _resolve_pinned_base_revision(model_id)
-    hub_commit = None if local_base else (_hub_revision(model_id, revision=pinned_rev) or pinned_rev)
+    hub_commit = None if local_base else _hub_revision(model_id, revision=pinned_rev)
     revision_arg = {"revision": hub_commit} if hub_commit else {}
     tokenizer = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True, **revision_arg)
     if tokenizer.pad_token is None:
