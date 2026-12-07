@@ -114,8 +114,8 @@ const sb = mod.compileRunToStoryboard({{
   status: 'completed',
   question: 'Độ nhạy ART là bao nhiêu?',
   reasoning_trace: [
-    {{ agent: 'retrieval', action: 'cpu_max_agentic_retrieval_completed' }},
-    {{ agent: 'fact_checker', action: 'cpu_max_fact_check_completed' }},
+    {{ agent: 'retrieval', action: 'cpu_max_agentic_retrieval_completed', evidence_ids: ['ev_1', 'ev_2'] }},
+    {{ agent: 'fact_checker', action: 'cpu_max_fact_check_completed', evidence_ids: ['ev_1'], support_count: 1, reject_count: 0 }},
     {{
       agent: 'writer',
       action: 'citation_audit',
@@ -126,6 +126,9 @@ const sb = mod.compileRunToStoryboard({{
         ]
       }}
     }}
+  ],
+  verified_claims: [
+    {{ id: 'c_1', claim_text: 'ART sensitivity is 88.6%', evidence_ids: ['ev_1'] }}
   ],
   evidence_spans: [
     {{ id: 'ev_1', page_no: 8, doc_id: 'art_doc', quote: 'Thang điểm Aphasia Rapid Test có độ nhạy 88,6% và đặc hiệu 100%.' }},

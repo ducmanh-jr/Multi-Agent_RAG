@@ -328,18 +328,52 @@ document.addEventListener("DOMContentLoaded", () => {
       citationsMap = new Map();
     }
 
+    // Collect truthful Fact-Checker verified/rejected evidence IDs for 4-state highlighting
+    const verifiedEvIds = new Set();
+    const rejectedEvIds = new Set();
+    const collectIds = (claims, bucket) => {
+      if (!Array.isArray(claims)) return;
+      for (const c of claims) {
+        if (!c || typeof c !== "object") continue;
+        const arr = Array.isArray(c.evidence_ids) ? c.evidence_ids : (Array.isArray(c.supporting_evidence_ids) ? c.supporting_evidence_ids : []);
+        arr.forEach(id => { if (id) bucket.add(String(id)); });
+        if (c.evidence_id) bucket.add(String(c.evidence_id));
+        if (c.source_unit_id) bucket.add(String(c.source_unit_id));
+      }
+    };
+    collectIds(data?.verified_claims || data?.result?.verified_claims, verifiedEvIds);
+    collectIds(data?.rejected_claims || data?.result?.rejected_claims, rejectedEvIds);
+    const tracesForVer = Array.isArray(data?.reasoning_trace) ? data.reasoning_trace : [];
+    for (const tr of tracesForVer) {
+      if (!tr || typeof tr !== "object") continue;
+      collectIds(tr.verified_claims, verifiedEvIds);
+      collectIds(tr.rejected_claims, rejectedEvIds);
+      if (Array.isArray(tr.verified_evidence_ids)) tr.verified_evidence_ids.forEach(id => verifiedEvIds.add(String(id)));
+      if (Array.isArray(tr.rejected_evidence_ids)) tr.rejected_evidence_ids.forEach(id => rejectedEvIds.add(String(id)));
+    }
+
+    const normDocKey = (obj) => String(
+      obj?.catalog_id || obj?.document_id || obj?.documentId || obj?.doc_id || obj?.docId || obj?.doc_name || obj?.document_name || ""
+    ).trim().toLowerCase().replace(/\.pdf$/i, "");
+    const distinctEvidenceDocs = new Set(evidence.map(normDocKey).filter(Boolean));
+    const singleDocEvidence = distinctEvidenceDocs.size <= 1;
+
     const targets = [];
     const seen = new Set();
     const pushTarget = (item, kindHint = "", isCited = false) => {
       if (!item || typeof item !== "object") return;
       const page = parseInt(item.page ?? item.page_no ?? item.page_number, 10);
       if (!Number.isSafeInteger(page) || page < 1) return;
+      const itemDocKey = normDocKey(item);
       let quote = String(item.quote || item.text || item.snippet || item.excerpt || item.caption || "").trim();
+      let matchedSpan = null;
       if (!quote && Array.isArray(evidence) && evidence.length) {
-        const matchSpan = (item.evidence_id && evidence.find(s => s && s.id === item.evidence_id))
-          || evidence.find(s => s && Number(s.page ?? s.page_no) === page && String(s.quote || s.text || "").trim());
-        if (matchSpan) {
-          quote = String(matchSpan.quote || matchSpan.text || "").trim();
+        matchedSpan = (item.evidence_id && evidence.find(s => s && String(s.id || s.evidence_id) === String(item.evidence_id)))
+          || (itemDocKey && evidence.find(s => s && normDocKey(s) === itemDocKey && Number(s.page ?? s.page_no) === page && String(s.quote || s.text || "").trim()))
+          || (singleDocEvidence && evidence.find(s => s && Number(s.page ?? s.page_no) === page && String(s.quote || s.text || "").trim()))
+          || null;
+        if (matchedSpan) {
+          quote = String(matchedSpan.quote || matchedSpan.text || "").trim();
         }
       }
       const regions = [];
@@ -359,19 +393,35 @@ document.addEventListener("DOMContentLoaded", () => {
           ? item
           : null
       );
-      const unitId = String(item.source_unit_id || item.unit_id || "");
+      const unitId = String(item.source_unit_id || item.unit_id || matchedSpan?.source_unit_id || "");
+      const evId = String(item.evidence_id || item.id || matchedSpan?.id || matchedSpan?.evidence_id || "");
       const isEquation = unitId.startsWith("vis_eq_") || quote.includes("$$") || /\\(?:frac|sum|alpha|beta|theta|sigma|nabla|int)/i.test(quote);
       const isFigure = Boolean(figureBox || kindHint === "figure" || item.figure_id || /^figure\s+\d/i.test(String(item.label || "")));
       if (!quote && !isFigure) return;
-      const key = `${page}:${quote.slice(0, 64)}:${isFigure ? "fig" : "txt"}`;
+      const docId = item.catalog_id || item.document_id || item.documentId || item.doc_id || matchedSpan?.catalog_id || matchedSpan?.document_id || null;
+      const docName = item.doc_name || item.document_name || matchedSpan?.doc_name || matchedSpan?.document_name || null;
+      const dedupDoc = itemDocKey || normDocKey({ docId, docName }) || "_doc";
+      const key = `${dedupDoc}:${page}:${quote.slice(0, 64)}:${isFigure ? "fig" : "txt"}`;
       if (seen.has(key)) return;
       seen.add(key);
+
+      let verificationState = isCited ? "cited" : "retrieved";
+      if ((evId && rejectedEvIds.has(evId)) || (unitId && rejectedEvIds.has(unitId))) {
+        verificationState = "rejected";
+      } else if ((evId && verifiedEvIds.has(evId)) || (unitId && verifiedEvIds.has(unitId))) {
+        verificationState = "verified";
+      }
+
       targets.push({
         page,
         quote,
         regions,
         figureBox,
-        docId: item.catalog_id || item.document_id || item.documentId || item.doc_id || null,
+        docId,
+        docName,
+        evidenceId: evId || null,
+        sourceUnitId: unitId || null,
+        verificationState,
         label: item.label || item.ref_label || null,
         isFigure,
         isEquation,
@@ -2261,8 +2311,11 @@ document.addEventListener("DOMContentLoaded", () => {
           const liveTargets = Array.isArray(lp?.events) && lp.events.length
             ? (lp.events[lp.events.length - 1]?.targets || lp.targets || [])
             : (lp?.targets || []);
-          const liveTarget = Array.isArray(liveTargets) && liveTargets.length ? liveTargets[0] : null;
-          const desiredDocRef = liveTarget?.catalog_id || liveTarget?.doc_id || lp?.documents?.[0]?.id || null;
+          // Prefer a live target matching an explicit doc ref (group by document so multi-PDF steps stay aligned)
+          const liveTarget = Array.isArray(liveTargets) && liveTargets.length
+            ? (liveTargets.find(t => t && (t.catalog_id || t.document_id || t.doc_id)) || liveTargets[0])
+            : null;
+          const desiredDocRef = liveTarget?.catalog_id || liveTarget?.document_id || liveTarget?.doc_id || lp?.documents?.[0]?.id || null;
           if (desiredDocRef && data.status !== "completed" && data.status !== "failed" && data.status !== "cancelled") {
             const resolvedLiveDoc = resolveTargetDocument(desiredDocRef);
             if (resolvedLiveDoc && resolvedLiveDoc.id) {

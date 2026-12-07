@@ -11,7 +11,7 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
   <link rel="stylesheet" href="assets/vendor/pdf_viewer.min.css">
   <link rel="stylesheet" href="assets/css/style.css?v=20261206_v34">
-  <link rel="stylesheet" href="assets/css/agent-motion.css?v=20261205_wave39_hl6">
+  <link rel="stylesheet" href="assets/css/agent-motion.css?v=20261207_wave39_hl9">
 </head>
 <body>
   <!-- Antigravity Interactive Background Canvas -->
@@ -738,6 +738,7 @@
               <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="#004ac6" stroke-width="2.2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
               <span class="ams-query-pill-text" id="amsQueryText"></span>
             </div>
+            <div class="ams-kpi-strip" id="amsKpiStrip" style="display: none;" aria-label="Tóm tắt KPI phiên nghiên cứu"></div>
             <div class="ams-legend-row" aria-label="Bảng màu định danh Agent">
               <span class="ams-legend-chip"><span class="ams-legend-dot" style="background:#004ac6"></span>Supervisor</span>
               <span class="ams-legend-chip"><span class="ams-legend-dot" style="background:#0284c7"></span>Scout</span>
@@ -991,6 +992,7 @@
             <div class="theatre-pane-title">
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="#991b1b" stroke-width="2"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
               <span id="theatrePdfDocName">Tài liệu PDF gốc</span>
+              <select id="theatrePdfDocSelect" class="theatre-doc-select" title="Chuyển tài liệu PDF trong phiên" style="display: none;"></select>
             </div>
             <div class="theatre-pdf-controls">
               <div class="theatre-layout-toggle" role="group" aria-label="Chế độ xem PDF">
@@ -1082,6 +1084,13 @@
                 <div class="theatre-manuscript-kicker" id="theatreManuscriptKicker">Báo cáo Nghiên cứu Học thuật • Trình biên soạn đa tác tử</div>
                 <h1 class="theatre-manuscript-title" id="theatreManuscriptTitle"></h1>
                 <div class="theatre-manuscript-meta" id="theatreManuscriptMeta"></div>
+                <div class="theatre-cite-filter-bar" id="theatreCiteFilterBar" style="display: none;" role="group" aria-label="Lọc trạng thái trích dẫn">
+                  <span class="tcf-label">Trích dẫn:</span>
+                  <button type="button" class="tcf-btn active" data-cite-filter="all">Tất cả <span class="tcf-count">0</span></button>
+                  <button type="button" class="tcf-btn tone-verified" data-cite-filter="verified">✓ Xác minh <span class="tcf-count">0</span></button>
+                  <button type="button" class="tcf-btn tone-cited" data-cite-filter="cited">• Trích dẫn <span class="tcf-count">0</span></button>
+                  <button type="button" class="tcf-btn tone-rejected" data-cite-filter="rejected">✕ Bác bỏ <span class="tcf-count">0</span></button>
+                </div>
               </header>
               <div class="theatre-waiting-banner" id="theatreWaitingBanner">
                 <span>Các Agent đang tự động cuộn tài liệu PDF bên trái để truy hồi, bóc tách chứng cứ và kiểm chứng NLI trước khi Agent 5 • Writer viết báo cáo...</span>
@@ -1111,7 +1120,7 @@
   <script src="assets/js/winter-frost.js?v=20261204_v28"></script>
   <script src="assets/vendor/pdf.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-  <script src="assets/js/agent-motion.js?v=20261205_wave39_hl7"></script>
-  <script src="assets/js/app.js?v=20261205_wave39_hl7"></script>
+  <script src="assets/js/agent-motion.js?v=20261207_wave39_hl9"></script>
+  <script src="assets/js/app.js?v=20261207_wave39_hl9"></script>
 </body>
 </html>

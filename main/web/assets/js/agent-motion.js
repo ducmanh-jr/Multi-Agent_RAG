@@ -282,33 +282,282 @@
     return defaultMode || "—";
   }
 
+  /* ==================== MOTION EVENT NORMALIZER & DOC-PAGE IDENTITY ==================== */
+  function canonicalMotionDocKey(item) {
+    if (!item) return "";
+    if (typeof item === "string") {
+      return item.trim().replace(/^.*[\\/]/, "").replace(/\.pdf$/i, "").toLowerCase();
+    }
+    if (typeof item !== "object") return "";
+    const raw =
+      item.catalog_id ||
+      item.catalogId ||
+      item.document_id ||
+      item.documentId ||
+      item.doc_id ||
+      item.docId ||
+      item.source_id ||
+      item.source_path ||
+      item.source_name ||
+      item.document_name ||
+      item.docName ||
+      item.title ||
+      "";
+    return String(raw || "").trim().replace(/^.*[\\/]/, "").replace(/\.pdf$/i, "").toLowerCase();
+  }
+
+  function docPageKey(docRef, page) {
+    const p = parseInt(page, 10);
+    if (!Number.isSafeInteger(p) || p < 1) return "";
+    const dk = canonicalMotionDocKey(docRef) || "unknown";
+    return `${dk}:${p}`;
+  }
+
+  function formatDocPageLabel(docName, docId, page, { includeDocName = false } = {}) {
+    const p = parseInt(page, 10);
+    const pagePart = Number.isSafeInteger(p) && p >= 1 ? `Tr.${p}` : "";
+    if (!includeDocName) return pagePart;
+    const rawName = cleanDocDisplayName(docName || docId || "");
+    if (!rawName) return pagePart;
+    const shortName = rawName.length > 18 ? `${rawName.slice(0, 17).trim()}…` : rawName;
+    return pagePart ? `${shortName} · ${pagePart}` : shortName;
+  }
+
+  function collectClaimEvidenceSets(claims) {
+    const evIds = new Set();
+    const unitIds = new Set();
+    for (const c of (Array.isArray(claims) ? claims : [])) {
+      if (!c || typeof c !== "object") continue;
+      for (const k of ["evidence_ids", "evidence_span_ids", "span_ids"]) {
+        if (Array.isArray(c[k])) {
+          c[k].forEach(v => { const s = String(v || "").trim(); if (s) evIds.add(s); });
+        }
+      }
+      for (const k of ["source_unit_ids", "evidence_unit_ids", "unit_ids"]) {
+        if (Array.isArray(c[k])) {
+          c[k].forEach(v => { const s = String(v || "").trim(); if (s) unitIds.add(s); });
+        }
+      }
+      const se = String(c.evidence_id || "").trim();
+      if (se) evIds.add(se);
+      const su = String(c.source_unit_id || c.unit_id || "").trim();
+      if (su) unitIds.add(su);
+    }
+    return { evIds, unitIds };
+  }
+
+  function isRunVerificationPositive(sb) {
+    if (!sb || typeof sb !== "object") return false;
+    const vStatus = String(sb.verificationStatus || "").trim().toUpperCase();
+    const aStatus = String(sb.answerStatus || "").trim().toUpperCase();
+    if (["CONTRADICTED", "INSUFFICIENT_EVIDENCE", "VERIFICATION_FAILED", "PARTIAL_EVIDENCE"].includes(vStatus)) {
+      return false;
+    }
+    if (["NOT_FOUND_IN_DOCUMENT", "OUT_OF_SCOPE", "INSUFFICIENT_EVIDENCE", "VERIFICATION_FAILED", "TIMED_OUT", "CLARIFICATION_NEEDED"].includes(aStatus)) {
+      return false;
+    }
+    if (vStatus === "SUPPORTED") {
+      return true;
+    }
+    const sup = Number(sb.supportCount || 0);
+    const rej = Number(sb.rejectCount || 0);
+    return sup > 0 && rej === 0;
+  }
+
+  const P2P_TRACE_ACTIONS = new Set([
+    "peer_offer_sent",
+    "peer_offer_accepted",
+    "peer_offer_rejected",
+    "peer_handoff_executed",
+    "peer_negotiation_escalated",
+  ]);
+
+  function normalizeP2PEvent(ev) {
+    if (!ev || typeof ev !== "object") return null;
+    const rawAction = String(ev.action || "").trim();
+    const lowAction = rawAction.toLowerCase();
+    if (!P2P_TRACE_ACTIONS.has(lowAction) && lowAction !== "agent_handoff") {
+      return null;
+    }
+    const isPeerAction = P2P_TRACE_ACTIONS.has(lowAction);
+    const isP2P = isPeerAction || Boolean(ev.peer_direct);
+    const sender = normalizeRoleKey(ev.sender || ev.agent || ev.node) || "fact_checker";
+    const recipient = normalizeRoleKey(ev.recipient || ev.escalate_to || ev.target_agent) || (lowAction === "peer_negotiation_escalated" ? "supervisor" : "retrieval");
+    const statusMap = {
+      peer_offer_sent: "offered",
+      peer_offer_accepted: "accepted",
+      peer_offer_rejected: "rejected",
+      peer_handoff_executed: "executed",
+      peer_negotiation_escalated: "escalated",
+      agent_handoff: "executed",
+    };
+    const status = statusMap[lowAction] || "offered";
+    const shouldDrawArc =
+      lowAction === "peer_offer_accepted" ||
+      lowAction === "peer_handoff_executed" ||
+      lowAction === "agent_handoff";
+    const evRefs = [];
+    if (Array.isArray(ev.evidence_ids)) evRefs.push(...ev.evidence_ids.map(String));
+    if (Array.isArray(ev.evidence_refs)) evRefs.push(...ev.evidence_refs);
+    return {
+      eventType: isP2P ? "peer_handoff" : "agent_handoff",
+      action: lowAction,
+      sender,
+      recipient,
+      status,
+      reason: String(ev.reason || ""),
+      taskId: ev.task_id ? String(ev.task_id) : null,
+      offerId: ev.offer_id ? String(ev.offer_id) : null,
+      signature: ev.signature ? String(ev.signature) : null,
+      evidenceRefs: evRefs,
+      isP2P,
+      shouldDrawArc,
+    };
+  }
+
+  function resolveEvidenceVerdictMapFromClaims(claimVerifications) {
+    const map = new Map();
+    if (!Array.isArray(claimVerifications)) return map;
+    for (const cv of claimVerifications) {
+      if (!cv || typeof cv !== "object") continue;
+      const cid = String(cv.claim_id || cv.id || "").trim();
+      const ctext = String(cv.claim_text || cv.claim || "").trim();
+      const results = Array.isArray(cv.evidence_results) ? cv.evidence_results : [];
+      for (const er of results) {
+        if (!er || typeof er !== "object") continue;
+        const rawV = String(er.verdict || cv.verdict || "").trim().toUpperCase();
+        const verdict = (rawV === "CONTRADICT" || rawV === "REJECT" || rawV === "REJECTED")
+          ? "CONTRADICT"
+          : ((rawV === "SUPPORT" || rawV === "SUPPORTED" || rawV === "VERIFIED") ? "SUPPORT" : "NOT_ENOUGH_INFO");
+        const rationale = String(er.rationale || cv.rationale || "").trim();
+        const keys = [er.evidence_id, er.source_unit_id].filter(Boolean).map(k => String(k).trim());
+        for (const k of keys) {
+          const cur = map.get(k);
+          if (!cur) {
+            map.set(k, {
+              verdict,
+              verificationState: verdict === "CONTRADICT" ? "rejected" : (verdict === "SUPPORT" ? "verified" : "retrieved"),
+              claimIds: cid ? [cid] : [],
+              rationale,
+              claimText: ctext,
+            });
+          } else {
+            if (verdict === "CONTRADICT") {
+              cur.verdict = "CONTRADICT";
+              cur.verificationState = "rejected";
+              if (rationale) cur.rationale = rationale;
+            } else if (verdict === "SUPPORT" && cur.verdict !== "CONTRADICT") {
+              cur.verdict = "SUPPORT";
+              cur.verificationState = "verified";
+              if (rationale && !cur.rationale) cur.rationale = rationale;
+            }
+            if (cid && !cur.claimIds.includes(cid)) cur.claimIds.push(cid);
+          }
+        }
+      }
+    }
+    return map;
+  }
+
   function extractRealEvidencePool(runData, traces) {
     const pool = [];
     const seen = new Set();
 
-    // Build evidence lookup map FIRST so citation_audit references (`evidence_id: "ev_1"`) inherit exact verbatim quotes!
+    // Build evidence lookup maps FIRST using exact evidence_id, source_unit_id, and (docKey, page) — NEVER bare page across multi-PDF!
     const rawEvidence = runData?.evidence_spans || runData?.evidence || runData?.result?.evidence || [];
     const evidenceList = Array.isArray(rawEvidence) ? rawEvidence : [];
+    const verifiedSets = collectClaimEvidenceSets(runData?.verified_claims || runData?.result?.verified_claims);
+    const rejectedSets = collectClaimEvidenceSets(runData?.rejected_claims || runData?.result?.rejected_claims);
+    const claimVerifications = [
+      ...(Array.isArray(runData?.claim_verifications) ? runData.claim_verifications : []),
+      ...(Array.isArray(runData?.result?.claim_verifications) ? runData.result.claim_verifications : []),
+      ...(Array.isArray(runData?.live_progress?.claim_verifications) ? runData.live_progress.claim_verifications : []),
+    ];
+    for (const ev of (Array.isArray(traces) ? traces : [])) {
+      if (Array.isArray(ev?.claim_verifications)) claimVerifications.push(...ev.claim_verifications);
+      if (Array.isArray(ev?.live_pdf_snapshot?.claim_verifications)) claimVerifications.push(...ev.live_pdf_snapshot.claim_verifications);
+    }
+    const perClaimVerdictMap = resolveEvidenceVerdictMapFromClaims(claimVerifications);
+    const citedEvIds = new Set();
+    const citedDocPages = new Set();
+    for (const ev of (Array.isArray(traces) ? traces : [])) {
+      const refs = (ev && ev.action === "citation_audit")
+        ? (ev.citation_audit?.references || ev.references || [])
+        : [];
+      for (const r of refs) {
+        if (!r || typeof r !== "object") continue;
+        if (r.evidence_id) citedEvIds.add(String(r.evidence_id).trim());
+        const rp = parseInt(r.page ?? r.page_no ?? r.page_number, 10);
+        const rdk = canonicalMotionDocKey(r);
+        if (Number.isSafeInteger(rp) && rp >= 1 && rdk) {
+          citedDocPages.add(`${rdk}:${rp}`);
+        }
+      }
+    }
+
     const evidenceById = new Map();
-    const evidenceByPage = new Map();
+    const evidenceByUnitId = new Map();
+    const evidenceByDocPage = new Map();
+    const distinctDocKeys = new Set();
     for (const sp of evidenceList) {
       if (!sp || typeof sp !== "object") continue;
-      if (sp.id) evidenceById.set(String(sp.id), sp);
+      const spId = String(sp.id || sp.evidence_id || "").trim();
+      const spUnitId = String(sp.source_unit_id || sp.unit_id || "").trim();
+      const spDocKey = canonicalMotionDocKey(sp);
+      if (spDocKey) distinctDocKeys.add(spDocKey);
+      if (spId) evidenceById.set(spId, sp);
+      if (spUnitId && !evidenceByUnitId.has(spUnitId)) evidenceByUnitId.set(spUnitId, sp);
       const spPage = parseInt(sp.page ?? sp.page_no ?? sp.page_number, 10);
       const spQuote = String(sp.quote || sp.text || sp.snippet || sp.excerpt || "").trim();
-      if (Number.isSafeInteger(spPage) && spPage >= 1 && spQuote && !evidenceByPage.has(spPage)) {
-        evidenceByPage.set(spPage, sp);
+      if (Number.isSafeInteger(spPage) && spPage >= 1 && spQuote) {
+        const dpKey = `${spDocKey || "unknown"}:${spPage}`;
+        if (!evidenceByDocPage.has(dpKey)) evidenceByDocPage.set(dpKey, sp);
       }
+    }
+    const isSingleDocCorpus = distinctDocKeys.size <= 1;
+
+    function resolveVerificationState(evId, unitId, docKey, page, item) {
+      const explicit = String(item?.verification_state || "").trim().toLowerCase();
+      if (["retrieved", "cited", "verified", "rejected"].includes(explicit)) return explicit;
+      const perClaim = (evId && perClaimVerdictMap.get(evId)) || (unitId && perClaimVerdictMap.get(unitId)) || null;
+      if (perClaim && (perClaim.verificationState === "rejected" || perClaim.verificationState === "verified")) {
+        return perClaim.verificationState;
+      }
+      if ((evId && rejectedSets.evIds.has(evId)) || (unitId && rejectedSets.unitIds.has(unitId))) {
+        return "rejected";
+      }
+      if ((evId && verifiedSets.evIds.has(evId)) || (unitId && verifiedSets.unitIds.has(unitId))) {
+        return "verified";
+      }
+      if ((evId && citedEvIds.has(evId)) || (docKey && citedDocPages.has(`${docKey}:${page}`))) {
+        return "cited";
+      }
+      return "retrieved";
     }
 
     function pushItem(item, { allowEmptyQuote = false } = {}) {
       if (!item || typeof item !== "object") return;
       const page = parseInt(item.page ?? item.page_no ?? item.page_number, 10);
       if (!Number.isSafeInteger(page) || page < 1) return;
-      const linkedSpan = (item.evidence_id && evidenceById.get(String(item.evidence_id)))
-        || (!item.quote && !item.text && !item.caption ? evidenceByPage.get(page) : null);
-      const docId = item.catalog_id || item.document_id || item.doc_id || linkedSpan?.doc_id || item.source_id || null;
-      const docName = item.source_name || item.document_name || item.title || item.source || item.document_id || item.doc_id || null;
+      const itemEvId = String(item.evidence_id || item.id || "").trim();
+      const itemUnitId = String(item.source_unit_id || item.unit_id || "").trim();
+      const itemDocKey = canonicalMotionDocKey(item);
+      let linkedSpan =
+        (itemEvId && evidenceById.get(itemEvId)) ||
+        (itemUnitId && evidenceByUnitId.get(itemUnitId)) ||
+        null;
+      if (!linkedSpan && !item.quote && !item.text && !item.caption) {
+        if (itemDocKey) {
+          linkedSpan = evidenceByDocPage.get(`${itemDocKey}:${page}`) || null;
+        }
+        if (!linkedSpan && isSingleDocCorpus) {
+          const singleKey = Array.from(distinctDocKeys)[0] || "unknown";
+          linkedSpan = evidenceByDocPage.get(`${singleKey}:${page}`) || evidenceByDocPage.get(`unknown:${page}`) || null;
+        }
+      }
+      const docId = item.catalog_id || item.document_id || item.documentId || item.doc_id || linkedSpan?.catalog_id || linkedSpan?.document_id || linkedSpan?.doc_id || item.source_id || null;
+      const docName = item.doc_name || item.source_name || item.document_name || item.title || item.source || linkedSpan?.doc_name || linkedSpan?.title || item.document_id || item.doc_id || linkedSpan?.document_id || linkedSpan?.doc_id || docId || null;
+      const docKey = canonicalMotionDocKey({ catalog_id: docId, doc_id: docId, doc_name: docName });
       const rawQuote = String(
         item.quote || item.text || item.snippet || item.excerpt || item.caption ||
         linkedSpan?.quote || linkedSpan?.text || ""
@@ -316,28 +565,40 @@
       const isFigure = Boolean(item.figure_id || item.label || item.image_url);
       if (!rawQuote && !isFigure && !allowEmptyQuote) return;
       const bbox = item.normalized_bbox || item.visual_bbox || item.bbox || linkedSpan?.bbox || null;
-      const unitId = String(item.source_unit_id || item.unit_id || linkedSpan?.source_unit_id || "");
-      const key = `${docId || docName || ""}:${page}:${rawQuote.slice(0, 64)}:${isFigure ? "fig" : "txt"}`;
+      const resolvedUnitId = itemUnitId || String(linkedSpan?.source_unit_id || linkedSpan?.unit_id || "").trim();
+      const resolvedEvId = itemEvId || String(linkedSpan?.id || linkedSpan?.evidence_id || "").trim();
+      const key = `${docKey || "unknown"}:${page}:${rawQuote.slice(0, 64)}:${isFigure ? "fig" : "txt"}`;
       if (seen.has(key)) return;
       seen.add(key);
+      const perClaimInfo = (resolvedEvId && perClaimVerdictMap.get(resolvedEvId)) || (resolvedUnitId && perClaimVerdictMap.get(resolvedUnitId)) || null;
       pool.push({
+        evidenceId: resolvedEvId || null,
+        sourceUnitId: resolvedUnitId || null,
         page,
-        docId,
+        docId: docId ? String(docId) : null,
+        docKey: docKey || "unknown",
         docName: docName ? String(docName) : null,
         quote: rawQuote.slice(0, 320),
         bbox,
         label: item.label || item.figure_label || null,
         isFigure,
-        isEquation: unitId.startsWith("vis_eq_") || rawQuote.includes("$$"),
+        isEquation: resolvedUnitId.startsWith("vis_eq_") || rawQuote.includes("$$"),
+        verificationState: resolveVerificationState(resolvedEvId, resolvedUnitId, docKey, page, item),
+        verdict: item.verdict || perClaimInfo?.verdict || null,
+        claimIds: Array.isArray(item.claim_ids) ? item.claim_ids : (perClaimInfo?.claimIds || []),
+        rationale: String(item.rationale || perClaimInfo?.rationale || "").trim() || null,
         raw: item,
       });
     }
 
-    // 1. citation_audit references enriched with verbatim quotes from evidence_spans (highest fidelity)
+    // 1. citation_audit references enriched with verbatim quotes via exact evidence_id / (docKey, page)
     for (const ev of traces) {
       if (!ev || typeof ev !== "object") continue;
-      if (ev.action === "citation_audit" && ev.citation_audit && Array.isArray(ev.citation_audit.references)) {
-        ev.citation_audit.references.forEach(r => pushItem(r));
+      const auditRefs = (ev.action === "citation_audit")
+        ? (ev.citation_audit?.references || ev.references || [])
+        : [];
+      if (Array.isArray(auditRefs) && auditRefs.length > 0) {
+        auditRefs.forEach(r => pushItem(r));
       }
       if (ev.action === "answer_figures" && Array.isArray(ev.figures)) {
         ev.figures.forEach(f => pushItem(f, { allowEmptyQuote: true }));
@@ -354,6 +615,205 @@
     if (Array.isArray(rawFigures)) rawFigures.forEach(f => pushItem(f, { allowEmptyQuote: true }));
 
     return pool;
+  }
+
+  function normalizeMotionEvents(runData, sessionMeta = {}) {
+    if (!runData || typeof runData !== "object") return [];
+    const runId = runData.id || runData.run_id || null;
+    const rawTraces = Array.isArray(runData.reasoning_trace)
+      ? runData.reasoning_trace.filter(e => e && typeof e === "object")
+      : [];
+    const evidencePool = extractRealEvidencePool(runData, rawTraces);
+    const poolById = new Map();
+    const poolByUnitId = new Map();
+    const poolByDocPage = new Map();
+    const distinctDocKeys = new Set();
+    for (const item of evidencePool) {
+      if (item.evidenceId && !poolById.has(item.evidenceId)) poolById.set(item.evidenceId, item);
+      if (item.sourceUnitId && !poolByUnitId.has(item.sourceUnitId)) poolByUnitId.set(item.sourceUnitId, item);
+      if (item.docKey && item.docKey !== "unknown") distinctDocKeys.add(item.docKey);
+      const dpKey = `${item.docKey || "unknown"}:${item.page}`;
+      if (!poolByDocPage.has(dpKey)) poolByDocPage.set(dpKey, item);
+    }
+
+    const outById = new Map();
+    const lpMotion = Array.isArray(runData.live_progress?.motion_events) ? runData.live_progress.motion_events : [];
+    const lpEvents = Array.isArray(runData.live_progress?.events) ? runData.live_progress.events : [];
+    const explicitMotion = Array.isArray(runData.motion_events) ? runData.motion_events : [];
+    const isLive = runData.status === "processing" || runData.status === "queued" || runData.status === "pending";
+
+    // Merge canonical `motion_events` (from TaskScheduler / AgentTaskExecutor) with live/trace events,
+    // deduplicating strictly by `event_id` and ordering deterministically by `sequence`.
+    let sourceEvents = [];
+    if (explicitMotion.length > 0) {
+      sourceEvents = explicitMotion;
+    } else if (lpMotion.length > 0) {
+      sourceEvents = lpMotion;
+    } else if (isLive && lpEvents.length > 0) {
+      sourceEvents = lpEvents;
+    } else {
+      sourceEvents = rawTraces;
+    }
+
+    sourceEvents.forEach((ev, idx) => {
+      if (!ev || typeof ev !== "object") return;
+      const rawAction = String(ev.event_type || ev.action || ev.node || "").trim();
+      const lowAction = rawAction.toLowerCase();
+      if (!rawAction || IGNORED_TELEMETRY_ACTIONS.has(lowAction)) return;
+      const p2p = normalizeP2PEvent(ev) || (ev.handoff && typeof ev.handoff === "object" ? ev.handoff : null);
+      const role = p2p?.sender || normalizeRoleKey(ev.role || ev.agent || ev.node || rawAction) || "supervisor";
+      const seq = Number.isInteger(ev.sequence) ? ev.sequence : (Number.isInteger(ev.step) ? ev.step : idx + 1);
+      const eventId = String(ev.event_id || `evt_${String(seq).padStart(4, "0")}_${lowAction}`);
+      if (outById.has(eventId)) return;
+
+      const refs = [];
+      const snapTargets = Array.isArray(ev.evidence_refs) && ev.evidence_refs.length
+        ? ev.evidence_refs
+        : (Array.isArray(ev.targets) && ev.targets.length
+            ? ev.targets
+            : (Array.isArray(ev.live_pdf_snapshot?.targets) ? ev.live_pdf_snapshot.targets : []));
+      for (const t of snapTargets) {
+        if (!t || typeof t !== "object") continue;
+        const p = parseInt(t.page ?? t.page_no, 10);
+        if (!Number.isSafeInteger(p) || p < 1) continue;
+        refs.push({
+          evidence_id: t.evidence_id || t.id || null,
+          source_unit_id: t.source_unit_id || t.unit_id || null,
+          document_id: t.catalog_id || t.document_id || t.doc_id || null,
+          doc_name: t.doc_name || t.source_name || null,
+          page: p,
+          bbox: t.bbox || null,
+          quote: t.quote || t.text || "",
+          verification_state: t.verification_state || "retrieved",
+          verdict: t.verdict || null,
+          rationale: t.rationale || null,
+        });
+      }
+      if (refs.length === 0) {
+        const idList = [
+          ...(Array.isArray(ev.evidence_ids) ? ev.evidence_ids : []),
+          ...(Array.isArray(ev.live_pdf_snapshot?.evidence_ids) ? ev.live_pdf_snapshot.evidence_ids : []),
+        ];
+        for (const eid of idList) {
+          const hit = poolById.get(String(eid));
+          if (hit) {
+            refs.push({
+              evidence_id: hit.evidenceId,
+              source_unit_id: hit.sourceUnitId,
+              document_id: hit.docId,
+              doc_name: hit.docName,
+              page: hit.page,
+              bbox: hit.bbox,
+              quote: hit.quote,
+              verification_state: hit.verificationState,
+              verdict: hit.verdict || null,
+              rationale: hit.rationale || null,
+            });
+          }
+        }
+      }
+      if (refs.length === 0) {
+        const unitList = [
+          ...(Array.isArray(ev.source_unit_ids) ? ev.source_unit_ids : []),
+          ...(Array.isArray(ev.live_pdf_snapshot?.source_unit_ids) ? ev.live_pdf_snapshot.source_unit_ids : []),
+        ];
+        for (const uid of unitList) {
+          const hit = poolByUnitId.get(String(uid));
+          if (hit) {
+            refs.push({
+              evidence_id: hit.evidenceId,
+              source_unit_id: hit.sourceUnitId,
+              document_id: hit.docId,
+              doc_name: hit.docName,
+              page: hit.page,
+              bbox: hit.bbox,
+              quote: hit.quote,
+              verification_state: hit.verificationState,
+              verdict: hit.verdict || null,
+              rationale: hit.rationale || null,
+            });
+          }
+        }
+      }
+      if (refs.length === 0 && (ev.page_no || ev.page)) {
+        const ep = parseInt(ev.page_no ?? ev.page, 10);
+        const edk = canonicalMotionDocKey(ev);
+        const hit = (Number.isSafeInteger(ep) && ep >= 1)
+          ? (poolByDocPage.get(`${edk || "unknown"}:${ep}`) || (distinctDocKeys.size <= 1 ? poolByDocPage.get(`${Array.from(distinctDocKeys)[0] || "unknown"}:${ep}`) : null))
+          : null;
+        if (hit) {
+          refs.push({
+            evidence_id: hit.evidenceId,
+            source_unit_id: hit.sourceUnitId,
+            document_id: hit.docId,
+            doc_name: hit.docName,
+            page: hit.page,
+            bbox: hit.bbox,
+            quote: hit.quote,
+            verification_state: hit.verificationState,
+            verdict: hit.verdict || null,
+            rationale: hit.rationale || null,
+          });
+        }
+      }
+
+      const rawDurMs = Number.isFinite(Number(ev.duration_ms)) && ev.duration_ms !== null
+        ? Math.max(0, Math.round(Number(ev.duration_ms)))
+        : (Number.isFinite(Number(ev.duration_sec)) && Number(ev.duration_sec) > 0
+            ? Math.round(Number(ev.duration_sec) * 1000)
+            : null);
+
+      const inferredEventType = String(
+        ev.event_type ||
+        (p2p?.isP2P ? "peer_handoff" : (p2p ? "agent_handoff" : (role === "fact_checker" ? "claim_verified" : "node_completed")))
+      ).toLowerCase();
+      const inferredStatus = String(
+        ev.status ||
+        (inferredEventType === "task_created" ? "queued"
+          : (inferredEventType === "task_started" ? "running"
+            : (inferredEventType === "task_retried" ? "retrying"
+              : (inferredEventType === "task_failed" ? "failed"
+                : (inferredEventType === "task_timed_out" ? "timed_out"
+                  : (inferredEventType === "task_cancelled" ? "cancelled"
+                    : (inferredEventType === "task_skipped" ? "skipped"
+                      : (runData.status === "failed" ? "failed" : (runData.status === "cancelled" ? "cancelled" : "completed")))))))))
+      ).toLowerCase();
+
+      outById.set(eventId, {
+        event_id: eventId,
+        sequence: seq,
+        run_id: ev.run_id || runId,
+        task_id: ev.task_id ? String(ev.task_id) : null,
+        parent_task_id: ev.parent_task_id ? String(ev.parent_task_id) : null,
+        role,
+        event_type: inferredEventType,
+        action: rawAction,
+        title: ev.detail || humanizeActionTitle(rawAction, ev),
+        status: inferredStatus,
+        activity_source: String(ev.activity_source || (inferredStatus === "queued" ? "queued" : "actual")),
+        next_activity_source: ev.next_activity_source ? String(ev.next_activity_source) : null,
+        attempt: Number.isInteger(ev.attempt) ? ev.attempt : 1,
+        document_id: refs[0]?.document_id || ev.catalog_id || ev.document_id || ev.doc_id || null,
+        document_name: refs[0]?.doc_name || ev.doc_name || null,
+        evidence_refs: refs,
+        claim_verifications: Array.isArray(ev.claim_verifications)
+          ? ev.claim_verifications
+          : (Array.isArray(ev.live_pdf_snapshot?.claim_verifications) ? ev.live_pdf_snapshot.claim_verifications : []),
+        started_at: ev.started_at || null,
+        finished_at: ev.finished_at || null,
+        duration_ms: rawDurMs,
+        duration_sec: rawDurMs !== null ? Number((rawDurMs / 1000).toFixed(3)) : Number(ev.duration_sec || 0),
+        handoff: p2p,
+        round_index: Number.isInteger(ev.round_index) ? ev.round_index : 0,
+        error: ev.error ? String(ev.error) : null,
+        timestamp: ev.timestamp || null,
+        _orderHint: idx,
+      });
+    });
+
+    const sorted = Array.from(outById.values()).sort((a, b) => (a.sequence - b.sequence) || (a._orderHint - b._orderHint));
+    sorted.forEach(item => { delete item._orderHint; });
+    return sorted;
   }
 
   /* ==================== REAL STORYBOARD COMPILER (ZERO MOCK DATA) ==================== */
@@ -419,9 +879,14 @@
       } else if (act === "worker_inference" && ev.model) {
         const rk = normalizeRoleKey(ev.component || ev.endpoint) || "reader";
         servedModels[rk] = String(ev.model);
-      } else if (act === "citation_audit" && ev.citation_audit && Array.isArray(ev.citation_audit.references)) {
-        citationRefs = ev.citation_audit.references;
-        citationRefs.forEach(r => addDocName(r && (r.source_name || r.document_name || r.document_id || r.doc_id)));
+      } else if (act === "citation_audit") {
+        const refs = Array.isArray(ev.citation_audit?.references)
+          ? ev.citation_audit.references
+          : (Array.isArray(ev.references) ? ev.references : []);
+        if (refs.length > 0) {
+          citationRefs = refs;
+          citationRefs.forEach(r => addDocName(r && (r.source_name || r.document_name || r.document_id || r.doc_id)));
+        }
       } else if ((act === "answer_figures" || act === "figure_reading") && Array.isArray(ev.figures) && ev.figures.length > 0) {
         if (figuresList.length === 0) figuresList = ev.figures;
       } else if (act === "run_outcome") {
@@ -448,17 +913,141 @@
     const handoffCounts = { revise_rejected_claims: 0, revise_draft: 0, expand_retrieval: 0 };
     let currentRound = 1;
     let prevIncludedTrace = null;
-    let evidenceCursorIdx = 0;
 
-    function nextEvidenceForRole(roleKey) {
-      if (evidencePool.length === 0) return null;
-      if (roleKey === "reader") {
-        const fig = evidencePool.find(e => e.isFigure);
-        if (fig) return fig;
+    // Build exact ID / unit / (docKey, page) indexes from evidencePool — NEVER round-robin!
+    const poolById = new Map();
+    const poolByUnitId = new Map();
+    const poolByDocPage = new Map();
+    const distinctDocKeys = new Set();
+    for (const item of evidencePool) {
+      if (item.evidenceId && !poolById.has(item.evidenceId)) poolById.set(item.evidenceId, item);
+      if (item.sourceUnitId && !poolByUnitId.has(item.sourceUnitId)) poolByUnitId.set(item.sourceUnitId, item);
+      if (item.docKey && item.docKey !== "unknown") distinctDocKeys.add(item.docKey);
+      const dpKey = `${item.docKey || "unknown"}:${item.page}`;
+      if (!poolByDocPage.has(dpKey)) poolByDocPage.set(dpKey, item);
+    }
+    const isSingleDocRun = distinctDocKeys.size <= 1;
+    const fcClaimSets = collectClaimEvidenceSets([...verifiedClaims, ...rejectedClaims]);
+
+    function normalizeTargetCandidate(t) {
+      if (!t || typeof t !== "object") return null;
+      const p = parseInt(t.page ?? t.page_no ?? t.page_number, 10);
+      if (!Number.isSafeInteger(p) || p < 1) return null;
+      const eid = String(t.evidence_id || t.id || "").trim();
+      const uid = String(t.source_unit_id || t.unit_id || "").trim();
+      const fromPool = (eid && poolById.get(eid)) || (uid && poolByUnitId.get(uid)) || null;
+      const docId = t.catalog_id || t.document_id || t.documentId || t.doc_id || fromPool?.docId || null;
+      const docName = t.doc_name || t.source_name || t.document_name || fromPool?.docName || docId || null;
+      const quote = String(t.quote || t.text || t.caption || fromPool?.quote || "").replace(/\s+/g, " ").trim();
+      const isFig = Boolean(t.figure_id || t.label || t.image_url || fromPool?.isFigure);
+      if (!quote && !isFig && !t.bbox && !fromPool?.bbox) return null;
+      return {
+        evidenceId: eid || fromPool?.evidenceId || null,
+        sourceUnitId: uid || fromPool?.sourceUnitId || null,
+        page: p,
+        docId: docId ? String(docId) : null,
+        docKey: canonicalMotionDocKey({ catalog_id: docId, doc_id: docId, doc_name: docName }) || fromPool?.docKey || "unknown",
+        docName: docName ? String(docName) : null,
+        quote: quote.slice(0, 320),
+        bbox: t.normalized_bbox || t.visual_bbox || t.bbox || fromPool?.bbox || null,
+        isFigure: isFig,
+        verificationState: t.verification_state || fromPool?.verificationState || "retrieved",
+        raw: t,
+      };
+    }
+
+    function resolveEvidenceForEvent(ev, roleKey) {
+      if (!ev || typeof ev !== "object") return null;
+
+      // 1. Explicit figure attached directly to THIS event
+      if (Array.isArray(ev.figures) && ev.figures.length > 0) {
+        const hit = normalizeTargetCandidate(ev.figures[0]);
+        if (hit) return hit;
       }
-      const item = evidencePool[evidenceCursorIdx % evidencePool.length];
-      evidenceCursorIdx += 1;
-      return item;
+
+      // 2. Explicit target attached directly to THIS event or its live_pdf_snapshot
+      const directTargets = Array.isArray(ev.targets) && ev.targets.length
+        ? ev.targets
+        : (Array.isArray(ev.live_pdf_snapshot?.targets) ? ev.live_pdf_snapshot.targets : []);
+      if (directTargets.length > 0) {
+        for (const t of directTargets) {
+          const hit = normalizeTargetCandidate(t);
+          if (hit) return hit;
+        }
+      }
+
+      // 3. Explicit evidence_ids / source_unit_ids attached to THIS event
+      const evIds = [
+        ...(Array.isArray(ev.evidence_ids) ? ev.evidence_ids : []),
+        ...(Array.isArray(ev.live_pdf_snapshot?.evidence_ids) ? ev.live_pdf_snapshot.evidence_ids : []),
+        ...(ev.evidence_id ? [ev.evidence_id] : []),
+      ];
+      for (const eid of evIds) {
+        const hit = poolById.get(String(eid).trim());
+        if (hit) return hit;
+      }
+      const unitIds = [
+        ...(Array.isArray(ev.source_unit_ids) ? ev.source_unit_ids : []),
+        ...(Array.isArray(ev.live_pdf_snapshot?.source_unit_ids) ? ev.live_pdf_snapshot.source_unit_ids : []),
+        ...(ev.source_unit_id ? [ev.source_unit_id] : []),
+      ];
+      for (const uid of unitIds) {
+        const hit = poolByUnitId.get(String(uid).trim());
+        if (hit) return hit;
+      }
+
+      // 4. Explicit page (+ doc identity) directly on THIS event
+      const explicitPage = parseInt(ev.page_no ?? ev.page, 10);
+      if (Number.isSafeInteger(explicitPage) && explicitPage >= 1) {
+        const evDocKey = canonicalMotionDocKey(ev);
+        if (evDocKey && poolByDocPage.has(`${evDocKey}:${explicitPage}`)) {
+          return poolByDocPage.get(`${evDocKey}:${explicitPage}`);
+        }
+        if (!evDocKey && isSingleDocRun) {
+          const singleKey = Array.from(distinctDocKeys)[0] || "unknown";
+          const hit = poolByDocPage.get(`${singleKey}:${explicitPage}`) || poolByDocPage.get(`unknown:${explicitPage}`);
+          if (hit) return hit;
+        }
+        return {
+          evidenceId: null,
+          sourceUnitId: null,
+          page: explicitPage,
+          docId: ev.catalog_id || ev.document_id || ev.doc_id || null,
+          docKey: evDocKey || "unknown",
+          docName: ev.doc_name || ev.document_id || ev.doc_id || null,
+          quote: String(ev.quote || "").trim(),
+          bbox: ev.bbox || null,
+          isFigure: false,
+          verificationState: "retrieved",
+          raw: ev,
+        };
+      }
+
+      // 5. Fact-Checker's own verified/rejected claims (explicit IDs from Fact-Checker output)
+      if (roleKey === "fact_checker") {
+        for (const eid of fcClaimSets.evIds) {
+          const hit = poolById.get(eid);
+          if (hit) return hit;
+        }
+        for (const uid of fcClaimSets.unitIds) {
+          const hit = poolByUnitId.get(uid);
+          if (hit) return hit;
+        }
+      }
+
+      // 6. Writer / citation_audit's own references
+      if (roleKey === "writer") {
+        const ownRefs = Array.isArray(ev.citation_audit?.references)
+          ? ev.citation_audit.references
+          : (Array.isArray(ev.references) ? ev.references : citationRefs);
+        for (const r of ownRefs) {
+          const hit = normalizeTargetCandidate(r);
+          if (hit) return hit;
+        }
+      }
+
+      // No verified binding for this event -> return null (NEVER assign an unrelated document/page!)
+      return null;
     }
 
     for (let i = 0; i < rawTraces.length; i++) {
@@ -492,6 +1081,8 @@
           station: "0",
           agentKey: "supervisor",
           agentLabel: "Supervisor • Planner",
+          action: rawAction,
+          activitySource: "actual",
           title: truncate(rawAction, 96),
           duration: formatDurationLabel(ev, prevIncludedTrace),
           model: String(ev.planning_source || servedModels.supervisor || runMode || "SupervisorPlanner"),
@@ -503,10 +1094,16 @@
           complexity: ev.complexity || plannerComplexity,
           pdfPage: null,
           pdfDocId: null,
+          pdfDocName: null,
+          evidenceId: null,
           quote: null,
+          handoff: null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
+          handoffFromRole: null,
+          handoffToRole: null,
+          isP2P: false,
           dispatchTarget: null,
           parallelBranches: 1,
           supportCount: null,
@@ -516,43 +1113,86 @@
         continue;
       }
 
-      // 2. Agent Handoff (Real Handoff Arc!)
-      if (lowAction === "agent_handoff") {
-        const fromRole = normalizeRoleKey(ev.sender || ev.agent || ev.node) || "fact_checker";
-        const toRole = normalizeRoleKey(ev.recipient) || "summarizer";
+      // 2. Normalized Agent Handoff & Peer-to-Peer Events (`agent_handoff` + `peer_*`)
+      const normHandoff = normalizeP2PEvent(ev);
+      if (normHandoff) {
+        const fromRole = normHandoff.sender;
+        const toRole = normHandoff.recipient;
         const hKind = extractHandoffKind(fromRole, toRole, ev.reason);
-        if (hKind && Object.prototype.hasOwnProperty.call(handoffCounts, hKind)) {
+        const fromProfile = AGENT_PROFILES[fromRole] || AGENT_PROFILES.fact_checker;
+        const toProfile = AGENT_PROFILES[toRole] || AGENT_PROFILES.retrieval;
+
+        // Deduplicate paired peer_offer_accepted -> peer_handoff_executed -> agent_handoff(peer_direct) with same offer/signature
+        const prevStep = steps[steps.length - 1];
+        if (
+          prevStep &&
+          prevStep.handoff &&
+          normHandoff.shouldDrawArc &&
+          prevStep.handoff.shouldDrawArc &&
+          prevStep.handoff.sender === fromRole &&
+          prevStep.handoff.recipient === toRole &&
+          (
+            (normHandoff.offerId && prevStep.handoff.offerId === normHandoff.offerId) ||
+            (normHandoff.signature && prevStep.handoff.signature === normHandoff.signature) ||
+            (prevStep.isP2P && normHandoff.isP2P)
+          )
+        ) {
+          if (lowAction === "peer_handoff_executed" || prevStep.handoff.status !== "executed") {
+            prevStep.action = rawAction;
+            prevStep.handoff = { ...prevStep.handoff, ...normHandoff, isP2P: prevStep.isP2P || normHandoff.isP2P };
+            prevStep.isP2P = Boolean(prevStep.handoff.isP2P && prevStep.handoff.shouldDrawArc);
+            prevStep.title = humanizeActionTitle(rawAction, ev);
+          }
+          continue;
+        }
+
+        if (normHandoff.shouldDrawArc && hKind && Object.prototype.hasOwnProperty.call(handoffCounts, hKind)) {
           handoffCounts[hKind] += 1;
         }
-        const fromProfile = AGENT_PROFILES[fromRole] || AGENT_PROFILES.fact_checker;
-        const toProfile = AGENT_PROFILES[toRole] || AGENT_PROFILES.summarizer;
-        const evHit = nextEvidenceForRole(fromRole);
+        const evHit = resolveEvidenceForEvent(ev, fromRole);
+        const statusLabels = {
+          offered: "Đề xuất P2P (chờ phản hồi)",
+          accepted: "P2P đã chấp nhận",
+          executed: normHandoff.isP2P ? "P2P đã thực thi" : "Chuyển giao trực tiếp",
+          rejected: "P2P bị từ chối (chuyển về Supervisor)",
+          escalated: "P2P leo thang về Supervisor Hub",
+        };
 
         steps.push({
           step: steps.length + 1,
-          station: roleToStation(toRole),
+          station: normHandoff.shouldDrawArc ? roleToStation(toRole) : roleToStation(fromRole),
           agentKey: fromRole,
-          agentLabel: `${fromProfile.label} ⇢ ${toProfile.label}`,
+          agentLabel: normHandoff.shouldDrawArc
+            ? `${fromProfile.label} ⇢ ${toProfile.label}`
+            : `${fromProfile.label} • ${statusLabels[normHandoff.status] || "P2P"}`,
+          action: rawAction,
+          activitySource: "actual",
           title: humanizeActionTitle(rawAction, ev),
           duration: formatDurationLabel(ev, prevIncludedTrace),
           model: inferEngineLabel(ev, servedModels, runMode),
-          tools: `Handoff: ${hKind || ev.reason || "coordination"}`,
+          tools: `${normHandoff.isP2P ? "P2P" : "Handoff"} (${normHandoff.status}): ${hKind || ev.reason || "coordination"}`,
           excerpt: [
+            `Trạng thái: ${statusLabels[normHandoff.status] || normHandoff.status}`,
             ev.reason ? `Lý do: ${ev.reason}` : "",
             ev.focus ? `Trọng tâm: ${typeof ev.focus === "string" ? ev.focus : JSON.stringify(ev.focus)}` : "",
             ev.message ? String(ev.message) : "",
-          ].filter(Boolean).join("\n") || `Bàn giao trực tiếp từ ${fromProfile.label} sang ${toProfile.label}.`,
+          ].filter(Boolean).join("\n") || `Trao đổi ${fromProfile.label} → ${toProfile.label}.`,
           roundIndex: currentRound,
-          handoffKind: hKind,
-          handoffFrom: roleToStation(fromRole),
-          handoffTo: roleToStation(toRole),
-          handoffFromRole: fromRole,
-          handoffToRole: toRole,
+          handoff: normHandoff,
+          handoffKind: normHandoff.shouldDrawArc ? hKind : null,
+          handoffFrom: normHandoff.shouldDrawArc ? roleToStation(fromRole) : null,
+          handoffTo: normHandoff.shouldDrawArc ? roleToStation(toRole) : null,
+          handoffFromRole: normHandoff.shouldDrawArc ? fromRole : null,
+          handoffToRole: normHandoff.shouldDrawArc ? toRole : null,
+          isP2P: Boolean(normHandoff.isP2P && normHandoff.shouldDrawArc),
           dispatchTarget: null,
           parallelBranches: 1,
           pdfPage: evHit?.page || null,
           pdfDocId: evHit?.docId || null,
+          pdfDocName: evHit?.docName || null,
+          evidenceId: evHit?.evidenceId || null,
           quote: evHit?.quote || null,
+          evidenceBbox: evHit?.bbox || null,
           supportCount: fromRole === "fact_checker" ? supportCount : null,
           rejectCount: fromRole === "fact_checker" ? rejectCount : null,
         });
@@ -599,6 +1239,8 @@
           station: "hub",
           agentKey: "supervisor",
           agentLabel: lowAction === "supervisor_decision_evaluated" ? "Supervisor • Gatekeeper" : "Supervisor • Hub",
+          action: rawAction,
+          activitySource: "actual",
           title: isTerminalClose
             ? "Hoàn tất điều phối phiên nghiên cứu"
             : (targetProfile
@@ -617,12 +1259,18 @@
           dispatchTarget: targetStation,
           dispatchRole: targetRole || null,
           keepCurrentPdfView: isTerminalClose || !prevEvStep,
+          handoff: null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
+          handoffFromRole: null,
+          handoffToRole: null,
+          isP2P: false,
           parallelBranches: 1,
           pdfPage: isTerminalClose ? (prevEvStep?.pdfPage || null) : null,
           pdfDocId: isTerminalClose ? (prevEvStep?.pdfDocId || null) : null,
+          pdfDocName: isTerminalClose ? (prevEvStep?.pdfDocName || null) : null,
+          evidenceId: null,
           quote: null,
           supportCount: null,
           rejectCount: null,
@@ -643,7 +1291,7 @@
           1,
           Number(ev.branch_count || ev.total_tasks || ev.completed_branches || (Array.isArray(ev.child_task_ids) ? ev.child_task_ids.length : 0) || 1)
         );
-        const evHit = nextEvidenceForRole("retrieval");
+        const evHit = resolveEvidenceForEvent(ev, detectedRole);
         const isParallel = branches > 1 || lowAction.includes("parallel") || lowAction.includes("dag");
         const detailText = typeof ev.details === "string"
           ? ev.details
@@ -654,27 +1302,38 @@
           station: "1",
           agentKey: detectedRole,
           agentLabel: detectedRole === "scout" ? "Scout" : (isParallel ? `Retrieval ×${branches}` : "Retrieval"),
+          action: rawAction,
+          activitySource: "actual",
           title: humanizeActionTitle(rawAction, ev),
           duration: formatDurationLabel(ev, prevIncludedTrace),
           model: inferEngineLabel(ev, servedModels, runMode),
           tools: detectedRole === "scout"
-            ? (lowAction === "bypass_discovery" ? "Kho tài liệu cục bộ" : "ArXiv / CrossRef Scout")
+            ? (lowAction === "bypass_discovery" ? "Kho tài liệu cục bộ" : "ArXiv / CrossRef / OpenAlex Scout")
             : (isParallel ? `DAG Song song (${branches} nhánh) • BM25 + Dense + RRF` : "Hybrid Retrieval (BM25 + Dense + RRF)"),
           excerpt: [
             detailText,
             documents.length > 0 ? `Tài liệu: ${documents.slice(0, 3).join(", ")}` : "",
-            evHit?.quote ? `Đoạn truy hồi (Trang ${evHit.page}): "${truncate(evHit.quote, 140)}"` : "",
+            evHit?.quote
+              ? `Đoạn truy hồi (${formatDocPageLabel(evHit.docName, evHit.docId, evHit.page, { includeDocName: !isSingleDocRun })}): "${truncate(evHit.quote, 140)}"`
+              : (detectedRole === "retrieval" ? "Đang xử lý evidence trong phạm vi tài liệu." : ""),
           ].filter(Boolean).join("\n") || humanizeActionTitle(rawAction, ev),
           roundIndex: currentRound,
           parallelBranches: isParallel ? Math.min(3, Math.max(2, branches)) : 1,
           subQueries: plannerSubQueries,
-          pdfPage: evHit?.page || (documents.length > 0 ? 1 : null),
+          pdfPage: evHit?.page || null,
           pdfDocId: evHit?.docId || null,
+          pdfDocName: evHit?.docName || null,
+          evidenceId: evHit?.evidenceId || null,
           quote: evHit?.quote || null,
           evidenceBbox: evHit?.bbox || null,
+          verificationState: evHit?.verificationState || "retrieved",
+          handoff: null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
+          handoffFromRole: null,
+          handoffToRole: null,
+          isP2P: false,
           dispatchTarget: null,
           supportCount: null,
           rejectCount: null,
@@ -686,17 +1345,7 @@
       // 5. Reader & Vision / Figure / Equation OCR (Station 2)
       if (detectedRole === "reader") {
         const evFigures = Array.isArray(ev.figures) ? ev.figures : [];
-        const firstFig = evFigures[0] || null;
-        const evHit = firstFig
-          ? {
-              page: parseInt(firstFig.page ?? firstFig.page_no, 10) || null,
-              docId: firstFig.catalog_id || firstFig.document_id || null,
-              quote: firstFig.caption || firstFig.label || "",
-              bbox: firstFig.normalized_bbox || firstFig.visual_bbox || firstFig.bbox || null,
-              isFigure: true,
-              raw: firstFig,
-            }
-          : nextEvidenceForRole("reader");
+        const evHit = resolveEvidenceForEvent(ev, "reader");
         const isEq = lowAction.includes("equation");
         const isFig = lowAction.includes("figure") || evFigures.length > 0;
         const detailText = typeof ev.details === "string" ? ev.details : "";
@@ -706,26 +1355,35 @@
           station: "2",
           agentKey: "reader",
           agentLabel: isEq ? "Reader • Equation OCR" : (isFig ? "Reader • Figure Vision" : "Reader"),
+          action: rawAction,
+          activitySource: "actual",
           title: humanizeActionTitle(rawAction, ev),
           duration: formatDurationLabel(ev, prevIncludedTrace),
           model: inferEngineLabel(ev, servedModels, runMode),
           tools: isEq ? "Vision Equation OCR" : (isFig ? `Figure Extraction (${evFigures.length || figuresList.length})` : "PyMuPDF Layout & Table Parser"),
           excerpt: [
             detailText,
-            evHit?.page ? `Trang PDF đang đọc: Trang ${evHit.page}` : "",
+            evHit?.page ? `Nguồn PDF đang đọc: ${formatDocPageLabel(evHit.docName, evHit.docId, evHit.page, { includeDocName: !isSingleDocRun })}` : "Đang xử lý evidence từ tài liệu nguồn.",
             evHit?.quote ? `Trích đoạn: "${truncate(evHit.quote, 150)}"` : "",
           ].filter(Boolean).join("\n") || "Đọc hiểu văn bản, công thức và bảng biểu từ PDF gốc.",
           roundIndex: currentRound,
           isEquationOcr: isEq,
           isFigureReading: isFig,
-          figureBox: evHit?.isFigure ? evHit.raw : null,
+          figureBox: (evHit?.isFigure && (isFig || evFigures.length > 0)) ? evHit.raw : null,
           pdfPage: evHit?.page || null,
           pdfDocId: evHit?.docId || null,
+          pdfDocName: evHit?.docName || null,
+          evidenceId: evHit?.evidenceId || null,
           quote: evHit?.quote || null,
           evidenceBbox: evHit?.bbox || null,
+          verificationState: evHit?.verificationState || "retrieved",
+          handoff: null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
+          handoffFromRole: null,
+          handoffToRole: null,
+          isP2P: false,
           dispatchTarget: null,
           parallelBranches: 1,
           supportCount: null,
@@ -738,7 +1396,7 @@
       // 6. Summarizer & Inner Critic (Station 3)
       if (detectedRole === "summarizer") {
         const detailText = typeof ev.details === "string" ? ev.details : "";
-        const evHit = nextEvidenceForRole("summarizer");
+        const evHit = resolveEvidenceForEvent(ev, "summarizer");
         const claimPreview = verifiedClaims[0]
           ? truncate(verifiedClaims[0].claim || verifiedClaims[0].text || "", 140)
           : "";
@@ -747,6 +1405,8 @@
           station: "3",
           agentKey: "summarizer",
           agentLabel: "Summarizer",
+          action: rawAction,
+          activitySource: "actual",
           title: humanizeActionTitle(rawAction, ev),
           duration: formatDurationLabel(ev, prevIncludedTrace),
           model: inferEngineLabel(ev, servedModels, runMode),
@@ -755,17 +1415,24 @@
             detailText,
             verifiedClaims.length + rejectedClaims.length > 0
               ? `Tổng hợp ${verifiedClaims.length + rejectedClaims.length} luận điểm ứng viên từ chứng cứ.`
-              : "",
+              : "Đang xử lý evidence và tổng hợp luận điểm.",
             claimPreview ? `Luận điểm tiêu biểu: "${claimPreview}"` : "",
           ].filter(Boolean).join("\n") || "Đúc kết luận điểm khoa học và tự phản biện Inner Critic.",
           roundIndex: currentRound,
           pdfPage: evHit?.page || null,
           pdfDocId: evHit?.docId || null,
+          pdfDocName: evHit?.docName || null,
+          evidenceId: evHit?.evidenceId || null,
           quote: evHit?.quote || null,
           evidenceBbox: evHit?.bbox || null,
+          verificationState: evHit?.verificationState || "retrieved",
+          handoff: null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
+          handoffFromRole: null,
+          handoffToRole: null,
+          isP2P: false,
           dispatchTarget: null,
           parallelBranches: 1,
           supportCount: null,
@@ -778,12 +1445,14 @@
       // 7. Fact-Checker & NLI Verification (Station 4)
       if (detectedRole === "fact_checker") {
         const detailText = typeof ev.details === "string" ? ev.details : "";
-        const evHit = nextEvidenceForRole("fact_checker");
+        const evHit = resolveEvidenceForEvent(ev, "fact_checker");
         steps.push({
           step: steps.length + 1,
           station: "4",
           agentKey: "fact_checker",
           agentLabel: "Fact-Checker",
+          action: rawAction,
+          activitySource: "actual",
           title: humanizeActionTitle(rawAction, ev),
           duration: formatDurationLabel(ev, prevIncludedTrace),
           model: inferEngineLabel(ev, servedModels, runMode),
@@ -791,16 +1460,25 @@
           excerpt: [
             detailText,
             `Kết quả thẩm định thực tế: SUPPORT(${supportCount}) • REJECT(${rejectCount})`,
-            evHit?.quote ? `Đối chiếu Trang ${evHit.page}: "${truncate(evHit.quote, 130)}"` : "",
+            evHit?.quote
+              ? `Đối chiếu ${formatDocPageLabel(evHit.docName, evHit.docId, evHit.page, { includeDocName: !isSingleDocRun })}: "${truncate(evHit.quote, 130)}"`
+              : "Đang xử lý evidence cho bước thẩm định NLI.",
           ].filter(Boolean).join("\n"),
           roundIndex: currentRound,
           pdfPage: evHit?.page || null,
           pdfDocId: evHit?.docId || null,
+          pdfDocName: evHit?.docName || null,
+          evidenceId: evHit?.evidenceId || null,
           quote: evHit?.quote || null,
           evidenceBbox: evHit?.bbox || null,
+          verificationState: evHit?.verificationState || (supportCount > 0 && rejectCount === 0 ? "verified" : (rejectCount > 0 ? "rejected" : "retrieved")),
+          handoff: null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
+          handoffFromRole: null,
+          handoffToRole: null,
+          isP2P: false,
           dispatchTarget: null,
           parallelBranches: 1,
           supportCount,
@@ -815,15 +1493,12 @@
         // Avoid adding duplicate run_outcome right after publication_gate/writer
         if (lowAction === "run_outcome" && steps.length > 0 && steps[steps.length - 1].station === "5") {
           steps[steps.length - 1].answerStatus = answerStatus || steps[steps.length - 1].answerStatus;
+          steps[steps.length - 1].verificationStatus = verificationStatus || steps[steps.length - 1].verificationStatus;
           continue;
         }
-        const firstEvWithQuote = evidencePool.find(e => e && e.quote) || evidencePool[0] || null;
-        const firstRef = firstEvWithQuote || citationRefs[0] || null;
-        const refPage = firstRef ? (parseInt(firstRef.page ?? firstRef.page_no, 10) || null) : null;
-        const resolvedQuote = firstRef?.quote
-          || (refPage ? evidencePool.find(e => e && e.page === refPage && e.quote)?.quote : null)
-          || firstEvWithQuote?.quote
-          || null;
+        const evHit = resolveEvidenceForEvent(ev, "writer");
+        const refPage = evHit?.page || null;
+        const resolvedQuote = evHit?.quote || null;
         const detailText = typeof ev.details === "string" ? ev.details : "";
         const gateInfo = lowAction === "publication_gate_applied"
           ? `Policy: ${ev.policy || "default"} • Allowed: ${(ev.allowed_claim_ids || []).length} • Blocked: ${(ev.blocked_claim_ids || []).length}`
@@ -837,6 +1512,8 @@
           station: "5",
           agentKey: "writer",
           agentLabel: lowAction === "publication_gate_applied" ? "Writer • Gate" : "Writer",
+          action: rawAction,
+          activitySource: "actual",
           title: humanizeActionTitle(rawAction, ev),
           duration: formatDurationLabel(ev, prevIncludedTrace),
           model: inferEngineLabel(ev, servedModels, runMode),
@@ -849,14 +1526,22 @@
           ].filter(Boolean).join("\n") || "Biên soạn báo cáo học thuật & gắn trích dẫn trang PDF gốc.",
           roundIndex: currentRound,
           answerStatus,
+          verificationStatus,
           citationCount: citationRefs.length || evidencePool.length,
           pdfPage: refPage,
-          pdfDocId: firstRef?.catalog_id || firstRef?.document_id || firstRef?.docId || null,
+          pdfDocId: evHit?.docId || null,
+          pdfDocName: evHit?.docName || null,
+          evidenceId: evHit?.evidenceId || null,
           quote: resolvedQuote,
-          evidenceBbox: firstRef?.bbox || null,
+          evidenceBbox: evHit?.bbox || null,
+          verificationState: evHit?.verificationState || "cited",
+          handoff: null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
+          handoffFromRole: null,
+          handoffToRole: null,
+          isP2P: false,
           dispatchTarget: null,
           parallelBranches: 1,
           supportCount,
@@ -870,7 +1555,7 @@
     const compacted = [];
     for (const s of steps) {
       const prev = compacted[compacted.length - 1];
-      if (prev && prev.station === s.station && prev.agentKey === s.agentKey && prev.title === s.title && !s.handoffKind) {
+      if (prev && prev.station === s.station && prev.agentKey === s.agentKey && prev.title === s.title && !s.handoffKind && !s.handoff) {
         continue;
       }
       s.step = compacted.length + 1;
@@ -885,7 +1570,9 @@
         station: "0",
         agentKey: "supervisor",
         agentLabel: "Supervisor • Planner",
-        title: "Tiếp nhận và phân tích câu hỏi nghiên cứu",
+        action: "planner_intake",
+        activitySource: "actual",
+        title: "Supervisor: Phân tích câu hỏi & lập kế hoạch điều phối",
         duration: "—",
         model: runMode || "SupervisorPlanner",
         tools: "Query Intake",
@@ -894,10 +1581,16 @@
         subQueries: plannerSubQueries,
         pdfPage: null,
         pdfDocId: null,
+        pdfDocName: null,
+        evidenceId: null,
         quote: null,
+        handoff: null,
         handoffKind: null,
         handoffFrom: null,
         handoffTo: null,
+        handoffFromRole: null,
+        handoffToRole: null,
+        isP2P: false,
         dispatchTarget: null,
         parallelBranches: 1,
         supportCount: null,
@@ -911,18 +1604,26 @@
             station: "1",
             agentKey: "retrieval",
             agentLabel: "Retrieval",
+            action: "retrieval_summary",
+            activitySource: "actual",
             title: `Truy hồi ${evidencePool.length} đoạn chứng cứ từ tài liệu`,
             duration: "—",
             model: runMode || "Hybrid Retrieval",
             tools: "BM25 + Dense + RRF",
             excerpt: evidencePool[0]?.quote || documents.join(", ") || "Đã truy hồi chứng cứ nguồn.",
             roundIndex: 1,
-            pdfPage: evidencePool[0]?.page || 1,
+            pdfPage: evidencePool[0]?.page || null,
             pdfDocId: evidencePool[0]?.docId || null,
+            pdfDocName: evidencePool[0]?.docName || null,
+            evidenceId: evidencePool[0]?.evidenceId || null,
             quote: evidencePool[0]?.quote || null,
+            handoff: null,
             handoffKind: null,
             handoffFrom: null,
             handoffTo: null,
+            handoffFromRole: null,
+            handoffToRole: null,
+            isP2P: false,
             dispatchTarget: null,
             parallelBranches: 1,
             supportCount: null,
@@ -934,6 +1635,8 @@
           station: "5",
           agentKey: "writer",
           agentLabel: "Writer",
+          action: "report_completed",
+          activitySource: "actual",
           title: "Hoàn tất báo cáo nghiên cứu",
           duration: "—",
           model: runMode || "Writer",
@@ -941,13 +1644,20 @@
           excerpt: truncate(runData.final_report || "Báo cáo đã hoàn tất.", 200),
           roundIndex: 1,
           answerStatus: answerStatus || "COMPLETED",
+          verificationStatus,
           citationCount: evidencePool.length,
           pdfPage: evidencePool[0]?.page || null,
           pdfDocId: evidencePool[0]?.docId || null,
+          pdfDocName: evidencePool[0]?.docName || null,
+          evidenceId: evidencePool[0]?.evidenceId || null,
           quote: evidencePool[0]?.quote || null,
+          handoff: null,
           handoffKind: null,
           handoffFrom: null,
           handoffTo: null,
+          handoffFromRole: null,
+          handoffToRole: null,
+          isP2P: false,
           dispatchTarget: null,
           parallelBranches: 1,
           supportCount,
@@ -956,15 +1666,26 @@
       }
     }
 
-    // If run is LIVE ("processing" / "running"), append a live in-progress cursor indicator for the next active role
+    // If run is LIVE ("processing" / "running"), append a clearly tagged `queued` or `predicted` indicator — never pretend predicted is active PDF reading!
     const isLive = runData.status === "processing" || runData.status === "running";
     if (isLive && compacted.length > 0) {
+      const lp = runData.live_progress;
       const last = compacted[compacted.length - 1];
-      let nextRole = "retrieval";
-      if (last.dispatchRole) nextRole = last.dispatchRole;
-      else if (last.handoffToRole) nextRole = last.handoffToRole;
-      else if (last.agentKey === "supervisor" && last.station === "0") nextRole = "retrieval";
-      else if (last.agentKey === "scout") nextRole = "retrieval";
+      let nextRole = null;
+      let nextSource = "predicted";
+      if (lp && Array.isArray(lp.next_active_roles) && lp.next_active_roles.length > 0) {
+        nextRole = normalizeRoleKey(lp.next_active_roles[0]) || null;
+        nextSource = String(lp.next_activity_source || "predicted");
+      } else if (last.dispatchRole) {
+        nextRole = last.dispatchRole;
+        nextSource = "queued";
+      } else if (last.handoffToRole) {
+        nextRole = last.handoffToRole;
+        nextSource = "queued";
+      } else if (last.agentKey === "supervisor" && last.station === "0") {
+        nextRole = "supervisor";
+        nextSource = "actual";
+      } else if (last.agentKey === "scout") nextRole = "retrieval";
       else if (last.agentKey === "retrieval") nextRole = "reader";
       else if (last.agentKey === "reader") nextRole = "summarizer";
       else if (last.agentKey === "summarizer") nextRole = "fact_checker";
@@ -972,24 +1693,37 @@
       else nextRole = last.agentKey;
 
       const nextProfile = AGENT_PROFILES[nextRole] || AGENT_PROFILES.supervisor;
+      const statusSuffix = nextSource === "queued" ? "Đã xếp hàng" : (nextSource === "actual" ? "Đang chạy" : "Dự kiến tiếp theo");
       compacted.push({
         step: compacted.length + 1,
         station: roleToStation(nextRole),
         agentKey: nextRole,
-        agentLabel: `${nextProfile.label} • Live`,
-        title: `${nextProfile.label} đang xử lý...`,
-        duration: "Live",
+        agentLabel: `${nextProfile.label} • ${statusSuffix}`,
+        action: nextSource === "predicted" ? "predicted_next_step" : "queued_next_step",
+        activitySource: nextSource,
+        title: nextSource === "predicted"
+          ? `${nextProfile.label} (dự kiến bước tiếp theo)...`
+          : `${nextProfile.label} đang chờ/thực thi...`,
+        duration: nextSource === "predicted" ? "Dự kiến" : "Live",
         model: servedModels[nextRole] || runMode || "Đang suy luận",
-        tools: "Live Execution",
-        excerpt: `Đang chờ kết quả thời gian thực từ ${nextProfile.label}...`,
+        tools: nextSource === "predicted" ? "Predicted Next Step" : "Queued / Live Execution",
+        excerpt: nextSource === "predicted"
+          ? `Dự kiến chuyển sang ${nextProfile.label} sau khi bước hiện tại hoàn tất.`
+          : `Đang chờ kết quả thời gian thực từ ${nextProfile.label}...`,
         roundIndex: currentRound,
         isLiveInProgress: true,
-        pdfPage: evidencePool[0]?.page || (documents.length > 0 ? 1 : null),
-        pdfDocId: evidencePool[0]?.docId || null,
+        pdfPage: null,
+        pdfDocId: null,
+        pdfDocName: null,
+        evidenceId: null,
         quote: null,
+        handoff: null,
         handoffKind: null,
         handoffFrom: null,
         handoffTo: null,
+        handoffFromRole: null,
+        handoffToRole: null,
+        isP2P: false,
         dispatchTarget: null,
         parallelBranches: nextRole === "retrieval" && plannerSubQueries.length > 1 ? Math.min(3, plannerSubQueries.length) : 1,
         supportCount: null,
@@ -997,7 +1731,7 @@
       });
     }
 
-    return {
+    const sbBase = {
       runId: runData.id || runData.run_id || null,
       status: runData.status || "completed",
       isLive,
@@ -1008,6 +1742,7 @@
       intent: plannerIntent,
       complexity: plannerComplexity,
       answerStatus,
+      verificationStatus,
       supportCount,
       rejectCount,
       citationCount: citationRefs.length || evidencePool.length,
@@ -1016,8 +1751,11 @@
       servedModels,
       handoffCounts,
       evidencePool,
+      normalizedEvents: normalizeMotionEvents(runData, sessionMeta),
       steps: compacted,
     };
+    sbBase.verificationPassed = isRunVerificationPositive(sbBase);
+    return sbBase;
   }
 
   /* ==================== LIVE 5-STAGE RESOLVER (RESEARCH VIEW BAR) ==================== */
@@ -1127,6 +1865,7 @@
       inspector: document.getElementById("amsInspector"),
       queryPill: document.getElementById("amsQueryPill"),
       queryText: document.getElementById("amsQueryText"),
+      kpiStrip: document.getElementById("amsKpiStrip"),
       emptyState: document.getElementById("amsEmptyState"),
       backToResearchBtn: document.getElementById("amsBackToResearchBtn"),
       stage: document.getElementById("amsStage"),
@@ -1183,6 +1922,7 @@
       cursorNodes: new Map(),
       cursorPositions: new Map(),
       cursorAnimations: new Map(),
+      cursorMicroTimers: [],
       arcGeometry: {},
       resizeObserver: null,
     };
@@ -1667,8 +2407,131 @@
       }
     }
 
+    function renderKpiStrip(sb) {
+      if (!els.kpiStrip) return;
+      if (!sb || !sb.steps || sb.steps.length === 0) {
+        els.kpiStrip.style.display = "none";
+        els.kpiStrip.innerHTML = "";
+        return;
+      }
+      const p2pCount = sb.steps.filter(s => Boolean(s.isP2P && s.handoff?.shouldDrawArc)).length;
+      const nliTone = sb.verificationPassed ? "support" : (sb.rejectCount > 0 ? "reject" : "neutral");
+      els.kpiStrip.style.display = "inline-flex";
+      els.kpiStrip.innerHTML = `
+        <span class="ams-kpi-chip"><b>${sb.steps.length}</b> bước</span>
+        <span class="ams-kpi-chip tone-${nliTone}">NLI ✓${sb.supportCount}${sb.rejectCount ? ` / ✕${sb.rejectCount}` : ""}</span>
+        <span class="ams-kpi-chip"><b>${sb.citationCount || 0}</b> trích dẫn</span>
+        ${p2pCount > 0 ? `<span class="ams-kpi-chip tone-p2p"><b>${p2pCount}</b> P2P</span>` : ""}
+        ${sb.totalTokens > 0 ? `<span class="ams-kpi-chip"><b>${sb.totalTokens.toLocaleString("vi-VN")}</b> tok</span>` : ""}
+      `;
+    }
+
+    function hideNodePopover() {
+      if (state.nodePopoverEl && state.nodePopoverEl.parentNode) {
+        state.nodePopoverEl.remove();
+      }
+      state.nodePopoverEl = null;
+    }
+
+    function showFloatingNodeInspector(stKey, matchingIndices) {
+      hideNodePopover();
+      if (!els.stage || !state.storyboard || !stationEls[stKey]) return;
+      const sb = state.storyboard;
+      const steps = matchingIndices.map(i => sb.steps[i]).filter(Boolean);
+      const latest = steps[steps.length - 1];
+      if (!latest) return;
+      const prof = AGENT_PROFILES[latest.agentKey] || AGENT_PROFILES.supervisor;
+      const totalDurSec = steps.reduce((acc, s) => {
+        const m = String(s.duration || "").match(/([\d.]+)/);
+        return acc + (m ? parseFloat(m[1]) : 0);
+      }, 0);
+      const sup = sb.supportCount || 0;
+      const rej = sb.rejectCount || 0;
+      const totalClaims = sup + rej;
+      const supPct = totalClaims > 0 ? Math.round((sup / totalClaims) * 100) : 0;
+      const nliBarHtml = (stKey === "4" || stKey === "hub") && totalClaims > 0 ? `
+        <div class="ams-pop-nli">
+          <div class="ams-pop-nli-labels">
+            <span class="sup">✓ Support ${sup}</span>
+            <span class="rej">✕ Reject ${rej}</span>
+          </div>
+          <div class="ams-pop-nli-track">
+            <span class="ams-pop-nli-fill" style="width:${supPct}%"></span>
+          </div>
+        </div>
+      ` : "";
+      const latestEv = [...steps].reverse().find(s => s.pdfPage);
+      const evLine = latestEv
+        ? `<div class="ams-pop-ev">Chứng cứ: <b>${escapeHtml(formatDocPageLabel(latestEv.pdfDocName, latestEv.pdfDocId, latestEv.pdfPage, { includeDocName: (sb.documents || []).length > 1 }))}</b></div>`
+        : "";
+
+      const pop = document.createElement("div");
+      pop.className = "ams-node-popover";
+      pop.innerHTML = `
+        <div class="ams-pop-head">
+          <span class="ams-pop-dot" style="background:${prof.color}"></span>
+          <strong class="ams-pop-name">${escapeHtml(prof.label)}</strong>
+          <button type="button" class="ams-pop-close" title="Đóng">×</button>
+        </div>
+        <div class="ams-pop-stats">
+          <span><b>${steps.length}</b> tác vụ</span>
+          <span><b>${totalDurSec > 0 ? `${totalDurSec.toFixed(1)}s` : "—"}</b></span>
+          <span>${escapeHtml(truncate(latest.model || "Pipeline", 18))}</span>
+        </div>
+        ${nliBarHtml}
+        ${evLine}
+        <div class="ams-pop-desc">${escapeHtml(truncate(latest.title || "", 72))}</div>
+        <div class="ams-pop-actions">
+          <button type="button" class="ams-pop-btn" data-pop-action="trace">Xem Trace</button>
+          ${latestEv ? `<button type="button" class="ams-pop-btn primary" data-pop-action="pdf">Mở PDF</button>` : ""}
+        </div>
+      `;
+      els.stage.appendChild(pop);
+      state.nodePopoverEl = pop;
+
+      const r = getElementRelativeRect(stationEls[stKey]);
+      const stageW = els.stage.clientWidth || 860;
+      const stageH = els.stage.clientHeight || 480;
+      if (r) {
+        const popW = 248;
+        const leftPx = Math.max(10, Math.min(stageW - popW - 10, r.cx - popW / 2));
+        const preferTop = r.bottom + 10 + 185 < stageH ? r.bottom + 10 : Math.max(10, r.top - 185);
+        pop.style.left = `${Math.round(leftPx)}px`;
+        pop.style.top = `${Math.round(preferTop)}px`;
+      }
+
+      pop.querySelector(".ams-pop-close")?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        hideNodePopover();
+      });
+      pop.querySelector('[data-pop-action="trace"]')?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (els.inspector && !state.inspectorOpen) {
+          state.inspectorOpen = true;
+          els.inspector.classList.remove("collapsed");
+          if (els.toggleInspectorBtn) els.toggleInspectorBtn.classList.add("active");
+        }
+        hideNodePopover();
+      });
+      pop.querySelector('[data-pop-action="pdf"]')?.addEventListener("click", (e) => {
+        e.stopPropagation();
+        if (latestEv) {
+          onJumpToPdfPage({
+            page: latestEv.pdfPage,
+            docId: latestEv.pdfDocId || null,
+            quote: latestEv.quote || null,
+            figureBox: latestEv.figureBox || null,
+            agentLabel: `${prof.label} • Đối chiếu`,
+            color: prof.color,
+          });
+        }
+        hideNodePopover();
+      });
+    }
+
     function renderTimelineList(sb) {
       if (!els.timelineList) return;
+      renderKpiStrip(sb);
       if (!sb || sb.steps.length === 0) {
         els.timelineList.innerHTML = "";
         if (els.timelineCount) els.timelineCount.textContent = "0 bước";
@@ -1678,9 +2541,15 @@
       els.timelineList.innerHTML = sb.steps.map((s, idx) => {
         const profile = AGENT_PROFILES[s.agentKey] || AGENT_PROFILES.supervisor;
         let handoffBadge = "";
-        if (s.handoffKind) {
+        if (s.isP2P && s.handoff?.shouldDrawArc && s.handoffFromRole && s.handoffToRole) {
+          handoffBadge = `<span class="ams-tl-handoff-tag p2p">⇢ ${escapeHtml(s.handoffFromRole)} → ${escapeHtml(s.handoffToRole)} [P2P]</span>`;
+        } else if (s.handoff?.isP2P && s.handoff?.status && s.handoff.status !== "executed") {
+          handoffBadge = `<span class="ams-tl-handoff-tag muted">P2P ${escapeHtml(s.handoff.status)}</span>`;
+        } else if (s.handoffKind) {
           const cls = s.handoffKind === "revise_draft" ? " violet" : (s.handoffKind === "expand_retrieval" ? " teal" : "");
           handoffBadge = `<span class="ams-tl-handoff-tag${cls}">↺ ${escapeHtml(s.handoffKind)}</span>`;
+        } else if (s.activitySource === "predicted") {
+          handoffBadge = `<span class="ams-tl-handoff-tag predicted">Dự kiến tiếp theo</span>`;
         }
         return `
           <button type="button" class="ams-tl-item${idx === state.currentIndex ? " active" : ""}" data-step-idx="${idx}">
@@ -1775,11 +2644,90 @@
       }
     }
 
+    function clearCursorMicroTimers() {
+      state.cursorMicroTimers.forEach(t => clearTimeout(t));
+      state.cursorMicroTimers = [];
+      if (els.stage) {
+        els.stage.querySelectorAll(".is-cursor-hit").forEach(el => el.classList.remove("is-cursor-hit"));
+        els.stage.querySelectorAll(".ams-mini-pdf.is-scanning").forEach(el => el.classList.remove("is-scanning"));
+        els.stage.querySelectorAll(".ams-extract-pop").forEach(el => el.remove());
+      }
+    }
+
+    function spawnStudioExtractPop(x, y, text, colorHex) {
+      if (!els.cursorsLayer || !text) return;
+      const chip = document.createElement("span");
+      chip.className = "ams-extract-pop";
+      chip.style.left = `${Math.round(x)}px`;
+      chip.style.top = `${Math.round(Math.max(8, y - 16))}px`;
+      chip.style.borderColor = colorHex;
+      chip.style.color = colorHex;
+      chip.textContent = text;
+      els.cursorsLayer.appendChild(chip);
+      const tid = setTimeout(() => {
+        if (chip.parentNode) chip.remove();
+      }, 1350);
+      state.cursorMicroTimers.push(tid);
+    }
+
+    function hitPillWithCursor(el, colorHex, popText = "") {
+      if (!el) return;
+      el.classList.remove("is-cursor-hit");
+      void el.offsetWidth;
+      el.classList.add("is-cursor-hit");
+      if (popText) {
+        const r = getElementRelativeRect(el);
+        if (r) spawnStudioExtractPop(r.cx, r.top, popText, colorHex);
+      }
+    }
+
+    function buildConciseCursorBubble(step) {
+      if (!step) return "";
+      const st = step.station;
+      if (st === "0") return step.subQueries?.length ? `Phân rã ${step.subQueries.length} ý` : "Phân tích truy vấn";
+      if (st === "hub") return step.dispatchTarget ? `Điều phối → Trạm ${step.dispatchTarget}` : "Điều phối Hub";
+      if (st === "1") return step.pdfPage ? `Truy hồi Tr.${step.pdfPage}` : (step.parallelBranches > 1 ? `Song song ×${step.parallelBranches}` : "Truy hồi BM25 + RRF");
+      if (st === "2") return step.isEquationOcr ? "Quét Equation OCR" : (step.pdfPage ? `Trích xuất Tr.${step.pdfPage}` : "Đọc PDF & Vision");
+      if (st === "3") return "Tổng hợp luận điểm";
+      if (st === "4") {
+        if (step.supportCount !== null && step.supportCount !== undefined) {
+          return `NLI ✓${step.supportCount}${step.rejectCount ? ` / ✕${step.rejectCount}` : ""}`;
+        }
+        return "Thẩm định chéo NLI";
+      }
+      if (st === "5") return step.pdfPage ? `Kiểm toán Tr.${step.pdfPage}` : "Biên soạn & Kiểm toán";
+      return truncate(step.title || "", 26);
+    }
+
     function animateCursorsForStep(step) {
       if (!step) return;
       ensureCursorsMounted();
+      clearCursorMicroTimers();
 
-      // Dim inactive cursors, hide parallel burst sub-cursors & cancel their in-flight RAFs cleanly
+      // Determine which specialist roles have already participated up to this step (Figma multiplayer presence!)
+      const participatedRoles = new Set();
+      const sb = state.storyboard;
+      if (sb && Array.isArray(sb.steps)) {
+        for (let i = 0; i <= state.currentIndex && i < sb.steps.length; i++) {
+          const rk = sb.steps[i]?.agentKey;
+          if (rk && AGENT_PROFILES[rk]) participatedRoles.add(rk);
+        }
+      }
+
+      const activeKey = AGENT_PROFILES[step.agentKey] ? step.agentKey : "supervisor";
+      const activeProf = AGENT_PROFILES[activeKey] || AGENT_PROFILES.supervisor;
+
+      // Park participated teammates subtly on outer rim of their own station; hide parallel sub-cursors cleanly
+      const homeAnchors = {
+        supervisor: ["hub", 0.5, -0.14],
+        scout: ["1", 0.08, -0.12],
+        retrieval: ["1", 0.94, 0.06],
+        reader: ["2", 0.94, 0.06],
+        summarizer: ["3", 0.94, 0.96],
+        fact_checker: ["4", 0.94, 0.96],
+        writer: ["5", 0.08, 0.96],
+      };
+
       state.cursorNodes.forEach((node, key) => {
         if (key.startsWith("retrieval_p")) {
           const pRaf = state.cursorAnimations.get(key);
@@ -1788,18 +2736,29 @@
             state.cursorAnimations.delete(key);
           }
           node.classList.add("is-hidden");
-          node.classList.remove("is-parallel", "is-active", "is-clicking");
-        } else {
-          node.classList.remove("is-active");
+          node.classList.remove("is-parallel", "is-active", "is-present", "is-clicking");
+        } else if (key !== activeKey) {
+          node.classList.remove("is-active", "is-clicking");
+          const isPresent = participatedRoles.has(key);
+          node.classList.toggle("is-present", isPresent);
+          if (isPresent && homeAnchors[key]) {
+            const [st, fx, fy] = homeAnchors[key];
+            const pt = getAnchorPoint(st, fx, fy);
+            if (!state.cursorPositions.has(key)) {
+              setCursorPositionImmediate(key, pt.x, pt.y);
+            } else {
+              animateCursorBezier(key, pt.x, pt.y, { durationMs: 420 });
+            }
+          }
         }
       });
 
-      const activeKey = AGENT_PROFILES[step.agentKey] ? step.agentKey : "supervisor";
       const activeNode = state.cursorNodes.get(activeKey);
       if (activeNode) {
+        activeNode.classList.remove("is-present", "is-hidden");
         activeNode.classList.add("is-active");
         const bubble = activeNode.querySelector(".ams-cursor-bubble");
-        if (bubble) bubble.textContent = truncate(step.title, 36);
+        if (bubble) bubble.textContent = buildConciseCursorBubble(step);
       }
 
       // 1. Handoff trajectory: glide cursor right along the quadratic Bézier Handoff Arc!
@@ -1817,6 +2776,7 @@
         // Recipient cursor rises to receive the baton!
         if (step.handoffToRole && state.cursorNodes.has(step.handoffToRole)) {
           const recNode = state.cursorNodes.get(step.handoffToRole);
+          recNode.classList.remove("is-present", "is-hidden");
           recNode.classList.add("is-active");
           const recBubble = recNode.querySelector(".ams-cursor-bubble");
           if (recBubble) recBubble.textContent = "Tiếp nhận bàn giao";
@@ -1834,9 +2794,9 @@
       const pEl = document.getElementById("amsHandoffParticle");
       if (pEl) pEl.setAttribute("opacity", "0");
 
-      // 2. Hub Dispatch: Supervisor flies to Hub then points slightly toward target station!
+      // 2. Hub Dispatch: Supervisor flies to Hub, clicks dispatch, then points directly toward target station!
       if (step.station === "hub") {
-        const hubPt = getAnchorPoint("hub", 0.56, 0.46);
+        const hubPt = getAnchorPoint("hub", 0.56, 0.52);
         let aimX = hubPt.x;
         let aimY = hubPt.y;
         if (step.dispatchTarget && stationEls[step.dispatchTarget]) {
@@ -1844,22 +2804,29 @@
           const dx = targetPt.x - hubPt.x;
           const dy = targetPt.y - hubPt.y;
           const dist = Math.hypot(dx, dy) || 1;
-          aimX = hubPt.x + (dx / dist) * 34;
-          aimY = hubPt.y + (dy / dist) * 34;
+          aimX = hubPt.x + (dx / dist) * 44;
+          aimY = hubPt.y + (dy / dist) * 44;
         }
-        animateCursorBezier("supervisor", aimX, aimY, { durationMs: 520, clickOnArrive: true });
+        animateCursorBezier("supervisor", aimX, aimY, { durationMs: 480, clickOnArrive: true });
         return;
       }
 
-      // 3. Parallel Retrieval Burst on Trạm 1: spawn multiple Retrieval cursors scanning simultaneously!
+      // 3. Parallel Retrieval Burst on Trạm 1: spawn multiple Retrieval cursors scanning pills simultaneously!
       if (step.station === "1" && step.agentKey === "retrieval" && step.parallelBranches > 1) {
-        const mainPt = getAnchorPoint("1", 0.28, 0.48);
-        animateCursorBezier("retrieval", mainPt.x, mainPt.y, { durationMs: 500, clickOnArrive: true });
+        const st1El = stationEls["1"];
+        const st1Pills = st1El ? Array.from(st1El.querySelectorAll(".ams-mini-pill")) : [];
+        const mainTargetEl = st1Pills[0] || null;
+        const mainRect = mainTargetEl ? getElementRelativeRect(mainTargetEl) : null;
+        const mainPt = mainRect ? { x: mainRect.cx, y: mainRect.cy } : getAnchorPoint("1", 0.28, 0.55);
+        animateCursorBezier("retrieval", mainPt.x, mainPt.y, { durationMs: 460, clickOnArrive: true });
+        if (mainTargetEl) {
+          state.cursorMicroTimers.push(setTimeout(() => hitPillWithCursor(mainTargetEl, activeProf.color, `+ ${step.parallelBranches} nhánh`), 480));
+        }
 
         const fanTargets = [
-          [0.44, 0.68],
-          [0.72, 0.46],
-          [0.64, 0.78],
+          [0.36, 0.76],
+          [0.62, 0.76],
+          [0.84, 0.76],
         ];
         const count = Math.min(3, step.parallelBranches);
         for (let i = 1; i <= count; i++) {
@@ -1870,30 +2837,95 @@
           pNode.classList.add("is-parallel");
           const pBubble = pNode.querySelector(".ams-cursor-bubble");
           const sq = state.storyboard?.subQueries?.[i - 1];
-          if (pBubble) pBubble.textContent = sq ? truncate(sq, 24) : `Nhánh song song #${i}`;
+          if (pBubble) pBubble.textContent = sq ? truncate(sq, 22) : `Nhánh #${i}`;
           const startPt = getAnchorPoint("hub", 0.5, 0.5);
           if (!state.cursorPositions.has(pid)) {
             setCursorPositionImmediate(pid, startPt.x, startPt.y);
           }
+          const pillEl = st1Pills[i] || null;
+          const pRect = pillEl ? getElementRelativeRect(pillEl) : null;
           const [fx, fy] = fanTargets[i - 1];
-          const pt = getAnchorPoint("1", fx, fy);
-          animateCursorBezier(pid, pt.x, pt.y, { durationMs: 520 + i * 90, clickOnArrive: true });
+          const pt = pRect ? { x: pRect.cx, y: pRect.cy } : getAnchorPoint("1", fx, fy);
+          animateCursorBezier(pid, pt.x, pt.y, { durationMs: 500 + i * 95, clickOnArrive: true });
+          if (pillEl) {
+            state.cursorMicroTimers.push(setTimeout(() => hitPillWithCursor(pillEl, activeProf.color), 520 + i * 95));
+          }
         }
         return;
       }
 
-      // 4. Standard station focus: park pointer cleanly near bottom-right corner so Vietnamese headings stay 100% readable
-      const targetAnchorMap = {
-        "0": [0.80, 0.80],
-        "1": [0.82, 0.80],
-        "2": [0.80, 0.78],
-        "3": [0.82, 0.80],
-        "4": [0.82, 0.76],
-        "5": [0.82, 0.80],
-      };
-      const [fx, fy] = targetAnchorMap[step.station] || [0.5, 0.5];
-      const pt = getAnchorPoint(step.station, fx, fy);
-      animateCursorBezier(activeKey, pt.x, pt.y, { durationMs: 560, clickOnArrive: true });
+      // 4. Interactive Station Choreography: point, scan & click REAL elements inside the active station card!
+      const stEl = stationEls[step.station];
+      if (stEl) {
+        // Station 2 (Reader & Vision): sweep across Mini-PDF & click OCR/Figure box with live scanbeam!
+        if (step.station === "2") {
+          const miniPdf = stEl.querySelector(".ams-mini-pdf");
+          const ocrBox = stEl.querySelector(".ams-mini-ocr-box");
+          const pdfRect = miniPdf ? getElementRelativeRect(miniPdf) : null;
+          const ocrRect = ocrBox ? getElementRelativeRect(ocrBox) : null;
+          if (pdfRect) {
+            if (miniPdf) miniPdf.classList.add("is-scanning");
+            animateCursorBezier(activeKey, pdfRect.left + 20, pdfRect.top + 26, { durationMs: 420, clickOnArrive: false });
+            const destX = ocrRect ? ocrRect.cx : (pdfRect.right - 26);
+            const destY = ocrRect ? ocrRect.cy : (pdfRect.bottom - 16);
+            state.cursorMicroTimers.push(setTimeout(() => {
+              if (!state.isVisible) return;
+              animateCursorBezier(activeKey, destX, destY, { durationMs: 440, clickOnArrive: true });
+            }, 440));
+            state.cursorMicroTimers.push(setTimeout(() => {
+              if (!state.isVisible) return;
+              hitPillWithCursor(
+                ocrBox || miniPdf,
+                activeProf.color,
+                step.pdfPage ? `+ Trích xuất Tr.${step.pdfPage}` : "+ Trích xuất PDF"
+              );
+            }, 900));
+            return;
+          }
+        }
+
+        // Stations 0, 1, 3, 4, 5: inspect & click real pills inside the station card!
+        const pills = Array.from(stEl.querySelectorAll(".ams-mini-pill"));
+        const primaryEl =
+          (step.station === "4" && stEl.querySelector(".ams-mini-pill.support")) ||
+          (step.station === "5" && stEl.querySelector(".ams-mini-pill.highlight")) ||
+          pills[0] ||
+          null;
+        const secondaryEl =
+          (step.station === "4" && stEl.querySelector(".ams-mini-pill.reject")) ||
+          (pills.length > 1 ? pills[Math.min(pills.length - 1, 2)] : null);
+
+        const r1 = primaryEl ? getElementRelativeRect(primaryEl) : null;
+        if (r1) {
+          const popByStation = {
+            "0": "+ Phân rã truy vấn",
+            "1": step.pdfPage ? `+ Truy hồi Tr.${step.pdfPage}` : "+ Truy hồi RRF",
+            "3": "+ Tổng hợp luận điểm",
+            "4": `✓ NLI (${sb?.supportCount || 0})`,
+            "5": `✓ Kiểm toán (${sb?.citationCount || 0})`,
+          };
+          animateCursorBezier(activeKey, r1.cx, r1.cy, { durationMs: 460, clickOnArrive: true });
+          state.cursorMicroTimers.push(setTimeout(() => {
+            if (!state.isVisible) return;
+            hitPillWithCursor(primaryEl, activeProf.color, popByStation[step.station] || "");
+          }, 480));
+          if (secondaryEl && secondaryEl !== primaryEl) {
+            const r2 = getElementRelativeRect(secondaryEl);
+            if (r2) {
+              state.cursorMicroTimers.push(setTimeout(() => {
+                if (!state.isVisible) return;
+                animateCursorBezier(activeKey, r2.cx, r2.cy, { durationMs: 420, clickOnArrive: true });
+                state.cursorMicroTimers.push(setTimeout(() => hitPillWithCursor(secondaryEl, activeProf.color), 440));
+              }, 720));
+            }
+          }
+          return;
+        }
+      }
+
+      // Fallback anchor if station has no pills yet
+      const pt = getAnchorPoint(step.station, 0.72, 0.72);
+      animateCursorBezier(activeKey, pt.x, pt.y, { durationMs: 500, clickOnArrive: true });
     }
 
     function goToStep(index) {
@@ -1995,6 +3027,7 @@
 
     function showEmptyState() {
       stopPlayback();
+      hideNodePopover();
       state.storyboard = null;
       state.currentIndex = 0;
       if (els.emptyState) els.emptyState.style.display = "flex";
@@ -2159,6 +3192,8 @@
         }
       } else {
         stopPlayback();
+        hideNodePopover();
+        clearCursorMicroTimers();
         state.cursorAnimations.forEach(rafId => cancelAnimationFrame(rafId));
         state.cursorAnimations.clear();
         if (state.particleRaf) {
@@ -2270,6 +3305,7 @@
         stopPlayback();
         state.followLive = false;
         goToStep(idx);
+        showFloatingNodeInspector(stKey, matchingIndices);
       });
     });
 
@@ -2813,9 +3849,15 @@
 
       if (freshLayer && (ribbons.length > 0 || figureRect)) {
         const groupEl = document.createElement("div");
-        groupEl.className = `pdf-live-extract-group tone-${tone}`;
+        const vState = String(target.verificationState || target.verification_state || (roleKey === "writer" ? "cited" : "retrieved")).toLowerCase();
+        groupEl.className = `pdf-live-extract-group tone-${tone} state-${vState}${vState === "verified" ? " is-verified" : ""}${vState === "rejected" ? " is-rejected is-warning" : ""}`;
         groupEl.dataset.page = String(pageNo);
         groupEl.dataset.role = roleKey;
+        if (target.evidenceId || target.evidence_id) groupEl.dataset.evidenceId = String(target.evidenceId || target.evidence_id);
+        if (target.sourceUnitId || target.source_unit_id) groupEl.dataset.sourceUnitId = String(target.sourceUnitId || target.source_unit_id);
+        if (target.docId || target.catalog_id || target.document_id) {
+          groupEl.dataset.docId = String(target.docId || target.catalog_id || target.document_id);
+        }
 
         if (figureRect) {
           const box = document.createElement("div");
@@ -2930,11 +3972,32 @@
       return true;
     }
 
-    function markLiveOverlaysVerified(ok = true, badgeText = "") {
+    function markLiveOverlaysVerified(ok = true, badgeText = "", { verifiedIds = null, rejectedIds = null } = {}) {
+      const verSet = Array.isArray(verifiedIds) && verifiedIds.length ? new Set(verifiedIds.map(String)) : null;
+      const rejSet = Array.isArray(rejectedIds) && rejectedIds.length ? new Set(rejectedIds.map(String)) : null;
+      const hasTargetedIds = Boolean(verSet || rejSet);
+
       state.renderedBoxes.forEach((groupEl) => {
         if (!groupEl || !groupEl.isConnected) return;
-        groupEl.classList.toggle("is-verified", Boolean(ok));
-        groupEl.classList.toggle("is-warning", !ok);
+        const evId = groupEl.dataset.evidenceId || "";
+        const unitId = groupEl.dataset.sourceUnitId || "";
+        let itemState = null;
+        if (hasTargetedIds) {
+          if ((rejSet && ((evId && rejSet.has(evId)) || (unitId && rejSet.has(unitId))))) {
+            itemState = "rejected";
+          } else if ((verSet && ((evId && verSet.has(evId)) || (unitId && verSet.has(unitId))))) {
+            itemState = "verified";
+          } else {
+            return; // Leave unmatched clusters untouched!
+          }
+        } else {
+          itemState = ok ? "verified" : "rejected";
+        }
+        groupEl.classList.remove("state-retrieved", "state-cited", "state-verified", "state-rejected");
+        groupEl.classList.add(`state-${itemState}`);
+        groupEl.classList.toggle("is-verified", itemState === "verified");
+        groupEl.classList.toggle("is-rejected", itemState === "rejected");
+        groupEl.classList.toggle("is-warning", itemState === "rejected");
         const tag = groupEl.querySelector(".pdf-live-extract-tag");
         if (tag && badgeText) {
           tag.textContent = badgeText;
@@ -2998,13 +4061,10 @@
       updateLiveTheatreBar({
         visible: true,
         roleKey: "supervisor",
-        pageNo: 1,
-        actionText: "Khởi chạy điều phối & quét tài liệu PDF...",
-        pages: [1],
+        pageNo: null,
+        actionText: "Supervisor: Đang phân tích câu hỏi & lập kế hoạch điều phối...",
+        pages: [],
       });
-      if (state.enabled && pagesStack && (!pdfjsContainer || pdfjsContainer.style.display !== "none")) {
-        startLivePatrol("supervisor", 1, "Khởi chạy điều phối & quét tài liệu PDF...");
-      }
     }
 
     function onLiveRunUpdate(runData, { ensurePageRendered } = {}) {
@@ -3020,25 +4080,36 @@
         }
         if (status === "completed") {
           const sb = compileRunToStoryboard(runData);
-          const ok = sb.supportCount > 0 || sb.rejectCount === 0;
-          markLiveOverlaysVerified(ok, ok ? `✓ Đã xác minh (${sb.supportCount})` : `⚠ Cần đối chiếu`);
+          const ok = isRunVerificationPositive(sb);
+          const noClaimsVerified = sb.supportCount === 0 && sb.rejectCount === 0;
+          if (sb.supportCount > 0 || sb.rejectCount > 0) {
+            markLiveOverlaysVerified(
+              ok,
+              ok ? `✓ Đã xác minh (${sb.supportCount})` : `⚠ Cần đối chiếu (✕${sb.rejectCount})`
+            );
+          }
           const firstEv = sb.evidencePool?.[0];
           const evPages = (sb.evidencePool || []).map(e => e.page).filter(Boolean);
+          const doneLabel = ok
+            ? `Hoàn tất xác minh (${sb.citationCount || 0} trích dẫn)`
+            : (noClaimsVerified ? "Hoàn tất (chưa có kết quả xác minh NLI)" : "Cần đối chiếu thêm chứng cứ");
           updateLiveTheatreBar({
             visible: true,
             roleKey: "writer",
-            pageNo: firstEv?.page || 1,
-            actionText: ok ? `Hoàn tất xác minh (${sb.citationCount || 0} trích dẫn)` : "Cần đối chiếu thêm chứng cứ",
-            pages: evPages.length ? evPages : [1],
-            nliText: `✓${sb.supportCount}${sb.rejectCount ? ` / ✕${sb.rejectCount}` : ""}`,
+            pageNo: firstEv?.page || null,
+            actionText: doneLabel,
+            pages: evPages,
+            nliText: (sb.supportCount > 0 || sb.rejectCount > 0)
+              ? `✓${sb.supportCount}${sb.rejectCount ? ` / ✕${sb.rejectCount}` : ""}`
+              : (sb.verificationStatus || null),
             nliOk: ok,
           });
           if (firstEv && firstEv.page && pagesStack.querySelector(`.pdf-page-wrapper[data-page="${firstEv.page}"]`)) {
             if (state.renderedBoxes.length === 0) {
               paintEvidenceOnPdf(firstEv, {
                 roleKey: "writer",
-                actionText: `Đã xác minh trích dẫn Trang ${firstEv.page}`,
-                tagText: `✓ Writer • Tr.${firstEv.page}`,
+                actionText: ok ? `Đã xác minh trích dẫn Trang ${firstEv.page}` : `Trích dẫn nguồn Trang ${firstEv.page}`,
+                tagText: `${ok ? "✓ " : ""}Writer • Tr.${firstEv.page}`,
                 ensurePageRendered,
                 autoScroll: false,
               });
@@ -3047,8 +4118,8 @@
                 xPercent: 44,
                 yPercent: 40,
                 agentLabel: "Writer • Hoàn tất",
-                actionText: `Đã xác minh trích dẫn Trang ${firstEv.page}`,
-                color: "#059669",
+                actionText: ok ? `Đã xác minh trích dẫn Trang ${firstEv.page}` : `Trích dẫn nguồn Trang ${firstEv.page}`,
+                color: ok ? "#059669" : "#1d4ed8",
                 autoHideMs: 2800,
                 autoScroll: false,
               });
@@ -3085,7 +4156,7 @@
         // Pick ONLY the newest unseen event to paint (prevents concurrent async paints racing each other!)
         let latestPaintEv = null;
         for (const ev of lp.events) {
-          const stepKey = `${ev.step}:${ev.node}:${ev.role}:${ev.timestamp || ""}`;
+          const stepKey = `${ev.event_id || ev.sequence || ev.step}:${ev.node}:${ev.role}:${ev.timestamp || ""}`;
           if (state.appliedSteps.has(stepKey)) continue;
           state.appliedSteps.add(stepKey);
           latestPaintEv = ev;
@@ -3105,7 +4176,14 @@
             const sup = Number(stats.support_count || 0);
             const rej = Number(stats.reject_count || 0);
             const ok = sup > 0 && rej === 0;
-            markLiveOverlaysVerified(ok, `NLI: ✓${sup}${rej > 0 ? ` / ✕${rej}` : ""}${roundTag}`);
+            const verIds = Array.isArray(ev.verified_evidence_ids) ? ev.verified_evidence_ids : [];
+            const rejIds = Array.isArray(ev.rejected_evidence_ids) ? ev.rejected_evidence_ids : [];
+            if (verIds.length > 0 || rejIds.length > 0 || sup > 0 || rej > 0) {
+              markLiveOverlaysVerified(ok, `NLI: ✓${sup}${rej > 0 ? ` / ✕${rej}` : ""}${roundTag}`, {
+                verifiedIds: verIds,
+                rejectedIds: rejIds,
+              });
+            }
             if (targets[0]) {
               paintEvidenceOnPdf(targets[0], {
                 roleKey: "fact_checker",
@@ -3125,7 +4203,7 @@
               autoScroll: true,
             });
             const nextRoles = Array.isArray(ev.next_active_roles) ? ev.next_active_roles : [];
-            if (nextRoles.length > 1) {
+            if (nextRoles.length > 1 && String(ev.next_activity_source || lp.next_activity_source || "") !== "predicted") {
               const secRole = normalizeRoleKey(nextRoles[1]) || "reader";
               const secProf = AGENT_PROFILES[secRole] || AGENT_PROFILES.reader;
               const secPage = targets[1]?.page || primaryTarget.page || 1;
@@ -3143,26 +4221,36 @@
           }
         }
 
-        // Keep live patrol active on the NEXT active role while waiting for Kaggle/Gemini!
+        // Distinguish actual / queued dispatch vs predicted fallback (NEVER fake patrol cursor on predicted step!)
+        const nextSource = String(lp.next_activity_source || "predicted").toLowerCase();
         const nextRoles = Array.isArray(lp.next_active_roles) && lp.next_active_roles.length
           ? lp.next_active_roles
-          : [lp.events[lp.events.length - 1]?.role || "retrieval"];
-        const nextPrimary = normalizeRoleKey(nextRoles[0]) || "retrieval";
+          : [lp.events[lp.events.length - 1]?.role || "supervisor"];
+        const nextPrimary = normalizeRoleKey(nextRoles[0]) || "supervisor";
         const roundIdx = Number(lp.round_index || 0);
         const roundTag = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
-        const nextPage = (Array.isArray(lp.pages) && lp.pages[0]) || state.patrolPage || 1;
+        const realPages = Array.isArray(lp.pages) ? lp.pages.filter(p => Number.isSafeInteger(Number(p)) && Number(p) >= 1) : [];
+        const nextPage = realPages[0] || null;
         const sup = Number(lp.stats?.support_count || 0);
         const rej = Number(lp.stats?.reject_count || 0);
+        const profLabel = (AGENT_PROFILES[nextPrimary] || AGENT_PROFILES.supervisor).label;
+        const statusPhrase = nextSource === "predicted"
+          ? `Dự kiến tiếp theo: ${profLabel}${roundTag}...`
+          : `${profLabel} đang xử lý${roundTag}...`;
         updateLiveTheatreBar({
           visible: true,
           roleKey: nextPrimary,
           pageNo: nextPage,
-          actionText: `${(AGENT_PROFILES[nextPrimary] || AGENT_PROFILES.retrieval).label} đang xử lý${roundTag}...`,
-          pages: Array.isArray(lp.pages) ? lp.pages : [nextPage],
+          actionText: statusPhrase,
+          pages: realPages,
           nliText: (sup > 0 || rej > 0) ? `✓${sup}${rej > 0 ? ` / ✕${rej}` : ""}` : null,
-          nliOk: rej === 0,
+          nliOk: sup > 0 && rej === 0,
         });
-        startLivePatrol(nextPrimary, nextPage, `${(AGENT_PROFILES[nextPrimary] || AGENT_PROFILES.retrieval).label} đang xử lý${roundTag}...`);
+        if (nextSource !== "predicted" && nextPage) {
+          startLivePatrol(nextPrimary, nextPage, statusPhrase);
+        } else {
+          stopPatrol();
+        }
         return;
       }
 
@@ -3171,20 +4259,24 @@
       const lastStep = sb.steps[sb.steps.length - 1];
       if (!lastStep) return;
 
-      const sig = `${sb.runId}:${sb.steps.length}:${lastStep.agentKey}:${lastStep.pdfPage || 1}`;
+      const sig = `${sb.runId}:${sb.steps.length}:${lastStep.agentKey}:${lastStep.pdfPage || 0}`;
       if (sig === state.lastLiveSignature) return;
       state.lastLiveSignature = sig;
 
-      const totalPages = pagesStack.querySelectorAll(".pdf-page-wrapper").length || 1;
-      const targetPage = Math.min(totalPages, Math.max(1, lastStep.pdfPage || 1));
+      const evPages = (sb.evidencePool || []).map(e => e.page).filter(Boolean);
+      const targetPage = lastStep.pdfPage || evPages[0] || null;
       updateLiveTheatreBar({
         visible: true,
         roleKey: lastStep.agentKey,
         pageNo: targetPage,
         actionText: truncate(lastStep.title, 48),
-        pages: (sb.evidencePool || []).map(e => e.page).filter(Boolean),
+        pages: evPages,
       });
-      startLivePatrol(lastStep.agentKey, targetPage, truncate(lastStep.title, 44));
+      if (lastStep.activitySource !== "predicted" && targetPage) {
+        startLivePatrol(lastStep.agentKey, targetPage, truncate(lastStep.title, 44));
+      } else {
+        stopPatrol();
+      }
     }
 
     async function playStep(step, { ensurePageRendered = null, resetBefore = false, allPages = null, nliText = null, nliOk = true } = {}) {
@@ -3229,8 +4321,12 @@
       }
 
       if (roleKey === "fact_checker") {
-        const ok = (step.status !== "warning" && step.status !== "error" && !(step.rejectCount > 0 && !step.supportCount));
-        markLiveOverlaysVerified(ok, ok ? `✓ NLI Xác minh (Tr.${targetPage})` : `⚠ Cần bổ sung`);
+        const sup = Number(step.supportCount || 0);
+        const rej = Number(step.rejectCount || 0);
+        if (sup > 0 || rej > 0) {
+          const ok = (step.status !== "warning" && step.status !== "error" && sup > 0 && rej === 0);
+          markLiveOverlaysVerified(ok, ok ? `✓ NLI Xác minh (Tr.${targetPage})` : `⚠ Cần bổ sung`);
+        }
       }
 
       if (quote || bbox || figureBox || (step.pdfPage && roleKey !== "supervisor")) {
@@ -3240,6 +4336,9 @@
             quote,
             bbox,
             figureBox,
+            docId: step.pdfDocId || null,
+            evidenceId: step.evidenceId || null,
+            verificationState: step.verificationState || (roleKey === "writer" ? "cited" : "retrieved"),
             regions: bbox ? [{ page: targetPage, bbox }] : [],
           },
           {
@@ -3270,7 +4369,7 @@
       state.isLiveRunning = false;
       if (!state.enabled) return;
       const sb = runData ? compileRunToStoryboard(runData) : null;
-      const ok = sb ? (sb.supportCount > 0 || sb.rejectCount === 0) : true;
+      const ok = sb ? isRunVerificationPositive(sb) : false;
       const evPages = (sb?.evidencePool || []).map(e => e.page).filter(Boolean);
       const firstEv = sb?.evidencePool?.find(e => e && e.quote) || sb?.evidencePool?.[0] || null;
       const pageNo = state.currentPage || finalStep?.pdfPage || firstEv?.page || evPages[0] || 1;
@@ -3283,15 +4382,15 @@
         pages: evPages.length ? evPages : [pageNo],
         nliText: sb && (sb.supportCount > 0 || sb.rejectCount > 0)
           ? `✓${sb.supportCount}${sb.rejectCount ? ` / ✕${sb.rejectCount}` : ""}`
-          : null,
+          : (sb?.verificationStatus || null),
         nliOk: ok,
       });
       const hasBoxes = state.renderedBoxes.length > 0 && state.renderedBoxes.some(el => el && el.isConnected);
       if (!hasBoxes && firstEv && firstEv.quote && pagesStack?.querySelector(`.pdf-page-wrapper[data-page="${firstEv.page || pageNo}"]`)) {
         paintEvidenceOnPdf(firstEv, {
           roleKey: "writer",
-          actionText: finalStep?.title || `Đã xác minh trích dẫn Trang ${firstEv.page || pageNo}`,
-          tagText: `✓ Writer · Tr.${firstEv.page || pageNo}`,
+          actionText: finalStep?.title || (ok ? `Đã xác minh trích dẫn Trang ${firstEv.page || pageNo}` : `Trích dẫn nguồn Trang ${firstEv.page || pageNo}`),
+          tagText: `${ok ? "✓ " : ""}Writer · Tr.${firstEv.page || pageNo}`,
           autoScroll: false,
         });
       } else if (state.lastEvidenceAnchor && state.lastEvidenceAnchor.pageNo === pageNo) {
@@ -3663,6 +4762,7 @@
       pauseLabel: document.getElementById("theatrePauseLabel"),
       skipBtn: document.getElementById("theatreSkipBtn"),
       pdfDocName: document.getElementById("theatrePdfDocName"),
+      pdfDocSelect: document.getElementById("theatrePdfDocSelect"),
       pdfPageInd: document.getElementById("theatrePdfPageInd"),
       pdfPrevBtn: document.getElementById("theatrePdfPrevBtn"),
       pdfNextBtn: document.getElementById("theatrePdfNextBtn"),
@@ -3684,6 +4784,7 @@
       manuscriptKicker: document.getElementById("theatreManuscriptKicker"),
       manuscriptTitle: document.getElementById("theatreManuscriptTitle"),
       manuscriptMeta: document.getElementById("theatreManuscriptMeta"),
+      citeFilterBar: document.getElementById("theatreCiteFilterBar"),
       waitingBanner: document.getElementById("theatreWaitingBanner"),
       typewriterBody: document.getElementById("theatreTypewriterBody"),
     };
@@ -3700,6 +4801,12 @@
       pdfDoc: null,
       mountedDocId: null,
       mountedDocName: "",
+      pdfSwitchGen: 0,
+      renderGenerationId: 0,
+      availableDocs: [],
+      citeFilter: "all",
+      ingestedEventsById: new Map(), // Persistent buffer across hidden tab periods (deduped by event_id, sorted by sequence!)
+      ingestedClaimVerifications: [],
       pdfScale: 1.0,
       pdfLayout: "detail", // "detail" (1-col readable) | "overview" (2-col multi-page bird's-eye grid!)
       followAgent: "auto", // "auto" | "scout" | "retrieval" | "reader" | "summarizer" | "fact_checker" | "writer"
@@ -3717,17 +4824,18 @@
       cursorAnims: new Map(),
       agentPresence: new Map(), // agentKey -> { pageNo, status, active }
       highlightedPages: new Set(),
-      activeExtractions: new Map(), // clusterKey -> { agentKey, target, tone, tagText, verified }
-      renderedClusters: new Map(), // key -> { pageNo, clusterBounds, ribbons, els[] }
+      activeExtractions: new Map(), // clusterKey -> { agentKey, target, tone, tagText, verified, verificationState, statusNote }
+      renderedClusters: new Map(), // key -> { pageNo, docId, evidenceId, sourceUnitId, clusterBounds, ribbons, els[] }
       scrollSyncRaf: 0,
       timers: [],
       pendingPhaseTasks: [], // { timerId, fn, fireAt, remainingMs, gen } for real Pause/Resume across ALL phases!
       typewriter: null,
       hasStartedForRunId: null,
       choreoGen: 0,
-      // Real-time live streaming state (Wave 30)
+      // Real-time live streaming state (Wave 30 + Lazy Mount)
       isLiveStreaming: false,
       liveRunId: null,
+      pendingLiveRun: null,
       livePdfDocForRunId: null,
       livePdfPromise: null,
       liveAppliedSteps: new Set(),
@@ -4420,6 +5528,40 @@
       return createdEls;
     }
 
+    function targetDocMatchesMounted(ref, mId = state.mountedDocId, mName = state.mountedDocName) {
+      if (!ref || (!mId && !mName)) return true;
+      const normRef = String(ref).toLowerCase().replace(/\.pdf$/i, "");
+      const normMountedId = String(mId || "").toLowerCase().replace(/\.pdf$/i, "");
+      const normMountedName = String(mName || "").toLowerCase().replace(/\.pdf$/i, "");
+      return (
+        normRef === normMountedId ||
+        normRef === normMountedName ||
+        (normMountedId && normRef.includes(normMountedId)) ||
+        (normMountedName && (normRef.includes(normMountedName) || normMountedName.includes(normRef)))
+      );
+    }
+
+    function createRenderContext(documentId = null) {
+      return {
+        runId: state.selectedRun?.id || state.liveRunId || null,
+        documentId: documentId || state.mountedDocId || null,
+        generationId: state.renderGenerationId,
+        choreoGen: state.choreoGen,
+      };
+    }
+
+    function isRenderContextValid(ctx) {
+      if (!ctx) return false;
+      const curRunId = state.selectedRun?.id || state.liveRunId || null;
+      if (ctx.runId && curRunId && curRunId !== ctx.runId) return false;
+      if (ctx.choreoGen !== state.choreoGen) return false;
+      if (ctx.generationId !== state.renderGenerationId) return false;
+      if (ctx.documentId && state.mountedDocId && !targetDocMatchesMounted(ctx.documentId, state.mountedDocId, state.mountedDocName)) {
+        return false;
+      }
+      return true;
+    }
+
     async function extractAndSweepTarget({
       agentKey = "retrieval",
       coAgentKey = null, // Optional concurrent 2nd agent sweeping lower half of same matched table/passage!
@@ -4439,39 +5581,48 @@
     } = {}) {
       if (!state.pdfDoc || !target) return null;
       const gen = state.choreoGen;
-      // Multi-document Theatre safety: if this target explicitly belongs to another PDF in the session,
-      // automatically switch the Theatre PDF viewer (or skip cross-doc mis-highlighting during parallel fan-out).
-      const targetDocRef = String(target.docId || target.catalog_id || "").trim();
-      if (targetDocRef && state.mountedDocId) {
-        const normRef = targetDocRef.toLowerCase().replace(/\.pdf$/i, "");
-        const normMountedId = String(state.mountedDocId).toLowerCase().replace(/\.pdf$/i, "");
-        const normMountedName = String(state.mountedDocName || "").toLowerCase().replace(/\.pdf$/i, "");
-        const matchesMounted =
-          normRef === normMountedId ||
-          normRef === normMountedName ||
-          (normMountedId && normRef.includes(normMountedId)) ||
-          (normMountedName && (normRef.includes(normMountedName) || normMountedName.includes(normRef)));
-        if (!matchesMounted) {
-          if (waitForScroll && typeof loadPdfForRun === "function" && state.selectedRun) {
-            try {
-              const switched = await loadPdfForRun(state.selectedRun, state.sessionMeta, targetDocRef);
-              if (gen !== state.choreoGen) return null;
-              if (switched && switched.pdfDoc && switched.docId !== state.mountedDocId) {
-                await mountTheatrePdf(switched.pdfDoc, switched.docName || targetDocRef, { docId: switched.docId });
-                if (gen !== state.choreoGen) return null;
-              }
-            } catch (_) {
+      const targetDocRef = String(target.docId || target.catalog_id || target.document_id || "").trim();
+      const targetRunId = state.selectedRun?.id || state.liveRunId || null;
+      if (targetDocRef && state.mountedDocId && !targetDocMatchesMounted(targetDocRef, state.mountedDocId, state.mountedDocName)) {
+        // Multi-document Theatre accuracy guard (Điểm 3): ALWAYS bind a fresh renderContext
+        // (`runId + documentId + generationId`) before switching PDF so a late response from PDF A
+        // can NEVER overwrite or paint onto PDF B!
+        if (typeof loadPdfForRun === "function" && state.selectedRun) {
+          const switchGen = ++state.pdfSwitchGen;
+          const nextRenderGen = ++state.renderGenerationId;
+          const switchCtx = { runId: targetRunId, documentId: targetDocRef, generationId: nextRenderGen, choreoGen: gen };
+          try {
+            const switched = await loadPdfForRun(state.selectedRun, state.sessionMeta, targetDocRef);
+            if (
+              gen !== state.choreoGen ||
+              switchGen !== state.pdfSwitchGen ||
+              nextRenderGen !== state.renderGenerationId ||
+              (targetRunId && (state.selectedRun?.id || state.liveRunId) !== targetRunId)
+            ) {
               return null;
             }
-          } else {
+            if (switched && switched.pdfDoc) {
+              const switchedMatches = targetDocMatchesMounted(targetDocRef, switched.docId, switched.docName);
+              if (!switchedMatches) return null;
+              if (switched.docId !== state.mountedDocId || switched.pdfDoc !== state.pdfDoc) {
+                await mountTheatrePdf(switched.pdfDoc, switched.docName || targetDocRef, { docId: switched.docId || targetDocRef });
+                if (!isRenderContextValid(switchCtx)) return null;
+              }
+            } else {
+              return null;
+            }
+          } catch (_) {
             return null;
           }
+        } else {
+          return null;
         }
       }
+      const renderCtx = createRenderContext(targetDocRef || state.mountedDocId);
       const p = Math.min(state.pdfDoc.numPages, Math.max(1, parseInt(target.page, 10) || 1));
       updatePageIndicator(p);
       const slot = await ensureTheatrePageRendered(p, state.pdfJobId);
-      if (!slot || gen !== state.choreoGen) return null;
+      if (!slot || !isRenderContextValid(renderCtx)) return null;
 
       // Exact Wave 21 line-level & bbox matcher from app.js!
       const match = computeExactHighlightRects({
@@ -4527,7 +5678,7 @@
         const scrollPromise = scrollPdfToTarget(p, scrollAnchorY, 720);
         if (waitForScroll) {
           await scrollPromise;
-          if (gen !== state.choreoGen) return null;
+          if (!isRenderContextValid(renderCtx)) return null;
         }
       }
 
@@ -4646,36 +5797,106 @@
         }
       }
 
-      const record = { pageNo: p, clusterBounds, ribbons, figureRect, els: createdEls };
+      const vState = String(
+        target.verificationState || target.verification_state || (agentKey === "writer" ? "cited" : "retrieved")
+      ).toLowerCase();
+      createdEls.forEach((el) => {
+        if (el.classList.contains("theatre-hl-ribbon") || el.classList.contains("theatre-figure-frame")) {
+          el.classList.add(`state-${vState}`);
+          if (vState === "verified") el.classList.add("is-verified");
+          if (vState === "rejected") el.classList.add("is-rejected");
+        }
+      });
+
+      const record = {
+        pageNo: p,
+        docId: target.docId || target.catalog_id || state.mountedDocId || null,
+        evidenceId: target.evidenceId || target.evidence_id || null,
+        sourceUnitId: target.sourceUnitId || target.source_unit_id || null,
+        verificationState: vState,
+        clusterBounds,
+        ribbons,
+        figureRect,
+        els: createdEls,
+        noteEl: null,
+      };
       if (clusterKey) {
         state.renderedClusters.set(clusterKey, record);
-        state.activeExtractions.set(clusterKey, { agentKey, target, tone, tagText, verified: false });
+        state.activeExtractions.set(clusterKey, {
+          agentKey,
+          target,
+          tone,
+          tagText,
+          verified: vState === "verified",
+          verificationState: vState,
+          statusNote: "",
+        });
       }
       state.highlightedPages.add(p);
       refreshSpatialAwareness();
       return record;
     }
 
-    function markClusterVerified(clusterKey, agentKey = "fact_checker", statusNote = "✓ NLI Verified") {
+    function attachMarginNoteToCluster(rec, verificationState, statusNote) {
+      if (!rec || !rec.clusterBounds || !statusNote) return;
+      const slot = state.pageSlots.get(rec.pageNo);
+      if (!slot || !slot.extractLayer) return;
+      if (rec.noteEl && rec.noteEl.parentNode) {
+        rec.noteEl.remove();
+        rec.noteEl = null;
+      }
+      if (verificationState !== "verified" && verificationState !== "rejected") return;
+      const note = document.createElement("div");
+      note.className = `theatre-margin-note state-${verificationState}`;
+      const vpW = slot.viewport?.width || 480;
+      const topPx = Math.max(8, Math.round(rec.clusterBounds.top));
+      note.style.top = `${topPx}px`;
+      note.style.right = vpW > 320 ? "8px" : "4px";
+      const badge = verificationState === "verified" ? "✓ NLI Xác minh" : "✕ NLI Bác bỏ";
+      note.innerHTML = `<span class="tmn-badge">${badge}</span><span class="tmn-text">${escapeHtml(truncate(statusNote, 48))}</span>`;
+      slot.extractLayer.appendChild(note);
+      rec.noteEl = note;
+      rec.els.push(note);
+    }
+
+    function markClusterState(clusterKey, verificationState = "verified", agentKey = "fact_checker", statusNote = "") {
       const rec = state.renderedClusters.get(clusterKey);
       if (!rec || !rec.clusterBounds) return;
+      const vState = ["retrieved", "cited", "verified", "rejected"].includes(verificationState)
+        ? verificationState
+        : "cited";
+      rec.verificationState = vState;
       const ext = state.activeExtractions.get(clusterKey);
-      if (ext) ext.verified = true;
+      if (ext) {
+        ext.verified = vState === "verified";
+        ext.verificationState = vState;
+        ext.statusNote = statusNote || ext.statusNote || "";
+      }
       rec.els.forEach(el => {
         if (el.classList.contains("theatre-hl-ribbon") || el.classList.contains("theatre-figure-frame")) {
-          el.classList.add("is-verified");
+          el.classList.remove("state-retrieved", "state-cited", "state-verified", "state-rejected", "is-verified", "is-rejected");
+          el.classList.add(`state-${vState}`);
+          if (vState === "verified") el.classList.add("is-verified");
+          if (vState === "rejected") el.classList.add("is-rejected");
         }
       });
+      attachMarginNoteToCluster(rec, vState, statusNote);
       const b = rec.clusterBounds;
-      moveTheatreCursor(agentKey, rec.pageNo, b.left + Math.min(b.width * 0.65, 165), b.top + b.height * 0.45, {
-        actionText: statusNote,
-        durationMs: 580,
-        arcSide: -1,
-        roleMode: "active",
-      });
-      if (shouldCameraFollow(agentKey, false)) {
-        scrollPdfToTarget(rec.pageNo, b.top, 580);
+      if (vState === "verified" || vState === "rejected") {
+        moveTheatreCursor(agentKey, rec.pageNo, b.left + Math.min(b.width * 0.65, 165), b.top + b.height * 0.45, {
+          actionText: statusNote || (vState === "verified" ? "✓ NLI Verified" : "✕ NLI Rejected"),
+          durationMs: 580,
+          arcSide: -1,
+          roleMode: "active",
+        });
+        if (shouldCameraFollow(agentKey, false)) {
+          scrollPdfToTarget(rec.pageNo, b.top, 580);
+        }
       }
+    }
+
+    function markClusterVerified(clusterKey, agentKey = "fact_checker", statusNote = "✓ NLI Verified") {
+      return markClusterState(clusterKey, "verified", agentKey, statusNote);
     }
 
     async function repaintActiveExtractionsAtCurrentScale() {
@@ -4695,9 +5916,11 @@
         });
         const createdEls = [];
         const color = (THEATRE_CURSORS[item.agentKey] || THEATRE_CURSORS.retrieval).color;
+        const itemState = item.verificationState || (item.verified ? "verified" : "retrieved");
+        const stateCls = ` state-${itemState}${itemState === "verified" ? " is-verified" : ""}${itemState === "rejected" ? " is-rejected" : ""}`;
         if (match.figureRect) {
           const frame = document.createElement("div");
-          frame.className = `theatre-figure-frame tone-${item.tone}${item.verified ? " is-verified" : ""}`;
+          frame.className = `theatre-figure-frame tone-${item.tone}${stateCls}`;
           frame.style.left = `${Math.max(2, Math.round(match.figureRect.left - 3))}px`;
           frame.style.top = `${Math.max(2, Math.round(match.figureRect.top - 3))}px`;
           frame.style.width = `${Math.round(match.figureRect.width + 6)}px`;
@@ -4723,7 +5946,7 @@
           }
           safeRibbons.forEach((r) => {
             const el = document.createElement("div");
-            el.className = `theatre-hl-ribbon tone-${item.tone}${item.verified ? " is-verified" : ""}`;
+            el.className = `theatre-hl-ribbon tone-${item.tone}${stateCls}`;
             el.style.left = `${Math.round(r.left)}px`;
             el.style.top = `${Math.round(r.top)}px`;
             el.style.width = `${Math.round(r.width)}px`;
@@ -4733,13 +5956,22 @@
           });
         }
         if ((safeRibbons.length > 0 || match.figureRect) && match.clusterBounds) {
-          state.renderedClusters.set(key, {
+          const recObj = {
             pageNo: p,
+            docId: item.target?.docId || state.mountedDocId || null,
+            evidenceId: item.target?.evidenceId || item.target?.evidence_id || null,
+            sourceUnitId: item.target?.sourceUnitId || item.target?.source_unit_id || null,
+            verificationState: itemState,
             clusterBounds: match.clusterBounds,
             ribbons: safeRibbons,
             figureRect: match.figureRect,
             els: createdEls,
-          });
+            noteEl: null,
+          };
+          state.renderedClusters.set(key, recObj);
+          if (item.statusNote) {
+            attachMarginNoteToCluster(recObj, itemState, item.statusNote);
+          }
           // Re-anchor agent cursor cleanly inside the scaled cluster!
           const curAnchor = state.cursorAnchors.get(item.agentKey);
           if (curAnchor && curAnchor.pageNo === p) {
@@ -4788,11 +6020,107 @@
       refreshSpatialAwareness();
     }
 
+    function populatePdfDocSelect(run, sessionMeta, targets = []) {
+      if (!els.pdfDocSelect) return;
+      const docMap = new Map();
+      const addDoc = (id, label) => {
+        const cleanId = String(id || "").trim();
+        if (!cleanId) return;
+        const key = cleanId.toLowerCase();
+        if (!docMap.has(key)) {
+          docMap.set(key, { id: cleanId, name: String(label || cleanId).trim() });
+        }
+      };
+      if (Array.isArray(sessionMeta?.documents)) {
+        sessionMeta.documents.forEach(d => {
+          if (d && (d.id || d.name || d.title)) addDoc(d.id || d.name || d.title, d.title || d.name || d.id);
+        });
+      }
+      if (Array.isArray(run?.document_ids)) {
+        run.document_ids.forEach(id => addDoc(id, id));
+      }
+      (Array.isArray(targets) ? targets : []).forEach(t => {
+        if (t && (t.docId || t.catalog_id)) addDoc(t.docId || t.catalog_id, t.docName || t.docId || t.catalog_id);
+      });
+      state.availableDocs = Array.from(docMap.values());
+      if (state.availableDocs.length <= 1) {
+        els.pdfDocSelect.style.display = "none";
+        els.pdfDocSelect.innerHTML = "";
+        if (els.pdfDocName) els.pdfDocName.style.display = "";
+        return;
+      }
+      els.pdfDocSelect.style.display = "inline-block";
+      if (els.pdfDocName) els.pdfDocName.style.display = "none";
+      els.pdfDocSelect.innerHTML = state.availableDocs.map((d) => {
+        const selected = state.mountedDocId && String(d.id).toLowerCase() === String(state.mountedDocId).toLowerCase() ? " selected" : "";
+        return `<option value="${escapeHtml(d.id)}"${selected}>${escapeHtml(truncate(d.name, 34))}</option>`;
+      }).join("");
+    }
+
+    function applyCitationFilter(filterKey = "all") {
+      state.citeFilter = ["all", "verified", "cited", "rejected"].includes(filterKey) ? filterKey : "all";
+      if (els.citeFilterBar) {
+        els.citeFilterBar.querySelectorAll("[data-cite-filter]").forEach((btn) => {
+          btn.classList.toggle("active", btn.dataset.citeFilter === state.citeFilter);
+        });
+      }
+      if (!els.typewriterBody) return;
+      els.typewriterBody.querySelectorAll(".inline-citation-badge, .citation-chip, .pdf-cite-chip").forEach((chip) => {
+        const chipState = String(chip.dataset.verificationState || "cited").toLowerCase();
+        const match = state.citeFilter === "all" || chipState === state.citeFilter;
+        chip.classList.toggle("is-filter-dimmed", !match);
+        chip.classList.toggle("is-filter-focus", state.citeFilter !== "all" && match);
+      });
+    }
+
+    function annotateCitationChipsState(targets = [], sb = null) {
+      if (!els.typewriterBody) return;
+      const runPositive = sb ? isRunVerificationPositive(sb) : false;
+      const counts = { all: 0, verified: 0, cited: 0, rejected: 0 };
+      els.typewriterBody.querySelectorAll(".inline-citation-badge, .citation-chip, .pdf-cite-chip").forEach((chip) => {
+        const p = parseInt(chip.dataset.page || chip.getAttribute("data-page") || "", 10)
+          || parseInt(((chip.textContent || "").match(/\d+/) || ["0"])[0], 10);
+        const chipDocId = chip.dataset.docId || chip.getAttribute("data-doc-id") || null;
+        const chipQuote = chip.dataset.quote || null;
+        const matched = (Array.isArray(targets) ? targets : []).find(t =>
+          t && t.page === p &&
+          (!chipDocId || !t.docId || String(t.docId).toLowerCase() === String(chipDocId).toLowerCase()) &&
+          (!chipQuote || t.quote === chipQuote)
+        ) || (Array.isArray(targets) ? targets : []).find(t =>
+          t && t.page === p && (!chipDocId || !t.docId || String(t.docId).toLowerCase() === String(chipDocId).toLowerCase())
+        );
+        let st = String(matched?.verificationState || "").toLowerCase();
+        if (!["verified", "rejected", "cited"].includes(st)) {
+          st = runPositive ? "verified" : "cited";
+        }
+        chip.dataset.verificationState = st;
+        chip.classList.remove("cite-state-verified", "cite-state-cited", "cite-state-rejected");
+        chip.classList.add(`cite-state-${st}`);
+        counts.all += 1;
+        if (counts[st] !== undefined) counts[st] += 1;
+      });
+      if (els.citeFilterBar) {
+        els.citeFilterBar.style.display = counts.all > 0 ? "flex" : "none";
+        els.citeFilterBar.querySelectorAll("[data-cite-filter]").forEach((btn) => {
+          const fk = btn.dataset.citeFilter;
+          const cntEl = btn.querySelector(".tcf-count");
+          if (cntEl && counts[fk] !== undefined) cntEl.textContent = String(counts[fk]);
+        });
+      }
+      applyCitationFilter(state.citeFilter);
+    }
+
     async function mountTheatrePdf(pdfDoc, docName, { forceRebuild = false, recalcAutoScale = false, docId = null } = {}) {
       if (!els.pdfStack || !pdfDoc) return;
       if (els.pdfDocName) els.pdfDocName.textContent = docName || "Tài liệu PDF gốc";
       if (docId) state.mountedDocId = docId;
       if (docName) state.mountedDocName = docName;
+      if (els.pdfDocSelect && state.mountedDocId) {
+        const matchOpt = Array.from(els.pdfDocSelect.options || []).find(
+          o => String(o.value).toLowerCase() === String(state.mountedDocId).toLowerCase()
+        );
+        if (matchOpt) els.pdfDocSelect.value = matchOpt.value;
+      }
       if (!forceRebuild && state.pdfDoc === pdfDoc && state.pageSlots.size === pdfDoc.numPages) {
         ensureTheatreCursorsLayer();
         return;
@@ -4906,11 +6234,16 @@
             regions: [],
             figureBox: e.isFigure ? e.raw : null,
             docId: e.docId,
+            docName: e.docName || null,
+            evidenceId: e.evidenceId || null,
+            sourceUnitId: e.sourceUnitId || null,
+            verificationState: e.verificationState || "retrieved",
             label: e.label,
             isFigure: e.isFigure,
             isEquation: e.isEquation,
           }));
       state.evidenceTargets = targets;
+      populatePdfDocSelect(run, state.sessionMeta, targets);
 
       if (els.manuscriptKicker) {
         const modeTxt = sb.mode ? `Chế độ ${sb.mode.toUpperCase()}` : "Hệ thống Đa tác tử";
@@ -4944,11 +6277,20 @@
             try { if (chip.dataset.figureBox) chipFig = JSON.parse(chip.dataset.figureBox); } catch (_) {}
             const chipQuote = chip.dataset.quote || null;
             const chipDocId = chip.dataset.docId || chip.getAttribute("data-doc-id") || null;
-            const fallbackT = targets.find(t => t.page === p && (!chipQuote || t.quote === chipQuote) && (!chipDocId || t.docId === chipDocId))
-              || targets.find(t => t.page === p);
+            const fallbackT = targets.find(t =>
+                t.page === p &&
+                (!chipDocId || !t.docId || String(t.docId).toLowerCase() === String(chipDocId).toLowerCase()) &&
+                (!chipQuote || t.quote === chipQuote)
+              )
+              || targets.find(t => t.page === p && (!chipDocId || !t.docId || String(t.docId).toLowerCase() === String(chipDocId).toLowerCase()))
+              || (!chipDocId ? targets.find(t => t.page === p) : null);
             const target = {
               page: p,
               docId: chipDocId || fallbackT?.docId || null,
+              docName: fallbackT?.docName || null,
+              evidenceId: fallbackT?.evidenceId || null,
+              sourceUnitId: fallbackT?.sourceUnitId || null,
+              verificationState: fallbackT?.verificationState || "cited",
               quote: chipQuote || fallbackT?.quote || null,
               regions: chipRegions.length ? chipRegions : (fallbackT?.regions || []),
               figureBox: chipFig || fallbackT?.figureBox || null,
@@ -4966,6 +6308,7 @@
             });
           });
         });
+        annotateCitationChipsState(targets, sb);
       }
 
       const pdfInfo = await loadPdfForRun(run, state.sessionMeta);
@@ -4996,12 +6339,17 @@
         if (els.typewriterBody) els.typewriterBody.style.display = "block";
         setStageRibbon(4, "Đã hoàn tất trích xuất PDF & biên soạn báo cáo học thuật", true);
         if (primaryT && state.pdfDoc) {
+          const isVer = primaryT.verificationState === "verified" || isRunVerificationPositive(sb);
+          const isRej = primaryT.verificationState === "rejected";
           await extractAndSweepTarget({
             agentKey: "writer",
-            target: primaryT,
-            tone: "blue",
+            target: {
+              ...primaryT,
+              verificationState: isRej ? "rejected" : (isVer ? "verified" : "cited"),
+            },
+            tone: isRej ? "amber" : "blue",
             actionText: `Nguồn trích dẫn chính (Trang ${primaryT.page})`,
-            tagText: `Trang ${primaryT.page} • Đã xác minh`,
+            tagText: `Trang ${primaryT.page} • ${isRej ? "Bị bác bỏ" : (isVer ? "Đã xác minh" : "Đã trích dẫn")}`,
             keepPrevious: false,
             autoScroll: true,
             waitForScroll: true,
@@ -5033,12 +6381,18 @@
           }
         }
         if (snapshots.length > 0) {
-          const verifiedByPage = new Map();
+          const verifiedByDocPage = new Map();
+          const verifiedByBarePage = new Map();
+          const distinctTargetDocs = new Set();
           (Array.isArray(allTargets) ? allTargets : []).forEach((t) => {
-            if (t && t.page && t.quote && !verifiedByPage.has(t.page)) {
-              verifiedByPage.set(t.page, t);
-            }
+            if (!t || !t.page || !t.quote) return;
+            const dKey = canonicalMotionDocKey(t);
+            if (dKey) distinctTargetDocs.add(dKey);
+            const dpKey = docPageKey(dKey, t.page);
+            if (dpKey && !verifiedByDocPage.has(dpKey)) verifiedByDocPage.set(dpKey, t);
+            if (!verifiedByBarePage.has(t.page)) verifiedByBarePage.set(t.page, t);
           });
+          const allowBarePageFallback = distinctTargetDocs.size <= 1;
           const looksLikeRunningHeader = (q) => {
             const s = String(q || "").trim();
             if (!s) return true;
@@ -5048,9 +6402,14 @@
             const rawTargets = Array.isArray(snap.targets) ? snap.targets.map(normalizeLiveTarget) : [];
             const refinedTargets = rawTargets.map((t) => {
               if (!t || !t.page) return t;
-              // Replace generic running-header chunk prefixes with the exact verified sentence on that same page!
-              if (looksLikeRunningHeader(t.quote) && verifiedByPage.has(t.page)) {
-                return { ...verifiedByPage.get(t.page), isFigure: t.isFigure || verifiedByPage.get(t.page).isFigure };
+              // Replace generic running-header chunk prefixes with the exact verified sentence on that SAME (doc, page)!
+              if (looksLikeRunningHeader(t.quote)) {
+                const dpKey = docPageKey(t.docId || t.docName, t.page);
+                const replacement = (dpKey && verifiedByDocPage.get(dpKey))
+                  || (allowBarePageFallback ? verifiedByBarePage.get(t.page) : null);
+                if (replacement) {
+                  return { ...replacement, isFigure: t.isFigure || replacement.isFigure };
+                }
               }
               return t;
             });
@@ -5061,6 +6420,8 @@
               roundIndex: Number(snap.round_index || 0),
               pages: Array.isArray(snap.pages) ? snap.pages : [],
               targets: refinedTargets,
+              verifiedEvidenceIds: Array.isArray(snap.verified_evidence_ids) ? snap.verified_evidence_ids : [],
+              rejectedEvidenceIds: Array.isArray(snap.rejected_evidence_ids) ? snap.rejected_evidence_ids : [],
               stats: snap.stats || {},
               durationSec: Number(snap.duration_sec || 0),
             };
@@ -5118,21 +6479,40 @@
             }
 
             if (roleKey === "fact_checker") {
-              const sup = ph.stats?.support_count ?? sb.supportCount;
-              const rej = ph.stats?.reject_count ?? sb.rejectCount;
-              const gap = ph.stats?.gap_count ?? 0;
+              const sup = Number(ph.stats?.support_count ?? sb.supportCount ?? 0);
+              const rej = Number(ph.stats?.reject_count ?? sb.rejectCount ?? 0);
+              const gap = Number(ph.stats?.gap_count ?? 0);
               const gapNote = gap > 0 ? ` • ↺ Yêu cầu truy hồi bổ sung (${gap} khoảng trống)` : "";
               setStageRibbon(3, `Agent 4 • Fact-Checker thẩm định NLI${roundLabel}: ✓ ${sup} / ✕ ${rej}${gapNote}`);
+              const verSet = new Set((ph.verifiedEvidenceIds || []).map(String));
+              const rejSet = new Set((ph.rejectedEvidenceIds || []).map(String));
+              const hasExplicitIds = verSet.size > 0 || rejSet.size > 0;
               let markedAny = false;
-              state.renderedClusters.forEach((_, ck) => {
-                markClusterVerified(ck, "fact_checker", `✓ NLI (${sup}) / ✕ (${rej})${roundLabel}`);
-                markedAny = true;
+              state.renderedClusters.forEach((rec, ck) => {
+                if (hasExplicitIds) {
+                  const idHitRej = (rec.evidenceId && rejSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && rejSet.has(String(rec.sourceUnitId)));
+                  const idHitVer = (rec.evidenceId && verSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && verSet.has(String(rec.sourceUnitId)));
+                  if (idHitRej) {
+                    markClusterState(ck, "rejected", "fact_checker", `✕ NLI Bác bỏ${roundLabel}`);
+                    markedAny = true;
+                  } else if (idHitVer) {
+                    markClusterState(ck, "verified", "fact_checker", `✓ NLI Xác minh${roundLabel}`);
+                    markedAny = true;
+                  }
+                } else if (sup > 0 && rej === 0) {
+                  markClusterState(ck, "verified", "fact_checker", `✓ NLI (${sup}) / ✕ (${rej})${roundLabel}`);
+                  markedAny = true;
+                } else if (rej > 0 && sup === 0) {
+                  markClusterState(ck, "rejected", "fact_checker", `✕ NLI Bác bỏ (${rej})${roundLabel}`);
+                  markedAny = true;
+                }
               });
               if (!markedAny && phTargets[0]) {
+                const fcState = rej > 0 && sup === 0 ? "rejected" : (sup > 0 && rej === 0 ? "verified" : "retrieved");
                 await extractAndSweepTarget({
                   agentKey: "fact_checker",
-                  target: phTargets[0],
-                  tone: "green",
+                  target: { ...phTargets[0], verificationState: fcState },
+                  tone: fcState === "rejected" ? "amber" : "green",
                   actionText: `Thẩm định NLI (Trang ${phTargets[0].page})${roundLabel}`,
                   tagText: `A4 • Trang ${phTargets[0].page}`,
                   keepPrevious: true,
@@ -5292,12 +6672,23 @@
           ? ` • ↺ Phản hồi chỉnh sửa ×${sb.handoffCounts.revise_rejected_claims}`
           : "";
         setStageRibbon(3, `Agent 4 • Fact-Checker đang thẩm định NLI độc lập: ✓ SUPPORT (${sb.supportCount}) / ✕ REJECT (${sb.rejectCount})${handoffNote}`);
+        const positiveRun = isRunVerificationPositive(sb);
+        const negativeRun = sb.rejectCount > 0 && sb.supportCount === 0;
+        const applyTruthfulCluster = (ck, fallbackNote) => {
+          const rec = state.renderedClusters.get(ck);
+          if (!rec) return;
+          if (rec.verificationState === "rejected" || negativeRun) {
+            markClusterState(ck, "rejected", "fact_checker", `✕ NLI REJECT (${sb.rejectCount})`);
+          } else if (rec.verificationState === "verified" || positiveRun) {
+            markClusterState(ck, "verified", "fact_checker", fallbackNote);
+          }
+        };
         if (state.renderedClusters.has("primary")) {
-          markClusterVerified("primary", "fact_checker", `✓ NLI SUPPORT (${sb.supportCount}) • REJECT (${sb.rejectCount})`);
+          applyTruthfulCluster("primary", `✓ NLI SUPPORT (${sb.supportCount}) • REJECT (${sb.rejectCount})`);
         }
         if (state.renderedClusters.has("secondary")) {
           schedule(680, () => {
-            markClusterVerified("secondary", "fact_checker", `✓ Đã đối soát Trang ${state.renderedClusters.get("secondary")?.pageNo}`);
+            applyTruthfulCluster("secondary", `✓ Đã đối soát Trang ${state.renderedClusters.get("secondary")?.pageNo}`);
           });
         }
       });
@@ -5333,7 +6724,11 @@
         quote: String(raw?.quote || raw?.text || "").trim(),
         regions,
         figureBox: raw?.figureBox || null,
-        docId: raw?.catalog_id || raw?.doc_id || null,
+        docId: raw?.catalog_id || raw?.document_id || raw?.docId || raw?.doc_id || null,
+        docName: raw?.doc_name || raw?.docName || raw?.document_name || null,
+        evidenceId: raw?.evidence_id || raw?.evidenceId || raw?.id || null,
+        sourceUnitId: raw?.source_unit_id || raw?.sourceUnitId || raw?.unit_id || null,
+        verificationState: String(raw?.verification_state || raw?.verificationState || (raw?.is_cited ? "cited" : "retrieved")).toLowerCase(),
         unitType: raw?.unit_type || "text",
         isFigure: raw?.unit_type === "figure" || raw?.unit_type === "chart" || raw?.unit_type === "diagram",
         isEquation: raw?.unit_type === "equation",
@@ -5353,15 +6748,37 @@
       state.typewriter = createDomTypewriter(els.typewriterBody, {
         charsPerSecond,
         getSpeed: () => state.speed,
-        onCitationTyped: ({ page, quote, regions, figureBox }) => {
+        onCitationTyped: ({ page, quote, docId, regions, figureBox }) => {
           if (!page) return;
-          const cKey = `${page}:${String(quote || "").slice(0, 40)}`;
+          const cleanDocId = String(docId || "").trim() || null;
+          const cKey = `${cleanDocId || state.mountedDocId || "doc"}:${page}:${String(quote || "").slice(0, 40)}`;
           if (cKey === lastCiteKey) return;
           lastCiteKey = cKey;
 
-          const fallbackT = targets.find(t => t.page === page && (!quote || t.quote === quote)) || targets.find(t => t.page === page);
+          // Match fallback target STRICTLY by (docId, page) first — never steal a quote from another PDF on the same page!
+          const docMatches = (t) => {
+            if (!cleanDocId) return true;
+            if (!t || !t.docId) return false;
+            return String(t.docId).toLowerCase() === cleanDocId.toLowerCase();
+          };
+          const fallbackT =
+            targets.find(t => t && t.page === page && docMatches(t) && (!quote || t.quote === quote)) ||
+            targets.find(t => t && t.page === page && docMatches(t)) ||
+            (!cleanDocId ? targets.find(t => t && t.page === page) : null);
+
+          // Truthful citation state: Writer paints "cited" (blue), ONLY promoting to "verified"/"rejected"
+          // when Fact-Checker's real verification_state already says so (NEVER fake auto-verify after 420ms!).
+          const truthfulState = (fallbackT?.verificationState === "verified" || fallbackT?.verificationState === "rejected")
+            ? fallbackT.verificationState
+            : "cited";
+
           const exactTarget = {
             page,
+            docId: cleanDocId || fallbackT?.docId || null,
+            docName: fallbackT?.docName || null,
+            evidenceId: fallbackT?.evidenceId || null,
+            sourceUnitId: fallbackT?.sourceUnitId || null,
+            verificationState: truthfulState,
             quote: quote || fallbackT?.quote || null,
             regions: (Array.isArray(regions) && regions.length) ? regions : (fallbackT?.regions || []),
             figureBox: figureBox || fallbackT?.figureBox || null,
@@ -5370,7 +6787,7 @@
           extractAndSweepTarget({
             agentKey: "writer",
             target: exactTarget,
-            tone: "blue",
+            tone: truthfulState === "rejected" ? "amber" : "blue",
             actionText: `Trích dẫn nguồn Trang ${page}`,
             tagText: `Agent 5 • Trang ${page}`,
             keepPrevious: true,
@@ -5380,11 +6797,11 @@
             clusterKey: `cite_${cKey}`,
           }).then((rec) => {
             if (!rec || gen !== state.choreoGen) return;
-            const tid = setTimeout(() => {
-              if (!state.isVisible || gen !== state.choreoGen) return;
-              markClusterVerified(`cite_${cKey}`, "fact_checker", `✓ Đã đối soát Trang ${page}`);
-            }, Math.round(420 / Math.max(0.5, state.speed)));
-            state.timers.push(tid);
+            if (truthfulState === "verified") {
+              markClusterState(`cite_${cKey}`, "verified", "fact_checker", `✓ Đã xác minh NLI (Trang ${page})`);
+            } else if (truthfulState === "rejected") {
+              markClusterState(`cite_${cKey}`, "rejected", "fact_checker", `✕ Bị bác bỏ NLI (Trang ${page})`);
+            }
           });
         },
         onProgress: (caretEl) => {
@@ -5522,6 +6939,7 @@
       state.sessionMeta = (sessionMeta && Object.keys(sessionMeta).length) ? sessionMeta : state.sessionMeta;
       state.isLiveStreaming = true;
       state.liveRunId = runStub.id;
+      state.pendingLiveRun = runStub;
       state.liveLastStep = -1;
       state.liveAppliedSteps.clear();
       state.livePdfDocForRunId = null;
@@ -5538,6 +6956,7 @@
       state.selectedRun = runStub;
       state.storyboard = compileRunToStoryboard(runStub, state.sessionMeta);
       populateRunSelect();
+      populatePdfDocSelect(runStub, state.sessionMeta, []);
 
       if (els.emptyState) els.emptyState.style.display = "none";
       if (els.splitBody) els.splitBody.style.display = "grid";
@@ -5545,6 +6964,7 @@
         els.typewriterBody.style.display = "none";
         els.typewriterBody.innerHTML = "";
       }
+      if (els.citeFilterBar) els.citeFilterBar.style.display = "none";
       if (els.manuscriptKicker) {
         els.manuscriptKicker.textContent = "ĐANG DIỄN HOẠT TRỰC TIẾP • LIVE MULTI-AGENT";
       }
@@ -5561,23 +6981,29 @@
 
       clearExtractionFrames();
       hideAllTheatreCursors();
-      setStageRibbon(0, "Đang khởi chạy đa tác tử trực tiếp trên tài liệu PDF...");
-      renderLiveFeedBanner("Đang khởi chạy Planner & định tuyến tài liệu...", null);
+      setStageRibbon(0, "Supervisor: Đang phân tích câu hỏi & lập kế hoạch điều phối...");
+      renderLiveFeedBanner("Supervisor: Đang phân tích câu hỏi & lập kế hoạch điều phối...", null);
+
+      // Lazy-load Theatre PDF ONLY when Theatre tab is actually visible!
+      if (!state.isVisible) {
+        return;
+      }
 
       ensureLivePdfMounted(runStub, state.sessionMeta).then((ok) => {
-        if (ok && state.isLiveStreaming && state.liveRunId === runStub.id) {
-          startLivePatrol("scout", 1, "Đang phân tích câu hỏi & quét cấu trúc PDF");
+        if (ok && state.isVisible && state.isLiveStreaming && state.liveRunId === runStub.id) {
+          resyncAllTheatreCursors();
+          refreshSpatialAwareness();
         }
       });
     }
 
     async function applyLiveStepEvent(ev, lp) {
-      const stepKey = `${ev.step}:${ev.node}:${ev.role}:${ev.timestamp || ""}`;
+      const stepKey = `${ev.event_id || ev.sequence || ev.step}:${ev.node}:${ev.role}:${ev.timestamp || ""}`;
       if (state.liveAppliedSteps.has(stepKey)) return;
       state.liveAppliedSteps.add(stepKey);
       state.liveLastStep = Math.max(state.liveLastStep, Number(ev.step || 0));
 
-      const roleKey = ev.role === "supervisor" ? ((ev.next_active_roles && ev.next_active_roles[0]) || "retrieval") : (ev.role || "retrieval");
+      const roleKey = ev.role === "supervisor" ? ((ev.next_active_roles && ev.next_active_roles[0]) || "supervisor") : (ev.role || "retrieval");
       const safeRole = THEATRE_CURSORS[roleKey] ? roleKey : "retrieval";
       const roundIdx = Number(ev.round_index ?? lp?.round_index ?? 0);
       const roundTag = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
@@ -5614,31 +7040,71 @@
         detail,
       });
 
+      const nextSource = String(ev.next_activity_source || lp?.next_activity_source || "predicted").toLowerCase();
       const nextRoles = Array.isArray(ev.next_active_roles) && ev.next_active_roles.length
         ? ev.next_active_roles
         : [safeRole];
       const nextPrimary = THEATRE_CURSORS[nextRoles[0]] ? nextRoles[0] : safeRole;
-      const liveHeadline = nextRoles.length > 1
-        ? `Đang chạy song song ${nextRoles.map(r => THEATRE_CURSORS[r]?.short || r).join(" + ")}${roundTag}...`
-        : `${THEATRE_CURSORS[nextPrimary].label} đang xử lý trực tiếp${pages[0] ? ` (Trang ${pages[0]})` : ""}${roundTag}...`;
+      const liveHeadline = nextSource === "predicted"
+        ? `Dự kiến bước tiếp theo: ${THEATRE_CURSORS[nextPrimary].label}${roundTag}...`
+        : (nextRoles.length > 1
+            ? `Đang chạy song song ${nextRoles.map(r => THEATRE_CURSORS[r]?.short || r).join(" + ")}${roundTag}...`
+            : `${THEATRE_CURSORS[nextPrimary].label} đang xử lý trực tiếp${pages[0] ? ` (Trang ${pages[0]})` : ""}${roundTag}...`);
 
       setStageRibbon(roleToTheatreStageIdx(nextPrimary), liveHeadline);
       renderLiveFeedBanner(liveHeadline, stats);
+      populatePdfDocSelect(state.selectedRun, state.sessionMeta, rawTargets);
 
-      if (!state.pdfDoc) return;
+      if (!state.pdfDoc || !state.isVisible) return;
 
       // Highlight real targets immediately on arrival!
       if (ev.role === "fact_checker") {
+        const sup = Number(stats?.support_count || 0);
+        const rej = Number(stats?.reject_count || 0);
+        const claimVers = Array.isArray(ev.claim_verifications) && ev.claim_verifications.length
+          ? ev.claim_verifications
+          : (Array.isArray(lp?.claim_verifications) ? lp.claim_verifications : state.ingestedClaimVerifications);
+        const perClaimMap = resolveEvidenceVerdictMapFromClaims(claimVers);
+        const verSet = new Set((Array.isArray(ev.verified_evidence_ids) ? ev.verified_evidence_ids : []).map(String));
+        const rejSet = new Set((Array.isArray(ev.rejected_evidence_ids) ? ev.rejected_evidence_ids : []).map(String));
+        const hasExplicitIds = perClaimMap.size > 0 || verSet.size > 0 || rejSet.size > 0;
         let marked = false;
-        state.renderedClusters.forEach((_, ck) => {
-          markClusterVerified(ck, "fact_checker", `✓ ${stats?.support_count || 0} / ✕ ${stats?.reject_count || 0}${roundTag}`);
-          marked = true;
+        state.renderedClusters.forEach((rec, ck) => {
+          const perClaimHit = (rec.evidenceId && perClaimMap.get(String(rec.evidenceId)))
+            || (rec.sourceUnitId && perClaimMap.get(String(rec.sourceUnitId)))
+            || null;
+          if (perClaimHit) {
+            const noteStr = perClaimHit.rationale
+              ? `${perClaimHit.claimIds?.[0] ? `${perClaimHit.claimIds[0]}: ` : ""}${perClaimHit.rationale}`
+              : (perClaimHit.verificationState === "rejected" ? `✕ NLI Bác bỏ${roundTag}` : `✓ NLI Xác minh${roundTag}`);
+            if (perClaimHit.verificationState === "rejected" || perClaimHit.verificationState === "verified") {
+              markClusterState(ck, perClaimHit.verificationState, "fact_checker", noteStr);
+              marked = true;
+            }
+          } else if (hasExplicitIds) {
+            const hitRej = (rec.evidenceId && rejSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && rejSet.has(String(rec.sourceUnitId)));
+            const hitVer = (rec.evidenceId && verSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && verSet.has(String(rec.sourceUnitId)));
+            if (hitRej) {
+              markClusterState(ck, "rejected", "fact_checker", `✕ NLI Bác bỏ${roundTag}`);
+              marked = true;
+            } else if (hitVer) {
+              markClusterState(ck, "verified", "fact_checker", `✓ NLI Xác minh${roundTag}`);
+              marked = true;
+            }
+          } else if (sup > 0 && rej === 0) {
+            markClusterState(ck, "verified", "fact_checker", `✓ ${sup} / ✕ ${rej}${roundTag}`);
+            marked = true;
+          } else if (rej > 0 && sup === 0) {
+            markClusterState(ck, "rejected", "fact_checker", `✕ ${rej} bị bác bỏ${roundTag}`);
+            marked = true;
+          }
         });
         if (!marked && rawTargets[0]) {
+          const fcState = rej > 0 && sup === 0 ? "rejected" : (sup > 0 && rej === 0 ? "verified" : "retrieved");
           await extractAndSweepTarget({
             agentKey: "fact_checker",
-            target: rawTargets[0],
-            tone: "green",
+            target: { ...rawTargets[0], verificationState: fcState },
+            tone: fcState === "rejected" ? "amber" : "green",
             actionText: `Thẩm định NLI (Tr.${rawTargets[0].page})${roundTag}`,
             tagText: `A4 • Tr.${rawTargets[0].page}`,
             keepPrevious: true,
@@ -5668,7 +7134,7 @@
       } else if (rawTargets.length > 0 && ev.role !== "supervisor") {
         // Sweep up to 2 distinct pages returned by this live node simultaneously
         const picked = [rawTargets[0]];
-        const secondPageT = rawTargets.find(t => t.page !== rawTargets[0].page);
+        const secondPageT = rawTargets.find(t => t.page !== rawTargets[0].page || (t.docId && t.docId !== rawTargets[0].docId));
         if (secondPageT) picked.push(secondPageT);
         picked.forEach((t, idx) => {
           const ag = idx === 0 ? safeRole : (safeRole === "retrieval" ? "reader" : safeRole);
@@ -5682,14 +7148,84 @@
             autoScroll: idx === 0 && shouldCameraFollow(ag, true),
             waitForScroll: false,
             arcSide: idx === 0 ? 1 : -1,
-            clusterKey: `live_${ev.step}_${ag}_p${t.page}`,
+            clusterKey: `live_${ev.step}_${ag}_${t.docId || "doc"}_p${t.page}`,
           });
         });
       }
 
-      // Keep the NEXT active agent visibly sweeping/scanning while Kaggle/Gemini executes!
-      const nextPage = pages[0] || rawTargets[0]?.page || state.currentPage || 1;
-      startLivePatrol(nextPrimary, nextPage, `Đang xử lý trực tiếp${roundTag}...`);
+      // Only run live patrol cursor when next step is genuinely queued/actual AND has a real target page!
+      const nextPage = pages[0] || rawTargets[0]?.page || null;
+      if (nextSource !== "predicted" && nextPage) {
+        startLivePatrol(nextPrimary, nextPage, `Đang xử lý trực tiếp${roundTag}...`);
+      } else {
+        stopLivePatrol();
+      }
+    }
+
+    // Điểm 5: Cleanly separate headless live event ingestion (always active, zero PDF/DOM work while hidden)
+    // from visual Theatre rendering (ONLY runs when `state.isVisible === true`).
+    function ingestLiveEvents(eventsOrRun, sessionMeta = {}) {
+      if (sessionMeta && Object.keys(sessionMeta).length > 0) state.sessionMeta = sessionMeta;
+      let evList = [];
+      let lpObj = null;
+      if (Array.isArray(eventsOrRun)) {
+        evList = eventsOrRun;
+      } else if (eventsOrRun && typeof eventsOrRun === "object") {
+        state.pendingLiveRun = eventsOrRun;
+        lpObj = eventsOrRun.live_progress || null;
+        if (lpObj && Array.isArray(lpObj.claim_verifications) && lpObj.claim_verifications.length > 0) {
+          state.ingestedClaimVerifications = lpObj.claim_verifications.slice();
+        }
+        const rawEvents = Array.isArray(lpObj?.events) ? lpObj.events : [];
+        const rawMotion = Array.isArray(lpObj?.motion_events) ? lpObj.motion_events : [];
+        evList = rawEvents.length > 0 ? rawEvents : rawMotion;
+      }
+      for (const ev of evList) {
+        if (!ev || typeof ev !== "object") continue;
+        const key = String(ev.event_id || `${ev.sequence ?? ev.step ?? 0}:${ev.node || ev.event_type || ""}:${ev.role || ""}`);
+        if (!state.ingestedEventsById.has(key)) {
+          state.ingestedEventsById.set(key, ev);
+        }
+      }
+      return Array.from(state.ingestedEventsById.values()).sort(
+        (a, b) => Number(a.sequence ?? a.step ?? 0) - Number(b.sequence ?? b.step ?? 0)
+      );
+    }
+
+    async function renderTheatre(snapshot = null) {
+      if (!state.isVisible) return false;
+      const runData = snapshot || state.pendingLiveRun || state.selectedRun;
+      if (!runData) return false;
+      state.selectedRun = runData;
+      const mounted = await ensureLivePdfMounted(runData, state.sessionMeta);
+      if (!mounted || !state.isVisible || !state.isLiveStreaming || state.liveRunId !== runData.id) return false;
+
+      const lp = runData.live_progress || null;
+      const orderedEvents = Array.from(state.ingestedEventsById.values()).sort(
+        (a, b) => Number(a.sequence ?? a.step ?? 0) - Number(b.sequence ?? b.step ?? 0)
+      );
+      if (orderedEvents.length > 0) {
+        for (const ev of orderedEvents) {
+          await applyLiveStepEvent(ev, lp);
+        }
+        const lastEv = orderedEvents[orderedEvents.length - 1];
+        const nextR = (lp?.next_active_roles && lp.next_active_roles[0]) || lastEv?.role || "supervisor";
+        const safeNext = THEATRE_CURSORS[nextR] ? nextR : "retrieval";
+        const roundLabel = Number(lp?.round_index || 0) > 0 ? ` (Vòng ${Number(lp.round_index) + 1})` : "";
+        const curPages = Array.isArray(lp?.pages) ? lp.pages : [];
+        const nextSrc = String(lp?.next_activity_source || "predicted").toLowerCase();
+        const waitText = nextSrc === "predicted"
+          ? `Dự kiến bước tiếp theo: ${THEATRE_CURSORS[safeNext].label}${roundLabel}...`
+          : `${THEATRE_CURSORS[safeNext].label} đang xử lý trực tiếp${curPages[0] ? ` trên Trang ${curPages[0]}` : ""}${roundLabel}...`;
+        renderLiveFeedBanner(waitText, lp?.stats || null);
+      } else {
+        const liveStage = resolveLiveStageIndex(runData);
+        setStageRibbon(Math.min(4, liveStage.index), liveStage.text);
+        renderLiveFeedBanner(liveStage.text, null);
+      }
+      resyncAllTheatreCursors();
+      refreshSpatialAwareness();
+      return true;
     }
 
     async function onLiveRunUpdate(runData, sessionMeta = {}) {
@@ -5703,33 +7239,18 @@
 
       if (status === "processing" || status === "queued" || status === "pending") {
         if (!state.isLiveStreaming || state.liveRunId !== runData.id) {
+          state.ingestedEventsById.clear();
+          state.ingestedClaimVerifications = [];
           onLiveRunStart(runData, state.sessionMeta);
         }
         state.selectedRun = runData;
-        await ensureLivePdfMounted(runData, state.sessionMeta);
-        if (!state.isLiveStreaming || state.liveRunId !== runData.id) return;
-
-        const lp = runData.live_progress;
-        if (lp && Array.isArray(lp.events) && lp.events.length > 0) {
-          for (const ev of lp.events) {
-            await applyLiveStepEvent(ev, lp);
-          }
-          // Update elapsed timer display even when waiting between backend steps
-          const lastEv = lp.events[lp.events.length - 1];
-          const nextR = (lp.next_active_roles && lp.next_active_roles[0]) || lastEv?.role || "retrieval";
-          const safeNext = THEATRE_CURSORS[nextR] ? nextR : "retrieval";
-          const roundLabel = Number(lp.round_index || 0) > 0 ? ` (Vòng ${Number(lp.round_index) + 1})` : "";
-          const curPages = Array.isArray(lp.pages) ? lp.pages : [];
-          renderLiveFeedBanner(
-            `${THEATRE_CURSORS[safeNext].label} đang xử lý trực tiếp${curPages[0] ? ` trên Trang ${curPages[0]}` : ""}${roundLabel}...`,
-            lp.stats || null
-          );
-        } else {
-          // Fallback if live_progress is unavailable: derive live status from reasoning_trace
-          const liveStage = resolveLiveStageIndex(runData);
-          setStageRibbon(Math.min(4, liveStage.index), liveStage.text);
-          renderLiveFeedBanner(liveStage.text, null);
+        // Always ingest & buffer incoming events even when Theatre is hidden (zero lost events!)
+        ingestLiveEvents(runData, state.sessionMeta);
+        // Lazy-load guard (Lỗi 9 + Điểm 5): renderTheatre() ONLY executes when tab is open!
+        if (!state.isVisible) {
+          return;
         }
+        await renderTheatre(runData);
         return;
       }
 
@@ -5737,6 +7258,7 @@
         const wasLiveThisRun = state.isLiveStreaming && state.liveRunId === runData.id;
         stopLivePatrol();
         state.isLiveStreaming = false;
+        state.pendingLiveRun = null;
         state.selectedRun = runData;
         state.storyboard = compileRunToStoryboard(runData, state.sessionMeta);
         populateRunSelect();
@@ -5751,6 +7273,7 @@
           const richTargets = resolveEvidenceTargetsForRun(runData);
           const targets = richTargets.length > 0 ? richTargets : (sb.evidencePool || []).map(normalizeLiveTarget);
           state.evidenceTargets = targets;
+          populatePdfDocSelect(runData, state.sessionMeta, targets);
           if (els.manuscriptKicker) {
             const modeTxt = sb.mode ? `Chế độ ${sb.mode.toUpperCase()}` : "Hệ thống Đa tác tử";
             els.manuscriptKicker.textContent = `Báo cáo Nghiên cứu Học thuật • ${modeTxt}`;
@@ -5767,12 +7290,13 @@
           const reportHtml = renderReportHtmlForRun(runData) || `<p>Đã hoàn tất báo cáo học thuật.</p>`;
           if (els.typewriterBody) {
             els.typewriterBody.innerHTML = reportHtml;
+            annotateCitationChipsState(targets, sb);
           }
           await ensureLivePdfMounted(runData, state.sessionMeta);
           state.hasStartedForRunId = runData.id;
           launchWriterTypewriter(gen, targets, { charsPerSecond: 112 });
         } else {
-          // Not currently watching live -> prepare for trace-driven replay when user opens Diễn hoạt PDF
+          // Not currently watching live -> prepare for lazy trace-driven replay when user opens Diễn hoạt PDF
           state.hasStartedForRunId = null;
           if (state.isVisible) startChoreography({ skipToEnd: false });
         }
@@ -5782,6 +7306,9 @@
       if (status === "failed" || status === "cancelled") {
         stopLivePatrol();
         state.isLiveStreaming = false;
+        state.pendingLiveRun = null;
+        state.selectedRun = runData;
+        state.storyboard = compileRunToStoryboard(runData, state.sessionMeta);
         const msg = status === "cancelled"
           ? "Đã dừng lượt nghiên cứu theo yêu cầu."
           : (runData.error || "Lượt nghiên cứu gặp lỗi trong quá trình xử lý.");
@@ -5860,13 +7387,12 @@
       state.isVisible = Boolean(visible);
       if (els.root) els.root.setAttribute("aria-hidden", visible ? "false" : "true");
       if (visible) {
-        if (state.isLiveStreaming && state.selectedRun) {
+        if (state.isLiveStreaming && (state.pendingLiveRun || state.selectedRun)) {
+          const liveRun = state.pendingLiveRun || state.selectedRun;
+          state.selectedRun = liveRun;
           if (els.emptyState) els.emptyState.style.display = "none";
           if (els.splitBody) els.splitBody.style.display = "grid";
-          ensureLivePdfMounted(state.selectedRun, state.sessionMeta).then(() => {
-            resyncAllTheatreCursors();
-            refreshSpatialAwareness();
-          });
+          renderTheatre(liveRun);
           return;
         }
         if (!state.selectedRun) {
@@ -5884,11 +7410,13 @@
         if (state.typewriter && !state.typewriter.isDone()) {
           state.typewriter.pause();
         }
+        // Pause background animations & live patrol timers unconditionally while hidden (Lỗi 9)
+        stopLivePatrol();
+        const hadPendingPhases = state.pendingPhaseTasks.length > 0 && !state.typewriter;
+        clearTimers();
+        cancelAllCursorAnims();
+        // If user switched tabs away during Phases 1–4 before typewriter started, allow clean restart on return!
         if (!state.isLiveStreaming) {
-          const hadPendingPhases = state.pendingPhaseTasks.length > 0 && !state.typewriter;
-          clearTimers();
-          cancelAllCursorAnims();
-          // If user switched tabs away during Phases 1–4 before typewriter started, allow clean restart on return!
           if (hadPendingPhases) {
             state.hasStartedForRunId = null;
           }
@@ -5900,9 +7428,13 @@
       stopLivePatrol();
       state.isLiveStreaming = false;
       state.liveRunId = null;
+      state.pendingLiveRun = null;
       state.livePdfDocForRunId = null;
       state.livePdfPromise = null;
       state.liveAppliedSteps.clear();
+      state.ingestedEventsById.clear();
+      state.ingestedClaimVerifications = [];
+      state.renderGenerationId += 1;
       state.liveFeedItems = [];
       state.sessionRuns = [];
       state.sessionMeta = {};
@@ -5910,8 +7442,10 @@
       state.storyboard = null;
       state.hasStartedForRunId = null;
       state.followAgent = "auto";
+      state.citeFilter = "all";
       syncAgentBarFollowState();
       populateRunSelect();
+      populatePdfDocSelect(null, {}, []);
       showEmpty();
     }
 
@@ -6060,10 +7594,48 @@
       });
     }
 
+    if (els.pdfDocSelect) {
+      els.pdfDocSelect.addEventListener("change", async () => {
+        const chosenId = els.pdfDocSelect.value;
+        if (!chosenId || !state.selectedRun) return;
+        const switchGen = ++state.pdfSwitchGen;
+        try {
+          const switched = await loadPdfForRun(state.selectedRun, state.sessionMeta, chosenId);
+          if (switchGen !== state.pdfSwitchGen) return;
+          if (switched && switched.pdfDoc) {
+            await mountTheatrePdf(switched.pdfDoc, switched.docName || chosenId, { docId: switched.docId || chosenId });
+          }
+        } catch (_) {}
+      });
+    }
+    if (els.citeFilterBar) {
+      els.citeFilterBar.querySelectorAll("[data-cite-filter]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          applyCitationFilter(btn.dataset.citeFilter || "all");
+        });
+      });
+    }
+
     return {
       setSessionRuns,
       onLiveRunStart,
       onLiveRunUpdate,
+      ingestLiveEvents,
+      renderTheatre,
+      applyCitationFilter,
+      markClusterState,
+      extractAndSweepTarget,
+      getDebugState: () => ({
+        isVisible: state.isVisible,
+        isLiveStreaming: state.isLiveStreaming,
+        mountedDocId: state.mountedDocId,
+        renderGenerationId: state.renderGenerationId,
+        ingestedEventCount: state.ingestedEventsById.size,
+        renderedClusters: state.renderedClusters,
+        activeExtractions: state.activeExtractions,
+        availableDocs: state.availableDocs,
+        citeFilter: state.citeFilter,
+      }),
       openRun: (runData, sessionMeta = {}) => {
         if (!runData) return;
         if (sessionMeta && Object.keys(sessionMeta).length > 0) state.sessionMeta = sessionMeta;
@@ -6101,6 +7673,15 @@
         idleDesc: "Phân tích câu hỏi & lập chiến lược điều phối đa tác tử",
         color: "#1d3b8b",
         icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M4.93 4.93l2.83 2.83M16.24 16.24l2.83 2.83M2 12h4M18 12h4M4.93 19.07l2.83-2.83M16.24 7.76l2.83-2.83"/></svg>',
+      },
+      {
+        key: "scout",
+        code: "A0",
+        shortLabel: "Tìm nguồn",
+        fullLabel: "Agent 0 • Scout",
+        idleDesc: "Tìm kiếm & tuyển chọn bài báo khoa học từ ArXiv, Crossref, OpenAlex",
+        color: "#0284c7",
+        icon: '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10"/><polygon points="16.24 7.76 14.12 14.12 7.76 16.24 9.88 9.88 16.24 7.76"/></svg>',
       },
       {
         key: "retrieval",
@@ -6200,8 +7781,8 @@
           </div>
 
           <div class="ils-orbit-wrap">
-            <svg class="ils-orbit-svg" viewBox="0 0 600 50" preserveAspectRatio="none" aria-hidden="true">
-              <line class="ils-track-base" x1="50" y1="30" x2="550" y2="30" />
+            <svg class="ils-orbit-svg" viewBox="0 0 700 50" preserveAspectRatio="none" aria-hidden="true">
+              <line class="ils-track-base" x1="50" y1="30" x2="650" y2="30" />
               <line class="ils-spoke-flow" x1="50" y1="30" x2="50" y2="30" />
               <path class="ils-handoff-svg-arc" d="" />
             </svg>
@@ -6232,6 +7813,8 @@
           <div class="ils-spotlight-title">Phân tích câu hỏi & lập chiến lược điều phối đa tác tử</div>
           <div class="ils-evidence-chips"></div>
         </div>
+
+        <div class="ils-activity-feed" style="display:none;" aria-label="Dòng sự kiện nghiên cứu theo trình tự"></div>
 
         <div class="ils-playback-bar">
           <div class="ils-pb-controls">
@@ -6266,6 +7849,7 @@
     const spotlightMetricsEl = root.querySelector(".ils-spotlight-metrics");
     const spotlightTitleEl = root.querySelector(".ils-spotlight-title");
     const chipsEl = root.querySelector(".ils-evidence-chips");
+    const activityFeedEl = root.querySelector(".ils-activity-feed");
     const prevBtn = root.querySelector('[data-ils-action="prev"]');
     const replayBtn = root.querySelector('[data-ils-action="replay"]');
     const replayIcon = root.querySelector(".ils-replay-icon");
@@ -6280,9 +7864,62 @@
 
     function canonicalRole(raw) {
       const r = normalizeRoleKey(raw) || String(raw || "").toLowerCase();
-      if (r === "scout") return "retrieval";
       if (STATION_MAP.has(r)) return r;
       return "supervisor";
+    }
+
+    function renderActivityTimeline(sb) {
+      if (!activityFeedEl) return;
+      const steps = Array.isArray(sb?.steps) ? sb.steps : [];
+      if (!state.showRawLog || steps.length === 0) {
+        activityFeedEl.style.display = "none";
+        return;
+      }
+      activityFeedEl.style.display = "flex";
+      activityFeedEl.innerHTML = steps.map((st, idx) => {
+        const rk = canonicalRole(st.agentKey);
+        const prof = STATION_MAP.get(rk) || STATIONS[0];
+        let transitionPill = "";
+        if (st.isP2P && st.handoffFromRole && st.handoffToRole) {
+          const fl = STATION_MAP.get(canonicalRole(st.handoffFromRole))?.shortLabel || st.handoffFromRole;
+          const tl = STATION_MAP.get(canonicalRole(st.handoffToRole))?.shortLabel || st.handoffToRole;
+          transitionPill = `<span class="ils-act-pill is-p2p">${escapeHtml(fl)} ⇢ ${escapeHtml(tl)} [P2P]</span>`;
+        } else if (st.handoff?.isP2P && st.handoff?.status && st.handoff.status !== "executed") {
+          transitionPill = `<span class="ils-act-pill is-muted">P2P ${escapeHtml(st.handoff.status)}</span>`;
+        } else if (st.handoffKind) {
+          transitionPill = `<span class="ils-act-pill is-handoff">↺ ${escapeHtml(st.handoffKind)}</span>`;
+        } else if (st.activitySource === "predicted") {
+          transitionPill = `<span class="ils-act-pill is-predicted">Dự kiến tiếp theo</span>`;
+        } else if (st.activitySource === "queued") {
+          transitionPill = `<span class="ils-act-pill is-queued">Queued → Running</span>`;
+        }
+        const pageChip = st.pdfPage
+          ? `<button type="button" class="ils-act-jump" data-act-step="${idx}" title="Nhảy tới nguồn PDF">Tr.${st.pdfPage}</button>`
+          : "";
+        return `
+          <div class="ils-act-row${idx === state.replayIndex && !state.isLive ? " is-current" : ""}" data-act-idx="${idx}">
+            <span class="ils-act-dot" style="background:${prof.color}"></span>
+            <div class="ils-act-body">
+              <div class="ils-act-head">
+                <strong style="color:${prof.color}">${escapeHtml(prof.fullLabel)}</strong>
+                ${transitionPill}
+                <span class="ils-act-dur">${escapeHtml(st.duration || "")}</span>
+              </div>
+              <div class="ils-act-title">${escapeHtml(st.title || "")}</div>
+            </div>
+            ${pageChip}
+          </div>
+        `;
+      }).join("");
+      activityFeedEl.querySelectorAll(".ils-act-jump").forEach((btn) => {
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const s = steps[parseInt(btn.dataset.actStep || "0", 10)];
+          if (s && s.pdfPage && typeof callbacks.onJumpToPdfPage === "function") {
+            callbacks.onJumpToPdfPage({ page: s.pdfPage, docId: s.pdfDocId || null, quote: s.quote || "" });
+          }
+        });
+      });
     }
 
     function syncRawLogVisibility() {
@@ -6291,6 +7928,7 @@
       if (timeline) {
         timeline.style.display = state.showRawLog ? "block" : "none";
       }
+      renderActivityTimeline(state.storyboard);
       if (logToggleBtn) {
         logToggleBtn.textContent = state.showRawLog ? "Nhật ký ▴" : "Nhật ký ▾";
         logToggleBtn.classList.toggle("is-active", state.showRawLog);
@@ -6344,16 +7982,18 @@
       }
     }
 
-    function syncActiveNodes(roles) {
+    function syncActiveNodes(roles, { activitySource = "actual" } = {}) {
       const cleanRoles = (Array.isArray(roles) && roles.length ? roles : ["supervisor"]).map(canonicalRole);
       const unique = Array.from(new Set(cleanRoles));
+      const isPredicted = activitySource === "predicted";
       state.activeRoles = unique;
 
       nodeEls.forEach((el, key) => {
         const isActive = unique.includes(key);
         const isDone = state.completedRoles.has(key) && !isActive;
-        el.classList.toggle("is-active", isActive);
-        el.classList.toggle("is-pulsing", isActive && (state.isLive || state.isReplaying));
+        el.classList.toggle("is-active", isActive && !isPredicted);
+        el.classList.toggle("is-predicted", isActive && isPredicted);
+        el.classList.toggle("is-pulsing", isActive && !isPredicted && (state.isLive || state.isReplaying));
         el.classList.toggle("is-done", isDone);
         el.classList.toggle("is-pending", !isActive && !isDone);
       });
@@ -6410,23 +8050,41 @@
       if (scrubberEl) scrubberEl.disabled = isLiveMode || !state.storyboard?.steps?.length;
     }
 
-    function renderEvidenceChips(targets, activePage = null) {
+    function renderEvidenceChips(targets, activePage = null, activeDocId = null) {
       if (!chipsEl) return;
       const list = Array.isArray(targets) ? targets : [];
+      const docNameById = new Map();
+      if (Array.isArray(state.sessionMeta?.documents)) {
+        state.sessionMeta.documents.forEach(d => {
+          if (d && d.id) docNameById.set(String(d.id).toLowerCase(), d.title || d.name || d.id);
+        });
+      }
       const uniquePages = [];
       const seen = new Set();
+      const distinctDocs = new Set();
       for (const t of list) {
         const p = parseInt(t?.page || t?.page_no, 10);
-        if (!Number.isSafeInteger(p) || p < 1 || seen.has(p)) continue;
-        seen.add(p);
+        if (!Number.isSafeInteger(p) || p < 1) continue;
+        const docId = t.catalog_id || t.document_id || t.docId || t.doc_id || null;
+        const rawDocName = t.docName || t.doc_name || t.document_name || (docId ? docNameById.get(String(docId).toLowerCase()) : null) || null;
+        const dKey = canonicalMotionDocKey({ docId, docName: rawDocName }) || "_single";
+        const dpKey = `${dKey}:${p}`;
+        if (seen.has(dpKey)) continue;
+        seen.add(dpKey);
+        if (dKey !== "_single") distinctDocs.add(dKey);
         uniquePages.push({
           page: p,
           quote: t.quote || t.text || "",
           bbox: t.bbox || null,
-          docId: t.catalog_id || t.docId || t.doc_id || null,
+          docId,
+          docKey: dKey,
+          docName: rawDocName,
+          verificationState: t.verificationState || t.verification_state || "retrieved",
         });
-        if (uniquePages.length >= 6) break;
+        if (uniquePages.length >= 8) break;
       }
+      const isMultiDoc = distinctDocs.size > 1;
+      const normActiveDoc = activeDocId ? canonicalMotionDocKey({ docId: activeDocId }) : null;
       state.evidenceItems = uniquePages;
       state.activePage = activePage;
 
@@ -6434,9 +8092,16 @@
         chipsEl.innerHTML = `<span class="ils-chip-empty">Đang đối chiếu nguồn PDF gốc...</span>`;
         return;
       }
-      chipsEl.innerHTML = `<span class="ils-chips-label">Nguồn PDF:</span>` + uniquePages.map(item => `
-        <button type="button" class="ils-ev-chip${activePage === item.page ? " is-active" : ""}" data-page="${item.page}" title="Đối chiếu Trang ${item.page} trên PDF bên phải">Tr.${item.page}</button>
-      `).join("");
+      chipsEl.innerHTML = `<span class="ils-chips-label">Nguồn PDF:</span>` + uniquePages.map(item => {
+        const chipLabel = formatDocPageLabel(item.docName, item.docId, item.page, { includeDocName: isMultiDoc });
+        const isActiveChip = activePage === item.page && (!isMultiDoc || !normActiveDoc || item.docKey === normActiveDoc);
+        const stCls = item.verificationState === "verified"
+          ? " is-verified"
+          : (item.verificationState === "rejected" ? " is-rejected" : "");
+        return `
+        <button type="button" class="ils-ev-chip${isActiveChip ? " is-active" : ""}${stCls}" data-page="${item.page}" data-doc-id="${escapeHtml(item.docId || "")}" title="Đối chiếu ${escapeHtml(chipLabel)} trên PDF bên phải">${escapeHtml(chipLabel)}</button>
+      `;
+      }).join("");
       chipsEl.querySelectorAll(".ils-ev-chip").forEach((btn, idx) => {
         btn.addEventListener("click", (e) => {
           e.stopPropagation();
@@ -6491,8 +8156,9 @@
       state.storyboard = sb;
 
       const traces = Array.isArray(runData.reasoning_trace) ? runData.reasoning_trace : [];
-      const hasP2P = traces.some(t => String(t?.action || "").toLowerCase().startsWith("peer_"));
-      if (hubModeEl) hubModeEl.textContent = hasP2P ? "HYBRID P2P" : "HUB";
+      const hasExecutedP2P = sb.steps.some(st => Boolean(st.isP2P && st.handoff?.shouldDrawArc))
+        || traces.some(t => normalizeP2PEvent(t)?.shouldDrawArc);
+      if (hubModeEl) hubModeEl.textContent = hasExecutedP2P ? "HYBRID P2P" : "HUB";
       syncRawLogVisibility();
 
       if (status === "completed" || status === "failed" || status === "cancelled") {
@@ -6509,7 +8175,7 @@
           ? {
               from: handoffStep.handoffFromRole,
               to: handoffStep.handoffToRole,
-              isP2P: String(handoffStep.action || "").toLowerCase().startsWith("peer_"),
+              isP2P: Boolean(handoffStep.isP2P),
             }
           : null;
 
@@ -6531,8 +8197,10 @@
         if (sb.supportCount > 0 || sb.rejectCount > 0) {
           metrics.push({
             text: `✓ ${sb.supportCount}${sb.rejectCount ? ` / ✕ ${sb.rejectCount}` : ""} NLI`,
-            tone: sb.rejectCount > 0 && !sb.supportCount ? "amber" : "green",
+            tone: sb.verificationPassed ? "green" : "amber",
           });
+        } else if (sb.verificationStatus) {
+          metrics.push({ text: sb.verificationStatus, tone: "amber" });
         }
         if (sb.citationCount > 0) {
           metrics.push({ text: `${sb.citationCount} trích dẫn`, tone: "blue" });
@@ -6543,11 +8211,11 @@
           duration: lastStep?.duration || "",
           title: ok
             ? (lastStep?.title || "Hoàn tất thẩm định & biên soạn báo cáo có trích dẫn gốc")
-            : (lastStep?.title || "Phiên nghiên cứu đã dừng"),
+            : (runData.error || lastStep?.title || (status === "cancelled" ? "Phiên nghiên cứu đã dừng theo yêu cầu" : "Phiên nghiên cứu thất bại")),
           metrics,
         });
-        renderEvidenceChips(sb.evidencePool || [], sb.evidencePool?.[0]?.page || null);
-        syncActiveNodes([finalRole]);
+        renderEvidenceChips(sb.evidencePool || [], sb.evidencePool?.[0]?.page || null, sb.evidencePool?.[0]?.docId || null);
+        syncActiveNodes([finalRole], { activitySource: "actual" });
         return;
       }
 
@@ -6571,22 +8239,33 @@
           state.completedRoles.add(stKey);
         });
 
+        const nextSource = String(lp.next_activity_source || lastEv.next_activity_source || "predicted").toLowerCase();
         const nextRoles = Array.isArray(lp.next_active_roles) && lp.next_active_roles.length
           ? lp.next_active_roles.map(canonicalRole)
           : [canonicalRole(lastEv.role || lastEv.node)];
 
         const prevRole = canonicalRole(lastEv.role || lastEv.node);
-        const primaryNext = nextRoles[0] || "retrieval";
+        const primaryNext = nextRoles[0] || "supervisor";
         const prevIdx = STATION_ORDER.indexOf(prevRole);
         const nextIdx = STATION_ORDER.indexOf(primaryNext);
-        if (prevIdx >= 0 && nextIdx >= 0 && nextIdx < prevIdx) {
-          state.activeHandoff = { from: prevRole, to: primaryNext, isP2P: hasP2P };
-        } else if (roundIdx === 0) {
+
+        // Accurate P2P arc (Lỗi 6): ONLY mark isP2P=true when THIS event actually executed a P2P handoff!
+        const evHandoff = lastEv.handoff || null;
+        if (evHandoff && evHandoff.from && evHandoff.to && evHandoff.should_draw_arc !== false && evHandoff.executed !== false) {
+          state.activeHandoff = {
+            from: canonicalRole(evHandoff.from),
+            to: canonicalRole(evHandoff.to),
+            isP2P: Boolean(evHandoff.is_p2p),
+          };
+        } else if (prevIdx >= 0 && nextIdx >= 0 && nextIdx < prevIdx && nextSource !== "predicted") {
+          state.activeHandoff = { from: prevRole, to: primaryNext, isP2P: false };
+        } else {
           state.activeHandoff = null;
         }
 
         const pageHint = lp.pages?.[0] ? ` (Trang ${lp.pages[0]})` : "";
         const metrics = [];
+        if (nextSource === "predicted") metrics.push({ text: "Dự kiến tiếp theo", tone: "blue" });
         if (stats.retrieved_count) metrics.push({ text: `${stats.retrieved_count} đoạn`, tone: "teal" });
         if (stats.source_units_count) metrics.push({ text: `${stats.source_units_count} đơn vị`, tone: "amber" });
         if (stats.support_count || stats.reject_count) {
@@ -6597,29 +8276,33 @@
         }
 
         syncScrubber(lp.events.length - 1, lp.events.length);
+        const nextTitle = nextSource === "predicted"
+          ? `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} (dự kiến bước tiếp theo)${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`
+          : `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} đang thực thi trực tiếp${pageHint}${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`;
         updateSpotlight({
           roleKey: primaryNext,
-          title: `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} đang thực thi trực tiếp${pageHint}${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`,
+          title: nextTitle,
           metrics,
         });
-        renderEvidenceChips(lp.targets || lastEv.targets || [], lp.pages?.[0] || null);
-        syncActiveNodes(nextRoles);
+        const liveChips = lp.targets || lastEv.targets || [];
+        renderEvidenceChips(liveChips, lp.pages?.[0] || null, liveChips?.[0]?.catalog_id || liveChips?.[0]?.doc_id || null);
+        syncActiveNodes(nextRoles, { activitySource: nextSource });
         return;
       }
 
       const liveStage = resolveLiveStageIndex(runData);
-      const roleByIdx = ["retrieval", "retrieval", "reader", "summarizer", "fact_checker", "writer"];
-      const activeR = roleByIdx[Math.min(roleByIdx.length - 1, Math.max(0, liveStage.index))] || "retrieval";
+      const roleByIdx = ["supervisor", "retrieval", "reader", "summarizer", "fact_checker", "writer"];
+      const activeR = roleByIdx[Math.min(roleByIdx.length - 1, Math.max(0, liveStage.index))] || "supervisor";
       for (let i = 0; i < STATION_ORDER.indexOf(activeR); i++) {
         state.completedRoles.add(STATION_ORDER[i]);
       }
       syncScrubber(0, 1);
       updateSpotlight({
         roleKey: activeR,
-        title: liveStage.text || "Đang xử lý trực tiếp trên tài liệu...",
+        title: liveStage.text || "Đang phân tích câu hỏi & lập kế hoạch điều phối...",
       });
-      renderEvidenceChips(sb.evidencePool || [], sb.evidencePool?.[0]?.page || null);
-      syncActiveNodes([activeR]);
+      renderEvidenceChips(sb.evidencePool || [], sb.evidencePool?.[0]?.page || null, sb.evidencePool?.[0]?.docId || null);
+      syncActiveNodes([activeR], { activitySource: "actual" });
     }
 
     function loadCompletedRun(runData, sessionMeta = {}) {
@@ -6647,7 +8330,7 @@
       state.replayIndex = safeIdx;
       const step = steps[safeIdx];
       const roleKey = canonicalRole(step.agentKey);
-      const isP2P = String(step.action || "").toLowerCase().startsWith("peer_");
+      const isP2P = Boolean(step.isP2P && step.handoff?.shouldDrawArc);
 
       state.completedRoles.clear();
       for (let i = 0; i < safeIdx; i++) {
@@ -6665,7 +8348,10 @@
       }
 
       const metrics = [];
-      if (step.pdfPage) metrics.push({ text: `Trang ${step.pdfPage}`, tone: "blue" });
+      if (step.pdfPage) {
+        const stepPageLbl = formatDocPageLabel(step.pdfDocName, step.pdfDocId, step.pdfPage, { includeDocName: (state.storyboard.documents || []).length > 1 });
+        metrics.push({ text: stepPageLbl, tone: "blue" });
+      }
       if (step.supportCount !== null && step.supportCount !== undefined) {
         metrics.push({
           text: `✓ ${step.supportCount}${step.rejectCount ? ` / ✕ ${step.rejectCount}` : ""}`,
@@ -6683,8 +8369,9 @@
         title: step.title || STATION_MAP.get(roleKey)?.idleDesc || "",
         metrics,
       });
-      renderEvidenceChips(state.storyboard.evidencePool || [], step.pdfPage || null);
-      syncActiveNodes([roleKey]);
+      renderEvidenceChips(state.storyboard.evidencePool || [], step.pdfPage || null, step.pdfDocId || null);
+      renderActivityTimeline(state.storyboard);
+      syncActiveNodes([roleKey], { activitySource: step.activitySource || "actual" });
 
       if (notifyPdf && typeof callbacks.onReplayStep === "function") {
         const allPages = (state.storyboard.evidencePool || []).map(e => e.page).filter(Boolean);
@@ -6832,6 +8519,13 @@
     AGENT_PROFILES,
     STAGE_LABELS,
     compileRunToStoryboard,
+    normalizeMotionEvents,
+    normalizeP2PEvent,
+    resolveEvidenceVerdictMapFromClaims,
+    isRunVerificationPositive,
+    canonicalMotionDocKey,
+    docPageKey,
+    formatDocPageLabel,
     resolveLiveStageIndex,
     smoothScrollTo,
     createDomTypewriter,
