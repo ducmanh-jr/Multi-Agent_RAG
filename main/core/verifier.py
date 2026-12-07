@@ -908,17 +908,42 @@ def _split_evidence_segments(evidence_text: str) -> list[tuple[str, bool, str]]:
                     break
             if first_row_idx is not None:
                 header_text = " ".join(raw_lines[:first_row_idx]).strip()
+                active_group_label = ""
                 tail_prose_lines: list[str] = []
+                in_tail_prose = False
+                _sub_metric_row_re = re.compile(
+                    r"^(?:\d+(?:[.,]\d+)?%?\s+)?"
+                    r"(?:train|valid|validation|test|loss|accuracy|acc|precision|recall|"
+                    r"f1(?:-?score)?|macro|micro|weighted|auc|roc|mse|rmse|mae|bleu|rouge|"
+                    r"perplexity|epoch)\b",
+                    re.IGNORECASE,
+                )
+                _new_table_cap_re = re.compile(r"^(?:Table|Tab\.|Bảng)\s*[A-Z]?\d+[:.\s]", re.IGNORECASE)
                 k = first_row_idx
                 while k < len(raw_lines):
                     cur = raw_lines[k]
+                    if in_tail_prose and _new_table_cap_re.match(cur):
+                        in_tail_prose = False
+                    # Never shred wrapped prose below a table (e.g. `...đạt gần hoặc\nbằng\n100%\ncho...`)
+                    # into fake booktabs rows when an unfinished prose sentence is active or `cur` starts lowercase.
+                    starts_lower = bool(cur) and cur[0].islower()
+                    prose_continuing = in_tail_prose or (
+                        bool(tail_prose_lines)
+                        and not tail_prose_lines[-1].rstrip().endswith((".", "!", "?"))
+                    )
                     if (
-                        not _BOOKTABS_NUM_CELL_RE.match(cur)
+                        not prose_continuing
+                        and not starts_lower
+                        and not _BOOKTABS_NUM_CELL_RE.match(cur)
                         and k + 1 < len(raw_lines)
                         and _BOOKTABS_NUM_CELL_RE.match(raw_lines[k + 1])
                     ):
                         if tail_prose_lines:
-                            tp_joined = re.sub(r"(?<=[a-zà-ỹ0-9,])\n(?!\s*\n)", " ", "\n".join(tail_prose_lines))
+                            tp_joined = re.sub(
+                                r"(?<=[a-zà-ỹ0-9,])\n(?!\s*\n)|(?<=%)\n(?=[a-zà-ỹ])",
+                                " ",
+                                "\n".join(tail_prose_lines),
+                            )
                             for seg in _CONTRASTIVE_CLAUSE_SPLIT_RE.split(tp_joined):
                                 s = seg.strip()
                                 if len(s) >= 4:
@@ -929,16 +954,37 @@ def _split_evidence_segments(evidence_text: str) -> list[tuple[str, bool, str]]:
                         while k < len(raw_lines) and _BOOKTABS_NUM_CELL_RE.match(raw_lines[k]):
                             row_parts.append(raw_lines[k])
                             k += 1
-                        segments.append((" ".join(row_parts), True, header_text))
+                        if _sub_metric_row_re.match(cur):
+                            row_hdr = f"{header_text} {active_group_label}".strip() if active_group_label else header_text
+                        else:
+                            if not cur[0].isdigit() and len(cur) <= 45 and not cur.endswith("."):
+                                active_group_label = cur
+                            row_hdr = header_text
+                        segments.append((" ".join(row_parts), True, row_hdr))
                     else:
-                        if not tail_prose_lines and not _BOOKTABS_NUM_CELL_RE.match(cur) and len(cur) <= 45 and not cur.endswith("."):
-                            # Section sub-header inside table (e.g. `Unconditional`, `Conditional`)
+                        if (
+                            not in_tail_prose
+                            and not tail_prose_lines
+                            and not starts_lower
+                            and not _BOOKTABS_NUM_CELL_RE.match(cur)
+                            and len(cur) <= 45
+                            and not cur.endswith(".")
+                        ):
+                            # Section sub-header or multi-row group label inside table (e.g. `Unconditional`, `Train`, `Valid`, `Over_SMOTE`)
+                            if not _sub_metric_row_re.match(cur) and not cur[0].isdigit() and len(cur.split()) <= 4:
+                                active_group_label = cur
                             header_text = f"{header_text} {cur}".strip()
                         else:
                             tail_prose_lines.append(cur)
+                            if len(cur) >= 46 or len(cur.split()) >= 7 or cur.endswith("."):
+                                in_tail_prose = True
                         k += 1
                 if tail_prose_lines:
-                    tp_joined = re.sub(r"(?<=[a-zà-ỹ0-9,])\n(?!\s*\n)", " ", "\n".join(tail_prose_lines))
+                    tp_joined = re.sub(
+                        r"(?<=[a-zà-ỹ0-9,])\n(?!\s*\n)|(?<=%)\n(?=[a-zà-ỹ])",
+                        " ",
+                        "\n".join(tail_prose_lines),
+                    )
                     for seg in _CONTRASTIVE_CLAUSE_SPLIT_RE.split(tp_joined):
                         s = seg.strip()
                         if len(s) >= 4:
@@ -947,7 +993,7 @@ def _split_evidence_segments(evidence_text: str) -> list[tuple[str, bool, str]]:
         # Unwrap soft PDF line-breaks mid-sentence (e.g., "...a gain\nof 15 percentage points."
         # or "...for 3.5 days on 8\nP100 GPUs.") while preserving hard paragraph breaks and
         # sentence-final newlines.
-        joined = re.sub(r"(?<=[a-zà-ỹ0-9,])\n(?!\s*\n)", " ", joined)
+        joined = re.sub(r"(?<=[a-zà-ỹ0-9,])\n(?!\s*\n)|(?<=%)\n(?=[a-zà-ỹ])", " ", joined)
         for seg in _CONTRASTIVE_CLAUSE_SPLIT_RE.split(joined):
             s = seg.strip()
             if len(s) >= 4:
@@ -2415,7 +2461,23 @@ def _local_check(claim: dict[str, Any], units: list[dict[str, Any]]) -> dict[str
             u_tok_set = set(u_toks)
             if not u_tok_set:
                 continue
-            overlap_cnt = len(claim_tok_set & u_tok_set)
+            direct_ov = claim_tok_set & u_tok_set
+            # Bridge Vietnamese<->English academic terms (e.g., `độ chính xác` <-> `accuracy`,
+            # `tập kiểm thử` <-> `valid`/`test`, `phương pháp` <-> `method`) on units that already
+            # passed strict polarity, math, numeric/date, and entity-value guards.
+            bilingual_matched: set[str] = set()
+            if len(direct_ov) < len(claim_tok_set):
+                from utils.bilingual import BILINGUAL_PHRASE_MAP
+
+                c_lower_norm = _normalized_quote(text)
+                for vi_phrase, en_list in BILINGUAL_PHRASE_MAP.items():
+                    if vi_phrase in c_lower_norm and any(en_w in u_tok_set for en_w in en_list):
+                        bilingual_matched.update(t for t in _content_tokens(vi_phrase) if t in claim_tok_set)
+                    elif any(en_w in claim_tok_set for en_w in en_list) and all(
+                        t in u_tok_set for t in _content_tokens(vi_phrase)
+                    ):
+                        bilingual_matched.update(en_w for en_w in en_list if en_w in claim_tok_set)
+            overlap_cnt = len(direct_ov | bilingual_matched)
             containment = overlap_cnt / len(claim_tok_set)
             u_bigrams = set(zip(u_toks, u_toks[1:])) if len(u_toks) >= 2 else set()
             bigram_overlap = (len(claim_bigrams & u_bigrams) / len(claim_bigrams)) if claim_bigrams else 0.0

@@ -244,6 +244,10 @@ _MASK_NON_NEGATION_RE = re.compile(
     r"(?:vector|vectơ|véc-?tơ|ma\s+trận|số|mốc|gốc|tọa\s+độ)\s+không"
     r"(?!\s+(?:có|chứa|được|cần|phải|thể|đổi|đạt|giữ|ổn|bền|đúng|bằng|tồn|hội|tăng|giảm|vượt|nhỏ|lớn|khác|cho\s+phép|hỗ\s+trợ|phụ\s+thuộc))|"
     r"(?:hay|hoặc)\s+không|"
+    r"(?:có|đúng|đạt|yes|true)\s*/\s*(?:không|sai|chưa|no|false)|"
+    r"chẳng\s+(?:hạn|những)|"
+    r"chưa\s+kể(?:\s+(?:đến|tới))?|"
+    r"chưa\s+từng\s+(?:thấy|gặp|biết|xuất\s+hiện|được\s+(?:thấy|nhìn\s+thấy|huấn\s+luyện))|"
     r"not\s+only|non-?zero|khác\s+0|"
     r"(?:khi|nếu|nhánh|trường\s+hợp|if|when|on|branch)\s+['\"`]?(?:no|false|sai|không|khong|fail|invalid|reject)"
     r")\b"
@@ -492,14 +496,246 @@ def extract_directed_entity_pairs(text: str) -> list[tuple[str, str]]:
     return list(dict.fromkeys(pairs))
 
 
+_BINARY_TABLE_HEADER_RE = re.compile(
+    r"\b(?:có\s*/\s*không|đúng\s*/\s*sai|yes\s*/\s*no|true\s*/\s*false)\b",
+    re.IGNORECASE,
+)
+_BINARY_VERDICT_LINE_RE = re.compile(r"^(?:KHÔNG|CÓ|YES|NO|TRUE|FALSE|ĐÚNG|SAI)$")
+_BINARY_VERDICT_INLINE_RE = re.compile(r"\b(?:KHÔNG|CÓ|YES|NO|TRUE|FALSE|ĐÚNG|SAI)\b")
+_TABLE_CAPTION_LINE_RE = re.compile(r"^\s*(?:Bảng|Table|Tab\.)\s*[A-Z]?\d+[:.\s]", re.IGNORECASE)
+_TABLE_END_PROSE_RE = re.compile(r"^\s*(?:Nguồn|Source|Note|Notes|Chú\s+thích)\s*:", re.IGNORECASE)
+
+_MATRIX_NEGATION_RE = re.compile(
+    r"\b(?:"
+    r"it\s+is\s+(?:false|not\s+true|untrue|incorrect)\s+that|"
+    r"false\s+that|not\s+true\s+that|untrue\s+that|"
+    r"contrary\s+to\s+the\s+(?:claim|belief|view)\s+that|"
+    r"no\s+evidence\s+that|refutes?\s+that|disproves?\s+that|"
+    r"sai\s+khi\s+(?:nói|cho)\s+rằng|"
+    r"không\s+(?:đúng|phải)(?:\s+là|\s+rằng|\s+khi\s+(?:nói|cho)\s+rằng)|"
+    r"bác\s+bỏ(?:\s+việc|\s+rằng)?|phủ\s+nhận(?:\s+việc|\s+rằng)?"
+    r")\b",
+    re.IGNORECASE,
+)
+_CONTRASTIVE_CLAUSE_SPLIT_RE = re.compile(
+    r";\s*"
+    r"|\s*,\s*(?=(?:tuy\s+nhiên|nhưng|song|mà|còn|trong\s+khi|trái\s+lại|ngược\s+lại|however|whereas|while|but|yet)\b)"
+    r"|\s+(?=(?:tuy\s+nhiên|nhưng|song|trong\s+khi|whereas|while|however)\b)",
+    re.IGNORECASE,
+)
+
+
+def _expand_binary_verdict_table_segments(source_text: str) -> list[str] | None:
+    """
+    Regroups binary-verdict tables (e.g., Vietnamese `Có/Không` or English `Yes/No` diagnostic tables)
+    into one logical sentence per data row (`<caption> — <row label & test result> <VERDICT>`),
+    handling BOTH newline-separated `SourceUnit` text and flattened single-line `EvidenceSpan` quotes.
+    Returns None when `source_text` does not contain a binary-verdict table.
+    """
+    if not source_text or not _BINARY_TABLE_HEADER_RE.search(source_text):
+        return None
+    if not _BINARY_VERDICT_INLINE_RE.search(source_text):
+        return None
+
+    # Multiline vertical table (e.g. PyMuPDF column-per-line extraction of Bảng 4 / Bảng 6)
+    if "\n" in source_text:
+        raw_lines = [ln.strip() for ln in source_text.splitlines() if ln.strip()]
+        has_verdict_line = any(_BINARY_VERDICT_LINE_RE.match(ln) for ln in raw_lines)
+        if has_verdict_line:
+            out_sents: list[str] = []
+            prose_buf: list[str] = []
+            in_table = False
+            caption = ""
+            row_buf: list[str] = []
+
+            def _flush_prose_lines() -> None:
+                if not prose_buf:
+                    return
+                joined = " ".join(prose_buf).strip()
+                prose_buf.clear()
+                if joined:
+                    parts = re.split(
+                        r"(?<!\bEq\.)(?<!\bFig\.)(?<!\bTab\.)(?<!\bSec\.)(?<!\bal\.)(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<=[.!?])\s+",
+                        joined,
+                    )
+                    out_sents.extend(p.strip() for p in parts if p and p.strip())
+
+            for ln in raw_lines:
+                if _TABLE_CAPTION_LINE_RE.match(ln):
+                    _flush_prose_lines()
+                    if row_buf:
+                        out_sents.append(" ".join(row_buf))
+                        row_buf.clear()
+                    caption = ln
+                    in_table = False
+                    continue
+                if _BINARY_TABLE_HEADER_RE.search(ln):
+                    _flush_prose_lines()
+                    in_table = True
+                    row_buf.clear()
+                    continue
+                if in_table:
+                    if _TABLE_END_PROSE_RE.match(ln) or (len(ln) >= 55 and ln.endswith(".")):
+                        if row_buf:
+                            out_sents.append(" ".join(row_buf))
+                            row_buf.clear()
+                        in_table = False
+                        prose_buf.append(ln)
+                        continue
+                    row_buf.append(ln)
+                    if _BINARY_VERDICT_LINE_RE.match(ln):
+                        row_text = " ".join(row_buf).strip()
+                        out_sents.append(f"{caption} — {row_text}" if caption else row_text)
+                        row_buf.clear()
+                else:
+                    # Skip short column-header labels sitting immediately between a table caption and `Có/Không`
+                    if caption and len(ln) <= 32 and not ln.endswith(".") and not prose_buf:
+                        continue
+                    prose_buf.append(ln)
+            if row_buf:
+                out_sents.append(" ".join(row_buf))
+            _flush_prose_lines()
+            if out_sents:
+                return out_sents
+
+    # Single-line flattened binary-verdict table quote (e.g. Citation Audit `ev_1`)
+    m_hdr = _BINARY_TABLE_HEADER_RE.search(source_text)
+    if m_hdr:
+        prefix = source_text[: m_hdr.start()].strip()
+        body = source_text[m_hdr.end() :].strip()
+        if body and _BINARY_VERDICT_INLINE_RE.search(body):
+            m_cap = re.search(
+                r"((?:Bảng|Table|Tab\.)\s*[A-Z]?\d+[:.\s][^.;]{3,90}?)(?=\s+(?:Sai\s+sót|Tiêu\s+chí|Chỉ\s+tiêu|Biến|Kết\s+quả\s+kiểm\s+định|Metric|Test|Item|Error)\b|$)",
+                prefix,
+                re.IGNORECASE,
+            )
+            caption = m_cap.group(1).strip() if m_cap else prefix[:90].strip()
+            row_chunks = [
+                c.strip()
+                for c in re.sub(
+                    r"\b(KHÔNG|CÓ|YES|NO|TRUE|FALSE|ĐÚNG|SAI)\b\s+",
+                    r"\1\n",
+                    body,
+                ).splitlines()
+                if c and c.strip()
+            ]
+            if len(row_chunks) >= 2:
+                out_flat: list[str] = []
+                for chunk in row_chunks:
+                    if _BINARY_VERDICT_INLINE_RE.search(chunk):
+                        out_flat.append(f"{caption} — {chunk}" if caption else chunk)
+                    else:
+                        out_flat.append(chunk)
+                return out_flat
+    return None
+
+
 def _split_source_sentences(source_text: str) -> list[str]:
     if not source_text:
         return []
+    tabular = _expand_binary_verdict_table_segments(source_text)
+    if tabular:
+        return tabular
     parts = re.split(
         r"(?<!\bEq\.)(?<!\bFig\.)(?<!\bTab\.)(?<!\bSec\.)(?<!\bal\.)(?<!\bvs\.)(?<!\be\.g\.)(?<!\bi\.e\.)(?<=[.!?])\s+|\n+",
         source_text,
     )
     return [p.strip() for p in parts if p and p.strip()]
+
+
+def _split_mixed_polarity_clauses(sent: str) -> list[str]:
+    """
+    Splits a compound non-matrix-negated sentence into sibling clauses when it mixes
+    affirmative and negated findings (e.g., `"không có đa cộng tuyến, tuy nhiên có phương sai
+    sai số thay đổi, không có tự tương quan"`). Never splits matrix-negation frames
+    like `"It is false that..."` or `"Sai khi nói rằng..."`.
+    """
+    if not sent or _MATRIX_NEGATION_RE.search(sent):
+        return [sent] if sent else []
+    primary = [p.strip(" ,;") for p in _CONTRASTIVE_CLAUSE_SPLIT_RE.split(sent) if p and len(p.strip(" ,;")) >= 8]
+    if not primary:
+        return [sent]
+    expanded: list[str] = []
+    for piece in primary:
+        if ", " in piece:
+            sub = [s.strip(" ,;") for s in re.split(r",\s+", piece) if s and len(s.strip(" ,;")) >= 10]
+            if len(sub) >= 2:
+                # Re-attach consequence/conclusion clauses (`vậy ...`, `do đó ...`, `nên ...`, `therefore ...`)
+                # to their premise so `VIF=4,20, vậy mô hình không có đa cộng tuyến` stays ONE unit.
+                merged_sub: list[str] = [sub[0]]
+                for nxt in sub[1:]:
+                    if re.match(
+                        r"^(?:vậy|do\s+đó|vì\s+vậy|vì\s+thế|nên|suy\s+ra|cho\s+nên|qua\s+đó|"
+                        r"therefore|thus|hence|consequently|so\s+that|so)\b",
+                        nxt,
+                        re.IGNORECASE,
+                    ):
+                        merged_sub[-1] = f"{merged_sub[-1]}, {nxt}"
+                    else:
+                        merged_sub.append(nxt)
+                if len(merged_sub) >= 2:
+                    sub_pols = {has_clause_negation(s) for s in merged_sub}
+                    # Only split on bare commas when sibling comma-clauses genuinely mix affirmative & negated findings
+                    # and are not just a lead-in framing phrase before a single finding.
+                    if len(sub_pols) == 2 and not re.search(
+                        r"(?:cho\s+thấy|chỉ\s+ra|xác\s+nhận|trình\s+bày|shows?|indicates?|reveals?|demonstrates?)\s*$",
+                        merged_sub[0],
+                        re.IGNORECASE,
+                    ):
+                        expanded.extend(merged_sub)
+                        continue
+        expanded.append(piece)
+    if len(expanded) >= 2 and len({has_clause_negation(c) for c in expanded}) == 2:
+        return expanded
+    return [sent]
+
+
+def _resolve_sentence_polarity_for_claim(
+    sent: str,
+    c_exp: set[str],
+    c_nums: set[str],
+    pol_stop: frozenset[str] | set[str],
+) -> tuple[bool, str]:
+    """
+    Evaluates the polarity (`has_clause_negation`) of `sent` with respect to a specific claim.
+    For single-polarity sentences (and all matrix-negated sentences), returns `(has_clause_negation(sent), sent)`.
+    For compound sentences mixing affirmative and negated clauses, selects the sibling clause
+    that best matches the claim's distinctive content tokens and numbers.
+    """
+    clauses = _split_mixed_polarity_clauses(sent)
+    if len(clauses) < 2:
+        return has_clause_negation(sent), sent
+
+    clause_tok_sets: list[set[str]] = []
+    token_df: dict[str, int] = {}
+    for cl in clauses:
+        toks = _with_plural_stems({
+            w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", cl.lower())
+            if len(w) >= 3 and w not in pol_stop
+        })
+        clause_tok_sets.append(toks)
+        for t in toks:
+            token_df[t] = token_df.get(t, 0) + 1
+
+    best_idx = 0
+    best_score = -1.0
+    for idx, (cl, toks) in enumerate(zip(clauses, clause_tok_sets)):
+        shared = c_exp & toks
+        raw_score = sum(3.0 if token_df.get(t, 0) == 1 else 0.5 for t in shared)
+        if c_nums:
+            cl_nums = {n.replace(",", ".") for n in re.findall(r"\b\d+(?:[.,]\d+)?\b", cl)}
+            raw_score += 3.0 * len(c_nums & cl_nums)
+        # Smoothed clause-containment normalization so a long lead-in clause ("Kết quả kiểm định ... cho thấy ...")
+        # never outscores a focused sibling finding clause ("tuy nhiên có phương sai sai số thay đổi").
+        score = raw_score / float(len(toks) + 2)
+        if score > best_score:
+            best_score = score
+            best_idx = idx
+
+    if best_score <= 0:
+        return has_clause_negation(sent), sent
+    chosen = clauses[best_idx]
+    return has_clause_negation(chosen), chosen
 
 
 def _extract_clause_markers(text: str) -> set[str]:
@@ -540,15 +776,18 @@ def _find_matching_sentences(claim_text: str, source_text: str) -> list[str]:
     c_words = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", c_clean) if len(w) >= 3}
     c_expanded = _with_plural_stems(expand_bilingual_tokens(claim_text, c_words))
     c_markers = _extract_clause_markers(claim_text)
+    c_nums = {n.replace(",", ".") for n in re.findall(r"\b\d+(?:[.,]\d+)?\b", c_clean) if len(n) >= 2 or "." in n or "," in n}
     scored: list[tuple[float, str]] = []
     for s in sents:
-        s_words = _with_plural_stems({w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", s.lower()) if len(w) >= 3})
+        s_low = s.lower()
+        s_words = _with_plural_stems({w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", s_low) if len(w) >= 3})
         s_markers = _extract_clause_markers(s)
-        overlap = len(c_expanded & s_words) + 3 * len(c_markers & s_markers)
+        s_nums = {n.replace(",", ".") for n in re.findall(r"\b\d+(?:[.,]\d+)?\b", s_low)} if c_nums else set()
+        overlap = len(c_expanded & s_words) + 3 * len(c_markers & s_markers) + 2 * len(c_nums & s_nums)
         if c_markers and s_markers and not (c_markers & s_markers):
             overlap = max(0, overlap - 2)
         if overlap > 0:
-            scored.append((overlap / max(len(c_words) + len(c_markers), 1), s))
+            scored.append((overlap / max(len(c_words) + len(c_markers) + len(c_nums), 1), s))
     scored.sort(key=lambda item: item[0], reverse=True)
     if not scored:
         return sents[:1]
@@ -609,6 +848,7 @@ def check_sentence_entailment_guards(
     c_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", c_low) if len(w) >= 3}
     c_exp = _with_plural_stems(expand_bilingual_tokens(effective_claim, c_toks))
     c_markers = _extract_clause_markers(effective_claim)
+    c_nums = {n.replace(",", ".") for n in re.findall(r"\b\d+(?:[.,]\d+)?\b", c_low)}
 
     _pol_stop = _REFUTATION_FILLER_WORDS | {
         "not", "never", "neither", "nor", "without", "cannot", "did", "does", "was", "were",
@@ -619,7 +859,7 @@ def check_sentence_entailment_guards(
     # Check if the top-matching sentence (or any tied top sentence, OR another sentence in source_text
     # sharing >= 2 non-stopword content tokens with the claim) has aligned polarity.
     has_aligned_polarity_sent = any(
-        has_clause_negation(s) == claim_neg
+        _resolve_sentence_polarity_for_claim(s, c_exp, c_nums, _pol_stop)[0] == claim_neg
         and (
             len(
                 c_exp
@@ -633,7 +873,23 @@ def check_sentence_entailment_guards(
         and (not c_markers or not _extract_clause_markers(s) or bool(c_markers & _extract_clause_markers(s)))
         for idx, s in enumerate(matching_sents)
     )
-    if not has_aligned_polarity_sent and claim_neg:
+    # Do not let a different row/sentence rescue a claim when the top-matching sentence is an explicit
+    # binary-verdict table row or mixed-polarity clause that directly contradicts the claim's polarity.
+    top_sent_resolved_neg, top_sent_clause = (
+        _resolve_sentence_polarity_for_claim(matching_sents[0], c_exp, c_nums, _pol_stop)
+        if matching_sents
+        else (claim_neg, "")
+    )
+    direct_row_or_clause_contradiction = bool(
+        matching_sents
+        and top_sent_resolved_neg != claim_neg
+        and (
+            _BINARY_VERDICT_INLINE_RE.search(matching_sents[0])
+            or top_sent_clause != matching_sents[0]
+        )
+    )
+
+    if not has_aligned_polarity_sent and claim_neg and not direct_row_or_clause_contradiction:
         all_source_sents = _split_source_sentences(source_text)
         m_neg_pos = _NEGATION_CUE_RE.search(_MASK_NON_NEGATION_RE.sub(" ", unicodedata.normalize("NFC", effective_claim)))
         neg_tail = effective_claim[m_neg_pos.start() :] if m_neg_pos else effective_claim
@@ -652,7 +908,7 @@ def check_sentence_entailment_guards(
             and len(effective_claim[: m_neg_pos.start()].strip()) >= 20
         )
         for s in all_source_sents:
-            if has_clause_negation(s) == claim_neg:
+            if _resolve_sentence_polarity_for_claim(s, c_exp, c_nums, _pol_stop)[0] == claim_neg:
                 s_w = _with_plural_stems({
                     w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", s.lower())
                     if len(w) >= 3 and w not in _pol_stop
@@ -717,12 +973,12 @@ def check_sentence_entailment_guards(
                             pass
 
     for sent in matching_sents:
-        sent_neg = has_clause_negation(sent)
+        sent_neg, matched_clause = _resolve_sentence_polarity_for_claim(sent, c_exp, c_nums, _pol_stop)
         if claim_neg != sent_neg and not has_aligned_polarity_sent:
             # Verify they actually share the core predicate/subject tokens (not two unrelated clauses)
-            s_toks = _with_plural_stems({w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", sent.lower()) if len(w) >= 3})
+            s_toks = _with_plural_stems({w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", matched_clause.lower()) if len(w) >= 3})
             if len(c_exp & s_toks) >= 1 or c_low.strip(" .!?") in sent.lower():
-                return False, "CONTRADICT", f"polarity_mismatch: source sentence negates/inverts claim ({sent[:120]})"
+                return False, "CONTRADICT", f"polarity_mismatch: source sentence negates/inverts claim ({matched_clause[:120]})"
 
         if not claim_cond and _CONDITIONAL_FRAMING_RE.search(sent):
             # If the claim is an unconditional substring lifted out of an 'if/unless/whether/giả sử' clause
