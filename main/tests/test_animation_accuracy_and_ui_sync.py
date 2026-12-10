@@ -5,24 +5,34 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import threading
+import time
 from pathlib import Path
 
 import pytest
 
+from api import research_runs as research_runs_module
 from api.research_runs import (
+    ResearchRequest,
     ResearchRunService,
     _build_initial_live_progress,
+    _build_live_step_snapshot,
+    _compact_snapshot_for_trace,
     _extract_step_handoff,
     _infer_next_active_dispatch,
 )
 from core import db
 from core.agent_executor import AgentTaskExecutor
 from core.agent_protocol import AgentTask
+from core.config import RunConfig
 from core.motion_events import (
     bind_motion_event_emitter,
     build_claim_verifications,
+    build_motion_event,
+    emit_motion_event,
     resolve_evidence_verdict_map,
 )
+from core.task_scheduler import get_current_cancel_event
 
 ROOT = Path(__file__).resolve().parents[2]
 WEB_DIR = ROOT / "main" / "web"
@@ -884,3 +894,870 @@ const theatre = mod.createAgentTheatre({{
     assert data["recFastBDoc"] == "doc_fast_b"
     assert data["recSlowARejected"] is True
     assert data["finalMountedDoc"] == "doc_fast_b"
+
+
+# ---------------------------------------------------------------------------
+# 12. Monotonic sequence across emitter exit + concurrent scheduler/node append
+# ---------------------------------------------------------------------------
+def test_12_monotonic_sequence_and_concurrent_scheduler_node_append():
+    service = ResearchRunService()
+    run_id = "run_pr1_seq_concurrent"
+    service._record_live_progress(run_id, _build_initial_live_progress(run_id, "Concurrent order", []))
+
+    start_barrier = threading.Barrier(2)
+    errors: list[BaseException] = []
+    node_snap_holder: list[dict] = []
+
+    def _scheduler_worker():
+        try:
+            with bind_motion_event_emitter(run_id, lambda ev: service._on_live_motion_event(run_id, ev)):
+                start_barrier.wait(timeout=3)
+                for i in range(4):
+                    ev = build_motion_event(
+                        run_id=run_id,
+                        task_id=f"t_sched_{i}",
+                        role="retrieval",
+                        event_type="task_started",
+                        status="running",
+                        attempt=1,
+                    )
+                    emit_motion_event(ev, run_id=run_id)
+                    # Re-sending identical event_id must be deduped without consuming a sequence number
+                    emit_motion_event(ev, run_id=run_id)
+                for i in range(4):
+                    emit_motion_event(
+                        build_motion_event(
+                            run_id=run_id,
+                            task_id=f"t_sched_{i}",
+                            role="retrieval",
+                            event_type="task_completed",
+                            status="completed",
+                            attempt=1,
+                        ),
+                        run_id=run_id,
+                    )
+        except BaseException as exc:
+            errors.append(exc)
+
+    def _node_worker():
+        try:
+            start_barrier.wait(timeout=3)
+            time.sleep(0.002)
+            live_snap = _build_live_step_snapshot(
+                "retrieval_node",
+                {"retrieved_docs": [{"page_no": 3, "doc_id": "doc_a", "text": "Concurrent evidence"}]},
+                {"run_id": run_id, "retrieved_docs": [{"page_no": 3, "doc_id": "doc_a", "text": "Concurrent evidence"}]},
+                [{"id": "doc_a", "name": "Paper.pdf"}],
+                step=1,
+                elapsed=0.25,
+                run_id=run_id,
+            )
+            committed = service._record_node_step_progress(
+                run_id, live_snap, "Concurrent order", [{"id": "doc_a", "name": "Paper.pdf"}]
+            )
+            assert committed is not None
+            live_snap["event_id"] = committed["event_id"]
+            live_snap["sequence"] = committed["sequence"]
+            node_snap_holder.append(_compact_snapshot_for_trace(live_snap))
+        except BaseException as exc:
+            errors.append(exc)
+
+    t_sched = threading.Thread(target=_scheduler_worker)
+    t_node = threading.Thread(target=_node_worker)
+    t_sched.start()
+    t_node.start()
+    t_sched.join(timeout=5)
+    t_node.join(timeout=5)
+    assert not errors, f"Concurrent worker raised: {errors}"
+
+    # Finalize AFTER exiting bind_motion_event_emitter -> sequence MUST continue monotonically (NOT reset to 1!)
+    service._finalize_live_progress(run_id, "completed", active_roles=[])
+
+    lp = service.get_live_progress(run_id)
+    assert lp is not None
+    m_events = lp["motion_events"]
+    seqs = [e["sequence"] for e in m_events]
+    # 1 initial run_started + 8 scheduler events + 1 node step + 1 run_completed = 11 unique events
+    assert len(m_events) == 11, f"Lost or duplicated concurrent events: {[(e.get('event_type'), e.get('sequence')) for e in m_events]}"
+    assert seqs == list(range(1, 12)), f"Non-monotonic sequence across emitter exit: {seqs}"
+    assert m_events[0]["event_type"] == "run_started" and m_events[0]["task_id"] is None
+    assert m_events[-1]["event_type"] == "run_completed"
+    assert m_events[-1]["role"] == "writer"
+    assert lp["active_roles"] == []
+    assert lp["running_tasks"] == []
+    assert lp["is_finalized"] is True
+    assert lp["terminal_event_id"] == m_events[-1]["event_id"]
+
+    # Shared (event_id, sequence) across motion_events, events, and live_pdf_snapshot while preserving graph step
+    assert len(node_snap_holder) == 1
+    compacted_snap = node_snap_holder[0]
+    node_motion = next(e for e in m_events if e["event_id"] == compacted_snap["event_id"])
+    node_legacy = next(e for e in lp["events"] if e["event_id"] == compacted_snap["event_id"])
+    assert node_motion["sequence"] == compacted_snap["sequence"]
+    assert node_legacy["sequence"] == compacted_snap["sequence"]
+    assert compacted_snap["step"] == 1
+    assert node_legacy["step"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 13. Idempotent single-terminal finalize, DB-confirmed error/cancel race,
+#     late events ignored, & immediate no-motion run
+# ---------------------------------------------------------------------------
+def test_13_double_finalize_cancel_and_db_status_sync(monkeypatch, tmp_path):
+    db_file = tmp_path / "pr1_finalize.db"
+    monkeypatch.setattr(db, "DB_PATH", str(db_file))
+    db.init_db()
+
+    # 13a. Double finalize (cancel + concurrent coroutine finalize) -> exactly ONE run_cancelled; late events ignored
+    service = ResearchRunService()
+    run_id = "run_double_cancel"
+    service._record_live_progress(run_id, _build_initial_live_progress(run_id, "Double cancel", []))
+    service._on_live_motion_event(
+        run_id,
+        build_motion_event(run_id=run_id, task_id="t1", role="retrieval", event_type="task_started", status="running", attempt=1),
+    )
+
+    with monkeypatch.context() as mp:
+        mp.setattr(db, "cancel_run", lambda rid: "cancelled" if rid == run_id else None)
+        status = asyncio.run(service.cancel(run_id))
+        assert status == "cancelled"
+    # Second finalize from coroutine (even attempting "failed" or "cancelled") MUST be ignored
+    service._finalize_live_progress(run_id, "cancelled", active_roles=[])
+    service._finalize_live_progress(run_id, "failed", error="Late race error", active_roles=["retrieval"])
+
+    # Late event arriving after finalize MUST NOT append or re-light any agent
+    service._on_live_motion_event(
+        run_id,
+        build_motion_event(run_id=run_id, task_id="t2", role="reader", event_type="task_started", status="running", attempt=1),
+    )
+    lp = service.get_live_progress(run_id)
+    assert lp is not None
+    assert lp["status"] == "cancelled"
+    assert lp["is_finalized"] is True
+    assert lp["active_roles"] == []
+    assert lp["running_tasks"] == []
+    term_evs = [e for e in lp["motion_events"] if e["event_type"].startswith("run_") and e["event_type"] != "run_started"]
+    assert len(term_evs) == 1 and term_evs[0]["event_type"] == "run_cancelled"
+    assert not any(e.get("task_id") == "t2" for e in lp["motion_events"])
+
+    # 13b. Exception path when DB already flipped to 'cancelled' -> live_progress MUST finalize as 'cancelled', NOT 'failed'
+    pdf_path = tmp_path / "cancel_race.pdf"
+    pdf_path.write_bytes(b"%PDF-1.4\n%fake\n")
+    db.save_document("doc_cr", "cancel_race.pdf", str(pdf_path), pdf_path.stat().st_size)
+
+    class _CancelThenFailGraph:
+        async def astream(self, state, stream_mode):
+            rid = state["run_id"]
+            # Simulate user cancelling in DB mid-run just before an exception occurs
+            db.cancel_run(rid)
+            raise RuntimeError("Worker aborted after cancel")
+            yield {}
+
+    monkeypatch.setattr(research_runs_module, "build_research_rag_graph", lambda **kwargs: _CancelThenFailGraph())
+
+    async def _run_cancel_race():
+        svc = ResearchRunService()
+        req = ResearchRequest(query="Race test", config=RunConfig.capture(), mode="cpu_min", document_ids=("doc_cr",))
+        started = await svc.start(req)
+        res = await started.task
+        lp_after = svc.get_live_progress(res.record["id"])
+        return res.record, lp_after
+
+    rec_race, lp_race = asyncio.run(_run_cancel_race())
+    assert rec_race["status"] == "cancelled"
+    assert lp_race is not None
+    assert lp_race["status"] == "cancelled"
+    assert lp_race["active_roles"] == []
+    assert [e["event_type"] for e in lp_race["motion_events"] if e["event_type"].startswith("run_")] == [
+        "run_started",
+        "run_cancelled",
+    ]
+
+    # 13c. Immediate-terminal run with missing documents creates NO live_progress motion stream
+    async def _run_immediate_missing():
+        svc = ResearchRunService()
+        req = ResearchRequest(query="Missing doc", config=RunConfig.capture(), mode="cpu_min", document_ids=(), auto_scout=False)
+        started = await svc.start(req)
+        return started.record, svc.get_live_progress(started.record["id"])
+
+    rec_imm, lp_imm = asyncio.run(_run_immediate_missing())
+    assert rec_imm["status"] == "completed"
+    assert lp_imm is None
+
+
+# ---------------------------------------------------------------------------
+# 14. Real AgentTaskExecutor timeout->retry + parallel same-role tasks +
+#     late attempt-1 timeout + attempt=0 skipped/cancelled
+# ---------------------------------------------------------------------------
+def test_14_parallel_same_role_retry_late_timeout_and_attempt_zero():
+    # 14a. Real AgentTaskExecutor -> TaskScheduler timeout -> task_retried(attempt=2) -> completed
+    svc_seq = ResearchRunService()
+    run_seq = "run_exec_retry"
+    svc_seq._record_live_progress(run_seq, _build_initial_live_progress(run_seq, "Retry via executor", []))
+    attempts_seen: list[int] = []
+
+    def _retry_runner(_task_state):
+        attempts_seen.append(len(attempts_seen) + 1)
+        if len(attempts_seen) == 1:
+            ce = get_current_cancel_event()
+            if ce is not None:
+                ce.wait(0.25)
+            else:
+                time.sleep(0.25)
+            raise TimeoutError("Timed out on attempt 1")
+        return {"retrieved_docs": [{"page_no": 4, "doc_id": "doc_r", "text": "Recovered attempt 2"}]}
+
+    exec_retry = AgentTaskExecutor({"retrieval": _retry_runner}, max_concurrency=1)
+    retry_task = AgentTask(
+        task_id="t_ret_retry",
+        role="retrieval",
+        objective="Retry retrieval after timeout",
+        run_id=run_seq,
+        parent_task_id="fc_handoff_1",
+        deadline_seconds=0.05,
+        metadata={"max_retries": 1, "retry_delay_seconds": 0.02, "target_doc_id": "doc_r.pdf"},
+    )
+    with bind_motion_event_emitter(run_seq, lambda ev: svc_seq._on_live_motion_event(run_seq, ev)):
+        exec_retry.execute_tasks([retry_task], {"run_id": run_seq, "query": "Retry check"})
+
+    lp_seq = svc_seq.get_live_progress(run_seq)
+    assert lp_seq is not None
+    task_evs = [e for e in lp_seq["motion_events"] if e.get("task_id") == "t_ret_retry"]
+    assert [(e["event_type"], e["attempt"], e["will_retry"]) for e in task_evs] == [
+        ("task_created", 0, False),
+        ("task_started", 1, False),
+        ("task_timed_out", 1, True),
+        ("task_retried", 2, False),
+        ("task_completed", 2, False),
+    ]
+    assert [e["sequence"] for e in lp_seq["motion_events"]] == list(range(1, len(lp_seq["motion_events"]) + 1))
+    assert lp_seq["running_tasks"] == []
+    assert lp_seq["retrying_tasks"] == []
+    assert lp_seq["active_roles"] == []
+
+    # 14b. Parallel same-role tasks + late attempt-1 timeout + attempt=0 skipped/cancelled
+    svc_par = ResearchRunService()
+    run_par = "run_par_same_role"
+    svc_par._record_live_progress(run_par, _build_initial_live_progress(run_par, "Parallel same role", []))
+
+    def _emit(ev_dict):
+        svc_par._on_live_motion_event(run_par, ev_dict)
+
+    _emit(build_motion_event(run_id=run_par, task_id="t1", role="retrieval", event_type="task_created", status="queued", attempt=0))
+    _emit(build_motion_event(run_id=run_par, task_id="t2", role="retrieval", event_type="task_created", status="queued", attempt=0))
+    _emit(build_motion_event(run_id=run_par, task_id="t3_skip", role="reader", event_type="task_created", status="queued", attempt=0))
+    _emit(build_motion_event(run_id=run_par, task_id="t4_cancel", role="reader", event_type="task_created", status="queued", attempt=0))
+
+    _emit(build_motion_event(run_id=run_par, task_id="t1", role="retrieval", event_type="task_started", status="running", attempt=1))
+    _emit(build_motion_event(run_id=run_par, task_id="t2", role="retrieval", event_type="task_started", status="running", attempt=1))
+    lp_both = svc_par.get_live_progress(run_par)
+    assert {rt["task_id"] for rt in lp_both["running_tasks"]} == {"t1", "t2"}
+    assert lp_both["active_roles"] == ["retrieval"]
+
+    # t1 times out attempt 1 (will_retry=True) -> t2 still running, so retrieval stays active!
+    _emit(build_motion_event(run_id=run_par, task_id="t1", role="retrieval", event_type="task_timed_out", status="retrying", attempt=1, will_retry=True))
+    lp_wait = svc_par.get_live_progress(run_par)
+    assert [rt["task_id"] for rt in lp_wait["running_tasks"]] == ["t2"]
+    assert [wt["task_id"] for wt in lp_wait["retrying_tasks"]] == ["t1"]
+    assert lp_wait["active_roles"] == ["retrieval"]
+
+    # t1 starts attempt 2 -> then late attempt-1 timeout arrives -> MUST NOT clear attempt 2!
+    _emit(build_motion_event(run_id=run_par, task_id="t1", role="retrieval", event_type="task_retried", status="retrying", attempt=2))
+    _emit(build_motion_event(run_id=run_par, task_id="t1", role="retrieval", event_type="task_timed_out", status="timed_out", attempt=1, will_retry=False))
+    lp_late = svc_par.get_live_progress(run_par)
+    assert {(rt["task_id"], rt["attempt"]) for rt in lp_late["running_tasks"]} == {("t1", 2), ("t2", 1)}
+    assert lp_late["retrying_tasks"] == []
+    assert lp_late["active_roles"] == ["retrieval"]
+
+    # t2 finishes -> retrieval STILL active because t1 attempt 2 is running
+    _emit(build_motion_event(run_id=run_par, task_id="t2", role="retrieval", event_type="task_completed", status="completed", attempt=1))
+    lp_one_left = svc_par.get_live_progress(run_par)
+    assert [(rt["task_id"], rt["attempt"]) for rt in lp_one_left["running_tasks"]] == [("t1", 2)]
+    assert lp_one_left["active_roles"] == ["retrieval"]
+
+    # attempt=0 skip & cancel only clear queued tasks, never running t1
+    _emit(build_motion_event(run_id=run_par, task_id="t3_skip", role="reader", event_type="task_skipped", status="skipped", attempt=0))
+    _emit(build_motion_event(run_id=run_par, task_id="t4_cancel", role="reader", event_type="task_cancelled", status="cancelled", attempt=0))
+    lp_after_a0 = svc_par.get_live_progress(run_par)
+    assert lp_after_a0["queued_tasks"] == []
+    assert [(rt["task_id"], rt["attempt"]) for rt in lp_after_a0["running_tasks"]] == [("t1", 2)]
+
+    # t1 attempt 2 finishes -> NO running tasks, active_roles == []
+    _emit(build_motion_event(run_id=run_par, task_id="t1", role="retrieval", event_type="task_completed", status="completed", attempt=2))
+    lp_idle = svc_par.get_live_progress(run_par)
+    assert lp_idle["running_tasks"] == []
+    assert lp_idle["active_roles"] == []
+
+
+# ---------------------------------------------------------------------------
+# 15. Sequential direct-graph path preserves queued/predicted coordination
+#     while running_tasks == [] and turns off all nodes on run_completed
+# ---------------------------------------------------------------------------
+def test_15_sequential_direct_graph_path_preserves_coordination_metadata():
+    svc = ResearchRunService()
+    run_id = "run_seq_direct_graph"
+    svc._record_live_progress(run_id, _build_initial_live_progress(run_id, "Sequential direct graph", []))
+
+    snap1 = _build_live_step_snapshot(
+        "supervisor_hub_node",
+        {"pending_tasks": [{"task_id": "seq_r1", "role": "reader", "objective": "Read section 2"}]},
+        {"run_id": run_id},
+        [{"id": "doc_seq", "name": "Seq.pdf"}],
+        step=1,
+        elapsed=0.1,
+        run_id=run_id,
+    )
+    svc._record_node_step_progress(run_id, snap1, "Sequential direct graph", [{"id": "doc_seq", "name": "Seq.pdf"}])
+    lp_step1 = svc.get_live_progress(run_id)
+    assert lp_step1 is not None
+    assert lp_step1["running_tasks"] == []
+    assert lp_step1["next_active_roles"] == ["reader"]
+    assert lp_step1["next_activity_source"] == "queued"
+
+    snap2 = _build_live_step_snapshot(
+        "reader_node",
+        {"source_units": [{"id": "u1", "doc_id": "doc_seq", "page_no": 3, "text": "Exact sequential finding."}]},
+        {"run_id": run_id, "source_units": [{"id": "u1", "doc_id": "doc_seq", "page_no": 3, "text": "Exact sequential finding."}]},
+        [{"id": "doc_seq", "name": "Seq.pdf"}],
+        step=2,
+        elapsed=0.3,
+        run_id=run_id,
+    )
+    svc._record_node_step_progress(run_id, snap2, "Sequential direct graph", [{"id": "doc_seq", "name": "Seq.pdf"}])
+    lp_step2 = svc.get_live_progress(run_id)
+    assert lp_step2 is not None
+    assert lp_step2["running_tasks"] == []
+    assert lp_step2["next_active_roles"] == ["summarizer"]
+    assert lp_step2["next_activity_source"] == "predicted"
+
+    svc._finalize_live_progress(run_id, "completed", active_roles=[])
+    lp_done = svc.get_live_progress(run_id)
+    assert lp_done is not None and lp_done["active_roles"] == []
+
+    data = _run_node(f"""
+const mod = require({json.dumps(MOTION_JS)});
+function makeEl(tag) {{
+  const el = {{
+    tagName: tag.toUpperCase(),
+    dataset: {{}},
+    style: {{ setProperty() {{}} }},
+    children: [],
+    _html: '',
+    _text: '',
+    _attrs: {{}},
+    _classes: new Set(),
+    classList: {{
+      add(...c) {{ c.forEach(x => el._classes.add(x)); }},
+      remove(...c) {{ c.forEach(x => el._classes.delete(x)); }},
+      toggle(c, f) {{ if (f === undefined) {{ if (el._classes.has(c)) el._classes.delete(c); else el._classes.add(c); }} else if (f) el._classes.add(c); else el._classes.delete(c); }},
+      contains(c) {{ return el._classes.has(c); }},
+    }},
+    setAttribute(k, v) {{ el._attrs[k] = String(v); }},
+    getAttribute(k) {{ return el._attrs[k] || null; }},
+    addEventListener() {{}},
+    closest() {{ return null; }},
+    querySelector(sel) {{
+      if (sel === '.inline-live-stage') return el._stage || (el._stage = makeEl('div'));
+      if (sel === '.ils-evidence-chips') return el._chips || (el._chips = makeEl('div'));
+      if (sel === '.ils-status-badge') return el._sb || (el._sb = makeEl('span'));
+      if (sel === '.ils-status-label') return el._sl || (el._sl = makeEl('span'));
+      if (sel === '.ils-hub-mode') return el._hm || (el._hm = makeEl('span'));
+      if (sel === '.ils-round-pill') return el._rp || (el._rp = makeEl('span'));
+      if (sel === '.ils-handoff-arc') return el._ha || (el._ha = makeEl('span'));
+      if (sel === '.ils-step-counter') return el._sc || (el._sc = makeEl('span'));
+      if (sel === '.ils-spoke-flow') return el._sf || (el._sf = makeEl('line'));
+      if (sel === '.ils-handoff-svg-arc') return el._hsa || (el._hsa = makeEl('path'));
+      if (sel === '.ils-cursor') return el._cur || (el._cur = makeEl('div'));
+      if (sel === '.ils-spotlight') return el._sp || (el._sp = makeEl('div'));
+      if (sel === '.ils-spotlight-agent') return el._spa || (el._spa = makeEl('span'));
+      if (sel === '.ils-spotlight-dur') return el._spd || (el._spd = makeEl('span'));
+      if (sel === '.ils-spotlight-metrics') return el._spm || (el._spm = makeEl('div'));
+      if (sel === '.ils-spotlight-title') return el._spt || (el._spt = makeEl('div'));
+      if (sel === '.ils-activity-feed') return el._af || (el._af = makeEl('div'));
+      return makeEl('div');
+    }},
+    querySelectorAll(sel) {{
+      if (sel === '.ils-node') {{
+        if (!el._nodes) {{
+          const roles = ['supervisor', 'scout', 'retrieval', 'reader', 'summarizer', 'fact_checker', 'writer'];
+          el._nodes = roles.map(r => {{ const n = makeEl('button'); n.dataset.role = r; return n; }});
+        }}
+        return el._nodes;
+      }}
+      return [];
+    }},
+    set innerHTML(v) {{ el._html = String(v); }},
+    get innerHTML() {{ return el._html; }},
+    set textContent(v) {{ el._text = String(v); }},
+    get textContent() {{ return el._text; }},
+  }};
+  return el;
+}}
+global.document = {{ createElement: makeEl }};
+
+const host = makeEl('div');
+const stage = mod.createInlineLiveMotionStage(host, {{}});
+const nodes = () => host._stage._nodes.map(n => ({{
+  role: n.dataset.role,
+  active: n.classList.contains('is-active'),
+  predicted: n.classList.contains('is-predicted'),
+  pulsing: n.classList.contains('is-pulsing'),
+}}));
+
+stage.onLiveRunUpdate({{ id: {json.dumps(run_id)}, status: 'processing', live_progress: {json.dumps(lp_step1)} }}, {{}});
+const afterStep1 = {{ dbg: stage.getDebugState(), nodes: nodes(), title: host._stage._spt.textContent }};
+
+stage.onLiveRunUpdate({{ id: {json.dumps(run_id)}, status: 'processing', live_progress: {json.dumps(lp_step2)} }}, {{}});
+const afterStep2 = {{ dbg: stage.getDebugState(), nodes: nodes(), title: host._stage._spt.textContent }};
+
+stage.onLiveRunUpdate({{ id: {json.dumps(run_id)}, status: 'completed', live_progress: {json.dumps(lp_done)} }}, {{}});
+const afterDone = {{ dbg: stage.getDebugState(), nodes: nodes() }};
+
+console.log(JSON.stringify({{ afterStep1, afterStep2, afterDone }}));
+""")
+    assert data["afterStep1"]["dbg"]["activeRoles"] == ["reader"]
+    assert any(n["role"] == "reader" and n["active"] and not n["predicted"] for n in data["afterStep1"]["nodes"])
+
+    assert data["afterStep2"]["dbg"]["activeRoles"] == ["summarizer"]
+    assert any(n["role"] == "summarizer" and n["predicted"] and not n["active"] and not n["pulsing"] for n in data["afterStep2"]["nodes"])
+
+    assert data["afterDone"]["dbg"]["activeRoles"] == []
+    assert not any(n["active"] or n["predicted"] or n["pulsing"] for n in data["afterDone"]["nodes"])
+
+
+# ---------------------------------------------------------------------------
+# 16. Frontend unified pipeline: Theatre == Normalizer, retry rows, attempt=0,
+#     no PDF jump/highlight steal on retry, & DB-vs-finalize polling race
+# ---------------------------------------------------------------------------
+def test_16_frontend_unified_pipeline_retry_pdf_stability_and_terminal_poll_race():
+    data = _run_node(f"""
+const mod = require({json.dumps(MOTION_JS)});
+
+function makeEl(tag) {{
+  const el = {{
+    tagName: tag.toUpperCase(),
+    dataset: {{}},
+    style: {{ setProperty() {{}} }},
+    children: [],
+    parentNode: null,
+    clientWidth: 480,
+    clientHeight: 640,
+    offsetTop: 0,
+    offsetHeight: 600,
+    scrollTop: 0,
+    _html: '',
+    _text: '',
+    _attrs: {{}},
+    _classes: new Set(),
+    classList: {{
+      add(...c) {{ c.forEach(x => el._classes.add(x)); }},
+      remove(...c) {{ c.forEach(x => el._classes.delete(x)); }},
+      toggle(c, f) {{ if (f === undefined) {{ if (el._classes.has(c)) el._classes.delete(c); else el._classes.add(c); }} else if (f) el._classes.add(c); else el._classes.delete(c); }},
+      contains(c) {{ return el._classes.has(c); }},
+    }},
+    setAttribute(k, v) {{ el._attrs[k] = String(v); }},
+    getAttribute(k) {{ return el._attrs[k] || null; }},
+    _listeners: {{}},
+    addEventListener(type, fn) {{
+      if (!el._listeners[type]) el._listeners[type] = [];
+      el._listeners[type].push(fn);
+    }},
+    click() {{
+      (el._listeners.click || []).forEach(fn => fn({{ stopPropagation() {{}} }}));
+    }},
+    closest() {{ return null; }},
+    appendChild(child) {{ child.parentNode = el; el.children.push(child); return child; }},
+    append(...kids) {{ kids.forEach(k => el.appendChild(k)); }},
+    getContext() {{ return {{ save() {{}}, restore() {{}}, clearRect() {{}}, scale() {{}}, setTransform() {{}} }}; }},
+    remove() {{}},
+    querySelector(sel) {{
+      if (sel === '.inline-live-stage') return el._stage || (el._stage = makeEl('div'));
+      if (sel === '.ils-evidence-chips') return el._chips || (el._chips = makeEl('div'));
+      if (sel === '.ils-status-badge') return el._sb || (el._sb = makeEl('span'));
+      if (sel === '.ils-status-label') return el._sl || (el._sl = makeEl('span'));
+      if (sel === '.ils-hub-mode') return el._hm || (el._hm = makeEl('span'));
+      if (sel === '.ils-round-pill') return el._rp || (el._rp = makeEl('span'));
+      if (sel === '.ils-handoff-arc') return el._ha || (el._ha = makeEl('span'));
+      if (sel === '.ils-step-counter') return el._sc || (el._sc = makeEl('span'));
+      if (sel === '.ils-spoke-flow') return el._sf || (el._sf = makeEl('line'));
+      if (sel === '.ils-handoff-svg-arc') return el._hsa || (el._hsa = makeEl('path'));
+      if (sel === '.ils-cursor') return el._cur || (el._cur = makeEl('div'));
+      if (sel === '.ils-spotlight') return el._sp || (el._sp = makeEl('div'));
+      if (sel === '.ils-spotlight-agent') return el._spa || (el._spa = makeEl('span'));
+      if (sel === '.ils-spotlight-dur') return el._spd || (el._spd = makeEl('span'));
+      if (sel === '.ils-spotlight-metrics') return el._spm || (el._spm = makeEl('div'));
+      if (sel === '.ils-spotlight-title') return el._spt || (el._spt = makeEl('div'));
+      if (sel === '.ils-activity-feed') return el._af || (el._af = makeEl('div'));
+      if (sel === '[data-ils-action="toggle-log"]') return el._lt || (el._lt = makeEl('button'));
+      return makeEl('div');
+    }},
+    querySelectorAll(sel) {{
+      if (sel === '.ils-node') {{
+        if (!el._nodes) {{
+          const roles = ['supervisor', 'scout', 'retrieval', 'reader', 'summarizer', 'fact_checker', 'writer'];
+          el._nodes = roles.map(r => {{ const n = makeEl('button'); n.dataset.role = r; return n; }});
+        }}
+        return el._nodes;
+      }}
+      return [];
+    }},
+    set innerHTML(v) {{ el._html = String(v); }},
+    get innerHTML() {{ return el._html; }},
+    set textContent(v) {{ el._text = String(v); }},
+    get textContent() {{ return el._text; }},
+  }};
+  return el;
+}}
+
+const domById = {{
+  agentTheatreView: makeEl('section'),
+  theatrePdfStack: makeEl('div'),
+  theatrePdfScroll: makeEl('div'),
+  theatrePdfDocName: makeEl('span'),
+  theatreWaitingBanner: makeEl('div'),
+  theatreManuscriptKicker: makeEl('div'),
+  theatreManuscriptMeta: makeEl('div'),
+  theatreStageDot: makeEl('span'),
+  theatreStageStatusText: makeEl('span'),
+  pdfjsContainer: makeEl('div'),
+  pdfPagesStack: makeEl('div'),
+  pdfLiveTheatreBar: makeEl('div'),
+  pltbAgentDot: makeEl('span'),
+  pltbAgentName: makeEl('span'),
+  pltbActionText: makeEl('span'),
+  pltbPages: makeEl('span'),
+  pltbNliBadge: makeEl('span'),
+}};
+const fakePageWrap = makeEl('div');
+fakePageWrap.dataset.page = '2';
+fakePageWrap.isConnected = true;
+domById.pdfPagesStack.querySelector = (sel) => (sel && sel.includes('data-page')) ? fakePageWrap : null;
+domById.pdfPagesStack.querySelectorAll = (sel) => (sel && sel.includes('pdf-page-wrapper')) ? [fakePageWrap, fakePageWrap] : [];
+global.document = {{
+  getElementById: (id) => domById[id] || null,
+  createElement: makeEl,
+  createDocumentFragment: () => makeEl('frag'),
+  querySelectorAll: () => [],
+}};
+global.performance = {{ now: () => Date.now() }};
+global.window = {{ devicePixelRatio: 1 }};
+global.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 1);
+global.cancelAnimationFrame = (id) => clearTimeout(id);
+
+function makeFakePdf(docId) {{
+  return {{
+    _docId: docId,
+    numPages: 10,
+    async getPage() {{
+      return {{
+        getViewport: ({{ scale }}) => ({{ width: 480 * scale, height: 640 * scale, scale }}),
+        render: () => ({{ promise: Promise.resolve() }}),
+        getTextContent: async () => ({{ items: [] }}),
+      }};
+    }},
+  }};
+}}
+
+let sweepCount = 0;
+const theatre = mod.createAgentTheatre({{
+  loadPdfForRun: async (_run, _meta, preferredDocId) => {{
+    const id = preferredDocId || 'doc_a';
+    return {{ pdfDoc: makeFakePdf(id), docId: id, docName: id === 'doc_b' ? 'Paper B' : 'Paper A' }};
+  }},
+  computeExactHighlightRects: () => {{
+    sweepCount += 1;
+    return {{
+      ribbons: [{{ left: 20, top: 40, width: 120, height: 14 }}],
+      figureRect: null,
+      clusterBounds: {{ left: 20, top: 40, width: 120, height: 14 }},
+    }};
+  }},
+}});
+
+const stageHost = makeEl('div');
+const stage = mod.createInlineLiveMotionStage(stageHost, {{}});
+let overlayPaints = 0;
+const overlay = mod.createPdfAgentOverlay({{
+  getPageSlot: (p) => ({{
+    pageDiv: makeEl('div'),
+    wrapper: fakePageWrap,
+    textLayer: makeEl('div'),
+    viewport: {{ width: 480, height: 640 }},
+    rendered: true,
+  }}),
+  computeExactHighlightRects: () => {{
+    overlayPaints += 1;
+    return {{ ribbons: [{{ left: 10, top: 20, width: 90, height: 12 }}], figureRect: null, clusterBounds: null }};
+  }},
+}});
+
+(async () => {{
+  const meta = {{ documents: [{{ id: 'doc_a', title: 'Paper A' }}, {{ id: 'doc_b', title: 'Paper B' }}] }};
+  theatre.setVisible(true);
+  theatre.onLiveRunStart({{ id: 'run_u', status: 'processing', document_ids: ['doc_a', 'doc_b'] }}, meta);
+  stage.onLiveRunStart({{ id: 'run_u', status: 'processing', document_ids: ['doc_a', 'doc_b'] }}, meta);
+  overlay.onLiveRunStart({{ id: 'run_u', status: 'processing' }});
+
+  // Batch 1: event with direct evidence on doc_a page 2 (establishes open PDF + 1 highlight)
+  const evEvidence = {{
+    event_id: 'ev_1',
+    sequence: 1,
+    run_id: 'run_u',
+    task_id: 't_ev',
+    role: 'retrieval',
+    event_type: 'task_completed',
+    status: 'completed',
+    attempt: 1,
+    will_retry: false,
+    document_id: 'doc_a',
+    evidence_refs: [{{ evidence_id: 'e1', document_id: 'doc_a', page: 2, quote: 'Alpha evidence on page 2' }}],
+  }};
+  const batch1Run = {{
+    id: 'run_u',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: {{
+      status: 'processing',
+      is_finalized: false,
+      targets: [{{ evidence_id: 'e_stale_b', document_id: 'doc_b', page: 9, quote: 'Stale doc B target' }}],
+      events: [{{ event_id: 'ev_legacy_only', sequence: 99, role: 'writer', node: 'writer_node', step: 1, targets: [{{ document_id: 'doc_b', page: 9, quote: 'Legacy trap' }}] }}],
+      motion_events: [evEvidence],
+      running_tasks: [],
+    }},
+  }};
+  await theatre.onLiveRunUpdate(batch1Run, meta);
+  stage.onLiveRunUpdate(batch1Run, meta);
+  overlay.onLiveRunUpdate(batch1Run, {{}});
+  await new Promise(r => setTimeout(r, 15));
+  const sweepsAfterEvidence = sweepCount;
+  const overlayPaintsAfterEv = overlayPaints;
+  const docAfterEvidence = theatre.getDebugState().mountedDocId;
+  const sidecarAfterEv = mod.pickLiveSidecarTarget(batch1Run, null);
+
+  // Batch 2: Same-role parallel tasks + timeout(a1, will_retry=true) + retried(a2) + late timeout(a1, will_retry=false) + attempt=0 skip/cancel
+  const batch2Motion = [
+    evEvidence,
+    {{ event_id: 'ev_2', sequence: 2, run_id: 'run_u', task_id: 't_p2', role: 'retrieval', event_type: 'task_started', status: 'running', attempt: 1, will_retry: false }},
+    {{ event_id: 'ev_3', sequence: 3, run_id: 'run_u', task_id: 't_p1', role: 'retrieval', event_type: 'task_started', status: 'running', attempt: 1, will_retry: false }},
+    {{ event_id: 'ev_4', sequence: 4, run_id: 'run_u', task_id: 't_p1', role: 'retrieval', event_type: 'task_timed_out', status: 'retrying', attempt: 1, will_retry: true }},
+    {{ event_id: 'ev_5', sequence: 5, run_id: 'run_u', task_id: 't_p1', role: 'retrieval', event_type: 'task_retried', status: 'retrying', attempt: 2, will_retry: false }},
+    {{ event_id: 'ev_6', sequence: 6, run_id: 'run_u', task_id: 't_p1', role: 'retrieval', event_type: 'task_timed_out', status: 'timed_out', attempt: 1, will_retry: false }},
+    {{ event_id: 'ev_7', sequence: 7, run_id: 'run_u', task_id: 't_skip', role: 'reader', event_type: 'task_skipped', status: 'skipped', attempt: 0, will_retry: false }},
+    {{ event_id: 'ev_8', sequence: 8, run_id: 'run_u', task_id: 't_canc', role: 'reader', event_type: 'task_cancelled', status: 'cancelled', attempt: 0, will_retry: false }},
+  ];
+  const batch2Run = {{
+    id: 'run_u',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: {{
+      status: 'processing',
+      is_finalized: false,
+      targets: [{{ evidence_id: 'e_stale_b', document_id: 'doc_b', page: 9, quote: 'Stale doc B target' }}],
+      events: [{{ event_id: 'ev_legacy_only', sequence: 99, role: 'writer', node: 'writer_node', step: 2, targets: [{{ document_id: 'doc_b', page: 9, quote: 'Legacy trap' }}] }}],
+      motion_events: batch2Motion,
+      running_tasks: [
+        {{ task_id: 't_p2', role: 'retrieval', status: 'running', attempt: 1 }},
+        {{ task_id: 't_p1', role: 'retrieval', status: 'running', attempt: 2 }},
+      ],
+    }},
+  }};
+
+  const norm2 = mod.normalizeMotionEvents(batch2Run, meta);
+  await theatre.onLiveRunUpdate(batch2Run, meta);
+  stage.onLiveRunUpdate(batch2Run, meta);
+  overlay.onLiveRunUpdate(batch2Run, {{}});
+  await new Promise(r => setTimeout(r, 15));
+
+  const sweepsAfterRetry = sweepCount;
+  const overlayPaintsAfterRetry = overlayPaints;
+  const overlayBarTextOnRetry = domById.pltbActionText.textContent;
+  const docAfterRetry = theatre.getDebugState().mountedDocId;
+  const sidecarOnRetry = mod.pickLiveSidecarTarget(batch2Run, sidecarAfterEv.eventId);
+  const dbgAfterBatch2 = theatre.getDebugState();
+  const stageActiveBatch2 = stage.getDebugState().activeRoles;
+
+  // Poll 1: DB already 'completed', but live_progress NOT finalized yet (race!) -> MUST wait!
+  const racePoll1 = {{
+    ...batch2Run,
+    status: 'completed',
+    final_report: 'Done.',
+  }};
+  const decisionPoll1 = mod.evaluateLivePollCompletion(racePoll1, {{ graceCount: 0, maxGracePolls: 6 }});
+  await theatre.onLiveRunUpdate(racePoll1, meta, {{ awaitingFinalMotion: decisionPoll1.awaitingFinalMotion }});
+  stage.onLiveRunUpdate(racePoll1, meta, {{ awaitingFinalMotion: decisionPoll1.awaitingFinalMotion }});
+  const liveDuringRace = theatre.getDebugState().isLiveStreaming;
+
+  // Poll 2: Consistent terminal batch arrives with task_completed + run_completed -> MUST ingest & turn off all running states!
+  const finalMotion = [
+    ...batch2Motion,
+    {{ event_id: 'ev_9', sequence: 9, run_id: 'run_u', task_id: 't_p2', role: 'retrieval', event_type: 'task_completed', status: 'completed', attempt: 1, will_retry: false }},
+    {{ event_id: 'ev_10', sequence: 10, run_id: 'run_u', task_id: 't_p1', role: 'retrieval', event_type: 'task_completed', status: 'completed', attempt: 2, will_retry: false }},
+    {{ event_id: 'ev_11', sequence: 11, run_id: 'run_u', task_id: null, role: 'writer', event_type: 'run_completed', status: 'completed', attempt: 0, will_retry: false }},
+  ];
+  const racePoll2 = {{
+    id: 'run_u',
+    status: 'completed',
+    final_report: 'Done.',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: {{
+      status: 'completed',
+      is_finalized: true,
+      active_roles: [],
+      running_tasks: [],
+      events: [{{ event_id: 'ev_11', sequence: 11, role: 'writer', event_type: 'run_completed', status: 'completed' }}],
+      motion_events: finalMotion,
+    }},
+  }};
+  const decisionPoll2 = mod.evaluateLivePollCompletion(racePoll2, {{ graceCount: 1, maxGracePolls: 6 }});
+  await theatre.onLiveRunUpdate(racePoll2, meta, {{ awaitingFinalMotion: decisionPoll2.awaitingFinalMotion }});
+  stage.onLiveRunUpdate(racePoll2, meta, {{ awaitingFinalMotion: decisionPoll2.awaitingFinalMotion }});
+  overlay.onLiveRunUpdate(racePoll2, {{ awaitingFinalMotion: decisionPoll2.awaitingFinalMotion }});
+
+  // Capture completed-run assertions BEFORE testing a subsequent cancelled run
+  const dbgFinal = theatre.getDebugState();
+  const stageDbgFinal = stage.getDebugState();
+  const stageActiveNodesAfterDone = stageHost._stage._nodes.filter(
+    n => n.classList.contains('is-active') || n.classList.contains('is-pulsing') || n.classList.contains('is-predicted')
+  ).length;
+  stage.syncActiveNodes([]);
+  const stageActiveAfterEmptyCall = stage.getDebugState().activeRoles;
+
+  // Open InlineLiveMotionStage log drawer -> verify unified MotionEvent timeline (Lần 1, Lần 2, single run_completed, zero Lần 0)
+  stageHost._stage._lt.click();
+  const stageFeedHtml = stageHost._stage._af.innerHTML;
+  const stageFeedDisplay = stageHost._stage._af.style.display;
+
+  // Verify cancelled Theatre run resets prior ingestedEvents, shuts off pulse, clears LIVE STREAM badge, and hides all cursors
+  const cancelRun = {{
+    id: 'run_cancel_ui',
+    status: 'cancelled',
+    document_ids: ['doc_a'],
+    live_progress: {{
+      status: 'cancelled',
+      is_finalized: true,
+      active_roles: [],
+      running_tasks: [],
+      motion_events: [
+        {{ event_id: 'c_1', sequence: 1, run_id: 'run_cancel_ui', task_id: null, role: 'supervisor', event_type: 'run_started', status: 'running', attempt: 0, will_retry: false }},
+        {{ event_id: 'c_2', sequence: 2, run_id: 'run_cancel_ui', task_id: 't_c', role: 'retrieval', event_type: 'task_started', status: 'running', attempt: 1, will_retry: false }},
+        {{ event_id: 'c_3', sequence: 3, run_id: 'run_cancel_ui', task_id: 't_c', role: 'retrieval', event_type: 'task_cancelled', status: 'cancelled', attempt: 1, will_retry: false }},
+        {{ event_id: 'c_4', sequence: 4, run_id: 'run_cancel_ui', task_id: null, role: 'supervisor', event_type: 'run_cancelled', status: 'cancelled', attempt: 0, will_retry: false }},
+      ],
+    }},
+  }};
+  theatre.onLiveRunStart({{ id: 'run_cancel_ui', status: 'processing', document_ids: ['doc_a'] }}, meta);
+  await theatre.onLiveRunUpdate(cancelRun, meta);
+  const cancelTheatreIds = theatre.getDebugState().ingestedEvents.map(e => e.event_id);
+  const cancelBannerHtml = domById.theatreWaitingBanner.innerHTML;
+  const cancelMetaHtml = domById.theatreManuscriptMeta.innerHTML;
+  const cancelStageDotRunning = domById.theatreStageDot.classList.contains('running');
+  const cancelVisibleCursors = domById.theatrePdfStack.children
+    .flatMap(ch => ch.children || [])
+    .filter(c => c.dataset && c.dataset.agent && !c.classList.contains('is-hidden')).length;
+  stage.onLiveRunUpdate(cancelRun, meta);
+  const cancelStageFeedHtml = stageHost._stage._af.innerHTML;
+
+  const decisionImmediate = mod.evaluateLivePollCompletion({{ id: 'r_imm', status: 'completed', live_progress: null }}, {{ graceCount: 0, maxGracePolls: 6 }});
+  const decisionGraceTimeout = mod.evaluateLivePollCompletion(racePoll1, {{ graceCount: 6, maxGracePolls: 6 }});
+
+  console.log(JSON.stringify({{
+    normIds: norm2.map(e => e.event_id),
+    theatreIdsBatch2: dbgAfterBatch2.ingestedEvents.map(e => e.event_id),
+    normSeqs: norm2.map(e => e.sequence),
+    theatreSeqsBatch2: dbgAfterBatch2.ingestedEvents.map(e => e.sequence),
+    feedRowsBatch2: dbgAfterBatch2.liveFeedItems.map(f => ({{
+      rowKey: f.rowKey, attemptLabel: f.attemptLabel, statusLabel: f.statusLabel, detail: f.detail,
+    }})),
+    sweepsAfterEvidence,
+    sweepsAfterRetry,
+    overlayPaintsAfterEv,
+    overlayPaintsAfterRetry,
+    overlayBarTextOnRetry,
+    docAfterEvidence,
+    docAfterRetry,
+    sidecarOnRetry,
+    stageActiveBatch2,
+    decisionPoll1,
+    liveDuringRace,
+    decisionPoll2,
+    stageFeedDisplay,
+    stageFeedHtml,
+    cancelBannerHtml,
+    cancelMetaHtml,
+    cancelStageDotRunning,
+    cancelVisibleCursors,
+    cancelStageFeedHtml,
+    cancelTheatreIds,
+    finalTheatreIds: dbgFinal.ingestedEvents.map(e => e.event_id),
+    finalTheatreSeqs: dbgFinal.ingestedEvents.map(e => e.sequence),
+    finalLiveStreaming: dbgFinal.isLiveStreaming,
+    finalTheatreActiveRoles: dbgFinal.activeRoles,
+    finalStageActiveRoles: stageDbgFinal.activeRoles,
+    stageActiveNodesAfterDone,
+    stageActiveAfterEmptyCall,
+    decisionImmediate,
+    decisionGraceTimeout,
+  }}));
+  process.exit(0);
+}})();
+""")
+    # 1. Theatre and MotionEventNormalizer receive IDENTICAL stream (same IDs and sequences)
+    assert data["theatreIdsBatch2"] == data["normIds"]
+    assert data["theatreSeqsBatch2"] == data["normSeqs"] == [1, 2, 3, 4, 5, 6, 7, 8]
+
+    # 2. Separate rows for attempt 1 vs attempt 2; attempt 1 updated in place on late timeout; attempt=0 shows no "Lần 0"
+    rows = {r["rowKey"]: r for r in data["feedRowsBatch2"]}
+    assert "task:t_p1:a1" in rows and "task:t_p1:a2" in rows
+    assert rows["task:t_p1:a1"]["attemptLabel"] == "Lần 1"
+    assert rows["task:t_p1:a2"]["attemptLabel"] == "Lần 2"
+    assert rows["task:t_p1:a1"]["statusLabel"] == "Hết thời gian"
+    assert rows["task:t_p1:a2"]["statusLabel"] == "Đang chạy"
+    assert rows["task:t_skip:a0"]["statusLabel"] == "Đã bỏ qua"
+    assert rows["task:t_canc:a0"]["statusLabel"] == "Đã hủy trước khi chạy"
+    assert all("Lần 0" not in (r["attemptLabel"] + " " + r["detail"]) for r in data["feedRowsBatch2"])
+
+    # 3. Lifecycle/retry events do NOT steal stale lp.targets or switch the open PDF
+    assert data["sweepsAfterEvidence"] >= 1
+    assert data["sweepsAfterRetry"] == data["sweepsAfterEvidence"]
+    assert data["overlayPaintsAfterEv"] == 1
+    assert data["overlayPaintsAfterRetry"] == 1
+    assert data["docAfterEvidence"] == "doc_a"
+    assert data["docAfterRetry"] == "doc_a"
+    assert data["sidecarOnRetry"] is None
+    assert data["stageActiveBatch2"] == ["retrieval"]
+
+    # 4. Terminal polling race: Poll 1 waits with true DB status untouched; Poll 2 stops and shuts off ALL running states
+    assert data["decisionPoll1"]["isTerminal"] is True
+    assert data["decisionPoll1"]["awaitingFinalMotion"] is True
+    assert data["decisionPoll1"]["shouldStopPolling"] is False
+    assert data["liveDuringRace"] is True
+
+    assert data["decisionPoll2"]["shouldStopPolling"] is True
+    assert data["decisionPoll2"]["isConsistentTerminal"] is True
+    assert data["finalTheatreIds"] == [f"ev_{i}" for i in range(1, 12)]
+    assert data["finalTheatreSeqs"] == list(range(1, 12))
+    assert data["finalLiveStreaming"] is False
+    assert data["finalTheatreActiveRoles"] == []
+    assert data["finalStageActiveRoles"] == []
+    assert data["stageActiveNodesAfterDone"] == 0
+    assert data["stageActiveAfterEmptyCall"] == []
+
+    # 5. Immediate-terminal no-motion run stops immediately; grace cap stops cleanly with timelineIncomplete
+    assert data["decisionImmediate"]["shouldStopPolling"] is True
+    assert data["decisionImmediate"]["hasMotionStream"] is False
+    assert data["decisionGraceTimeout"]["shouldStopPolling"] is True
+    assert data["decisionGraceTimeout"]["timedOutAwaitingFinalMotion"] is True
+
+    # 6. InlineLiveMotionStage unified log drawer & AgentTheatre cancelled cleanup
+    assert data["stageFeedDisplay"] == "flex"
+    assert "Lần 1" in data["stageFeedHtml"] and "Lần 2" in data["stageFeedHtml"]
+    assert "Lần 0" not in data["stageFeedHtml"]
+    assert data["stageFeedHtml"].count("Hoàn tất phiên nghiên cứu") == 1
+
+    assert "theatre-live-pulse" not in data["cancelBannerHtml"]
+    assert "LIVE STREAM" not in data["cancelMetaHtml"]
+    assert "Đã hủy" in data["cancelMetaHtml"]
+    assert data["cancelStageDotRunning"] is False
+    assert data["cancelVisibleCursors"] == 0
+    assert data["cancelTheatreIds"] == ["c_1", "c_2", "c_3", "c_4"]
+    assert data["cancelStageFeedHtml"].count("Đã hủy phiên nghiên cứu") == 1

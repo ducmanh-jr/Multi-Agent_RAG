@@ -2274,11 +2274,24 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function appendTimelineIncompleteNotice(messageCard) {
+    if (!messageCard) return;
+    const container = messageCard.querySelector(".agent-response-container");
+    if (!container || container.querySelector(".timeline-incomplete-notice")) return;
+    const note = document.createElement("div");
+    note.className = "timeline-incomplete-notice";
+    note.style.cssText = "margin-top:8px;padding:8px 12px;border-radius:8px;background:#fffbeb;border-left:3px solid #f59e0b;font-size:12px;color:#92400e;";
+    note.textContent = "Kết quả đã hoàn tất theo hệ thống, nhưng dòng thời gian diễn hoạt chưa nhận đủ sự kiện cuối.";
+    container.appendChild(note);
+  }
+
   // ==================== 5. POLLING STATUS ====================
   function pollRunStatus(runId, messageCard, query, startTime, timerInterval) {
     const maxPolls = 900;
     let polls = 0;
     let consecutiveErrors = 0;
+    let terminalGracePolls = 0;
+    let lastSidecarCursor = null;
     let isStopped = false;
 
     clearActivePolling();
@@ -2293,53 +2306,81 @@ document.addEventListener("DOMContentLoaded", () => {
         const data = await res.json();
         consecutiveErrors = 0;
 
-        updateThinkingTraces(messageCard, data, startTime);
+        const motionApi = window.ResearchDeskMotion || {};
+        const pollDecision = typeof motionApi.evaluateLivePollCompletion === "function"
+          ? motionApi.evaluateLivePollCompletion(data, { graceCount: terminalGracePolls, maxGracePolls: 6 })
+          : (() => {
+              const st = String(data?.status || "").toLowerCase();
+              const isTerm = st === "completed" || st === "failed" || st === "cancelled";
+              return {
+                isTerminal: isTerm,
+                hasMotionStream: Boolean(data?.live_progress),
+                isConsistentTerminal: isTerm,
+                awaitingFinalMotion: false,
+                timedOutAwaitingFinalMotion: false,
+                shouldStopPolling: isTerm,
+              };
+            })();
+        const liveOpts = {
+          awaitingFinalMotion: Boolean(pollDecision.awaitingFinalMotion),
+          timelineIncomplete: Boolean(pollDecision.timedOutAwaitingFinalMotion),
+        };
+
+        if (!pollDecision.shouldStopPolling) {
+          updateThinkingTraces(messageCard, data, startTime);
+        }
         const pollMeta = buildMotionSessionMeta(null, data);
         const liveInlineStage = ensureInlineLiveStage(messageCard);
         if (liveInlineStage) {
-          liveInlineStage.onLiveRunUpdate(data, pollMeta);
+          liveInlineStage.onLiveRunUpdate(data, pollMeta, liveOpts);
         }
         if (agentMotionStudio) {
-          agentMotionStudio.onLiveRunUpdate(data, pollMeta);
+          agentMotionStudio.onLiveRunUpdate(data, pollMeta, liveOpts);
         }
-        if (agentTheatre && typeof agentTheatre.onLiveRunUpdate === "function" && data.status !== "completed" && data.status !== "failed" && data.status !== "cancelled") {
-          agentTheatre.onLiveRunUpdate(data, pollMeta);
+        if (agentTheatre && typeof agentTheatre.onLiveRunUpdate === "function" && !pollDecision.shouldStopPolling) {
+          agentTheatre.onLiveRunUpdate(data, pollMeta, liveOpts);
         }
         if (pdfAgentOverlay) {
-          // Ensure Auto-Scout or Multi-Document live targets automatically open/switch the right sidecar PDF!
-          const lp = data.live_progress;
-          const liveTargets = Array.isArray(lp?.events) && lp.events.length
-            ? (lp.events[lp.events.length - 1]?.targets || lp.targets || [])
-            : (lp?.targets || []);
-          // Prefer a live target matching an explicit doc ref (group by document so multi-PDF steps stay aligned)
-          const liveTarget = Array.isArray(liveTargets) && liveTargets.length
-            ? (liveTargets.find(t => t && (t.catalog_id || t.document_id || t.doc_id)) || liveTargets[0])
-            : null;
-          const desiredDocRef = liveTarget?.catalog_id || liveTarget?.document_id || liveTarget?.doc_id || lp?.documents?.[0]?.id || null;
-          if (desiredDocRef && data.status !== "completed" && data.status !== "failed" && data.status !== "cancelled") {
-            const resolvedLiveDoc = resolveTargetDocument(desiredDocRef);
-            if (resolvedLiveDoc && resolvedLiveDoc.id) {
-              const desiredUrl = `/api/documents/${encodeURIComponent(resolvedLiveDoc.id)}/file`;
-              if (currentPdfUrl !== desiredUrl && !window._rdLiveSwitchingUrl) {
-                window._rdLiveSwitchingUrl = desiredUrl;
-                try {
-                  await viewDocumentInSidecar(resolvedLiveDoc.id, {
-                    preserveTab: false,
-                    openIfCollapsed: true,
-                    pageNo: liveTarget?.page || 1,
-                  });
-                } catch (_) {} finally {
-                  if (window._rdLiveSwitchingUrl === desiredUrl) window._rdLiveSwitchingUrl = null;
+          // Ensure Auto-Scout or Multi-Document live targets automatically open/switch the right sidecar PDF
+          // ONLY when a new event carries direct evidence targets (never yank PDF on retry/timeout events).
+          if (!pollDecision.shouldStopPolling) {
+            const lp = data.live_progress;
+            const picked = typeof motionApi.pickLiveSidecarTarget === "function"
+              ? motionApi.pickLiveSidecarTarget(data, lastSidecarCursor)
+              : null;
+            if (picked?.eventId) {
+              lastSidecarCursor = { eventId: picked.eventId, sequence: picked.sequence };
+            }
+            const desiredDocRef = picked?.docRef || (!currentPdfUrl ? (lp?.documents?.[0]?.id || null) : null);
+            if (desiredDocRef) {
+              const resolvedLiveDoc = resolveTargetDocument(desiredDocRef);
+              if (resolvedLiveDoc && resolvedLiveDoc.id) {
+                const desiredUrl = `/api/documents/${encodeURIComponent(resolvedLiveDoc.id)}/file`;
+                if (currentPdfUrl !== desiredUrl && !window._rdLiveSwitchingUrl) {
+                  window._rdLiveSwitchingUrl = desiredUrl;
+                  try {
+                    await viewDocumentInSidecar(resolvedLiveDoc.id, {
+                      preserveTab: false,
+                      openIfCollapsed: true,
+                      pageNo: picked?.page || 1,
+                    });
+                  } catch (_) {} finally {
+                    if (window._rdLiveSwitchingUrl === desiredUrl) window._rdLiveSwitchingUrl = null;
+                  }
                 }
               }
             }
           }
           pdfAgentOverlay.onLiveRunUpdate(data, {
             ensurePageRendered: (p) => ensurePdfPageRendered(p, pdfRenderJobCounter),
+            ...liveOpts,
           });
         }
 
-        if (data.status === "completed") {
+        if (pollDecision.awaitingFinalMotion) {
+          terminalGracePolls += 1;
+          setButtonState("running");
+        } else if (pollDecision.shouldStopPolling && data.status === "completed") {
           isStopped = true;
           if (timerInterval) clearInterval(timerInterval);
           clearActiveTimer();
@@ -2353,17 +2394,20 @@ document.addEventListener("DOMContentLoaded", () => {
           if (state.activeSessionId) invalidateSessionCache(state.activeSessionId);
           if (agentTheatre) {
             if (typeof agentTheatre.onLiveRunUpdate === "function") {
-              agentTheatre.onLiveRunUpdate(data, buildMotionSessionMeta(null, data));
+              agentTheatre.onLiveRunUpdate(data, buildMotionSessionMeta(null, data), liveOpts);
             } else {
               agentTheatre.openRun(data, buildMotionSessionMeta(null, data));
             }
           }
           renderFinalAnswer(messageCard, data, query, finalElapsed, { animateReveal: true });
+          if (pollDecision.timedOutAwaitingFinalMotion) {
+            appendTimelineIncompleteNotice(messageCard);
+          }
           await loadChatHistory();
           updateGeminiUsageBadge();
           setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
           return;
-        } else if (data.status === "failed" || data.status === "cancelled") {
+        } else if (pollDecision.shouldStopPolling && (data.status === "failed" || data.status === "cancelled")) {
           isStopped = true;
           if (timerInterval) clearInterval(timerInterval);
           clearActiveTimer();
@@ -2371,12 +2415,15 @@ document.addEventListener("DOMContentLoaded", () => {
           activeMessageCard = null;
           updateThinkingTraces(messageCard, data, startTime, true);
           if (agentTheatre && typeof agentTheatre.onLiveRunUpdate === "function") {
-            agentTheatre.onLiveRunUpdate(data, pollMeta);
+            agentTheatre.onLiveRunUpdate(data, pollMeta, liveOpts);
           }
-          const errMsg = data.status === "cancelled"
+          const baseErrMsg = data.status === "cancelled"
             ? "Đã dừng quá trình thực thi theo yêu cầu người dùng."
             : (data.error || "Quá trình nghiên cứu và đối soát tài liệu thất bại.");
-          updateAgentSkeletonError(messageCard, errMsg);
+          const errMsg = pollDecision.timedOutAwaitingFinalMotion
+            ? `${baseErrMsg} (Timeline chưa nhận đủ sự kiện cuối.)`
+            : baseErrMsg;
+          updateAgentSkeletonError(messageCard, errMsg, data.status === "cancelled");
           await loadChatHistory();
           updateGeminiUsageBadge();
           setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
@@ -2420,7 +2467,9 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       if (!isStopped) {
-        const delay = consecutiveErrors > 0 ? Math.min(1000 * Math.pow(1.5, consecutiveErrors), 5000) : 450;
+        const delay = consecutiveErrors > 0
+          ? Math.min(1000 * Math.pow(1.5, consecutiveErrors), 5000)
+          : (terminalGracePolls > 0 ? 150 : 450);
         activePollTimeout = setTimeout(pollStep, delay);
       }
     }
@@ -2674,7 +2723,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     const rawTraces = data?.reasoning_trace ?? data?.data?.handoffs ?? [];
     const traces = Array.isArray(rawTraces) ? rawTraces : [];
-    const runIsDone = isCompleted || (data && (data.status === "completed" || data.status === "failed"));
+    const runIsDone = isCompleted || (data && (data.status === "completed" || data.status === "failed" || data.status === "cancelled"));
     const now = performance.now();
     const baseStart = startTime || messageCard._startTime || now;
     if (!messageCard._startTime && startTime) {

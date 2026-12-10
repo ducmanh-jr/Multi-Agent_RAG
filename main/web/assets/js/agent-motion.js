@@ -617,6 +617,24 @@
     return pool;
   }
 
+  const TASK_LIFECYCLE_TYPES = new Set([
+    "task_created",
+    "task_started",
+    "task_retried",
+    "task_completed",
+    "task_failed",
+    "task_timed_out",
+    "task_cancelled",
+    "task_skipped",
+  ]);
+
+  const RUN_LIFECYCLE_TYPES = new Set([
+    "run_started",
+    "run_completed",
+    "run_failed",
+    "run_cancelled",
+  ]);
+
   function normalizeMotionEvents(runData, sessionMeta = {}) {
     if (!runData || typeof runData !== "object") return [];
     const runId = runData.id || runData.run_id || null;
@@ -642,14 +660,21 @@
     const explicitMotion = Array.isArray(runData.motion_events) ? runData.motion_events : [];
     const isLive = runData.status === "processing" || runData.status === "queued" || runData.status === "pending";
 
-    // Merge canonical `motion_events` (from TaskScheduler / AgentTaskExecutor) with live/trace events,
+    const lpEventById = new Map();
+    for (const le of lpEvents) {
+      if (le && typeof le === "object" && le.event_id) {
+        lpEventById.set(String(le.event_id), le);
+      }
+    }
+
+    // Use canonical `motion_events` as the single primary stream (enriching matched event_id metadata from `events`),
     // deduplicating strictly by `event_id` and ordering deterministically by `sequence`.
     let sourceEvents = [];
     if (explicitMotion.length > 0) {
       sourceEvents = explicitMotion;
     } else if (lpMotion.length > 0) {
       sourceEvents = lpMotion;
-    } else if (isLive && lpEvents.length > 0) {
+    } else if ((isLive || rawTraces.length === 0) && lpEvents.length > 0) {
       sourceEvents = lpEvents;
     } else {
       sourceEvents = rawTraces;
@@ -657,21 +682,34 @@
 
     sourceEvents.forEach((ev, idx) => {
       if (!ev || typeof ev !== "object") return;
-      const rawAction = String(ev.event_type || ev.action || ev.node || "").trim();
+      const linkedLp = ev.event_id ? lpEventById.get(String(ev.event_id)) : null;
+      const mergedEv = linkedLp ? { ...linkedLp, ...ev } : ev;
+      const rawAction = String(
+        mergedEv.event_type ||
+        mergedEv.action ||
+        mergedEv.node ||
+        (mergedEv.role && (mergedEv.event_id || mergedEv.sequence !== undefined) ? "node_completed" : "")
+      ).trim();
       const lowAction = rawAction.toLowerCase();
       if (!rawAction || IGNORED_TELEMETRY_ACTIONS.has(lowAction)) return;
-      const p2p = normalizeP2PEvent(ev) || (ev.handoff && typeof ev.handoff === "object" ? ev.handoff : null);
-      const role = p2p?.sender || normalizeRoleKey(ev.role || ev.agent || ev.node || rawAction) || "supervisor";
-      const seq = Number.isInteger(ev.sequence) ? ev.sequence : (Number.isInteger(ev.step) ? ev.step : idx + 1);
-      const eventId = String(ev.event_id || `evt_${String(seq).padStart(4, "0")}_${lowAction}`);
+      const p2p = normalizeP2PEvent(mergedEv) || (mergedEv.handoff && typeof mergedEv.handoff === "object" ? mergedEv.handoff : null);
+      const role = p2p?.sender || normalizeRoleKey(mergedEv.role || mergedEv.agent || mergedEv.node || rawAction) || "supervisor";
+      const seq = Number.isInteger(mergedEv.sequence) ? mergedEv.sequence : (Number.isInteger(mergedEv.step) ? mergedEv.step : idx + 1);
+      const eventId = String(mergedEv.event_id || `evt_${String(seq).padStart(4, "0")}_${lowAction}`);
       if (outById.has(eventId)) return;
 
+      const inferredEventType = String(
+        mergedEv.event_type ||
+        (p2p?.isP2P ? "peer_handoff" : (p2p ? "agent_handoff" : (role === "fact_checker" ? "claim_verified" : "node_completed")))
+      ).toLowerCase();
+      const isLifecycleType = TASK_LIFECYCLE_TYPES.has(inferredEventType) || RUN_LIFECYCLE_TYPES.has(inferredEventType);
+
       const refs = [];
-      const snapTargets = Array.isArray(ev.evidence_refs) && ev.evidence_refs.length
-        ? ev.evidence_refs
-        : (Array.isArray(ev.targets) && ev.targets.length
-            ? ev.targets
-            : (Array.isArray(ev.live_pdf_snapshot?.targets) ? ev.live_pdf_snapshot.targets : []));
+      const snapTargets = Array.isArray(mergedEv.evidence_refs) && mergedEv.evidence_refs.length
+        ? mergedEv.evidence_refs
+        : (Array.isArray(mergedEv.targets) && mergedEv.targets.length
+            ? mergedEv.targets
+            : (Array.isArray(mergedEv.live_pdf_snapshot?.targets) ? mergedEv.live_pdf_snapshot.targets : []));
       for (const t of snapTargets) {
         if (!t || typeof t !== "object") continue;
         const p = parseInt(t.page ?? t.page_no, 10);
@@ -691,8 +729,8 @@
       }
       if (refs.length === 0) {
         const idList = [
-          ...(Array.isArray(ev.evidence_ids) ? ev.evidence_ids : []),
-          ...(Array.isArray(ev.live_pdf_snapshot?.evidence_ids) ? ev.live_pdf_snapshot.evidence_ids : []),
+          ...(Array.isArray(mergedEv.evidence_ids) ? mergedEv.evidence_ids : []),
+          ...(Array.isArray(mergedEv.live_pdf_snapshot?.evidence_ids) ? mergedEv.live_pdf_snapshot.evidence_ids : []),
         ];
         for (const eid of idList) {
           const hit = poolById.get(String(eid));
@@ -714,8 +752,8 @@
       }
       if (refs.length === 0) {
         const unitList = [
-          ...(Array.isArray(ev.source_unit_ids) ? ev.source_unit_ids : []),
-          ...(Array.isArray(ev.live_pdf_snapshot?.source_unit_ids) ? ev.live_pdf_snapshot.source_unit_ids : []),
+          ...(Array.isArray(mergedEv.source_unit_ids) ? mergedEv.source_unit_ids : []),
+          ...(Array.isArray(mergedEv.live_pdf_snapshot?.source_unit_ids) ? mergedEv.live_pdf_snapshot.source_unit_ids : []),
         ];
         for (const uid of unitList) {
           const hit = poolByUnitId.get(String(uid));
@@ -735,9 +773,9 @@
           }
         }
       }
-      if (refs.length === 0 && (ev.page_no || ev.page)) {
-        const ep = parseInt(ev.page_no ?? ev.page, 10);
-        const edk = canonicalMotionDocKey(ev);
+      if (!isLifecycleType && refs.length === 0 && (mergedEv.page_no || mergedEv.page)) {
+        const ep = parseInt(mergedEv.page_no ?? mergedEv.page, 10);
+        const edk = canonicalMotionDocKey(mergedEv);
         const hit = (Number.isSafeInteger(ep) && ep >= 1)
           ? (poolByDocPage.get(`${edk || "unknown"}:${ep}`) || (distinctDocKeys.size <= 1 ? poolByDocPage.get(`${Array.from(distinctDocKeys)[0] || "unknown"}:${ep}`) : null))
           : null;
@@ -757,56 +795,82 @@
         }
       }
 
-      const rawDurMs = Number.isFinite(Number(ev.duration_ms)) && ev.duration_ms !== null
-        ? Math.max(0, Math.round(Number(ev.duration_ms)))
-        : (Number.isFinite(Number(ev.duration_sec)) && Number(ev.duration_sec) > 0
-            ? Math.round(Number(ev.duration_sec) * 1000)
+      const rawDurMs = Number.isFinite(Number(mergedEv.duration_ms)) && mergedEv.duration_ms !== null
+        ? Math.max(0, Math.round(Number(mergedEv.duration_ms)))
+        : (Number.isFinite(Number(mergedEv.duration_sec)) && Number(mergedEv.duration_sec) > 0
+            ? Math.round(Number(mergedEv.duration_sec) * 1000)
             : null);
 
-      const inferredEventType = String(
-        ev.event_type ||
-        (p2p?.isP2P ? "peer_handoff" : (p2p ? "agent_handoff" : (role === "fact_checker" ? "claim_verified" : "node_completed")))
-      ).toLowerCase();
       const inferredStatus = String(
-        ev.status ||
-        (inferredEventType === "task_created" ? "queued"
-          : (inferredEventType === "task_started" ? "running"
-            : (inferredEventType === "task_retried" ? "retrying"
-              : (inferredEventType === "task_failed" ? "failed"
-                : (inferredEventType === "task_timed_out" ? "timed_out"
-                  : (inferredEventType === "task_cancelled" ? "cancelled"
-                    : (inferredEventType === "task_skipped" ? "skipped"
-                      : (runData.status === "failed" ? "failed" : (runData.status === "cancelled" ? "cancelled" : "completed")))))))))
+        mergedEv.status ||
+        (inferredEventType === "run_started" ? "running"
+          : (inferredEventType === "run_completed" ? "completed"
+            : (inferredEventType === "run_failed" ? "failed"
+              : (inferredEventType === "run_cancelled" ? "cancelled"
+                : (inferredEventType === "task_created" ? "queued"
+                  : (inferredEventType === "task_started" ? "running"
+                    : (inferredEventType === "task_retried" ? "retrying"
+                      : (inferredEventType === "task_failed" ? "failed"
+                        : (inferredEventType === "task_timed_out" ? "timed_out"
+                          : (inferredEventType === "task_cancelled" ? "cancelled"
+                            : (inferredEventType === "task_skipped" ? "skipped"
+                              : (runData.status === "failed" ? "failed" : (runData.status === "cancelled" ? "cancelled" : "completed")))))))))))))
       ).toLowerCase();
+
+      let resolvedAttempt = 1;
+      if (Number.isInteger(mergedEv.attempt)) {
+        resolvedAttempt = mergedEv.attempt;
+      } else if (
+        inferredEventType === "task_created" ||
+        inferredEventType === "task_skipped" ||
+        RUN_LIFECYCLE_TYPES.has(inferredEventType)
+      ) {
+        resolvedAttempt = 0;
+      }
+
+      const explicitPages = Array.isArray(mergedEv.pages) && mergedEv.pages.length
+        ? mergedEv.pages.map(p => parseInt(p, 10)).filter(p => Number.isSafeInteger(p) && p >= 1)
+        : refs.map(r => r.page);
 
       outById.set(eventId, {
         event_id: eventId,
         sequence: seq,
-        run_id: ev.run_id || runId,
-        task_id: ev.task_id ? String(ev.task_id) : null,
-        parent_task_id: ev.parent_task_id ? String(ev.parent_task_id) : null,
+        run_id: mergedEv.run_id || runId,
+        task_id: mergedEv.task_id ? String(mergedEv.task_id) : null,
+        parent_task_id: mergedEv.parent_task_id ? String(mergedEv.parent_task_id) : null,
         role,
         event_type: inferredEventType,
         action: rawAction,
-        title: ev.detail || humanizeActionTitle(rawAction, ev),
+        node: mergedEv.node ? String(mergedEv.node) : null,
+        step: Number.isInteger(mergedEv.step) ? mergedEv.step : null,
+        title: mergedEv.detail || humanizeActionTitle(rawAction, mergedEv),
+        detail: mergedEv.detail ? String(mergedEv.detail) : "",
         status: inferredStatus,
-        activity_source: String(ev.activity_source || (inferredStatus === "queued" ? "queued" : "actual")),
-        next_activity_source: ev.next_activity_source ? String(ev.next_activity_source) : null,
-        attempt: Number.isInteger(ev.attempt) ? ev.attempt : 1,
-        document_id: refs[0]?.document_id || ev.catalog_id || ev.document_id || ev.doc_id || null,
-        document_name: refs[0]?.doc_name || ev.doc_name || null,
+        will_retry: Boolean(mergedEv.will_retry),
+        activity_source: String(mergedEv.activity_source || (inferredStatus === "queued" ? "queued" : "actual")),
+        next_activity_source: mergedEv.next_activity_source ? String(mergedEv.next_activity_source) : null,
+        next_active_roles: Array.isArray(mergedEv.next_active_roles) ? mergedEv.next_active_roles.slice() : [],
+        dispatched_tasks: Array.isArray(mergedEv.dispatched_tasks) ? mergedEv.dispatched_tasks.slice() : [],
+        attempt: resolvedAttempt,
+        document_id: refs[0]?.document_id || mergedEv.catalog_id || mergedEv.document_id || mergedEv.doc_id || null,
+        document_name: refs[0]?.doc_name || mergedEv.doc_name || null,
+        pages: explicitPages,
         evidence_refs: refs,
-        claim_verifications: Array.isArray(ev.claim_verifications)
-          ? ev.claim_verifications
-          : (Array.isArray(ev.live_pdf_snapshot?.claim_verifications) ? ev.live_pdf_snapshot.claim_verifications : []),
-        started_at: ev.started_at || null,
-        finished_at: ev.finished_at || null,
+        has_direct_evidence: refs.length > 0,
+        verified_evidence_ids: Array.isArray(mergedEv.verified_evidence_ids) ? mergedEv.verified_evidence_ids.map(String) : [],
+        rejected_evidence_ids: Array.isArray(mergedEv.rejected_evidence_ids) ? mergedEv.rejected_evidence_ids.map(String) : [],
+        claim_verifications: Array.isArray(mergedEv.claim_verifications)
+          ? mergedEv.claim_verifications
+          : (Array.isArray(mergedEv.live_pdf_snapshot?.claim_verifications) ? mergedEv.live_pdf_snapshot.claim_verifications : []),
+        stats: mergedEv.stats && typeof mergedEv.stats === "object" ? { ...mergedEv.stats } : null,
+        started_at: mergedEv.started_at || null,
+        finished_at: mergedEv.finished_at || null,
         duration_ms: rawDurMs,
-        duration_sec: rawDurMs !== null ? Number((rawDurMs / 1000).toFixed(3)) : Number(ev.duration_sec || 0),
+        duration_sec: rawDurMs !== null ? Number((rawDurMs / 1000).toFixed(3)) : Number(mergedEv.duration_sec || 0),
         handoff: p2p,
-        round_index: Number.isInteger(ev.round_index) ? ev.round_index : 0,
-        error: ev.error ? String(ev.error) : null,
-        timestamp: ev.timestamp || null,
+        round_index: Number.isInteger(mergedEv.round_index) ? mergedEv.round_index : 0,
+        error: mergedEv.error ? String(mergedEv.error) : null,
+        timestamp: mergedEv.timestamp || null,
         _orderHint: idx,
       });
     });
@@ -814,6 +878,598 @@
     const sorted = Array.from(outById.values()).sort((a, b) => (a.sequence - b.sequence) || (a._orderHint - b._orderHint));
     sorted.forEach(item => { delete item._orderHint; });
     return sorted;
+  }
+
+  function deriveMotionEventPresentation(ev) {
+    const evType = String(ev?.event_type || ev?.action || "node_completed").toLowerCase();
+    const tid = ev?.task_id ? String(ev.task_id) : "";
+    const att = Number.isInteger(ev?.attempt) ? ev.attempt : 1;
+    const willRetry = Boolean(ev?.will_retry);
+    const roleKey = normalizeRoleKey(ev?.role || ev?.node || evType) || "supervisor";
+    const roleLabel = (AGENT_PROFILES[roleKey] || AGENT_PROFILES.supervisor).label;
+    const objNote = ev?.detail ? String(ev.detail).trim() : "";
+    const isTaskLifecycle = TASK_LIFECYCLE_TYPES.has(evType);
+    const isRunLifecycle = RUN_LIFECYCLE_TYPES.has(evType);
+    const hasDirectEvidence = Boolean(ev?.has_direct_evidence || (Array.isArray(ev?.evidence_refs) && ev.evidence_refs.length > 0));
+
+    if (evType === "task_created") {
+      return {
+        rowKey: tid ? `task:${tid}:a0` : `ev:${ev?.event_id}`,
+        phase: "queued",
+        attempt: 0,
+        attemptLabel: "",
+        statusLabel: "Đang chờ",
+        detailText: objNote ? `Đang chờ • ${objNote}` : `${roleLabel}: Đang chờ`,
+        isTaskLifecycle: true,
+        isRunLifecycle: false,
+        hasDirectEvidence,
+      };
+    }
+    if (evType === "task_started") {
+      const safeAtt = Math.max(1, att);
+      const attemptLabel = `Lần ${safeAtt}`;
+      return {
+        rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+        phase: "running",
+        attempt: safeAtt,
+        attemptLabel,
+        statusLabel: "Đang chạy",
+        detailText: `${attemptLabel} — Đang chạy${objNote ? ` • ${objNote}` : ""}`,
+        isTaskLifecycle: true,
+        isRunLifecycle: false,
+        hasDirectEvidence,
+      };
+    }
+    if (evType === "task_retried") {
+      const safeAtt = Math.max(2, att);
+      const attemptLabel = `Lần ${safeAtt}`;
+      return {
+        rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+        phase: "running",
+        attempt: safeAtt,
+        attemptLabel,
+        statusLabel: "Đang chạy",
+        detailText: `${attemptLabel} — Đang chạy${objNote ? ` • ${objNote}` : ""}`,
+        isTaskLifecycle: true,
+        isRunLifecycle: false,
+        hasDirectEvidence,
+      };
+    }
+    if (evType === "task_timed_out") {
+      const safeAtt = att >= 1 ? att : 1;
+      const attemptLabel = att >= 1 ? `Lần ${att}` : "";
+      if (willRetry) {
+        return {
+          rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+          phase: "waiting_retry",
+          attempt: att,
+          attemptLabel,
+          statusLabel: "Hết thời gian • Đang chờ thử lại",
+          detailText: `${attemptLabel ? `${attemptLabel} — ` : ""}Hết thời gian. Task đang chờ thử lại`,
+          isTaskLifecycle: true,
+          isRunLifecycle: false,
+          hasDirectEvidence,
+        };
+      }
+      return {
+        rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+        phase: "timed_out",
+        attempt: att,
+        attemptLabel,
+        statusLabel: "Hết thời gian",
+        detailText: `${attemptLabel ? `${attemptLabel} — ` : ""}Hết thời gian`,
+        isTaskLifecycle: true,
+        isRunLifecycle: false,
+        hasDirectEvidence,
+      };
+    }
+    if (evType === "task_failed") {
+      const safeAtt = att >= 1 ? att : 1;
+      const attemptLabel = att >= 1 ? `Lần ${att}` : "";
+      if (willRetry) {
+        return {
+          rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+          phase: "waiting_retry",
+          attempt: att,
+          attemptLabel,
+          statusLabel: "Lỗi • Đang chờ thử lại",
+          detailText: `${attemptLabel ? `${attemptLabel} — ` : ""}Lỗi. Task đang chờ thử lại`,
+          isTaskLifecycle: true,
+          isRunLifecycle: false,
+          hasDirectEvidence,
+        };
+      }
+      return {
+        rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+        phase: "failed",
+        attempt: att,
+        attemptLabel,
+        statusLabel: "Thất bại",
+        detailText: `${attemptLabel ? `${attemptLabel} — ` : ""}Thất bại${ev?.error ? `: ${ev.error}` : ""}`,
+        isTaskLifecycle: true,
+        isRunLifecycle: false,
+        hasDirectEvidence,
+      };
+    }
+    if (evType === "task_completed") {
+      const safeAtt = Math.max(1, att);
+      const attemptLabel = `Lần ${safeAtt}`;
+      return {
+        rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+        phase: "completed",
+        attempt: safeAtt,
+        attemptLabel,
+        statusLabel: "Hoàn thành",
+        detailText: `${attemptLabel} — Hoàn thành${objNote ? ` • ${objNote}` : ""}`,
+        isTaskLifecycle: true,
+        isRunLifecycle: false,
+        hasDirectEvidence,
+      };
+    }
+    if (evType === "task_skipped") {
+      return {
+        rowKey: tid ? `task:${tid}:a0` : `ev:${ev?.event_id}`,
+        phase: "skipped",
+        attempt: 0,
+        attemptLabel: "",
+        statusLabel: "Đã bỏ qua",
+        detailText: objNote ? `Đã bỏ qua • ${objNote}` : "Đã bỏ qua",
+        isTaskLifecycle: true,
+        isRunLifecycle: false,
+        hasDirectEvidence,
+      };
+    }
+    if (evType === "task_cancelled") {
+      if (att <= 0) {
+        return {
+          rowKey: tid ? `task:${tid}:a0` : `ev:${ev?.event_id}`,
+          phase: "cancelled",
+          attempt: 0,
+          attemptLabel: "",
+          statusLabel: "Đã hủy trước khi chạy",
+          detailText: objNote ? `Đã hủy trước khi chạy • ${objNote}` : "Đã hủy trước khi chạy",
+          isTaskLifecycle: true,
+          isRunLifecycle: false,
+          hasDirectEvidence,
+        };
+      }
+      const attemptLabel = `Lần ${att}`;
+      return {
+        rowKey: tid ? `task:${tid}:a${att}` : `ev:${ev?.event_id}`,
+        phase: "cancelled",
+        attempt: att,
+        attemptLabel,
+        statusLabel: "Đã hủy",
+        detailText: `${attemptLabel} — Đã hủy`,
+        isTaskLifecycle: true,
+        isRunLifecycle: false,
+        hasDirectEvidence,
+      };
+    }
+    if (evType === "run_started") {
+      return {
+        rowKey: `run:${ev?.event_id}`,
+        phase: "running",
+        attempt: 0,
+        attemptLabel: "",
+        statusLabel: "Bắt đầu phiên nghiên cứu",
+        detailText: ev?.title || objNote || "Bắt đầu phiên nghiên cứu",
+        isTaskLifecycle: false,
+        isRunLifecycle: true,
+        hasDirectEvidence,
+      };
+    }
+    if (evType === "run_completed") {
+      return {
+        rowKey: `run:${ev?.event_id}`,
+        phase: "completed",
+        attempt: 0,
+        attemptLabel: "",
+        statusLabel: "Hoàn tất",
+        detailText: "Hoàn tất phiên nghiên cứu",
+        isTaskLifecycle: false,
+        isRunLifecycle: true,
+        hasDirectEvidence,
+      };
+    }
+    if (evType === "run_failed") {
+      return {
+        rowKey: `run:${ev?.event_id}`,
+        phase: "failed",
+        attempt: 0,
+        attemptLabel: "",
+        statusLabel: "Thất bại",
+        detailText: ev?.error ? `Phiên nghiên cứu thất bại: ${ev.error}` : "Phiên nghiên cứu thất bại",
+        isTaskLifecycle: false,
+        isRunLifecycle: true,
+        hasDirectEvidence,
+      };
+    }
+    if (evType === "run_cancelled") {
+      return {
+        rowKey: `run:${ev?.event_id}`,
+        phase: "cancelled",
+        attempt: 0,
+        attemptLabel: "",
+        statusLabel: "Đã hủy",
+        detailText: "Đã hủy phiên nghiên cứu",
+        isTaskLifecycle: false,
+        isRunLifecycle: true,
+        hasDirectEvidence,
+      };
+    }
+
+    const pages = Array.isArray(ev?.pages) ? ev.pages : [];
+    const stats = ev?.stats || null;
+    const refs = Array.isArray(ev?.evidence_refs) ? ev.evidence_refs : [];
+    let detailText = ev?.title || objNote || `Hoàn tất bước ${ev?.node || roleLabel}`;
+    if (Array.isArray(ev?.dispatched_tasks) && ev.dispatched_tasks.length > 1) {
+      detailText = `Điều phối song song ${ev.dispatched_tasks.length} nhánh: ${ev.dispatched_tasks.map(t => t.target_doc || t.role).join(" + ")}`;
+    } else if (roleKey === "retrieval") {
+      detailText = `Truy hồi ${stats?.retrieved_count || refs.length} đoạn liên quan${pages.length ? ` tại Trang ${pages.slice(0, 4).join(", ")}` : ""}`;
+    } else if (roleKey === "reader") {
+      detailText = `Đọc & bóc tách ${stats?.source_units_count || refs.length} đơn vị cấu trúc${pages.length ? ` (Trang ${pages.slice(0, 4).join(", ")})` : ""}`;
+    } else if (roleKey === "summarizer") {
+      detailText = `Tổng hợp ${stats?.claims_count || 0} luận điểm ứng viên từ trích đoạn PDF`;
+    } else if (roleKey === "fact_checker") {
+      const gNote = stats?.gap_count > 0 ? ` • ↺ Yêu cầu truy hồi lại (${stats.gap_count} thiếu hụt)` : "";
+      detailText = `Thẩm định NLI: ✓ ${stats?.support_count || 0} hỗ trợ / ✕ ${stats?.reject_count || 0} loại${gNote}`;
+    } else if (roleKey === "supervisor") {
+      const nextList = (ev?.next_active_roles || []).map(r => (AGENT_PROFILES[r]?.label || r)).join(" + ");
+      detailText = nextList ? `Hub chuyển tiếp → ${nextList}` : "Supervisor Hub đánh giá tiến trình";
+    }
+    return {
+      rowKey: `ev:${ev?.event_id}`,
+      phase: ev?.status === "failed" ? "failed" : (ev?.status === "cancelled" ? "cancelled" : "completed"),
+      attempt: att,
+      attemptLabel: "",
+      statusLabel: "Hoàn tất bước",
+      detailText,
+      isTaskLifecycle: false,
+      isRunLifecycle: false,
+      hasDirectEvidence,
+    };
+  }
+
+  function reduceLiveMotionState(normalizedEvents, liveProgress = null, runStatus = "processing") {
+    const events = Array.isArray(normalizedEvents) ? normalizedEvents : [];
+    const rowsByKey = new Map();
+    const runningByTask = new Map();
+    const queuedByTask = new Map();
+    const waitingRetryByTask = new Map();
+    const closedTaskIds = new Set();
+    const completedRolesSet = new Set();
+    let latestEvidenceEvent = null;
+    let terminalEvent = null;
+    let sawNonSupervisor = false;
+
+    for (const ev of events) {
+      if (!ev || typeof ev !== "object") continue;
+      const pres = deriveMotionEventPresentation(ev);
+      const evType = String(ev.event_type || "").toLowerCase();
+      const tid = ev.task_id ? String(ev.task_id) : "";
+      const att = Number.isInteger(ev.attempt) ? ev.attempt : 1;
+      const role = normalizeRoleKey(ev.role || ev.node) || "supervisor";
+      if (role !== "supervisor") sawNonSupervisor = true;
+      if (ev.has_direct_evidence) latestEvidenceEvent = ev;
+
+      if (evType === "task_started" && tid && rowsByKey.has(`task:${tid}:a0`)) {
+        rowsByKey.delete(`task:${tid}:a0`);
+      }
+
+      const existing = rowsByKey.get(pres.rowKey);
+      if (existing) {
+        existing.event_id = ev.event_id;
+        existing.last_sequence = ev.sequence;
+        existing.event_type = evType;
+        existing.status = ev.status;
+        existing.phase = pres.phase;
+        existing.attemptLabel = pres.attemptLabel;
+        existing.statusLabel = pres.statusLabel;
+        existing.detail = pres.detailText;
+        existing.will_retry = Boolean(ev.will_retry);
+        existing.finished_at = ev.finished_at || existing.finished_at;
+        existing.duration_ms = ev.duration_ms ?? existing.duration_ms;
+        existing.duration_sec = ev.duration_sec || existing.duration_sec;
+        existing.error = ev.error || existing.error;
+        if (Array.isArray(ev.pages) && ev.pages.length) existing.pages = ev.pages.slice();
+        if (Array.isArray(ev.evidence_refs) && ev.evidence_refs.length) existing.evidence_refs = ev.evidence_refs.slice();
+      } else {
+        rowsByKey.set(pres.rowKey, {
+          rowKey: pres.rowKey,
+          event_id: ev.event_id,
+          sequence: ev.sequence,
+          last_sequence: ev.sequence,
+          task_id: tid || null,
+          parent_task_id: ev.parent_task_id || null,
+          role,
+          attempt: pres.attempt,
+          attemptLabel: pres.attemptLabel,
+          event_type: evType,
+          status: ev.status,
+          phase: pres.phase,
+          statusLabel: pres.statusLabel,
+          detail: pres.detailText,
+          will_retry: Boolean(ev.will_retry),
+          round_index: ev.round_index || 0,
+          pages: Array.isArray(ev.pages) ? ev.pages.slice() : [],
+          evidence_refs: Array.isArray(ev.evidence_refs) ? ev.evidence_refs.slice() : [],
+          started_at: ev.started_at || null,
+          finished_at: ev.finished_at || null,
+          duration_ms: ev.duration_ms ?? null,
+          duration_sec: ev.duration_sec || 0,
+          error: ev.error || null,
+          isTaskLifecycle: pres.isTaskLifecycle,
+          isRunLifecycle: pres.isRunLifecycle,
+        });
+      }
+
+      if (RUN_LIFECYCLE_TYPES.has(evType)) {
+        if (evType === "run_completed" || evType === "run_failed" || evType === "run_cancelled") {
+          terminalEvent = ev;
+          runningByTask.clear();
+          queuedByTask.clear();
+          waitingRetryByTask.clear();
+          if (evType === "run_completed") {
+            completedRolesSet.add("supervisor");
+            if (role && role !== "supervisor") completedRolesSet.add(role);
+          }
+        }
+      } else if (tid && pres.isTaskLifecycle) {
+        if (evType === "task_created") {
+          if (!runningByTask.has(tid)) {
+            queuedByTask.set(tid, { task_id: tid, role, status: "queued", attempt: 0 });
+          }
+        } else if (evType === "task_started" || evType === "task_retried") {
+          queuedByTask.delete(tid);
+          waitingRetryByTask.delete(tid);
+          closedTaskIds.delete(tid);
+          const cur = runningByTask.get(tid);
+          if (!cur || att >= cur.attempt) {
+            runningByTask.set(tid, {
+              task_id: tid,
+              role,
+              status: "running",
+              attempt: att,
+              event_type: evType,
+              document_id: ev.document_id || null,
+            });
+          }
+        } else if (evType === "task_timed_out" || evType === "task_failed") {
+          queuedByTask.delete(tid);
+          const cur = runningByTask.get(tid);
+          if (cur && att >= cur.attempt) {
+            runningByTask.delete(tid);
+          }
+          if (!cur || att >= cur.attempt) {
+            if (ev.will_retry) {
+              waitingRetryByTask.set(tid, { task_id: tid, role, status: "waiting_retry", attempt: att });
+            } else {
+              waitingRetryByTask.delete(tid);
+              closedTaskIds.add(tid);
+            }
+          }
+        } else if (evType === "task_completed") {
+          queuedByTask.delete(tid);
+          waitingRetryByTask.delete(tid);
+          const cur = runningByTask.get(tid);
+          if (cur && att >= cur.attempt) {
+            runningByTask.delete(tid);
+            closedTaskIds.add(tid);
+          } else if (!cur) {
+            closedTaskIds.add(tid);
+          }
+          completedRolesSet.add(role);
+        } else if (evType === "task_skipped") {
+          queuedByTask.delete(tid);
+          waitingRetryByTask.delete(tid);
+        } else if (evType === "task_cancelled") {
+          queuedByTask.delete(tid);
+          waitingRetryByTask.delete(tid);
+          const cur = runningByTask.get(tid);
+          if (cur && att >= cur.attempt) {
+            runningByTask.delete(tid);
+            closedTaskIds.add(tid);
+          } else if (!cur) {
+            closedTaskIds.add(tid);
+          }
+        }
+      } else if (!pres.isTaskLifecycle && !pres.isRunLifecycle) {
+        if (ev.status === "completed") {
+          completedRolesSet.add(role);
+        }
+      }
+    }
+
+    if (sawNonSupervisor) {
+      completedRolesSet.add("supervisor");
+    }
+
+    const lowStatus = String(runStatus || liveProgress?.status || "").toLowerCase();
+    const isTerminalRun =
+      lowStatus === "completed" ||
+      lowStatus === "failed" ||
+      lowStatus === "cancelled" ||
+      Boolean(terminalEvent);
+
+    let runningTasks = [];
+    let queuedTasks = [];
+    let waitingRetryTasks = [];
+
+    if (!isTerminalRun) {
+      runningTasks = Array.from(runningByTask.values());
+      if (runningTasks.length === 0 && Array.isArray(liveProgress?.running_tasks) && liveProgress.running_tasks.length > 0) {
+        runningTasks = liveProgress.running_tasks
+          .filter(rt => rt && !closedTaskIds.has(String(rt.task_id || "")))
+          .map(rt => ({
+            task_id: String(rt.task_id || ""),
+            role: normalizeRoleKey(rt.role) || "supervisor",
+            status: "running",
+            attempt: Number.isInteger(rt.attempt) ? rt.attempt : 1,
+            document_id: rt.document_id || null,
+          }));
+      }
+      queuedTasks = Array.from(queuedByTask.values());
+      waitingRetryTasks = Array.from(waitingRetryByTask.values());
+    }
+
+    runningTasks.forEach(rt => {
+      if (rt.role) completedRolesSet.delete(rt.role);
+    });
+    waitingRetryTasks.forEach(wt => {
+      if (wt.role) completedRolesSet.delete(wt.role);
+    });
+
+    let activeRoles = [];
+    let activeSource = "idle";
+    if (isTerminalRun) {
+      activeRoles = [];
+      activeSource = "actual";
+    } else if (runningTasks.length > 0) {
+      activeRoles = Array.from(new Set(runningTasks.map(t => normalizeRoleKey(t.role) || "supervisor")));
+      activeSource = "actual";
+    } else if (waitingRetryTasks.length > 0) {
+      activeRoles = [];
+      activeSource = "waiting_retry";
+    } else {
+      const nextRoles = Array.isArray(liveProgress?.next_active_roles) ? liveProgress.next_active_roles : [];
+      const nextSrc = String(liveProgress?.next_activity_source || "").toLowerCase();
+      if (nextRoles.length > 0 && (nextSrc === "queued" || nextSrc === "predicted")) {
+        activeRoles = Array.from(new Set(nextRoles.map(r => normalizeRoleKey(r)).filter(Boolean)));
+        activeSource = nextSrc;
+      } else if (queuedTasks.length > 0) {
+        activeRoles = Array.from(new Set(queuedTasks.map(t => normalizeRoleKey(t.role) || "supervisor")));
+        activeSource = "queued";
+      } else if (events.length === 1 && events[0]?.event_type === "run_started") {
+        activeRoles = ["supervisor"];
+        activeSource = "actual";
+      }
+    }
+
+    return {
+      timelineRows: Array.from(rowsByKey.values()),
+      runningTasks,
+      queuedTasks,
+      waitingRetryTasks,
+      activeRoles,
+      activeSource,
+      completedRoles: Array.from(completedRolesSet),
+      latestEvidenceEvent,
+      terminalEvent,
+      isTerminal: isTerminalRun,
+    };
+  }
+
+  function pickLiveSidecarTarget(runData, lastAppliedCursor = null) {
+    if (!runData || typeof runData !== "object") return null;
+    const events = normalizeMotionEvents(runData);
+    if (events.length === 0) return null;
+
+    let lastId = null;
+    let lastSeq = null;
+    if (typeof lastAppliedCursor === "string") {
+      lastId = lastAppliedCursor || null;
+    } else if (lastAppliedCursor && typeof lastAppliedCursor === "object") {
+      lastId = lastAppliedCursor.eventId ? String(lastAppliedCursor.eventId) : null;
+      if (Number.isInteger(lastAppliedCursor.sequence)) lastSeq = lastAppliedCursor.sequence;
+    }
+
+    let startIdx = 0;
+    if (lastId) {
+      const hitIdx = events.findIndex(e => String(e.event_id) === lastId);
+      if (hitIdx >= 0) {
+        startIdx = hitIdx + 1;
+      } else if (lastSeq !== null) {
+        startIdx = events.findIndex(e => Number(e.sequence || 0) > lastSeq);
+        if (startIdx < 0) return null;
+      }
+    }
+
+    for (let i = events.length - 1; i >= startIdx; i--) {
+      const ev = events[i];
+      if (!ev || !ev.has_direct_evidence || !Array.isArray(ev.evidence_refs) || ev.evidence_refs.length === 0) {
+        continue;
+      }
+      const target = ev.evidence_refs.find(r => r && (r.document_id || r.doc_name)) || ev.evidence_refs[0];
+      const docRef = target?.document_id || target?.doc_name || ev.document_id || null;
+      if (!docRef) continue;
+      return {
+        eventId: ev.event_id,
+        sequence: ev.sequence,
+        target,
+        docRef,
+        page: target?.page || 1,
+      };
+    }
+    return null;
+  }
+
+  function evaluateLivePollCompletion(runData, { graceCount = 0, maxGracePolls = 6 } = {}) {
+    const runStatus = String(runData?.status || "").toLowerCase();
+    const isTerminal = runStatus === "completed" || runStatus === "failed" || runStatus === "cancelled";
+    const lp = runData?.live_progress;
+    const hasMotionStream = Boolean(lp && typeof lp === "object");
+
+    if (!isTerminal) {
+      return {
+        isTerminal: false,
+        hasMotionStream,
+        isConsistentTerminal: false,
+        awaitingFinalMotion: false,
+        timedOutAwaitingFinalMotion: false,
+        shouldStopPolling: false,
+      };
+    }
+
+    if (!hasMotionStream) {
+      return {
+        isTerminal: true,
+        hasMotionStream: false,
+        isConsistentTerminal: true,
+        awaitingFinalMotion: false,
+        timedOutAwaitingFinalMotion: false,
+        shouldStopPolling: true,
+      };
+    }
+
+    const lpStatus = String(lp.status || "").toLowerCase();
+    const mEvents = Array.isArray(lp.motion_events) ? lp.motion_events : [];
+    const expectedTerminalType = `run_${runStatus}`;
+    const hasTerminalEvent = mEvents.length > 0
+      ? mEvents.some(e => e && String(e.event_type || "").toLowerCase() === expectedTerminalType)
+      : (lp.is_finalized === true);
+    const isConsistentTerminal = lpStatus === runStatus && (lp.is_finalized === true || hasTerminalEvent) && hasTerminalEvent;
+
+    if (isConsistentTerminal) {
+      return {
+        isTerminal: true,
+        hasMotionStream: true,
+        isConsistentTerminal: true,
+        awaitingFinalMotion: false,
+        timedOutAwaitingFinalMotion: false,
+        shouldStopPolling: true,
+      };
+    }
+
+    if (graceCount < maxGracePolls) {
+      return {
+        isTerminal: true,
+        hasMotionStream: true,
+        isConsistentTerminal: false,
+        awaitingFinalMotion: true,
+        timedOutAwaitingFinalMotion: false,
+        shouldStopPolling: false,
+      };
+    }
+
+    return {
+      isTerminal: true,
+      hasMotionStream: true,
+      isConsistentTerminal: false,
+      awaitingFinalMotion: false,
+      timedOutAwaitingFinalMotion: true,
+      shouldStopPolling: true,
+    };
   }
 
   /* ==================== REAL STORYBOARD COMPILER (ZERO MOCK DATA) ==================== */
@@ -4067,11 +4723,12 @@
       });
     }
 
-    function onLiveRunUpdate(runData, { ensurePageRendered } = {}) {
+    function onLiveRunUpdate(runData, { ensurePageRendered, awaitingFinalMotion = false, timelineIncomplete = false } = {}) {
       if (!state.enabled || !runData || !pagesStack) return;
       const status = String(runData.status || "").toLowerCase();
+      const isTerminal = !awaitingFinalMotion && (status === "completed" || status === "failed" || status === "cancelled");
 
-      if (status === "completed" || status === "failed" || status === "cancelled") {
+      if (isTerminal) {
         state.isLiveRunning = false;
         stopPatrol();
         if (state.secondaryCursorEl && state.secondaryCursorEl.parentNode) {
@@ -4090,9 +4747,10 @@
           }
           const firstEv = sb.evidencePool?.[0];
           const evPages = (sb.evidencePool || []).map(e => e.page).filter(Boolean);
-          const doneLabel = ok
+          const baseDoneLabel = ok
             ? `Hoàn tất xác minh (${sb.citationCount || 0} trích dẫn)`
             : (noClaimsVerified ? "Hoàn tất (chưa có kết quả xác minh NLI)" : "Cần đối chiếu thêm chứng cứ");
+          const doneLabel = timelineIncomplete ? `${baseDoneLabel} • Timeline chưa đủ` : baseDoneLabel;
           updateLiveTheatreBar({
             visible: true,
             roleKey: "writer",
@@ -4112,6 +4770,13 @@
                 tagText: `${ok ? "✓ " : ""}Writer • Tr.${firstEv.page}`,
                 ensurePageRendered,
                 autoScroll: false,
+              }).then((painted) => {
+                if (!painted || state.isLiveRunning) return;
+                if (state.fadeTimer) clearTimeout(state.fadeTimer);
+                state.fadeTimer = setTimeout(() => {
+                  if (state.cursorEl) state.cursorEl.classList.add("fading");
+                  state.fadeTimer = setTimeout(() => clearCursor({ keepOverlays: true }), 320);
+                }, 2800);
               });
             } else {
               renderCursorOnPage(firstEv.page, {
@@ -4127,11 +4792,11 @@
           } else {
             clearCursor({ keepOverlays: true });
           }
-          // Fade live overlays gracefully after completion so manual PDF reading stays crystal clear
+          // Fade live overlays and cursors gracefully after completion so manual PDF reading stays crystal clear
           if (state.overlayClearTimer) clearTimeout(state.overlayClearTimer);
           state.overlayClearTimer = setTimeout(() => {
             if (!state.isLiveRunning) {
-              clearLiveOverlays();
+              clearCursor({ keepOverlays: false });
               hideLiveTheatreBar();
             }
           }, 5500);
@@ -4149,28 +4814,41 @@
       }
       state.isLiveRunning = true;
 
-      // Priority 1: Real-time structured `live_progress` stream from backend!
+      // Priority 1: Unified MotionEvent pipeline + reducer (NO stale lp.targets fallback!)
       const lp = runData.live_progress;
-      if (lp && Array.isArray(lp.events) && lp.events.length > 0) {
+      const normalized = normalizeMotionEvents(runData);
+      if (normalized.length > 0) {
         const renderer = ensurePageRendered || defaultEnsurePageRendered;
-        // Pick ONLY the newest unseen event to paint (prevents concurrent async paints racing each other!)
+        const motionState = reduceLiveMotionState(normalized, lp, awaitingFinalMotion ? "processing" : status);
         let latestPaintEv = null;
-        for (const ev of lp.events) {
-          const stepKey = `${ev.event_id || ev.sequence || ev.step}:${ev.node}:${ev.role}:${ev.timestamp || ""}`;
+        for (const ev of normalized) {
+          const stepKey = String(ev.event_id);
           if (state.appliedSteps.has(stepKey)) continue;
           state.appliedSteps.add(stepKey);
-          latestPaintEv = ev;
+          const isTaskLC = TASK_LIFECYCLE_TYPES.has(ev.event_type);
+          const isRunLC = RUN_LIFECYCLE_TYPES.has(ev.event_type);
+          const fcHasVerdict = ev.role === "fact_checker" && (
+            (!isTaskLC && !isRunLC) ||
+            (ev.event_type === "task_completed" && (
+              ev.claim_verifications?.length > 0 ||
+              ev.verified_evidence_ids?.length > 0 ||
+              ev.rejected_evidence_ids?.length > 0
+            ))
+          );
+          if (ev.has_direct_evidence || fcHasVerdict) {
+            latestPaintEv = ev;
+          }
         }
 
         if (latestPaintEv) {
           const ev = latestPaintEv;
           const roleKey = normalizeRoleKey(ev.role || ev.node) || "retrieval";
-          const roundIdx = Number(ev.round_index ?? lp.round_index ?? 0);
+          const roundIdx = Number(ev.round_index ?? lp?.round_index ?? 0);
           const roundTag = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
-          const rawTargets = Array.isArray(ev.targets) && ev.targets.length ? ev.targets : (Array.isArray(lp.targets) ? lp.targets : []);
+          const rawTargets = Array.isArray(ev.evidence_refs) ? ev.evidence_refs : [];
           const cleanTargets = rawTargets.filter(t => t && !isRunningHeaderQuote(t.quote || t.text));
           const targets = cleanTargets.length > 0 ? cleanTargets : rawTargets;
-          const stats = ev.stats || lp.stats || {};
+          const stats = ev.stats || lp?.stats || {};
 
           if (roleKey === "fact_checker") {
             const sup = Number(stats.support_count || 0);
@@ -4202,9 +4880,9 @@
               ensurePageRendered: renderer,
               autoScroll: true,
             });
-            const nextRoles = Array.isArray(ev.next_active_roles) ? ev.next_active_roles : [];
-            if (nextRoles.length > 1 && String(ev.next_activity_source || lp.next_activity_source || "") !== "predicted") {
-              const secRole = normalizeRoleKey(nextRoles[1]) || "reader";
+            if (motionState.runningTasks.length > 1) {
+              const secTask = motionState.runningTasks[1];
+              const secRole = normalizeRoleKey(secTask.role) || "reader";
               const secProf = AGENT_PROFILES[secRole] || AGENT_PROFILES.reader;
               const secPage = targets[1]?.page || primaryTarget.page || 1;
               renderCursorOnPage(secPage, {
@@ -4221,33 +4899,51 @@
           }
         }
 
-        // Distinguish actual / queued dispatch vs predicted fallback (NEVER fake patrol cursor on predicted step!)
-        const nextSource = String(lp.next_activity_source || "predicted").toLowerCase();
-        const nextRoles = Array.isArray(lp.next_active_roles) && lp.next_active_roles.length
-          ? lp.next_active_roles
-          : [lp.events[lp.events.length - 1]?.role || "supervisor"];
-        const nextPrimary = normalizeRoleKey(nextRoles[0]) || "supervisor";
-        const roundIdx = Number(lp.round_index || 0);
+        if (motionState.runningTasks.length <= 1 && state.secondaryCursorEl && state.secondaryCursorEl.parentNode) {
+          state.secondaryCursorEl.remove();
+          state.secondaryCursorEl = null;
+        }
+
+        const roundIdx = Number(lp?.round_index || 0);
         const roundTag = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
-        const realPages = Array.isArray(lp.pages) ? lp.pages.filter(p => Number.isSafeInteger(Number(p)) && Number(p) >= 1) : [];
+        const realPages = Array.isArray(lp?.pages) ? lp.pages.filter(p => Number.isSafeInteger(Number(p)) && Number(p) >= 1) : [];
         const nextPage = realPages[0] || null;
-        const sup = Number(lp.stats?.support_count || 0);
-        const rej = Number(lp.stats?.reject_count || 0);
-        const profLabel = (AGENT_PROFILES[nextPrimary] || AGENT_PROFILES.supervisor).label;
-        const statusPhrase = nextSource === "predicted"
-          ? `Dự kiến tiếp theo: ${profLabel}${roundTag}...`
-          : `${profLabel} đang xử lý${roundTag}...`;
+        const sup = Number(lp?.stats?.support_count || 0);
+        const rej = Number(lp?.stats?.reject_count || 0);
+        const lastEv = normalized[normalized.length - 1];
+        const primaryRole = motionState.activeRoles[0] || normalizeRoleKey(lastEv?.role) || "supervisor";
+        const profLabel = (AGENT_PROFILES[primaryRole] || AGENT_PROFILES.supervisor).label;
+
+        let statusPhrase = `${profLabel} đang xử lý${roundTag}...`;
+        if (awaitingFinalMotion) {
+          statusPhrase = "Đang đồng bộ sự kiện kết thúc...";
+        } else if (motionState.waitingRetryTasks.length > 0 && lastEv) {
+          statusPhrase = deriveMotionEventPresentation(lastEv).detailText;
+        } else if (motionState.activeSource === "predicted" && motionState.activeRoles.length > 0) {
+          statusPhrase = `Dự kiến tiếp theo: ${profLabel}${roundTag}...`;
+        } else if (motionState.activeSource === "idle" || motionState.activeRoles.length === 0) {
+          statusPhrase = lastEv ? deriveMotionEventPresentation(lastEv).detailText : "Đang điều phối tác vụ...";
+        }
+
         updateLiveTheatreBar({
           visible: true,
-          roleKey: nextPrimary,
+          roleKey: primaryRole,
           pageNo: nextPage,
           actionText: statusPhrase,
           pages: realPages,
           nliText: (sup > 0 || rej > 0) ? `✓${sup}${rej > 0 ? ` / ✕${rej}` : ""}` : null,
           nliOk: sup > 0 && rej === 0,
         });
-        if (nextSource !== "predicted" && nextPage) {
-          startLivePatrol(nextPrimary, nextPage, statusPhrase);
+
+        const shouldPatrol =
+          !awaitingFinalMotion &&
+          motionState.waitingRetryTasks.length === 0 &&
+          motionState.activeRoles.length > 0 &&
+          motionState.activeSource !== "predicted" &&
+          motionState.activeSource !== "idle" &&
+          Boolean(nextPage);
+        if (shouldPatrol) {
+          startLivePatrol(primaryRole, nextPage, statusPhrase);
         } else {
           stopPatrol();
         }
@@ -4846,6 +5542,7 @@
       liveWaitingPage: 1,
       liveWaitingAction: "",
       liveFeedItems: [],
+      liveMotionState: null,
       liveRunStartedAt: 0,
     };
 
@@ -6813,6 +7510,7 @@
           }
         },
         onComplete: () => {
+          hideAllTheatreCursors();
           setStageRibbon(4, "Hoàn tất diễn hoạt đa tác tử độc lập & biên soạn báo cáo học thuật", true);
         },
       });
@@ -6828,6 +7526,7 @@
       const itemsHtml = state.liveFeedItems.slice(-10).reverse().map((it) => {
         const meta = THEATRE_CURSORS[it.role] || { label: it.role, short: "HUB", color: "#0f766e" };
         const roundTag = it.roundIndex > 0 ? `<span class="theatre-live-round">Vòng ${it.roundIndex + 1}</span>` : "";
+        const attTag = it.attemptLabel ? `<span class="theatre-live-attempt">${escapeHtml(it.attemptLabel)}</span>` : "";
         const pageTag = it.pages && it.pages.length
           ? `<span class="theatre-live-pages">Tr.${it.pages.slice(0, 4).join(", ")}</span>`
           : "";
@@ -6838,7 +7537,7 @@
             <div class="theatre-live-feed-body">
               <div class="theatre-live-feed-row">
                 <strong>${escapeHtml(meta.label)}</strong>
-                ${roundTag}${pageTag}${durTag}
+                ${attTag}${roundTag}${pageTag}${durTag}
               </div>
               <div class="theatre-live-feed-desc">${escapeHtml(it.detail || "")}</div>
             </div>
@@ -6856,10 +7555,11 @@
         </div>
       ` : "";
 
+      const showLivePulse = Boolean(state.isLiveStreaming && (!state.liveMotionState || !state.liveMotionState.isTerminal));
       els.waitingBanner.innerHTML = `
         <div class="theatre-live-panel">
           <div class="theatre-live-panel-head">
-            <span class="theatre-live-pulse"></span>
+            <span class="${showLivePulse ? "theatre-live-pulse" : "theatre-live-dot-stopped"}" aria-hidden="true"></span>
             <span class="theatre-live-panel-title">${escapeHtml(statusHeadline || "Đang diễn hoạt trực tiếp theo thời gian thực...")}</span>
             <span class="theatre-live-elapsed">${elapsedSec}s</span>
           </div>
@@ -6942,9 +7642,12 @@
       state.pendingLiveRun = runStub;
       state.liveLastStep = -1;
       state.liveAppliedSteps.clear();
+      state.ingestedEventsById.clear();
+      state.ingestedClaimVerifications = [];
       state.livePdfDocForRunId = null;
       state.livePdfPromise = null;
       state.liveFeedItems = [];
+      state.liveMotionState = null;
       state.liveRunStartedAt = performance.now();
       state.userScrolledPdf = false;
       state.userScrolledReport = false;
@@ -6998,67 +7701,92 @@
     }
 
     async function applyLiveStepEvent(ev, lp) {
-      const stepKey = `${ev.event_id || ev.sequence || ev.step}:${ev.node}:${ev.role}:${ev.timestamp || ""}`;
+      const stepKey = String(ev.event_id);
       if (state.liveAppliedSteps.has(stepKey)) return;
       state.liveAppliedSteps.add(stepKey);
-      state.liveLastStep = Math.max(state.liveLastStep, Number(ev.step || 0));
+      if (Number.isInteger(ev.step)) {
+        state.liveLastStep = Math.max(state.liveLastStep, Number(ev.step));
+      }
 
-      const roleKey = ev.role === "supervisor" ? ((ev.next_active_roles && ev.next_active_roles[0]) || "supervisor") : (ev.role || "retrieval");
-      const safeRole = THEATRE_CURSORS[roleKey] ? roleKey : "retrieval";
+      const pres = deriveMotionEventPresentation(ev);
+      const safeRole = THEATRE_CURSORS[ev.role] ? ev.role : (ev.role === "supervisor" ? "supervisor" : "retrieval");
       const roundIdx = Number(ev.round_index ?? lp?.round_index ?? 0);
       const roundTag = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
-      const rawTargetsAll = (Array.isArray(ev.targets) && ev.targets.length ? ev.targets : (lp?.targets || [])).map(normalizeLiveTarget);
+
+      // Strict direct evidence only — NEVER steal stale lp.targets on lifecycle/retry events!
+      const directRefs = ev.has_direct_evidence && Array.isArray(ev.evidence_refs) ? ev.evidence_refs : [];
+      const rawTargetsAll = directRefs.map(normalizeLiveTarget);
       const isLiveRunningHeader = (q) => /^(?:TẠ\s*P\s*CHÍ|TẠP\s+CHÍ|TCNCYH|JOURNAL\s+OF|ISSN|DOI:|Vol\.|Tập\s+\d|Published\s+as\s+a\s+conference\s+paper|Preprint\.?\s+Under\s+review|arXiv:\d|Proceedings\s+of\s+the\s+|IEEE\s+TRANSACTIONS\s+ON|©\s*\d{4}|Copyright\s+©)/i.test(String(q || "").trim());
       const nonHeaderTargets = rawTargetsAll.filter(t => t && t.quote && !isLiveRunningHeader(t.quote));
       const rawTargets = nonHeaderTargets.length > 0 ? nonHeaderTargets : rawTargetsAll;
       const pages = Array.isArray(ev.pages) && ev.pages.length ? ev.pages : rawTargets.map(t => t.page);
       const stats = ev.stats || lp?.stats || null;
 
-      let detail = `Hoàn tất bước ${ev.node || safeRole}`;
-      if (ev.dispatched_tasks && ev.dispatched_tasks.length > 1) {
-        detail = `Điều phối song song ${ev.dispatched_tasks.length} nhánh: ${ev.dispatched_tasks.map(t => t.target_doc || t.role).join(" + ")}`;
-      } else if (ev.role === "retrieval") {
-        detail = `Truy hồi ${stats?.retrieved_count || rawTargets.length} đoạn liên quan${pages.length ? ` tại Trang ${pages.slice(0, 4).join(", ")}` : ""}`;
-      } else if (ev.role === "reader") {
-        detail = `Đọc & bóc tách ${stats?.source_units_count || rawTargets.length} đơn vị cấu trúc${pages.length ? ` (Trang ${pages.slice(0, 4).join(", ")})` : ""}`;
-      } else if (ev.role === "summarizer") {
-        detail = `Tổng hợp ${stats?.claims_count || 0} luận điểm ứng viên từ trích đoạn PDF`;
-      } else if (ev.role === "fact_checker") {
-        const gNote = stats?.gap_count > 0 ? ` • ↺ Yêu cầu truy hồi lại (${stats.gap_count} thiếu hụt)` : "";
-        detail = `Thẩm định NLI: ✓ ${stats?.support_count || 0} hỗ trợ / ✕ ${stats?.reject_count || 0} loại${gNote}`;
-      } else if (ev.role === "supervisor") {
-        const nextList = (ev.next_active_roles || []).map(r => (THEATRE_CURSORS[r]?.label || r)).join(" + ");
-        detail = nextList ? `Hub chuyển tiếp → ${nextList}` : "Supervisor Hub đánh giá tiến trình";
+      if (ev.event_type === "task_started" && ev.task_id) {
+        const queuedKey = `task:${ev.task_id}:a0`;
+        state.liveFeedItems = state.liveFeedItems.filter(it => it.rowKey !== queuedKey);
       }
 
-      state.liveFeedItems.push({
-        step: ev.step,
+      const feedEntry = {
+        rowKey: pres.rowKey,
+        eventId: ev.event_id,
+        sequence: ev.sequence,
+        taskId: ev.task_id || null,
+        attempt: pres.attempt,
+        attemptLabel: pres.attemptLabel,
+        statusLabel: pres.statusLabel,
+        phase: pres.phase,
+        eventType: ev.event_type,
+        step: ev.step ?? null,
         role: safeRole,
         roundIndex: roundIdx,
         pages,
         durationSec: ev.duration_sec || 0,
-        detail,
-      });
+        detail: pres.detailText,
+        willRetry: Boolean(ev.will_retry),
+      };
+      const existingIdx = state.liveFeedItems.findIndex(it => it.rowKey === pres.rowKey);
+      if (existingIdx >= 0) {
+        state.liveFeedItems[existingIdx] = feedEntry;
+      } else {
+        state.liveFeedItems.push(feedEntry);
+      }
 
-      const nextSource = String(ev.next_activity_source || lp?.next_activity_source || "predicted").toLowerCase();
-      const nextRoles = Array.isArray(ev.next_active_roles) && ev.next_active_roles.length
-        ? ev.next_active_roles
-        : [safeRole];
-      const nextPrimary = THEATRE_CURSORS[nextRoles[0]] ? nextRoles[0] : safeRole;
-      const liveHeadline = nextSource === "predicted"
-        ? `Dự kiến bước tiếp theo: ${THEATRE_CURSORS[nextPrimary].label}${roundTag}...`
-        : (nextRoles.length > 1
-            ? `Đang chạy song song ${nextRoles.map(r => THEATRE_CURSORS[r]?.short || r).join(" + ")}${roundTag}...`
-            : `${THEATRE_CURSORS[nextPrimary].label} đang xử lý trực tiếp${pages[0] ? ` (Trang ${pages[0]})` : ""}${roundTag}...`);
+      const ms = state.liveMotionState;
+      const activeRoles = ms?.activeRoles || [];
+      const activeSrc = ms?.activeSource || "idle";
+      const primaryRole = activeRoles[0] || safeRole;
+      const safePrimary = THEATRE_CURSORS[primaryRole] ? primaryRole : safeRole;
+      let liveHeadline = pres.detailText;
+      if (ms?.waitingRetryTasks?.length > 0) {
+        liveHeadline = pres.detailText;
+      } else if (activeSrc === "predicted" && activeRoles.length > 0) {
+        liveHeadline = `Dự kiến bước tiếp theo: ${THEATRE_CURSORS[safePrimary].label}${roundTag}...`;
+      } else if (activeRoles.length > 1) {
+        liveHeadline = `Đang chạy song song ${activeRoles.map(r => THEATRE_CURSORS[r]?.short || r).join(" + ")}${roundTag}...`;
+      } else if (activeRoles.length === 1 && !pres.isRunLifecycle) {
+        liveHeadline = `${THEATRE_CURSORS[safePrimary].label} đang xử lý trực tiếp${pages[0] ? ` (Trang ${pages[0]})` : ""}${roundTag}...`;
+      }
 
-      setStageRibbon(roleToTheatreStageIdx(nextPrimary), liveHeadline);
+      setStageRibbon(roleToTheatreStageIdx(safePrimary), liveHeadline, pres.isRunLifecycle && pres.phase !== "running");
       renderLiveFeedBanner(liveHeadline, stats);
-      populatePdfDocSelect(state.selectedRun, state.sessionMeta, rawTargets);
+      if (rawTargets.length > 0) {
+        populatePdfDocSelect(state.selectedRun, state.sessionMeta, rawTargets);
+      }
 
       if (!state.pdfDoc || !state.isVisible) return;
 
-      // Highlight real targets immediately on arrival!
-      if (ev.role === "fact_checker") {
+      const fcShouldUpdate = ev.role === "fact_checker" && (
+        (!pres.isTaskLifecycle && !pres.isRunLifecycle) ||
+        (ev.event_type === "task_completed" && (
+          rawTargets.length > 0 ||
+          (Array.isArray(ev.claim_verifications) && ev.claim_verifications.length > 0) ||
+          (Array.isArray(ev.verified_evidence_ids) && ev.verified_evidence_ids.length > 0) ||
+          (Array.isArray(ev.rejected_evidence_ids) && ev.rejected_evidence_ids.length > 0)
+        ))
+      );
+
+      if (fcShouldUpdate) {
         const sup = Number(stats?.support_count || 0);
         const rej = Number(stats?.reject_count || 0);
         const claimVers = Array.isArray(ev.claim_verifications) && ev.claim_verifications.length
@@ -7111,14 +7839,14 @@
             autoScroll: shouldCameraFollow("fact_checker", true),
             waitForScroll: false,
             arcSide: -1,
-            clusterKey: `live_fc_${ev.step}_p${rawTargets[0].page}`,
+            clusterKey: `live_fc_${ev.step || ev.sequence}_p${rawTargets[0].page}`,
           });
         }
-      } else if (ev.dispatched_tasks && ev.dispatched_tasks.length > 1 && rawTargets.length > 0) {
-        rawTargets.slice(0, 3).forEach((t, idx) => {
+      } else if (!pres.isRunLifecycle && Array.isArray(ev.dispatched_tasks) && ev.dispatched_tasks.length > 1 && rawTargets.length > 0) {
+        await Promise.all(rawTargets.slice(0, 3).map((t, idx) => {
           const rKey = ev.dispatched_tasks[idx]?.role || (idx === 0 ? "retrieval" : "reader");
-          if (!THEATRE_CURSORS[rKey]) return;
-          extractAndSweepTarget({
+          if (!THEATRE_CURSORS[rKey]) return Promise.resolve(null);
+          return extractAndSweepTarget({
             agentKey: rKey,
             target: t,
             tone: roleToTone(rKey),
@@ -7128,17 +7856,18 @@
             autoScroll: idx === 0 && shouldCameraFollow(rKey, true),
             waitForScroll: false,
             arcSide: idx % 2 === 0 ? 1 : -1,
-            clusterKey: `live_par_${ev.step}_${idx}_p${t.page}`,
+            clusterKey: `live_par_${ev.step || ev.sequence}_${idx}_p${t.page}`,
           });
-        });
-      } else if (rawTargets.length > 0 && ev.role !== "supervisor") {
-        // Sweep up to 2 distinct pages returned by this live node simultaneously
+        }));
+      } else if (!pres.isRunLifecycle && rawTargets.length > 0 && ev.role !== "supervisor") {
+        // Sweep ONLY when THIS event itself carried direct evidence targets (never on retry/timeout/start!)
         const picked = [rawTargets[0]];
         const secondPageT = rawTargets.find(t => t.page !== rawTargets[0].page || (t.docId && t.docId !== rawTargets[0].docId));
         if (secondPageT) picked.push(secondPageT);
-        picked.forEach((t, idx) => {
+        await Promise.all(picked.map((t, idx) => {
           const ag = idx === 0 ? safeRole : (safeRole === "retrieval" ? "reader" : safeRole);
-          extractAndSweepTarget({
+          if (!THEATRE_CURSORS[ag]) return Promise.resolve(null);
+          return extractAndSweepTarget({
             agentKey: ag,
             target: t,
             tone: roleToTone(ag),
@@ -7148,15 +7877,22 @@
             autoScroll: idx === 0 && shouldCameraFollow(ag, true),
             waitForScroll: false,
             arcSide: idx === 0 ? 1 : -1,
-            clusterKey: `live_${ev.step}_${ag}_${t.docId || "doc"}_p${t.page}`,
+            clusterKey: `live_${ev.step || ev.sequence}_${ag}_${t.docId || "doc"}_p${t.page}`,
           });
-        });
+        }));
       }
 
-      // Only run live patrol cursor when next step is genuinely queued/actual AND has a real target page!
       const nextPage = pages[0] || rawTargets[0]?.page || null;
-      if (nextSource !== "predicted" && nextPage) {
-        startLivePatrol(nextPrimary, nextPage, `Đang xử lý trực tiếp${roundTag}...`);
+      const canPatrol =
+        ms &&
+        !ms.isTerminal &&
+        ms.waitingRetryTasks.length === 0 &&
+        activeRoles.length > 0 &&
+        activeSrc !== "predicted" &&
+        activeSrc !== "idle" &&
+        Boolean(nextPage);
+      if (canPatrol) {
+        startLivePatrol(safePrimary, nextPage, `Đang xử lý trực tiếp${roundTag}...`);
       } else {
         stopLivePatrol();
       }
@@ -7164,35 +7900,40 @@
 
     // Điểm 5: Cleanly separate headless live event ingestion (always active, zero PDF/DOM work while hidden)
     // from visual Theatre rendering (ONLY runs when `state.isVisible === true`).
-    function ingestLiveEvents(eventsOrRun, sessionMeta = {}) {
+    function ingestLiveEvents(eventsOrRun, sessionMeta = {}, options = {}) {
       if (sessionMeta && Object.keys(sessionMeta).length > 0) state.sessionMeta = sessionMeta;
-      let evList = [];
+      let runObj = null;
       let lpObj = null;
       if (Array.isArray(eventsOrRun)) {
-        evList = eventsOrRun;
+        runObj = {
+          id: state.liveRunId,
+          status: state.pendingLiveRun?.status || "processing",
+          motion_events: eventsOrRun,
+        };
       } else if (eventsOrRun && typeof eventsOrRun === "object") {
         state.pendingLiveRun = eventsOrRun;
+        runObj = eventsOrRun;
         lpObj = eventsOrRun.live_progress || null;
         if (lpObj && Array.isArray(lpObj.claim_verifications) && lpObj.claim_verifications.length > 0) {
           state.ingestedClaimVerifications = lpObj.claim_verifications.slice();
         }
-        const rawEvents = Array.isArray(lpObj?.events) ? lpObj.events : [];
-        const rawMotion = Array.isArray(lpObj?.motion_events) ? lpObj.motion_events : [];
-        evList = rawEvents.length > 0 ? rawEvents : rawMotion;
       }
-      for (const ev of evList) {
+      const normList = runObj ? normalizeMotionEvents(runObj, state.sessionMeta) : [];
+      for (const ev of normList) {
         if (!ev || typeof ev !== "object") continue;
-        const key = String(ev.event_id || `${ev.sequence ?? ev.step ?? 0}:${ev.node || ev.event_type || ""}:${ev.role || ""}`);
-        if (!state.ingestedEventsById.has(key)) {
-          state.ingestedEventsById.set(key, ev);
-        }
+        const key = String(ev.event_id);
+        const prev = state.ingestedEventsById.get(key);
+        state.ingestedEventsById.set(key, prev ? { ...prev, ...ev } : ev);
       }
-      return Array.from(state.ingestedEventsById.values()).sort(
-        (a, b) => Number(a.sequence ?? a.step ?? 0) - Number(b.sequence ?? b.step ?? 0)
+      const ordered = Array.from(state.ingestedEventsById.values()).sort(
+        (a, b) => Number(a.sequence ?? 0) - Number(b.sequence ?? 0)
       );
+      const effectiveStatus = options?.awaitingFinalMotion ? "processing" : (eventsOrRun?.status || lpObj?.status || "processing");
+      state.liveMotionState = reduceLiveMotionState(ordered, lpObj, effectiveStatus);
+      return ordered;
     }
 
-    async function renderTheatre(snapshot = null) {
+    async function renderTheatre(snapshot = null, options = {}) {
       if (!state.isVisible) return false;
       const runData = snapshot || state.pendingLiveRun || state.selectedRun;
       if (!runData) return false;
@@ -7202,21 +7943,30 @@
 
       const lp = runData.live_progress || null;
       const orderedEvents = Array.from(state.ingestedEventsById.values()).sort(
-        (a, b) => Number(a.sequence ?? a.step ?? 0) - Number(b.sequence ?? b.step ?? 0)
+        (a, b) => Number(a.sequence ?? 0) - Number(b.sequence ?? 0)
       );
       if (orderedEvents.length > 0) {
         for (const ev of orderedEvents) {
           await applyLiveStepEvent(ev, lp);
         }
         const lastEv = orderedEvents[orderedEvents.length - 1];
-        const nextR = (lp?.next_active_roles && lp.next_active_roles[0]) || lastEv?.role || "supervisor";
-        const safeNext = THEATRE_CURSORS[nextR] ? nextR : "retrieval";
+        const ms = state.liveMotionState || reduceLiveMotionState(orderedEvents, lp, options?.awaitingFinalMotion ? "processing" : runData.status);
+        const nextR = ms.activeRoles[0] || lastEv?.role || "supervisor";
+        const safeNext = THEATRE_CURSORS[nextR] ? nextR : "supervisor";
         const roundLabel = Number(lp?.round_index || 0) > 0 ? ` (Vòng ${Number(lp.round_index) + 1})` : "";
         const curPages = Array.isArray(lp?.pages) ? lp.pages : [];
-        const nextSrc = String(lp?.next_activity_source || "predicted").toLowerCase();
-        const waitText = nextSrc === "predicted"
-          ? `Dự kiến bước tiếp theo: ${THEATRE_CURSORS[safeNext].label}${roundLabel}...`
-          : `${THEATRE_CURSORS[safeNext].label} đang xử lý trực tiếp${curPages[0] ? ` trên Trang ${curPages[0]}` : ""}${roundLabel}...`;
+        let waitText = deriveMotionEventPresentation(lastEv).detailText;
+        if (options?.awaitingFinalMotion) {
+          waitText = "Đang đồng bộ sự kiện kết thúc từ hệ thống...";
+        } else if (ms.waitingRetryTasks.length > 0) {
+          waitText = deriveMotionEventPresentation(lastEv).detailText;
+        } else if (ms.activeSource === "predicted" && ms.activeRoles.length > 0) {
+          waitText = `Dự kiến bước tiếp theo: ${THEATRE_CURSORS[safeNext].label}${roundLabel}...`;
+        } else if (ms.runningTasks.length > 1) {
+          waitText = `Đang chạy song song ${ms.activeRoles.map(r => THEATRE_CURSORS[r]?.short || r).join(" + ")}${roundLabel}...`;
+        } else if (ms.activeRoles.length > 0) {
+          waitText = `${THEATRE_CURSORS[safeNext].label} đang xử lý trực tiếp${curPages[0] ? ` trên Trang ${curPages[0]}` : ""}${roundLabel}...`;
+        }
         renderLiveFeedBanner(waitText, lp?.stats || null);
       } else {
         const liveStage = resolveLiveStageIndex(runData);
@@ -7228,7 +7978,7 @@
       return true;
     }
 
-    async function onLiveRunUpdate(runData, sessionMeta = {}) {
+    async function onLiveRunUpdate(runData, sessionMeta = {}, options = {}) {
       if (!runData || !runData.id) return;
       if (sessionMeta && Object.keys(sessionMeta).length > 0) state.sessionMeta = sessionMeta;
       const idx = state.sessionRuns.findIndex(r => r.id === runData.id);
@@ -7236,8 +7986,10 @@
       else state.sessionRuns.push(runData);
 
       const status = String(runData.status || "").toLowerCase();
+      const awaitingFinalMotion = Boolean(options?.awaitingFinalMotion);
+      const timelineIncomplete = Boolean(options?.timelineIncomplete);
 
-      if (status === "processing" || status === "queued" || status === "pending") {
+      if (status === "processing" || status === "queued" || status === "pending" || awaitingFinalMotion) {
         if (!state.isLiveStreaming || state.liveRunId !== runData.id) {
           state.ingestedEventsById.clear();
           state.ingestedClaimVerifications = [];
@@ -7245,17 +7997,28 @@
         }
         state.selectedRun = runData;
         // Always ingest & buffer incoming events even when Theatre is hidden (zero lost events!)
-        ingestLiveEvents(runData, state.sessionMeta);
+        ingestLiveEvents(runData, state.sessionMeta, { awaitingFinalMotion });
         // Lazy-load guard (Lỗi 9 + Điểm 5): renderTheatre() ONLY executes when tab is open!
         if (!state.isVisible) {
           return;
         }
-        await renderTheatre(runData);
+        await renderTheatre(runData, { awaitingFinalMotion });
         return;
       }
 
       if (status === "completed") {
         const wasLiveThisRun = state.isLiveStreaming && state.liveRunId === runData.id;
+        // Ingest final batch events (including final task_completed & run_completed) BEFORE closing live mode!
+        if (state.liveRunId !== runData.id) {
+          state.ingestedEventsById.clear();
+          state.liveAppliedSteps.clear();
+          state.liveFeedItems = [];
+          state.liveRunId = runData.id;
+        }
+        const orderedFinal = ingestLiveEvents(runData, state.sessionMeta);
+        for (const ev of orderedFinal) {
+          await applyLiveStepEvent(ev, runData.live_progress || null);
+        }
         stopLivePatrol();
         state.isLiveStreaming = false;
         state.pendingLiveRun = null;
@@ -7285,6 +8048,7 @@
               <span class="ams-mini-pill support">✓ SUPPORT (${sb.supportCount})</span>
               ${sb.rejectCount > 0 ? `<span class="ams-mini-pill reject">✕ REJECT (${sb.rejectCount})</span>` : ""}
               <span class="ams-mini-pill highlight">${sb.citationCount} nguồn trích dẫn</span>
+              ${timelineIncomplete ? `<span class="ams-mini-pill">Timeline chưa nhận đủ sự kiện cuối</span>` : ""}
             `;
           }
           const reportHtml = renderReportHtmlForRun(runData) || `<p>Đã hoàn tất báo cáo học thuật.</p>`;
@@ -7304,14 +8068,43 @@
       }
 
       if (status === "failed" || status === "cancelled") {
+        if (state.liveRunId !== runData.id) {
+          state.ingestedEventsById.clear();
+          state.liveAppliedSteps.clear();
+          state.liveFeedItems = [];
+          state.liveRunId = runData.id;
+        }
+        const orderedFinal = ingestLiveEvents(runData, state.sessionMeta);
+        for (const ev of orderedFinal) {
+          await applyLiveStepEvent(ev, runData.live_progress || null);
+        }
         stopLivePatrol();
+        hideAllTheatreCursors();
         state.isLiveStreaming = false;
         state.pendingLiveRun = null;
         state.selectedRun = runData;
         state.storyboard = compileRunToStoryboard(runData, state.sessionMeta);
-        const msg = status === "cancelled"
+        populateRunSelect();
+        if (els.manuscriptKicker) {
+          els.manuscriptKicker.textContent = status === "cancelled"
+            ? "Lượt nghiên cứu đã hủy • ĐÃ DỪNG"
+            : "Lượt nghiên cứu gặp lỗi • ĐÃ DỪNG";
+        }
+        if (els.manuscriptMeta) {
+          const docLabel = state.storyboard?.documents?.[0]
+            || state.sessionMeta?.documents?.[0]?.title
+            || state.sessionMeta?.documents?.[0]?.name
+            || "Tài liệu đang chọn";
+          els.manuscriptMeta.innerHTML = `
+            <span class="ams-mini-pill">Tài liệu: ${escapeHtml(truncate(docLabel, 38))}</span>
+            <span class="ams-mini-pill ${status === "cancelled" ? "reject" : "highlight"}">${status === "cancelled" ? "Đã hủy" : "Lỗi"}</span>
+            ${timelineIncomplete ? `<span class="ams-mini-pill">Timeline chưa nhận đủ sự kiện cuối</span>` : ""}
+          `;
+        }
+        const baseMsg = status === "cancelled"
           ? "Đã dừng lượt nghiên cứu theo yêu cầu."
           : (runData.error || "Lượt nghiên cứu gặp lỗi trong quá trình xử lý.");
+        const msg = timelineIncomplete ? `${baseMsg} (Timeline chưa nhận đủ sự kiện cuối.)` : baseMsg;
         setStageRibbon(0, msg, true);
         renderLiveFeedBanner(msg, runData.live_progress?.stats || null);
       }
@@ -7436,6 +8229,7 @@
       state.ingestedClaimVerifications = [];
       state.renderGenerationId += 1;
       state.liveFeedItems = [];
+      state.liveMotionState = null;
       state.sessionRuns = [];
       state.sessionMeta = {};
       state.selectedRun = null;
@@ -7631,6 +8425,14 @@
         mountedDocId: state.mountedDocId,
         renderGenerationId: state.renderGenerationId,
         ingestedEventCount: state.ingestedEventsById.size,
+        ingestedEvents: Array.from(state.ingestedEventsById.values()).sort(
+          (a, b) => Number(a.sequence ?? 0) - Number(b.sequence ?? 0)
+        ),
+        liveFeedItems: state.liveFeedItems.slice(),
+        timelineRows: state.liveMotionState?.timelineRows || [],
+        runningTasks: state.liveMotionState?.runningTasks || [],
+        activeRoles: state.liveMotionState?.activeRoles || [],
+        liveMotionState: state.liveMotionState,
         renderedClusters: state.renderedClusters,
         activeExtractions: state.activeExtractions,
         availableDocs: state.availableDocs,
@@ -7747,6 +8549,7 @@
       activeHandoff: null,
       activePage: null,
       evidenceItems: [],
+      motionRows: [],
       showRawLog: false,
       destroyed: false,
     };
@@ -7870,12 +8673,62 @@
 
     function renderActivityTimeline(sb) {
       if (!activityFeedEl) return;
+      const motionRows = Array.isArray(state.motionRows) ? state.motionRows : [];
       const steps = Array.isArray(sb?.steps) ? sb.steps : [];
-      if (!state.showRawLog || steps.length === 0) {
+      if (!state.showRawLog || (motionRows.length === 0 && steps.length === 0)) {
         activityFeedEl.style.display = "none";
         return;
       }
       activityFeedEl.style.display = "flex";
+      if (motionRows.length > 0) {
+        const totalRows = motionRows.length;
+        activityFeedEl.innerHTML = motionRows.map((row, idx) => {
+          const rk = canonicalRole(row.role);
+          const prof = STATION_MAP.get(rk) || STATIONS[0];
+          const attemptPill = row.attemptLabel
+            ? `<span class="ils-act-pill is-attempt">${escapeHtml(row.attemptLabel)}</span>`
+            : "";
+          const phaseCls = row.phase === "waiting_retry" || row.phase === "timeout"
+            ? "is-queued"
+            : (row.phase === "predicted" ? "is-predicted" : `is-${escapeHtml(row.phase || "info")}`);
+          const statusPill = row.statusLabel
+            ? `<span class="ils-act-pill ${phaseCls}">${escapeHtml(row.statusLabel)}</span>`
+            : "";
+          const durText = Number(row.duration_ms) > 0
+            ? `${(Number(row.duration_ms) / 1000).toFixed(1)}s`
+            : (Number(row.duration_sec) > 0 ? `${Number(row.duration_sec).toFixed(1)}s` : (row.sequence != null ? `#${row.sequence}` : ""));
+          const jumpPage = Array.isArray(row.pages) && row.pages.length > 0 ? row.pages[0] : null;
+          const jumpDocId = row.evidence_refs?.[0]?.document_id || "";
+          const pageChip = jumpPage
+            ? `<button type="button" class="ils-act-jump" data-act-page="${jumpPage}" data-act-doc-id="${escapeHtml(jumpDocId)}" title="Nhảy tới nguồn PDF">Tr.${jumpPage}</button>`
+            : "";
+          return `
+          <div class="ils-act-row${idx === totalRows - 1 && !state.isLive ? " is-current" : ""}" data-row-key="${escapeHtml(row.rowKey || "")}">
+            <span class="ils-act-dot" style="background:${prof.color}"></span>
+            <div class="ils-act-body">
+              <div class="ils-act-head">
+                <strong style="color:${prof.color}">${escapeHtml(prof.fullLabel)}</strong>
+                ${attemptPill}
+                ${statusPill}
+                <span class="ils-act-dur">${escapeHtml(durText)}</span>
+              </div>
+              <div class="ils-act-title">${escapeHtml(row.detail || "")}</div>
+            </div>
+            ${pageChip}
+          </div>
+        `;
+        }).join("");
+        activityFeedEl.querySelectorAll(".ils-act-jump").forEach((btn) => {
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            const p = parseInt(btn.dataset.actPage || "0", 10);
+            if (p >= 1 && typeof callbacks.onJumpToPdfPage === "function") {
+              callbacks.onJumpToPdfPage({ page: p, docId: btn.dataset.actDocId || null, quote: "" });
+            }
+          });
+        });
+        return;
+      }
       activityFeedEl.innerHTML = steps.map((st, idx) => {
         const rk = canonicalRole(st.agentKey);
         const prof = STATION_MAP.get(rk) || STATIONS[0];
@@ -7937,6 +8790,37 @@
 
     function updateOrbitVisuals(primaryRole) {
       if (state.destroyed) return;
+      if (!primaryRole) {
+        if (cursorEl) cursorEl.classList.remove("is-visible");
+        if (handoffSvgArc && handoffPill) {
+          if (state.activeHandoff && state.activeHandoff.from && state.activeHandoff.to) {
+            const fromRole = canonicalRole(state.activeHandoff.from);
+            const toRole = canonicalRole(state.activeHandoff.to);
+            const fromIdx = STATION_ORDER.indexOf(fromRole);
+            const toIdx = STATION_ORDER.indexOf(toRole);
+            if (fromIdx >= 0 && toIdx >= 0 && fromIdx !== toIdx) {
+              const x1 = (fromIdx + 0.5) * 100;
+              const x2 = (toIdx + 0.5) * 100;
+              const midX = (x1 + x2) / 2;
+              handoffSvgArc.setAttribute("d", `M ${x1} 22 Q ${midX} 2 ${x2} 22`);
+              handoffSvgArc.classList.add("is-visible");
+              handoffSvgArc.classList.toggle("is-p2p", Boolean(state.activeHandoff.isP2P));
+            } else {
+              handoffSvgArc.classList.remove("is-visible");
+            }
+            handoffPill.style.display = "inline-flex";
+            handoffPill.classList.toggle("is-p2p", Boolean(state.activeHandoff.isP2P));
+            const fromL = STATION_MAP.get(fromRole)?.shortLabel || fromRole;
+            const toL = STATION_MAP.get(toRole)?.shortLabel || toRole;
+            handoffPill.textContent = `${state.activeHandoff.isP2P ? "P2P" : "↺"} ${fromL} → ${toL}`;
+          } else {
+            handoffSvgArc.classList.remove("is-visible");
+            handoffPill.style.display = "none";
+          }
+        }
+        return;
+      }
+
       const roleKey = canonicalRole(primaryRole);
       const idx = Math.max(0, STATION_ORDER.indexOf(roleKey));
       const prof = STATION_MAP.get(roleKey) || STATIONS[0];
@@ -7951,7 +8835,7 @@
         cursorEl.style.left = `${pct}%`;
         cursorEl.style.background = prof.color;
         cursorEl.style.boxShadow = `0 0 0 3px color-mix(in srgb, ${prof.color} 24%, transparent), 0 2px 6px rgba(28,25,23,0.22)`;
-        cursorEl.classList.toggle("is-visible", state.isLive || state.isReplaying || state.storyboard !== null);
+        cursorEl.classList.toggle("is-visible", state.isLive || state.isReplaying);
       }
 
       if (handoffSvgArc && handoffPill) {
@@ -7983,7 +8867,9 @@
     }
 
     function syncActiveNodes(roles, { activitySource = "actual" } = {}) {
-      const cleanRoles = (Array.isArray(roles) && roles.length ? roles : ["supervisor"]).map(canonicalRole);
+      const cleanRoles = Array.isArray(roles)
+        ? roles.filter(r => r !== null && r !== undefined && String(r).trim() !== "").map(canonicalRole)
+        : [];
       const unique = Array.from(new Set(cleanRoles));
       const isPredicted = activitySource === "predicted";
       state.activeRoles = unique;
@@ -7998,7 +8884,7 @@
         el.classList.toggle("is-pending", !isActive && !isDone);
       });
 
-      updateOrbitVisuals(unique[0] || "supervisor");
+      updateOrbitVisuals(unique[0] || null);
       if (typeof callbacks.onLayoutChange === "function") {
         callbacks.onLayoutChange();
       }
@@ -8130,6 +9016,7 @@
       state.runData = runStub || null;
       state.sessionMeta = sessionMeta || {};
       state.storyboard = null;
+      state.motionRows = [];
       state.isLive = true;
       state.completedRoles.clear();
       state.activeHandoff = null;
@@ -8147,11 +9034,14 @@
       syncActiveNodes(["supervisor"]);
     }
 
-    function onLiveRunUpdate(runData, sessionMeta = {}) {
+    function onLiveRunUpdate(runData, sessionMeta = {}, options = {}) {
       if (state.destroyed || !runData) return;
       state.runData = runData;
       if (sessionMeta && Object.keys(sessionMeta).length) state.sessionMeta = sessionMeta;
       const status = String(runData.status || "").toLowerCase();
+      const awaitingFinalMotion = Boolean(options?.awaitingFinalMotion);
+      const timelineIncomplete = Boolean(options?.timelineIncomplete);
+      const isTerminal = !awaitingFinalMotion && (status === "completed" || status === "failed" || status === "cancelled");
       const sb = compileRunToStoryboard(runData, state.sessionMeta);
       state.storyboard = sb;
 
@@ -8159,12 +9049,20 @@
       const hasExecutedP2P = sb.steps.some(st => Boolean(st.isP2P && st.handoff?.shouldDrawArc))
         || traces.some(t => normalizeP2PEvent(t)?.shouldDrawArc);
       if (hubModeEl) hubModeEl.textContent = hasExecutedP2P ? "HYBRID P2P" : "HUB";
+
+      const normalized = normalizeMotionEvents(runData, state.sessionMeta);
+      const lp = runData.live_progress;
+      const motionState = reduceLiveMotionState(normalized, lp, awaitingFinalMotion ? "processing" : status);
+      state.motionRows = Array.isArray(motionState.timelineRows) ? motionState.timelineRows : [];
+      if (isTerminal) {
+        state.isLive = false;
+      }
       syncRawLogVisibility();
 
-      if (status === "completed" || status === "failed" || status === "cancelled") {
+      if (isTerminal) {
         state.isLive = false;
         const ok = status === "completed";
-        state.completedRoles.clear();
+        state.completedRoles = new Set(motionState.completedRoles.map(canonicalRole));
         STATIONS.forEach(s => {
           const hit = sb.steps.some(st => canonicalRole(st.agentKey) === s.key);
           if (hit || (ok && s.key === "supervisor")) state.completedRoles.add(s.key);
@@ -8188,7 +9086,7 @@
         const lastStep = ok
           ? ([...sb.steps].reverse().find(s => canonicalRole(s.agentKey) === "writer") || sb.steps[sb.steps.length - 1])
           : sb.steps[sb.steps.length - 1];
-        const finalRole = ok ? "writer" : canonicalRole(lastStep?.agentKey || "supervisor");
+        const finalRole = ok ? "writer" : canonicalRole(lastStep?.agentKey || motionState.terminalEvent?.role || "supervisor");
         state.replayIndex = Math.max(0, sb.steps.length - 1);
         setBadgeMode(ok ? "done" : "error");
         syncScrubber(state.replayIndex, sb.steps.length);
@@ -8205,6 +9103,9 @@
         if (sb.citationCount > 0) {
           metrics.push({ text: `${sb.citationCount} trích dẫn`, tone: "blue" });
         }
+        if (timelineIncomplete) {
+          metrics.push({ text: "Timeline chưa đủ sự kiện cuối", tone: "amber" });
+        }
 
         updateSpotlight({
           roleKey: finalRole,
@@ -8215,57 +9116,52 @@
           metrics,
         });
         renderEvidenceChips(sb.evidencePool || [], sb.evidencePool?.[0]?.page || null, sb.evidencePool?.[0]?.docId || null);
-        syncActiveNodes([finalRole], { activitySource: "actual" });
+        // Terminal runs MUST turn off ALL active/pulsing nodes (never leave finalRole or supervisor active!).
+        syncActiveNodes([], { activitySource: "actual" });
         return;
       }
 
-      // LIVE streaming state!
+      // LIVE streaming state driven by unified normalizer + state reducer!
       state.isLive = true;
       setBadgeMode("live");
-      state.completedRoles.add("supervisor");
 
-      const lp = runData.live_progress;
-      if (lp && Array.isArray(lp.events) && lp.events.length > 0) {
-        const lastEv = lp.events[lp.events.length - 1];
-        const stats = lastEv.stats || lp.stats || {};
-        const roundIdx = Number(lp.round_index ?? lastEv.round_index ?? 0);
+      if (normalized.length > 0 || (lp && Array.isArray(lp.events) && lp.events.length > 0)) {
+        const lastEv = normalized.length ? normalized[normalized.length - 1] : null;
+        const stats = lastEv?.stats || lp?.stats || {};
+        const roundIdx = Number(lp?.round_index ?? lastEv?.round_index ?? 0);
         if (roundPill) {
           roundPill.style.display = roundIdx > 0 ? "inline-flex" : "none";
           roundPill.textContent = `Vòng ${roundIdx + 1}`;
         }
 
-        lp.events.forEach(ev => {
-          const stKey = canonicalRole(ev.role || ev.node);
-          state.completedRoles.add(stKey);
-        });
+        state.completedRoles = new Set(motionState.completedRoles.map(canonicalRole));
 
-        const nextSource = String(lp.next_activity_source || lastEv.next_activity_source || "predicted").toLowerCase();
-        const nextRoles = Array.isArray(lp.next_active_roles) && lp.next_active_roles.length
-          ? lp.next_active_roles.map(canonicalRole)
-          : [canonicalRole(lastEv.role || lastEv.node)];
-
-        const prevRole = canonicalRole(lastEv.role || lastEv.node);
-        const primaryNext = nextRoles[0] || "supervisor";
+        const nextSource = motionState.activeSource;
+        const activeRoles = motionState.activeRoles.map(canonicalRole);
+        const primaryNext = activeRoles[0] || (lastEv ? canonicalRole(lastEv.role || lastEv.node) : "supervisor");
+        const prevRole = lastEv ? canonicalRole(lastEv.role || lastEv.node) : primaryNext;
         const prevIdx = STATION_ORDER.indexOf(prevRole);
         const nextIdx = STATION_ORDER.indexOf(primaryNext);
 
         // Accurate P2P arc (Lỗi 6): ONLY mark isP2P=true when THIS event actually executed a P2P handoff!
-        const evHandoff = lastEv.handoff || null;
+        const evHandoff = lastEv?.handoff || null;
         if (evHandoff && evHandoff.from && evHandoff.to && evHandoff.should_draw_arc !== false && evHandoff.executed !== false) {
           state.activeHandoff = {
             from: canonicalRole(evHandoff.from),
             to: canonicalRole(evHandoff.to),
             isP2P: Boolean(evHandoff.is_p2p),
           };
-        } else if (prevIdx >= 0 && nextIdx >= 0 && nextIdx < prevIdx && nextSource !== "predicted") {
+        } else if (prevIdx >= 0 && nextIdx >= 0 && nextIdx < prevIdx && nextSource !== "predicted" && activeRoles.length > 0) {
           state.activeHandoff = { from: prevRole, to: primaryNext, isP2P: false };
         } else {
           state.activeHandoff = null;
         }
 
-        const pageHint = lp.pages?.[0] ? ` (Trang ${lp.pages[0]})` : "";
+        const pageHint = lp?.pages?.[0] ? ` (Trang ${lp.pages[0]})` : "";
         const metrics = [];
-        if (nextSource === "predicted") metrics.push({ text: "Dự kiến tiếp theo", tone: "blue" });
+        if (awaitingFinalMotion) metrics.push({ text: "Đang đồng bộ cuối", tone: "blue" });
+        else if (nextSource === "predicted") metrics.push({ text: "Dự kiến tiếp theo", tone: "blue" });
+        else if (motionState.waitingRetryTasks.length > 0) metrics.push({ text: "Chờ thử lại", tone: "amber" });
         if (stats.retrieved_count) metrics.push({ text: `${stats.retrieved_count} đoạn`, tone: "teal" });
         if (stats.source_units_count) metrics.push({ text: `${stats.source_units_count} đơn vị`, tone: "amber" });
         if (stats.support_count || stats.reject_count) {
@@ -8275,18 +9171,54 @@
           });
         }
 
-        syncScrubber(lp.events.length - 1, lp.events.length);
-        const nextTitle = nextSource === "predicted"
-          ? `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} (dự kiến bước tiếp theo)${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`
-          : `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} đang thực thi trực tiếp${pageHint}${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`;
+        const rowTotal = Math.max(1, motionState.timelineRows.length || normalized.length);
+        syncScrubber(rowTotal - 1, rowTotal);
+
+        let nextTitle = `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} đang thực thi trực tiếp${pageHint}${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`;
+        if (awaitingFinalMotion) {
+          nextTitle = "Đang đồng bộ sự kiện kết thúc từ hệ thống...";
+        } else if (motionState.waitingRetryTasks.length > 0 && lastEv) {
+          nextTitle = deriveMotionEventPresentation(lastEv).detailText;
+        } else if (motionState.runningTasks.length > 1) {
+          nextTitle = `Đang chạy song song ${motionState.runningTasks.length} nhánh (${motionState.runningTasks.map(t => `${STATION_MAP.get(canonicalRole(t.role))?.shortLabel || t.role}${t.attempt >= 1 ? ` Lần ${t.attempt}` : ""}`).join(" + ")})`;
+        } else if (motionState.runningTasks.length === 1) {
+          const rt = motionState.runningTasks[0];
+          const isMatchingRunningEv = Boolean(
+            lastEv &&
+            lastEv.task_id === rt.task_id &&
+            lastEv.attempt === rt.attempt &&
+            (lastEv.event_type === "task_started" || lastEv.event_type === "task_retried")
+          );
+          const rPres = isMatchingRunningEv
+            ? deriveMotionEventPresentation(lastEv)
+            : deriveMotionEventPresentation({
+                event_type: rt.event_type || (rt.attempt > 1 ? "task_retried" : "task_started"),
+                role: rt.role,
+                attempt: rt.attempt,
+                task_id: rt.task_id,
+              });
+          nextTitle = rPres.detailText;
+        } else if (nextSource === "predicted" && activeRoles.length > 0) {
+          nextTitle = `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} (dự kiến bước tiếp theo)${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`;
+        } else if (nextSource === "queued" && activeRoles.length > 0) {
+          nextTitle = `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} đã xếp hàng thực thi${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`;
+        } else if (lastEv) {
+          nextTitle = deriveMotionEventPresentation(lastEv).detailText;
+        }
+
         updateSpotlight({
           roleKey: primaryNext,
           title: nextTitle,
           metrics,
         });
-        const liveChips = lp.targets || lastEv.targets || [];
-        renderEvidenceChips(liveChips, lp.pages?.[0] || null, liveChips?.[0]?.catalog_id || liveChips?.[0]?.doc_id || null);
-        syncActiveNodes(nextRoles, { activitySource: nextSource });
+        const liveChips = motionState.latestEvidenceEvent?.evidence_refs
+          || (motionState.waitingRetryTasks.length === 0 && !TASK_LIFECYCLE_TYPES.has(lastEv?.event_type || "") ? (lp?.targets || []) : []);
+        if (liveChips && liveChips.length > 0) {
+          renderEvidenceChips(liveChips, lp?.pages?.[0] || liveChips[0]?.page || null, liveChips[0]?.document_id || liveChips[0]?.catalog_id || liveChips[0]?.doc_id || null);
+        } else if (state.evidenceItems.length === 0) {
+          renderEvidenceChips([], null, null);
+        }
+        syncActiveNodes(activeRoles, { activitySource: nextSource });
         return;
       }
 
@@ -8509,7 +9441,13 @@
       loadCompletedRun,
       startReplay,
       stopReplay,
+      syncActiveNodes,
       isReplaying: () => state.isReplaying,
+      getDebugState: () => ({
+        activeRoles: state.activeRoles.slice(),
+        completedRoles: Array.from(state.completedRoles),
+        isLive: state.isLive,
+      }),
       destroy,
     };
   }
@@ -8520,6 +9458,10 @@
     STAGE_LABELS,
     compileRunToStoryboard,
     normalizeMotionEvents,
+    deriveMotionEventPresentation,
+    reduceLiveMotionState,
+    pickLiveSidecarTarget,
+    evaluateLivePollCompletion,
     normalizeP2PEvent,
     resolveEvidenceVerdictMapFromClaims,
     isRunVerificationPositive,

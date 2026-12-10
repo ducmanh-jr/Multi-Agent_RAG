@@ -897,6 +897,8 @@ class AgentTaskExecutor:
                 started_at=None,
                 finished_at=None,
                 duration_ms=None,
+                attempt=0,
+                will_retry=False,
                 round_index=atask.round_index,
                 detail=str(atask.objective or f"Queued {atask.role}"),
             )
@@ -934,7 +936,7 @@ class AgentTaskExecutor:
                 round_index=atask.round_index,
                 detail=str(atask.objective or f"{atask.role}: {raw_ev.get('event_type')}"),
                 error=raw_ev.get("error"),
-                extra={"will_retry": bool(raw_ev.get("will_retry"))} if raw_ev.get("will_retry") else None,
+                will_retry=bool(raw_ev.get("will_retry")),
             )
             _record_and_emit(motion_ev)
 
