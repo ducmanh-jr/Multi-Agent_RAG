@@ -926,6 +926,7 @@
       }
 
       const topPage = parseInt(mergedEv.page_no ?? mergedEv.page, 10);
+      const existingLocPage = parseInt(mergedEv.location_ref?.page ?? mergedEv.location_ref?.page_no, 10);
       const rawPages = Array.isArray(mergedEv.pages)
         ? mergedEv.pages.map(p => parseInt(p, 10)).filter(p => Number.isSafeInteger(p) && p >= 1)
         : [];
@@ -948,6 +949,12 @@
             document_id: mergedEv.catalog_id || mergedEv.document_id || mergedEv.doc_id || null,
             doc_name: mergedEv.doc_name || mergedEv.source_name || null,
             page: rawPages[0],
+          };
+        } else if (Number.isSafeInteger(existingLocPage) && existingLocPage >= 1) {
+          locationRef = {
+            document_id: mergedEv.location_ref?.document_id || mergedEv.catalog_id || mergedEv.document_id || mergedEv.doc_id || null,
+            doc_name: mergedEv.location_ref?.doc_name || mergedEv.doc_name || mergedEv.source_name || null,
+            page: existingLocPage,
           };
         }
       }
@@ -1680,12 +1687,26 @@
     };
   }
 
+  function findLatestValidLocationSeq(events, acceptedIds = null) {
+    let maxSeq = -1;
+    for (const e of (Array.isArray(events) ? events : [])) {
+      if (!e || typeof e !== "object") continue;
+      if (acceptedIds && !acceptedIds.has(String(e.event_id))) continue;
+      if (RUN_LIFECYCLE_TYPES.has(e.event_type) || e.role === "supervisor") continue;
+      if (!e.has_direct_evidence && e.location_ref && e.location_ref.page) {
+        maxSeq = Math.max(maxSeq, Number(e.sequence || 0));
+      }
+    }
+    return maxSeq;
+  }
+
   function pickLiveSidecarTarget(runData, lastAppliedCursor = null) {
     if (!runData || typeof runData !== "object") return null;
     const events = normalizeMotionEvents(runData);
-    if (events.length === 0) return null;
+    if (events.length === 0 && !runData.live_progress?.latest_accepted_evidence_event) return null;
     const motionState = reduceLiveMotionState(events, runData.live_progress || null, runData.status || "processing");
     const acceptedIds = motionState.acceptedEventIds;
+    const latestValidLocationSeq = findLatestValidLocationSeq(events, acceptedIds);
 
     let lastId = null;
     let lastSeq = null;
@@ -1715,6 +1736,11 @@
       if (!ev.has_direct_evidence || !Array.isArray(ev.evidence_refs) || ev.evidence_refs.length === 0) {
         continue;
       }
+      // Uniform newer-location rule: if an accepted location-only event has a strictly higher sequence,
+      // do NOT jump back to this older evidence event!
+      if (Number(ev.sequence || 0) < latestValidLocationSeq) {
+        return null;
+      }
       const sel = selectPrimaryEvidenceTarget(ev);
       if (!sel || !sel.docRef) continue;
       return {
@@ -1730,7 +1756,8 @@
     }
 
     // If >80 events evicted the accepted evidence event from `motion_events`, recover backend's preserved
-    // `latest_accepted_evidence_event` ONLY when it is strictly newer than `lastAppliedCursor`!
+    // `latest_accepted_evidence_event` ONLY when it is strictly newer than `lastAppliedCursor` and NOT
+    // superseded by a newer valid location!
     const preservedEv = motionState.latestEvidenceEvent;
     if (
       preservedEv &&
@@ -1745,11 +1772,7 @@
         (lastId && pId === lastId) ||
         (lastSeq !== null && pSeq <= lastSeq)
       );
-      const supersededByNewerLocation = events.some((e) => {
-        if (!e || Number(e.sequence || 0) <= pSeq) return false;
-        if (acceptedIds && !acceptedIds.has(String(e.event_id))) return false;
-        return Boolean(e.location_ref && e.location_ref.page && !RUN_LIFECYCLE_TYPES.has(e.event_type) && e.role !== "supervisor");
-      });
+      const supersededByNewerLocation = pSeq < latestValidLocationSeq;
       if (!alreadyApplied && !supersededByNewerLocation) {
         const sel = selectPrimaryEvidenceTarget(preservedEv);
         if (sel && sel.docRef) {
@@ -1939,9 +1962,23 @@
         return await runAttempt;
       }
 
-      // No new direct-evidence target to switch to: optionally open initial document if none mounted yet
+      // No new direct-evidence target to switch to: if an older in-flight target has been superseded by
+      // a newer valid location event, preempt it immediately so it cannot jump back when it resolves!
+      let preemptedByLocation = false;
+      if (ctrlState.inFlight) {
+        const normNow = normalizeMotionEvents(runData);
+        const msNow = reduceLiveMotionState(normNow, runData.live_progress || null, runData.status || "processing");
+        const newerLocSeq = findLatestValidLocationSeq(normNow, msNow.acceptedEventIds);
+        if (newerLocSeq > Number(ctrlState.inFlight.sequence || 0)) {
+          ctrlState.navSeq += 1;
+          ctrlState.inFlight = null;
+          preemptedByLocation = true;
+        }
+      }
+
+      // Optionally open initial document if none mounted yet
       const mountedNow = getMountedDocId();
-      if (!mountedNow && !ctrlState.inFlight && ctrlState.userSwitchSeq === 0) {
+      if (!mountedNow && !ctrlState.inFlight && !preemptedByLocation && ctrlState.userSwitchSeq === 0) {
         const initRef = runData.live_progress?.documents?.[0]?.id || runData.document_ids?.[0] || null;
         if (initRef) {
           const resolvedInit = resolveDocument(initRef);
@@ -5925,8 +5962,8 @@
         const renderer = ensurePageRendered || defaultEnsurePageRendered;
         const motionState = reduceLiveMotionState(normalized, lp, awaitingFinalMotion ? "processing" : status);
         const acceptedIds = motionState.acceptedEventIds;
+        const latestValidLocationSeq = findLatestValidLocationSeq(normalized, acceptedIds);
         let latestPaintEv = null;
-        let latestNewerLocationSeq = -1;
         for (const ev of normalized) {
           const stepKey = String(ev.event_id);
           if (acceptedIds && !acceptedIds.has(stepKey)) continue;
@@ -5936,12 +5973,14 @@
             (!isTaskLC || ev.event_type === "task_completed") &&
             hasOwnFactCheckerVerdictPayload(ev)
           );
-          if (!isRunLC && !ev.has_direct_evidence && ev.location_ref && ev.location_ref.page && ev.role !== "supervisor") {
-            latestNewerLocationSeq = Math.max(latestNewerLocationSeq, Number(ev.sequence || 0));
-          }
           if (ev.has_direct_evidence || fcHasVerdict) {
             latestPaintEv = ev;
           }
+        }
+
+        // Uniform newer-location priority across BOTH in-buffer AND mid-run recovered evidence!
+        if (latestPaintEv && Number(latestPaintEv.sequence || 0) < latestValidLocationSeq) {
+          latestPaintEv = null;
         }
 
         // Priority 2 (Mid-run recovery): if viewer opened after valid evidence rolled out of the 80-event buffer,
@@ -5952,7 +5991,7 @@
             recoveredEv &&
             recoveredEv.accepted !== false &&
             recoveredEv.has_direct_evidence &&
-            Number(recoveredEv.sequence || 0) >= latestNewerLocationSeq
+            Number(recoveredEv.sequence || 0) >= latestValidLocationSeq
           ) {
             latestPaintEv = recoveredEv;
           }

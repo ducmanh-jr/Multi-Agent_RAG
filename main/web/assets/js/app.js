@@ -2385,9 +2385,13 @@ document.addEventListener("DOMContentLoaded", () => {
           agentTheatre.onLiveRunUpdate(data, pollMeta, liveOpts);
         }
         if (pdfAgentOverlay) {
-          if (sidecarSync) {
-            await sidecarSync.sync(data, liveOpts);
-          } else {
+          if (sidecarSync && activeLiveSidecarSync === sidecarSync) {
+            // Non-blocking: let pollRunStatus() keep polling for newer targets while PDF loads in background.
+            // Errors are isolated from poll consecutiveErrors; newer targets or terminal run preempt stale loads.
+            Promise.resolve(sidecarSync.sync(data, liveOpts)).catch((syncErr) => {
+              console.warn("Live sidecar sync error:", syncErr);
+            });
+          } else if (!sidecarSync) {
             pdfAgentOverlay.onLiveRunUpdate(data, {
               ensurePageRendered: (p) => ensurePdfPageRendered(p, pdfRenderJobCounter),
               ...liveOpts,

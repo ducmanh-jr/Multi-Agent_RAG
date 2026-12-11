@@ -6337,6 +6337,751 @@ const evDocB5 = {
     assert data["res39c"]["painted"] == [{"docId": "doc_b", "eventId": "ev_39_b5", "page": 5}]
 
 
+# ---------------------------------------------------------------------------
+# 40. Decouple sidecar PDF loading from pollRunStatus() poll schedule:
+#     (a) Static contract on app.js: pollRunStatus() must NOT await sidecarSync.sync(...),
+#         must isolate sidecar errors from poll consecutiveErrors, and cancel stale loads on terminal stop.
+#     (b) Runtime simulation with controlled Promises mirroring app.js pollStep:
+#         keep PDF A's open pending -> next poll STILL runs, receives PDF B, and displays PDF B;
+#         when PDF A resolves late, UI stays on PDF B and never repaints A.
+#     (c) Sidecar rejection never increments poll consecutiveErrors or stalls polling.
+#     (d) Terminal run cancels an in-flight slow PDF load so late resolution cannot commit/paint.
+# ---------------------------------------------------------------------------
+def test_40_poll_loop_decoupled_from_slow_sidecar_pdf_load_and_preempts_stale():
+    app_src = APP_JS.read_text(encoding="utf-8")
+    poll_start = app_src.index("function pollRunStatus(")
+    poll_end = app_src.index("function appendUserMessage(", poll_start)
+    poll_src = app_src[poll_start:poll_end]
+
+    assert "await sidecarSync.sync(" not in poll_src, (
+        "pollRunStatus() must NOT await sidecarSync.sync(...) — slow PDF loads must not block next poll"
+    )
+    assert "sidecarSync.sync(data, liveOpts)" in poll_src, (
+        "pollRunStatus() must invoke sidecarSync.sync(data, liveOpts)"
+    )
+    assert ".catch(" in poll_src[poll_src.index("sidecarSync.sync(data, liveOpts)"):poll_src.index("if (pollDecision.awaitingFinalMotion)")], (
+        "sidecarSync.sync errors must be caught independently from poll consecutiveErrors"
+    )
+    assert "clearActivePolling();" in poll_src
+    clear_start = app_src.index("function clearActivePolling(")
+    clear_end = app_src.index("function clearActiveTimer(", clear_start)
+    assert "activeLiveSidecarSync.reset(null)" in app_src[clear_start:clear_end]
+
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + r"""
+const meta = {
+  documents: [
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+    { id: 'doc_c', title: 'Paper C' },
+  ],
+};
+
+function makeDeferred() {
+  let resolve, reject;
+  let settled = false;
+  const promise = new Promise((res, rej) => {
+    resolve = (v) => { settled = true; res(v); };
+    reject = (e) => { settled = true; rej(e); };
+  });
+  return { promise, resolve, reject, isSettled: () => settled };
+}
+
+const evA3 = {
+  event_id: 'ev_40_a3',
+  sequence: 2,
+  role: 'retrieval',
+  event_type: 'task_completed',
+  status: 'completed',
+  document_id: 'doc_a',
+  accepted: true,
+  evidence_refs: [{
+    evidence_id: 'id_40_a3',
+    document_id: 'doc_a',
+    doc_name: 'Paper A',
+    page: 3,
+    quote: 'Slow PDF A page 3 evidence quote.',
+    bbox: [0.10, 0.25, 0.80, 0.35],
+  }],
+};
+const evB5 = {
+  event_id: 'ev_40_b5',
+  sequence: 3,
+  role: 'reader',
+  event_type: 'task_completed',
+  status: 'completed',
+  document_id: 'doc_b',
+  accepted: true,
+  evidence_refs: [{
+    evidence_id: 'id_40_b5',
+    document_id: 'doc_b',
+    doc_name: 'Paper B',
+    page: 5,
+    quote: 'Fast PDF B page 5 evidence quote.',
+    bbox: [0.12, 0.40, 0.84, 0.50],
+  }],
+};
+
+const makeRun = (id, status, events) => ({
+  id,
+  status,
+  document_ids: ['doc_a', 'doc_b', 'doc_c'],
+  live_progress: {
+    status,
+    documents: meta.documents,
+    motion_events: events,
+  },
+});
+
+const pageWraps = {};
+for (const p of [1, 2, 3, 4, 5, 6]) {
+  const w = makeEl('div');
+  w.dataset.page = String(p);
+  w.offsetTop = (p - 1) * 650;
+  w.isConnected = true;
+  pageWraps[p] = w;
+}
+domById.pdfPagesStack.querySelector = (sel) => {
+  const m = String(sel || '').match(/data-page="(\d+)"/);
+  return m ? (pageWraps[Number(m[1])] || null) : null;
+};
+domById.pdfPagesStack.querySelectorAll = (sel) => (
+  String(sel || '').includes('pdf-page-wrapper') ? Object.values(pageWraps) : []
+);
+
+(async () => {
+  // === 40a: Slow PDF A stays pending while Poll 2 fires, receives B, displays B; then A resolves late ===
+  let mountedDoc = 'doc_c';
+  let mountedPage = 1;
+  let renderJob = 1;
+  const gateSlowA = makeDeferred();
+  const overlayPaints40a = [];
+  const syncErrors40a = [];
+  const pollHistory40a = [];
+
+  const overlayA = mod.createPdfAgentOverlay({
+    getMountedDocId: () => mountedDoc,
+    getRenderJobId: () => renderJob,
+    getPageSlot: (p) => ({
+      page: p,
+      docId: mountedDoc,
+      pageDiv: makeEl('div'),
+      wrapper: pageWraps[p],
+      textLayer: makeEl('div'),
+      viewport: { width: 480, height: 640, scale: 1.0 },
+      rendered: true,
+    }),
+    computeExactHighlightRects: ({ slot, pageNo, quote }) => {
+      overlayPaints40a.push({ docId: mountedDoc, slotDocId: slot?.docId || null, pageNo, quote });
+      return {
+        ribbons: [{ left: 48, top: 210, width: 320, height: 16 }],
+        figureRect: null,
+        clusterBounds: { left: 48, top: 210, width: 320, height: 16 },
+      };
+    },
+  });
+
+  const sidecarSyncA = mod.createLiveSidecarSyncController({
+    resolveDocument: (ref) => meta.documents.find(d => d.id === ref || d.title === ref) || null,
+    getMountedDocId: () => mountedDoc,
+    getRenderJobId: () => renderJob,
+    isPageReady: (docId) => mountedDoc === docId,
+    openDocument: async (docId, pageNo) => {
+      const myJob = ++renderJob;
+      if (docId === 'doc_a') {
+        await gateSlowA.promise;
+      } else {
+        await new Promise(r => setTimeout(r, 5));
+      }
+      if (myJob !== renderJob) return { ok: false, preempted: true, docId: mountedDoc, pageNo: mountedPage };
+      mountedDoc = docId;
+      mountedPage = pageNo;
+      return { ok: true, docId, pageNo, renderJobId: myJob };
+    },
+    onOverlayUpdate: (runObj, opts) => {
+      overlayA.onLiveRunUpdate(runObj, {
+        ensurePageRendered: async (p) => ({
+          page: p,
+          docId: mountedDoc,
+          wrapper: pageWraps[p],
+          viewport: { width: 480, height: 640, scale: 1.0 },
+          rendered: true,
+        }),
+        ...opts,
+      });
+    },
+  });
+  sidecarSyncA.reset('run_40a');
+
+  const pollResponses40a = [
+    makeRun('run_40a', 'processing', [evA3]),
+    makeRun('run_40a', 'processing', [evA3, evB5]),
+  ];
+  let pollIdx = 0;
+  let consecutiveErrors40a = 0;
+  const poll2Done = makeDeferred();
+
+  // Exact non-blocking pollStep structure from app.js
+  async function pollStep40a() {
+    const idx = pollIdx++;
+    try {
+      const data = pollResponses40a[idx];
+      consecutiveErrors40a = 0;
+      pollHistory40a.push({ poll: idx + 1, gateASettledAtPoll: gateSlowA.isSettled() });
+      Promise.resolve(sidecarSyncA.sync(data, {})).catch((err) => {
+        syncErrors40a.push(String(err));
+      });
+    } catch (_e) {
+      consecutiveErrors40a += 1;
+    }
+    if (pollIdx < pollResponses40a.length) {
+      setTimeout(pollStep40a, 15);
+    } else {
+      setTimeout(() => poll2Done.resolve(), 30);
+    }
+  }
+
+  pollStep40a();
+  await poll2Done.promise;
+
+  // Snapshot BEFORE slow A resolves: Poll 2 MUST have already received & displayed B!
+  const beforeLateA = {
+    pollHistory: pollHistory40a.slice(),
+    gateASettled: gateSlowA.isSettled(),
+    mountedDoc,
+    mountedPage,
+    cursor: sidecarSyncA.getDebugState().committedCursor,
+    overlayPaints: overlayPaints40a.slice(),
+    consecutiveErrors: consecutiveErrors40a,
+    syncErrors: syncErrors40a.slice(),
+  };
+
+  // Now slow A resolves late -> UI MUST remain on B p.5!
+  gateSlowA.resolve();
+  await new Promise(r => setTimeout(r, 30));
+
+  const afterLateA = {
+    mountedDoc,
+    mountedPage,
+    cursor: sidecarSyncA.getDebugState().committedCursor,
+    overlayPaints: overlayPaints40a.slice(),
+  };
+
+  // === 40b: Isolated sidecar sync error does NOT bump poll consecutiveErrors or stall poll ===
+  let consecutiveErrors40b = 0;
+  const syncErrors40b = [];
+  let pollsCompleted40b = 0;
+  const sidecarSyncB = mod.createLiveSidecarSyncController({
+    resolveDocument: (ref) => meta.documents.find(d => d.id === ref || d.title === ref) || null,
+    getMountedDocId: () => 'doc_a',
+    getRenderJobId: () => 1,
+    isPageReady: () => true,
+    openDocument: async () => ({ ok: true }),
+    onOverlayUpdate: () => {
+      throw new Error('simulated sidecar overlay failure');
+    },
+  });
+  sidecarSyncB.reset('run_40b');
+
+  const done40b = makeDeferred();
+  async function pollStep40b() {
+    pollsCompleted40b += 1;
+    try {
+      const data = makeRun('run_40b', 'processing', [evA3]);
+      consecutiveErrors40b = 0;
+      Promise.resolve(sidecarSyncB.sync(data, {})).catch((err) => {
+        syncErrors40b.push(String(err.message || err));
+      });
+    } catch (_e) {
+      consecutiveErrors40b += 1;
+    }
+    if (pollsCompleted40b < 2) {
+      setTimeout(pollStep40b, 10);
+    } else {
+      setTimeout(() => done40b.resolve(), 25);
+    }
+  }
+  pollStep40b();
+  await done40b.promise;
+
+  // === 40c: Terminal run cancels in-flight slow PDF A load so late resolution cannot commit/paint ===
+  let mountedDoc40c = 'doc_c';
+  let renderJob40c = 1;
+  const gateTermA = makeDeferred();
+  const painted40c = [];
+  const sidecarSyncC = mod.createLiveSidecarSyncController({
+    resolveDocument: (ref) => meta.documents.find(d => d.id === ref || d.title === ref) || null,
+    getMountedDocId: () => mountedDoc40c,
+    getRenderJobId: () => renderJob40c,
+    isPageReady: (docId) => mountedDoc40c === docId,
+    openDocument: async (docId, pageNo) => {
+      const myJob = ++renderJob40c;
+      await gateTermA.promise;
+      mountedDoc40c = docId;
+      return { ok: true, docId, pageNo, renderJobId: myJob };
+    },
+    onOverlayUpdate: (_run, opts) => {
+      if (opts?.syncedTarget) painted40c.push(opts.syncedTarget.eventId);
+    },
+  });
+  sidecarSyncC.reset('run_40c');
+
+  // Poll 1 starts slow PDF A load (non-blocking)
+  Promise.resolve(sidecarSyncC.sync(makeRun('run_40c', 'processing', [evA3]), {})).catch(() => {});
+  await new Promise(r => setTimeout(r, 10));
+  // Poll 2 receives terminal completed status & clearActivePolling() resets controller
+  Promise.resolve(sidecarSyncC.sync(makeRun('run_40c', 'completed', [evA3]), { awaitingFinalMotion: false })).catch(() => {});
+  sidecarSyncC.reset(null);
+  // Slow PDF A resolves AFTER run ended
+  gateTermA.resolve();
+  await new Promise(r => setTimeout(r, 25));
+
+  const res40c = {
+    cursor: sidecarSyncC.getDebugState().committedCursor,
+    painted: painted40c.slice(),
+  };
+
+  console.log(JSON.stringify({
+    beforeLateA,
+    afterLateA,
+    res40b: {
+      pollsCompleted: pollsCompleted40b,
+      consecutiveErrors: consecutiveErrors40b,
+      syncErrors: syncErrors40b,
+    },
+    res40c,
+  }));
+  process.exit(0);
+})();
+"""
+    )
+
+    b = data["beforeLateA"]
+    assert b["pollHistory"] == [
+        {"poll": 1, "gateASettledAtPoll": False},
+        {"poll": 2, "gateASettledAtPoll": False},
+    ], f"Poll 2 must fire while PDF A is still pending: {b}"
+    assert b["gateASettled"] is False, "PDF A should still be unresolved when B finishes displaying"
+    assert b["mountedDoc"] == "doc_b"
+    assert b["mountedPage"] == 5
+    assert b["cursor"]["eventId"] == "ev_40_b5"
+    assert len(b["overlayPaints"]) == 1
+    assert b["overlayPaints"][0]["docId"] == "doc_b"
+    assert b["overlayPaints"][0]["pageNo"] == 5
+    assert b["consecutiveErrors"] == 0
+    assert b["syncErrors"] == []
+
+    a = data["afterLateA"]
+    assert a["mountedDoc"] == "doc_b", f"Late PDF A resolution must NOT overwrite PDF B: {a}"
+    assert a["mountedPage"] == 5
+    assert a["cursor"]["eventId"] == "ev_40_b5"
+    assert len(a["overlayPaints"]) == 1
+    assert a["overlayPaints"][0]["docId"] == "doc_b"
+
+    assert data["res40b"]["pollsCompleted"] == 2
+    assert data["res40b"]["consecutiveErrors"] == 0
+    assert len(data["res40b"]["syncErrors"]) >= 1
+
+    assert data["res40c"] == {"cursor": None, "painted": []}
+
+
+# ---------------------------------------------------------------------------
+# 41. Uniform newer-valid-location priority across BOTH in-buffer AND >80-event
+#     evicted paths for Theatre, Sidecar, and Overlay:
+#     Evidence on A p.3 -> location-only event on B p.6.
+#     Both in-buffer AND evicted: Theatre opens B p.6, Sidecar does NOT jump
+#     back to A (returns null & preempts in-flight A), and Overlay does NOT
+#     repaint A (even if doc_a is currently mounted!).
+#     Control: newer direct evidence AFTER B p.6 still wins in Sidecar & Overlay.
+# ---------------------------------------------------------------------------
+def test_41_newer_valid_location_beats_older_evidence_both_in_buffer_and_evicted():
+    def build_scenario(evict_evidence: bool):
+        svc = ResearchRunService()
+        rid = "run_41_evicted" if evict_evidence else "run_41_in_buffer"
+        svc._record_live_progress(
+            rid,
+            _build_initial_live_progress(
+                rid,
+                "Compare A page 3 then inspect B page 6",
+                [{"id": "doc_a", "name": "Paper A"}, {"id": "doc_b", "name": "Paper B"}],
+            ),
+        )
+        svc._on_live_motion_event(
+            rid,
+            build_motion_event(
+                run_id=rid,
+                event_id="ev_41_s1",
+                task_id="t1",
+                role="retrieval",
+                event_type="task_started",
+                status="running",
+                attempt=1,
+            ),
+        )
+        svc._on_live_motion_event(
+            rid,
+            build_motion_event(
+                run_id=rid,
+                event_id="ev_41_a3",
+                task_id="t1",
+                role="retrieval",
+                event_type="task_completed",
+                status="completed",
+                attempt=1,
+                document_id="doc_a",
+                evidence_refs=[
+                    {
+                        "evidence_id": "id_41_a3",
+                        "document_id": "doc_a",
+                        "doc_name": "Paper A",
+                        "page": 3,
+                        "quote": "Paper A page 3 accuracy reached 94.8%.",
+                        "bbox": [0.12, 0.30, 0.80, 0.40],
+                    }
+                ],
+            ),
+        )
+        if evict_evidence:
+            for i in range(85):
+                svc._on_live_motion_event(
+                    rid,
+                    build_motion_event(
+                        run_id=rid,
+                        event_id=f"ev_41_filler_{i}",
+                        task_id=f"tf_{i}",
+                        role="summarizer",
+                        event_type="task_started",
+                        status="running",
+                        attempt=1,
+                    ),
+                )
+        svc._on_live_motion_event(
+            rid,
+            build_motion_event(
+                run_id=rid,
+                event_id="ev_41_loc_b6",
+                task_id=None,
+                role="reader",
+                event_type="node_completed",
+                status="completed",
+                document_id="doc_b",
+                extra={"page": 6, "pages": [6]},
+            ),
+        )
+        lp = svc.get_live_progress(rid)
+        assert lp is not None
+        return svc, rid, lp
+
+    svc_in, rid_in, lp_in_buffer = build_scenario(evict_evidence=False)
+    _svc_ev, _rid_ev, lp_evicted = build_scenario(evict_evidence=True)
+
+    # Verify fixture structure: in-buffer keeps ev_41_a3 in motion_events; evicted moved it out to preserved slot
+    in_ids = [e["event_id"] for e in lp_in_buffer["motion_events"]]
+    ev_ids = [e["event_id"] for e in lp_evicted["motion_events"]]
+    assert "ev_41_a3" in in_ids and "ev_41_loc_b6" in in_ids
+    assert "ev_41_a3" not in ev_ids and "ev_41_loc_b6" in ev_ids
+    assert lp_evicted["latest_accepted_evidence_event"]["event_id"] == "ev_41_a3"
+
+    # Control snapshot: append strictly newer direct evidence on doc_a page 4 AFTER location B p.6
+    svc_in._on_live_motion_event(
+        rid_in,
+        build_motion_event(
+            run_id=rid_in,
+            event_id="ev_41_newer_a4",
+            task_id="t2",
+            role="reader",
+            event_type="task_completed",
+            status="completed",
+            attempt=1,
+            document_id="doc_a",
+            evidence_refs=[
+                {
+                    "evidence_id": "id_41_a4",
+                    "document_id": "doc_a",
+                    "doc_name": "Paper A",
+                    "page": 4,
+                    "quote": "Newer direct evidence on Paper A page 4.",
+                    "bbox": [0.15, 0.45, 0.85, 0.55],
+                }
+            ],
+        ),
+    )
+    lp_with_newer_ev = svc_in.get_live_progress(rid_in)
+    assert lp_with_newer_ev is not None
+
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + f"\nconst lpInBuffer = {json.dumps(lp_in_buffer)};\n"
+        + f"const lpEvicted = {json.dumps(lp_evicted)};\n"
+        + f"const lpWithNewerEv = {json.dumps(lp_with_newer_ev)};\n"
+        + r"""
+const meta = {
+  documents: [
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+  ],
+};
+
+function makeFakePdf(id, numPages = 8) {
+  return {
+    _id: id,
+    numPages,
+    getPage: async (p) => ({
+      pageNumber: p,
+      getViewport: () => ({ width: 520, height: 700 }),
+      render: () => ({ promise: Promise.resolve() }),
+      getTextContent: async () => ({ items: [] }),
+    }),
+  };
+}
+
+function makeDeferred() {
+  let resolve;
+  const promise = new Promise((res) => { resolve = res; });
+  return { promise, resolve };
+}
+
+const pageWraps = {};
+for (const p of [1, 2, 3, 4, 5, 6, 7, 8]) {
+  const w = makeEl('div');
+  w.dataset.page = String(p);
+  w.offsetTop = (p - 1) * 650;
+  w.isConnected = true;
+  pageWraps[p] = w;
+}
+domById.pdfPagesStack.querySelector = (sel) => {
+  const m = String(sel || '').match(/data-page="(\d+)"/);
+  return m ? (pageWraps[Number(m[1])] || null) : null;
+};
+domById.pdfPagesStack.querySelectorAll = (sel) => (
+  String(sel || '').includes('pdf-page-wrapper') ? Object.values(pageWraps) : []
+);
+
+async function runUniformCheck(runId, lp) {
+  const runData = { id: runId, status: 'processing', document_ids: ['doc_a', 'doc_b'], live_progress: lp };
+
+  // 1. pickLiveSidecarTarget must return null (must NOT jump back to A p.3)
+  const picked = mod.pickLiveSidecarTarget(runData, null);
+
+  // 2. Sidecar controller starting on doc_b must stay on doc_b with 0 opens to doc_a
+  let sidecarDoc = 'doc_b';
+  const openedDocs = [];
+  const overlayPaintsFromCtrl = [];
+  const overlayCtrl = mod.createPdfAgentOverlay({
+    getMountedDocId: () => sidecarDoc,
+    getRenderJobId: () => 1,
+    getPageSlot: (p) => ({
+      page: p, docId: sidecarDoc, pageDiv: makeEl('div'), wrapper: pageWraps[p],
+      textLayer: makeEl('div'), viewport: { width: 480, height: 640, scale: 1.0 }, rendered: true,
+    }),
+    computeExactHighlightRects: ({ slot, pageNo, quote }) => {
+      overlayPaintsFromCtrl.push({ docId: sidecarDoc, slotDocId: slot?.docId || null, pageNo, quote });
+      return {
+        ribbons: [{ left: 48, top: 210, width: 320, height: 16 }],
+        figureRect: null,
+        clusterBounds: { left: 48, top: 210, width: 320, height: 16 },
+      };
+    },
+  });
+  const ctrl = mod.createLiveSidecarSyncController({
+    resolveDocument: (ref) => meta.documents.find(d => d.id === ref || d.title === ref) || null,
+    getMountedDocId: () => sidecarDoc,
+    getRenderJobId: () => 1,
+    isPageReady: (docId) => sidecarDoc === docId,
+    openDocument: async (docId, pageNo) => {
+      openedDocs.push({ docId, pageNo });
+      sidecarDoc = docId;
+      return { ok: true, docId, pageNo, renderJobId: 1 };
+    },
+    onOverlayUpdate: (r, opts) => {
+      overlayCtrl.onLiveRunUpdate(r, {
+        ensurePageRendered: async (p) => ({
+          page: p, docId: sidecarDoc, wrapper: pageWraps[p],
+          viewport: { width: 480, height: 640, scale: 1.0 }, rendered: true,
+        }),
+        ...opts,
+      });
+    },
+  });
+  await ctrl.sync(runData, {});
+  await new Promise(r => setTimeout(r, 20));
+
+  // 3. Direct Overlay check even when doc_a IS mounted (proves sequence guard itself blocks repainting A!)
+  const overlayPaintsOnDocA = [];
+  const overlayDocA = mod.createPdfAgentOverlay({
+    getMountedDocId: () => 'doc_a',
+    getRenderJobId: () => 1,
+    getPageSlot: (p) => ({
+      page: p, docId: 'doc_a', pageDiv: makeEl('div'), wrapper: pageWraps[p],
+      textLayer: makeEl('div'), viewport: { width: 480, height: 640, scale: 1.0 }, rendered: true,
+    }),
+    computeExactHighlightRects: ({ slot, pageNo, quote }) => {
+      overlayPaintsOnDocA.push({ docId: 'doc_a', slotDocId: slot?.docId || null, pageNo, quote });
+      return {
+        ribbons: [{ left: 48, top: 210, width: 320, height: 16 }],
+        figureRect: null,
+        clusterBounds: { left: 48, top: 210, width: 320, height: 16 },
+      };
+    },
+  });
+  overlayDocA.onLiveRunUpdate(runData, {
+    ensurePageRendered: async (p) => ({
+      page: p, docId: 'doc_a', wrapper: pageWraps[p],
+      viewport: { width: 480, height: 640, scale: 1.0 }, rendered: true,
+    }),
+  });
+  await new Promise(r => setTimeout(r, 20));
+
+  // 4. Theatre must end on doc_b page 6
+  const theatre = mod.createAgentTheatre({
+    getActivePdfDoc: () => ({ pdfDoc: makeFakePdf('doc_a', 8), docId: 'doc_a', docName: 'Paper A' }),
+    loadPdfForRun: async (_run, _meta, preferredDocId) => {
+      const id = preferredDocId || 'doc_a';
+      return { pdfDoc: makeFakePdf(id, 8), docId: id, docName: id === 'doc_a' ? 'Paper A' : 'Paper B' };
+    },
+    computeExactHighlightRects: ({ pageNo }) => ({
+      ribbons: [{ left: 20, top: 40 + pageNo * 5, width: 120, height: 14 }],
+      figureRect: null,
+      clusterBounds: { left: 20, top: 40 + pageNo * 5, width: 120, height: 14 },
+    }),
+  });
+  theatre.setVisible(true);
+  await theatre.onLiveRunUpdate(runData, meta);
+  await new Promise(r => setTimeout(r, 35));
+  const thDbg = theatre.getDebugState();
+
+  return {
+    picked,
+    sidecarDoc,
+    openedDocs,
+    sidecarCursor: ctrl.getDebugState().committedCursor,
+    overlayPaintsFromCtrl,
+    overlayPaintsOnDocA,
+    theatreDoc: thDbg.mountedDocId,
+    theatrePage: thDbg.currentPage,
+  };
+}
+
+(async () => {
+  const resInBuffer = await runUniformCheck('run_41_in_buffer', lpInBuffer);
+  const resEvicted = await runUniformCheck('run_41_evicted', lpEvicted);
+
+  // 41c: In-flight slow evidence A p.3 preempted when newer location B p.6 arrives in next poll
+  let doc41c = 'doc_b';
+  const gateSlowA = makeDeferred();
+  const painted41c = [];
+  const ctrl41c = mod.createLiveSidecarSyncController({
+    resolveDocument: (ref) => meta.documents.find(d => d.id === ref || d.title === ref) || null,
+    getMountedDocId: () => doc41c,
+    getRenderJobId: () => 1,
+    isPageReady: (docId) => doc41c === docId,
+    openDocument: async (docId, pageNo) => {
+      if (docId === 'doc_a') await gateSlowA.promise;
+      doc41c = docId;
+      return { ok: true, docId, pageNo, renderJobId: 1 };
+    },
+    onOverlayUpdate: (_r, opts) => {
+      if (opts?.syncedTarget) painted41c.push(opts.syncedTarget.eventId);
+    },
+  });
+  const onlyEvA = {
+    id: 'run_41_preempt',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: {
+      status: 'processing',
+      documents: meta.documents,
+      motion_events: lpInBuffer.motion_events.filter(e => e.event_id === 'ev_41_a3'),
+    },
+  };
+  const withLocB = {
+    id: 'run_41_preempt',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: lpInBuffer,
+  };
+  const pSlow = ctrl41c.sync(onlyEvA, {});
+  await new Promise(r => setTimeout(r, 10));
+  await ctrl41c.sync(withLocB, {});
+  gateSlowA.resolve();
+  await pSlow;
+  const resPreempt = {
+    cursor: ctrl41c.getDebugState().committedCursor,
+    painted: painted41c.slice(),
+  };
+
+  // 41d: Positive control — newer direct evidence AFTER B p.6 is selected by Sidecar and painted by Overlay
+  const runNewerEv = { id: 'run_41_newer_ev', status: 'processing', document_ids: ['doc_a', 'doc_b'], live_progress: lpWithNewerEv };
+  const pickedNewer = mod.pickLiveSidecarTarget(runNewerEv, null);
+  const paintsNewer = [];
+  const overlayNewer = mod.createPdfAgentOverlay({
+    getMountedDocId: () => 'doc_a',
+    getRenderJobId: () => 1,
+    getPageSlot: (p) => ({
+      page: p, docId: 'doc_a', pageDiv: makeEl('div'), wrapper: pageWraps[p],
+      textLayer: makeEl('div'), viewport: { width: 480, height: 640, scale: 1.0 }, rendered: true,
+    }),
+    computeExactHighlightRects: ({ slot, pageNo, quote }) => {
+      paintsNewer.push({ docId: 'doc_a', slotDocId: slot?.docId || null, pageNo, quote });
+      return {
+        ribbons: [{ left: 48, top: 210, width: 320, height: 16 }],
+        figureRect: null,
+        clusterBounds: { left: 48, top: 210, width: 320, height: 16 },
+      };
+    },
+  });
+  overlayNewer.onLiveRunUpdate(runNewerEv, {
+    ensurePageRendered: async (p) => ({
+      page: p, docId: 'doc_a', wrapper: pageWraps[p],
+      viewport: { width: 480, height: 640, scale: 1.0 }, rendered: true,
+    }),
+  });
+  await new Promise(r => setTimeout(r, 20));
+
+  console.log(JSON.stringify({
+    resInBuffer,
+    resEvicted,
+    resPreempt,
+    resControl: {
+      pickedEventId: pickedNewer?.eventId || null,
+      pickedDocId: pickedNewer?.documentId || null,
+      pickedPage: pickedNewer?.page || null,
+      paintsNewer,
+    },
+  }));
+  process.exit(0);
+})();
+"""
+    )
+
+    for label in ("resInBuffer", "resEvicted"):
+        r = data[label]
+        assert r["picked"] is None, f"{label}: Sidecar must NOT jump back to A p.3: {r}"
+        assert r["sidecarDoc"] == "doc_b", f"{label}: Sidecar must stay on doc_b: {r}"
+        assert r["openedDocs"] == [], f"{label}: Sidecar must NOT open doc_a: {r}"
+        assert r["sidecarCursor"] is None
+        assert r["overlayPaintsFromCtrl"] == [], f"{label}: Overlay must NOT paint A p.3 via controller: {r}"
+        assert r["overlayPaintsOnDocA"] == [], f"{label}: Overlay must NOT paint A p.3 even when doc_a mounted: {r}"
+        assert r["theatreDoc"] == "doc_b", f"{label}: Theatre must open doc_b: {r}"
+        assert r["theatrePage"] == 6, f"{label}: Theatre must open page 6: {r}"
+
+    assert data["resPreempt"] == {"cursor": None, "painted": []}, (
+        f"In-flight slow A p.3 must be preempted by newer location B p.6: {data['resPreempt']}"
+    )
+
+    ctrl = data["resControl"]
+    assert ctrl["pickedEventId"] == "ev_41_newer_a4"
+    assert ctrl["pickedDocId"] == "doc_a"
+    assert ctrl["pickedPage"] == 4
+    assert len(ctrl["paintsNewer"]) == 1
+    assert ctrl["paintsNewer"][0]["docId"] == "doc_a"
+    assert ctrl["paintsNewer"][0]["pageNo"] == 4
+
+
+
 
 
 
