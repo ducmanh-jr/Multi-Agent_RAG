@@ -1687,8 +1687,14 @@
     };
   }
 
-  function findLatestValidLocationSeq(events, acceptedIds = null) {
+  function findLatestValidLocationSeq(events, acceptedIds = null, liveProgress = null) {
     let maxSeq = -1;
+    const persistedSeq = liveProgress && typeof liveProgress === "object"
+      ? liveProgress.latest_accepted_location_sequence
+      : null;
+    if (Number.isInteger(persistedSeq) && persistedSeq >= 0) {
+      maxSeq = Math.max(maxSeq, persistedSeq);
+    }
     for (const e of (Array.isArray(events) ? events : [])) {
       if (!e || typeof e !== "object") continue;
       if (acceptedIds && !acceptedIds.has(String(e.event_id))) continue;
@@ -1706,7 +1712,7 @@
     if (events.length === 0 && !runData.live_progress?.latest_accepted_evidence_event) return null;
     const motionState = reduceLiveMotionState(events, runData.live_progress || null, runData.status || "processing");
     const acceptedIds = motionState.acceptedEventIds;
-    const latestValidLocationSeq = findLatestValidLocationSeq(events, acceptedIds);
+    const latestValidLocationSeq = findLatestValidLocationSeq(events, acceptedIds, runData.live_progress || null);
 
     let lastId = null;
     let lastSeq = null;
@@ -1812,12 +1818,53 @@
       inFlight: null,
     };
 
+    function createFlightCancelToken(checkCurrent) {
+      let aborted = false;
+      const listeners = new Set();
+      return {
+        get aborted() {
+          return aborted || !checkCurrent();
+        },
+        get cancelled() {
+          return aborted || !checkCurrent();
+        },
+        isCancelled() {
+          return aborted || !checkCurrent();
+        },
+        onCancel(fn) {
+          if (typeof fn !== "function") return () => {};
+          if (aborted || !checkCurrent()) {
+            try { fn(); } catch (_) {}
+            return () => {};
+          }
+          listeners.add(fn);
+          return () => listeners.delete(fn);
+        },
+        abort() {
+          if (aborted) return;
+          aborted = true;
+          for (const fn of Array.from(listeners)) {
+            try { fn(); } catch (_) {}
+          }
+          listeners.clear();
+        },
+      };
+    }
+
+    function abortInFlight() {
+      const prev = ctrlState.inFlight;
+      ctrlState.inFlight = null;
+      if (prev && prev.cancelToken && typeof prev.cancelToken.abort === "function") {
+        prev.cancelToken.abort();
+      }
+    }
+
     function reset(runId = null) {
       ctrlState.runId = runId || null;
       ctrlState.navSeq += 1;
       ctrlState.committedCursor = null;
       ctrlState.userSupersededCursor = null;
-      ctrlState.inFlight = null;
+      abortInFlight();
     }
 
     function notifyUserDocSwitch(_docId = null) {
@@ -1833,7 +1880,7 @@
           };
         }
       }
-      ctrlState.inFlight = null;
+      abortInFlight();
     }
 
     function effectiveCursor() {
@@ -1856,7 +1903,7 @@
       const isTerminal = !awaitingFinalMotion && (status === "completed" || status === "failed" || status === "cancelled");
       if (isTerminal) {
         ctrlState.navSeq += 1;
-        ctrlState.inFlight = null;
+        abortInFlight();
         onOverlayUpdate(runData, {
           ...liveOpts,
           renderJobId: getRenderJobId(),
@@ -1879,6 +1926,7 @@
         // Deduplicate if the exact same target is already loading in-flight
         if (
           ctrlState.inFlight &&
+          ctrlState.inFlight.kind === "evidence" &&
           ctrlState.inFlight.eventId === enrichedPicked.eventId &&
           normId(ctrlState.inFlight.docId) === normId(targetDocId) &&
           ctrlState.inFlight.page === targetPage
@@ -1886,18 +1934,22 @@
           return await ctrlState.inFlight.promise;
         }
 
-        // Preempt any older in-flight target immediately!
+        // Preempt & cancel any older in-flight target (evidence or initial) immediately!
         const myNavSeq = ++ctrlState.navSeq;
         const myUserSeq = ctrlState.userSwitchSeq;
+        abortInFlight();
         const isStillCurrent = () => myNavSeq === ctrlState.navSeq && myUserSeq === ctrlState.userSwitchSeq;
+        const cancelToken = createFlightCancelToken(isStillCurrent);
 
         const flight = {
+          kind: "evidence",
           navSeq: myNavSeq,
           userSwitchSeq: myUserSeq,
           eventId: enrichedPicked.eventId,
           sequence: enrichedPicked.sequence,
           docId: targetDocId,
           page: targetPage,
+          cancelToken,
           promise: null,
         };
 
@@ -1910,11 +1962,11 @@
             if (!alreadyReady && targetDocId) {
               let openRes = null;
               try {
-                openRes = await openDocument(targetDocId, targetPage, enrichedPicked);
+                openRes = await openDocument(targetDocId, targetPage, enrichedPicked, cancelToken);
               } catch (_) {
                 openRes = { ok: false };
               }
-              if (!isStillCurrent()) {
+              if (!isStillCurrent() || cancelToken.isCancelled()) {
                 return { status: "preempted" };
               }
               const openOk = openRes === true || (openRes && typeof openRes === "object" && openRes.ok === true);
@@ -1927,7 +1979,7 @@
               }
             }
 
-            if (!isStillCurrent()) {
+            if (!isStillCurrent() || cancelToken.isCancelled()) {
               return { status: "preempted" };
             }
 
@@ -1963,33 +2015,81 @@
       }
 
       // No new direct-evidence target to switch to: if an older in-flight target has been superseded by
-      // a newer valid location event, preempt it immediately so it cannot jump back when it resolves!
+      // a newer valid location event (including backend-persisted sequence), preempt & cancel it immediately!
       let preemptedByLocation = false;
       if (ctrlState.inFlight) {
         const normNow = normalizeMotionEvents(runData);
         const msNow = reduceLiveMotionState(normNow, runData.live_progress || null, runData.status || "processing");
-        const newerLocSeq = findLatestValidLocationSeq(normNow, msNow.acceptedEventIds);
+        const newerLocSeq = findLatestValidLocationSeq(normNow, msNow.acceptedEventIds, runData.live_progress || null);
         if (newerLocSeq > Number(ctrlState.inFlight.sequence || 0)) {
           ctrlState.navSeq += 1;
-          ctrlState.inFlight = null;
+          abortInFlight();
           preemptedByLocation = true;
         }
       }
 
-      // Optionally open initial document if none mounted yet
+      // Optionally open initial default document if none mounted yet — tracked in `ctrlState.inFlight`
+      // so consecutive early polls deduplicate onto the single load and retry cleanly if it fails!
       const mountedNow = getMountedDocId();
-      if (!mountedNow && !ctrlState.inFlight && !preemptedByLocation && ctrlState.userSwitchSeq === 0) {
+      if (!mountedNow && !preemptedByLocation && ctrlState.userSwitchSeq === 0) {
         const initRef = runData.live_progress?.documents?.[0]?.id || runData.document_ids?.[0] || null;
         if (initRef) {
           const resolvedInit = resolveDocument(initRef);
           const initDocId = resolvedInit?.id ? String(resolvedInit.id) : String(initRef);
-          const myNavSeq = ++ctrlState.navSeq;
-          const myUserSeq = ctrlState.userSwitchSeq;
-          try {
-            await openDocument(initDocId, 1, null);
-          } catch (_) {}
-          if (myNavSeq !== ctrlState.navSeq || myUserSeq !== ctrlState.userSwitchSeq) {
-            return { status: "preempted" };
+          if (
+            ctrlState.inFlight &&
+            ctrlState.inFlight.kind === "initial" &&
+            normId(ctrlState.inFlight.docId) === normId(initDocId)
+          ) {
+            return await ctrlState.inFlight.promise;
+          }
+          if (!ctrlState.inFlight) {
+            const myNavSeq = ++ctrlState.navSeq;
+            const myUserSeq = ctrlState.userSwitchSeq;
+            const isStillCurrent = () => myNavSeq === ctrlState.navSeq && myUserSeq === ctrlState.userSwitchSeq;
+            const cancelToken = createFlightCancelToken(isStillCurrent);
+            const initFlight = {
+              kind: "initial",
+              navSeq: myNavSeq,
+              userSwitchSeq: myUserSeq,
+              eventId: null,
+              sequence: 0,
+              docId: initDocId,
+              page: 1,
+              cancelToken,
+              promise: null,
+            };
+            const runInitAttempt = (async () => {
+              try {
+                let openRes = null;
+                try {
+                  openRes = await openDocument(initDocId, 1, null, cancelToken);
+                } catch (_) {
+                  openRes = { ok: false };
+                }
+                if (!isStillCurrent() || cancelToken.isCancelled()) {
+                  return { status: "preempted" };
+                }
+                const openOk = openRes === true || (openRes && typeof openRes === "object" && openRes.ok === true);
+                const mountedAfter = getMountedDocId();
+                const docMatched = Boolean(mountedAfter) && normId(mountedAfter) === normId(initDocId);
+                if (!openOk || !docMatched) {
+                  return { status: "failed", docId: initDocId, page: 1 };
+                }
+                onOverlayUpdate(runData, {
+                  ...liveOpts,
+                  renderJobId: getRenderJobId(),
+                });
+                return { status: "initial_loaded", docId: initDocId, page: 1 };
+              } finally {
+                if (ctrlState.inFlight === initFlight) {
+                  ctrlState.inFlight = null;
+                }
+              }
+            })();
+            initFlight.promise = runInitAttempt;
+            ctrlState.inFlight = initFlight;
+            return await runInitAttempt;
           }
         }
       }
@@ -2011,6 +2111,8 @@
         userSwitchSeq: ctrlState.userSwitchSeq,
         committedCursor: ctrlState.committedCursor ? { ...ctrlState.committedCursor } : null,
         hasInFlight: Boolean(ctrlState.inFlight),
+        inFlightKind: ctrlState.inFlight?.kind || null,
+        inFlightDocId: ctrlState.inFlight?.docId || null,
       }),
     };
   }
@@ -5962,7 +6064,7 @@
         const renderer = ensurePageRendered || defaultEnsurePageRendered;
         const motionState = reduceLiveMotionState(normalized, lp, awaitingFinalMotion ? "processing" : status);
         const acceptedIds = motionState.acceptedEventIds;
-        const latestValidLocationSeq = findLatestValidLocationSeq(normalized, acceptedIds);
+        const latestValidLocationSeq = findLatestValidLocationSeq(normalized, acceptedIds, lp);
         let latestPaintEv = null;
         for (const ev of normalized) {
           const stepKey = String(ev.event_id);
@@ -9936,7 +10038,8 @@
           !state.liveVisualAppliedSteps.has(String(recoveredEv.event_id))
         ) {
           const recSeq = Number(recoveredEv.sequence || 0);
-          const hasNewerVisualEvent = orderedEvents.some((e) => {
+          const latestLocSeq = findLatestValidLocationSeq(orderedEvents, ms?.acceptedEventIds || null, lp);
+          const hasNewerVisualEvent = recSeq < latestLocSeq || orderedEvents.some((e) => {
             if (!e || Number(e.sequence || 0) <= recSeq) return false;
             if (ms?.acceptedEventIds && !ms.acceptedEventIds.has(String(e.event_id))) return false;
             return Boolean(e.has_direct_evidence || (e.location_ref && e.location_ref.page));
@@ -9952,10 +10055,12 @@
       } else {
         const ms = state.liveMotionState || reduceLiveMotionState([], lp, options?.awaitingFinalMotion ? "processing" : runData.status);
         const recoveredEv = ms?.latestEvidenceEvent || null;
+        const latestLocSeq = findLatestValidLocationSeq([], ms?.acceptedEventIds || null, lp);
         if (
           recoveredEv &&
           recoveredEv.accepted !== false &&
           recoveredEv.has_direct_evidence &&
+          Number(recoveredEv.sequence || 0) >= latestLocSeq &&
           !state.liveVisualAppliedSteps.has(String(recoveredEv.event_id))
         ) {
           await applyLiveStepEvent(recoveredEv, lp, { visualOnly: true });

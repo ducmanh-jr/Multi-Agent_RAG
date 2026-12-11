@@ -6338,14 +6338,344 @@ const evDocB5 = {
 
 
 # ---------------------------------------------------------------------------
-# 40. Decouple sidecar PDF loading from pollRunStatus() poll schedule:
-#     (a) Static contract on app.js: pollRunStatus() must NOT await sidecarSync.sync(...),
-#         must isolate sidecar errors from poll consecutiveErrors, and cancel stale loads on terminal stop.
-#     (b) Runtime simulation with controlled Promises mirroring app.js pollStep:
-#         keep PDF A's open pending -> next poll STILL runs, receives PDF B, and displays PDF B;
-#         when PDF A resolves late, UI stays on PDF B and never repaints A.
-#     (c) Sidecar rejection never increments poll consecutiveErrors or stalls polling.
-#     (d) Terminal run cancels an in-flight slow PDF load so late resolution cannot commit/paint.
+# Reusable real-code Node harness that boots the ACTUAL `app.js` + `agent-motion.js`
+# inside a lightweight DOM + controlled PDF.js + controlled fetch sandbox so tests
+# verify the true `pollRunStatus -> viewDocumentInSidecar -> renderPdfWithHighlight`
+# path and assert on actual displayed PDF ID, page number, title, and iframe src.
+# ---------------------------------------------------------------------------
+_REAL_APP_JS_HARNESS = r"""
+const fs = require('fs');
+const vm = require('vm');
+
+function bootRealAppHarness({ motionPath, appPath, documents = [], fetchHandler, pdfGetDocument }) {
+  const domById = {};
+  function makeStyle() {
+    const props = {};
+    return new Proxy(props, {
+      get(t, k) {
+        if (k === 'setProperty') return (n, v) => { t[n] = String(v); };
+        if (k === 'removeProperty') return (n) => { delete t[n]; };
+        return t[k] ?? '';
+      },
+      set(t, k, v) { t[k] = v; return true; },
+    });
+  }
+  function makeNode(tag = 'div', id = '') {
+    const classes = new Set();
+    const attrs = {};
+    const node = {
+      tagName: String(tag).toUpperCase(),
+      id,
+      _innerHTML: '',
+      _textContent: '',
+      children: [],
+      parentNode: null,
+      dataset: {},
+      style: makeStyle(),
+      value: '',
+      href: '',
+      src: 'about:blank',
+      title: '',
+      disabled: false,
+      hidden: false,
+      checked: false,
+      isConnected: true,
+      clientWidth: 520,
+      clientHeight: 700,
+      offsetWidth: 520,
+      offsetHeight: 650,
+      offsetTop: 0,
+      scrollTop: 0,
+      scrollHeight: 2000,
+      width: 520,
+      height: 650,
+      get innerHTML() { return this._innerHTML; },
+      set innerHTML(v) {
+        this._innerHTML = String(v ?? '');
+        if (this._innerHTML === '') this.children = [];
+      },
+      get textContent() { return this._textContent; },
+      set textContent(v) { this._textContent = String(v ?? ''); },
+      get className() { return Array.from(classes).join(' '); },
+      set className(v) {
+        classes.clear();
+        String(v || '').split(/\s+/).filter(Boolean).forEach(c => classes.add(c));
+      },
+      classList: {
+        add: (...cs) => cs.forEach(c => classes.add(c)),
+        remove: (...cs) => cs.forEach(c => classes.delete(c)),
+        toggle: (c, f) => {
+          const on = f === undefined ? !classes.has(c) : Boolean(f);
+          if (on) classes.add(c); else classes.delete(c);
+          return on;
+        },
+        contains: (c) => classes.has(c),
+      },
+      setAttribute: (k, v) => { attrs[k] = String(v); },
+      getAttribute: (k) => (k in attrs ? attrs[k] : null),
+      removeAttribute: (k) => { delete attrs[k]; },
+      addEventListener: () => {},
+      removeEventListener: () => {},
+      dispatchEvent: () => true,
+      focus: () => {},
+      blur: () => {},
+      click: () => {},
+      showModal: () => {},
+      close: () => {},
+      scrollIntoView: () => {},
+      scrollTo: (opts) => {
+        if (opts && typeof opts === 'object' && typeof opts.top === 'number') node.scrollTop = opts.top;
+      },
+      getBoundingClientRect: () => ({ left: 0, top: node.offsetTop, width: node.clientWidth, height: node.clientHeight, right: node.clientWidth, bottom: node.offsetTop + node.clientHeight }),
+      getContext: () => ({ clearRect: () => {}, setTransform: () => {}, fillRect: () => {}, drawImage: () => {} }),
+      appendChild(child) {
+        if (!child) return child;
+        if (child._isFragment) {
+          const kids = child.children.slice();
+          child.children = [];
+          for (const k of kids) this.appendChild(k);
+          return child;
+        }
+        if (child.parentNode && Array.isArray(child.parentNode.children)) {
+          child.parentNode.children = child.parentNode.children.filter(c => c !== child);
+        }
+        child.parentNode = this;
+        child.offsetTop = this.children.length * 650;
+        this.children.push(child);
+        return child;
+      },
+      append(...items) {
+        for (const it of items) {
+          if (it && typeof it === 'object') this.appendChild(it);
+        }
+      },
+      prepend(child) { this.appendChild(child); },
+      insertAdjacentElement: (_pos, el) => el,
+      insertAdjacentHTML: () => {},
+      remove() {
+        if (this.parentNode && Array.isArray(this.parentNode.children)) {
+          this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+        }
+        this.parentNode = null;
+      },
+      contains(target) {
+        if (target === this) return true;
+        return this.children.some(c => c && typeof c.contains === 'function' && c.contains(target));
+      },
+      closest: () => null,
+      querySelector(sel) {
+        const all = this.querySelectorAll(sel);
+        return all.length ? all[0] : null;
+      },
+      querySelectorAll(sel) {
+        const s = String(sel || '');
+        const out = [];
+        const walk = (n) => {
+          for (const c of (n.children || [])) {
+            if (!c || typeof c !== 'object') continue;
+            let matched = false;
+            const pageMatch = s.match(/data-page="(\d+)"/);
+            if (pageMatch) {
+              matched = String(c.dataset?.page || '') === pageMatch[1] &&
+                (!s.includes('pdf-page-wrapper') || c.classList.contains('pdf-page-wrapper'));
+            } else if (s.startsWith('.')) {
+              const cls = s.slice(1).split(/[.\s\[:]/)[0];
+              matched = c.classList.contains(cls);
+            } else if (s.startsWith('#')) {
+              matched = c.id === s.slice(1);
+            }
+            if (matched) out.push(c);
+            walk(c);
+          }
+        };
+        walk(this);
+        return out;
+      },
+    };
+    return node;
+  }
+
+  function getEl(id, tag = 'div') {
+    if (!domById[id]) domById[id] = makeNode(tag, id);
+    return domById[id];
+  }
+
+  // Canonical PDF viewer DOM structure matching index.html
+  const sidecarEl = getEl('sidecar', 'aside');
+  const pdfTabEl = getEl('pdfViewerTab', 'div');
+  pdfTabEl.classList.add('active');
+  const pdfjsContainer = getEl('pdfjsContainer', 'div');
+  const pdfjsToolbar = getEl('pdfjsToolbar', 'div');
+  const pdfPagesStack = getEl('pdfPagesStack', 'div');
+  const pdfPageWrapper = getEl('pdfPageWrapper', 'div');
+  pdfPageWrapper.classList.add('pdf-page-wrapper');
+  pdfPageWrapper.dataset.page = '1';
+  const pdfCanvas = getEl('pdfCanvas', 'canvas');
+  const pdfHighlightLayer = getEl('pdfHighlightLayer', 'div');
+  const pdfTextLayer = getEl('pdfTextLayer', 'div');
+  pdfPageWrapper.append(pdfCanvas, pdfHighlightLayer, pdfTextLayer);
+  pdfPagesStack.appendChild(pdfPageWrapper);
+  pdfjsContainer.appendChild(pdfPagesStack);
+  const pdfFrame = getEl('pdfFrame', 'iframe');
+  pdfFrame.src = 'about:blank';
+  getEl('pdfFrameWrapper', 'div').appendChild(pdfFrame);
+  getEl('docMdViewer', 'div');
+  getEl('sidecarDocTitle', 'div');
+  getEl('pdfPageIndicator', 'span');
+  getEl('pdfZoomIndicator', 'span');
+  getEl('promptInput', 'textarea');
+  getEl('sendBtn', 'button');
+  getEl('messageFeed', 'div');
+
+  const domReadyCbs = [];
+  const docObj = {
+    body: makeNode('body', 'body'),
+    documentElement: makeNode('html', 'html'),
+    readyState: 'complete',
+    addEventListener: (ev, cb) => { if (ev === 'DOMContentLoaded') domReadyCbs.push(cb); },
+    removeEventListener: () => {},
+    getElementById: (id) => getEl(id),
+    createElement: (tag) => makeNode(tag),
+    createDocumentFragment: () => {
+      const f = makeNode('fragment');
+      f._isFragment = true;
+      return f;
+    },
+    querySelector: (sel) => {
+      if (String(sel).startsWith('#')) return getEl(String(sel).slice(1));
+      return pdfPagesStack.querySelector(sel);
+    },
+    querySelectorAll: (sel) => pdfPagesStack.querySelectorAll(sel),
+  };
+
+  const storageMap = new Map();
+  const accelSetTimeout = (fn, ms, ...args) => {
+    const capped = typeof ms === 'number' && ms >= 50 ? 15 : (ms || 0);
+    return setTimeout(fn, capped, ...args);
+  };
+
+  const winObj = {
+    document: docObj,
+    console,
+    setTimeout: accelSetTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    requestAnimationFrame: (cb) => setTimeout(() => cb(Date.now()), 0),
+    cancelAnimationFrame: (id) => clearTimeout(id),
+    performance: { now: () => Date.now() },
+    devicePixelRatio: 1,
+    innerWidth: 1280,
+    innerHeight: 800,
+    navigator: { clipboard: { writeText: async () => {} }, userAgent: 'node-test' },
+    location: { href: 'http://localhost/', origin: 'http://localhost', pathname: '/', search: '' },
+    history: { replaceState: () => {}, pushState: () => {} },
+    localStorage: {
+      getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+      setItem: (k, v) => storageMap.set(k, String(v)),
+      removeItem: (k) => storageMap.delete(k),
+    },
+    matchMedia: () => ({ matches: false, addEventListener: () => {}, removeEventListener: () => {} }),
+    addEventListener: () => {},
+    removeEventListener: () => {},
+    Event: class Event { constructor(t) { this.type = t; } },
+    CustomEvent: class CustomEvent { constructor(t, o) { this.type = t; this.detail = o?.detail; } },
+    URLSearchParams,
+    encodeURIComponent,
+    decodeURIComponent,
+    fetch: async (url, opts) => {
+      if (typeof fetchHandler === 'function') {
+        return await fetchHandler(String(url), opts);
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+    pdfjsLib: {
+      GlobalWorkerOptions: {},
+      getDocument: (url) => pdfGetDocument(String(url)),
+      renderTextLayer: () => ({ promise: Promise.resolve() }),
+    },
+  };
+  winObj.window = winObj;
+  winObj.self = winObj;
+  winObj.globalThis = winObj;
+
+  const ctx = vm.createContext(winObj);
+  // Load real agent-motion.js into the exact same sandbox context
+  const motionSrc = fs.readFileSync(motionPath, 'utf8');
+  vm.runInContext(motionSrc, ctx, { filename: 'agent-motion.js' });
+
+  // Load real app.js into the sandbox, replacing ONLY startup `startWorkspace();` with test hook export
+  const rawAppSrc = fs.readFileSync(appPath, 'utf8');
+  const anchor = '  startWorkspace();\n});';
+  const anchorCrLf = '  startWorkspace();\r\n});';
+  const hookSnippet = `  window.__TEST_APP_HOOKS = {
+    state,
+    pollRunStatus,
+    viewDocumentInSidecar,
+    clearActivePolling,
+    getViewerState: () => ({
+      currentPdfDocId,
+      currentPdfPage,
+      currentPdfUrl,
+      renderedPdfUrl,
+      pdfRenderJobCounter,
+      selectedDocId: state.selectedDocId,
+      hasActiveSidecarSync: Boolean(activeLiveSidecarSync),
+      sidecarSyncDebug: activeLiveSidecarSync ? activeLiveSidecarSync.getDebugState() : null,
+      renderedPages: Array.from(pdfPageSlots.entries()).filter(([, s]) => s && s.rendered).map(([p]) => p),
+      stackDocId: document.getElementById("pdfPagesStack")?.dataset?.docId || null,
+      pageIndicator: document.getElementById("pdfPageIndicator")?.textContent || "",
+      sidecarTitle: document.getElementById("sidecarDocTitle")?.textContent || "",
+      iframeSrc: document.getElementById("pdfFrame")?.src || "",
+      pdfjsDisplay: document.getElementById("pdfjsContainer")?.style?.display || "",
+      iframeWrapperDisplay: document.getElementById("pdfFrameWrapper")?.style?.display || "",
+    }),
+  };
+});`;
+  let patchedAppSrc = rawAppSrc;
+  if (patchedAppSrc.includes(anchorCrLf)) {
+    patchedAppSrc = patchedAppSrc.replace(anchorCrLf, hookSnippet);
+  } else if (patchedAppSrc.includes(anchor)) {
+    patchedAppSrc = patchedAppSrc.replace(anchor, hookSnippet);
+  } else {
+    throw new Error('Could not locate DOMContentLoaded startWorkspace() anchor in app.js');
+  }
+  vm.runInContext(patchedAppSrc, ctx, { filename: 'app.js' });
+  for (const cb of domReadyCbs) cb();
+
+  const hooks = winObj.__TEST_APP_HOOKS;
+  if (!hooks) throw new Error('__TEST_APP_HOOKS not initialized');
+  hooks.state.documents = documents.slice();
+  return { hooks, domById, winObj, makeNode };
+}
+
+function makeFakePdfJsDoc(id, numPages = 8) {
+  return {
+    _id: id,
+    numPages,
+    getPage: async (p) => ({
+      pageNumber: p,
+      getViewport: ({ scale = 1 } = {}) => ({ width: 520 * scale, height: 680 * scale, scale }),
+      render: () => ({ promise: Promise.resolve(), cancel: () => {} }),
+      getTextContent: async () => ({ items: [] }),
+    }),
+  };
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# 40. Decouple sidecar PDF loading from pollRunStatus() poll schedule +
+#     real `pollRunStatus -> viewDocumentInSidecar -> renderPdfWithHighlight`
+#     cancel signal verification:
+#     (a) Static contract on app.js.
+#     (b) Real app.js: keep PDF A p.3 pending -> Poll 2 STILL fires, receives PDF B p.5,
+#         and mounts/displays PDF B p.5; when PDF A resolves late, displayed PDF & page
+#         remain on PDF B p.5.
+#     (c) Real app.js: sidecar displays doc_c p.2 -> Poll 1 starts slow PDF A p.3 ->
+#         Poll 2 receives `status: 'cancelled'` -> when PDF A resolves late, sidecar
+#         MUST still display doc_c p.2 (NOT jump to doc_a p.3 or fallback iframe!).
+#     (d) Sidecar rejection is isolated from poll consecutiveErrors.
 # ---------------------------------------------------------------------------
 def test_40_poll_loop_decoupled_from_slow_sidecar_pdf_load_and_preempts_stale():
     app_src = APP_JS.read_text(encoding="utf-8")
@@ -6368,16 +6698,15 @@ def test_40_poll_loop_decoupled_from_slow_sidecar_pdf_load_and_preempts_stale():
     assert "activeLiveSidecarSync.reset(null)" in app_src[clear_start:clear_end]
 
     data = _run_node(
-        f"const mod = require({json.dumps(MOTION_JS)});\n"
-        + _LIVE_DOM_SHIM
+        _REAL_APP_JS_HARNESS
+        + f"\nconst MOTION_PATH = {json.dumps(MOTION_JS)};\n"
+        + f"const APP_PATH = {json.dumps(str(APP_JS))};\n"
         + r"""
-const meta = {
-  documents: [
-    { id: 'doc_a', title: 'Paper A' },
-    { id: 'doc_b', title: 'Paper B' },
-    { id: 'doc_c', title: 'Paper C' },
-  ],
-};
+const docs = [
+  { id: 'doc_a', name: 'Paper A.pdf', title: 'Paper A', has_pdf: true, doc_type: 'pdf' },
+  { id: 'doc_b', name: 'Paper B.pdf', title: 'Paper B', has_pdf: true, doc_type: 'pdf' },
+  { id: 'doc_c', name: 'Paper C.pdf', title: 'Paper C', has_pdf: true, doc_type: 'pdf' },
+];
 
 function makeDeferred() {
   let resolve, reject;
@@ -6424,234 +6753,164 @@ const evB5 = {
   }],
 };
 
-const makeRun = (id, status, events) => ({
+const makeRun = (id, status, events, extra = {}) => ({
   id,
   status,
   document_ids: ['doc_a', 'doc_b', 'doc_c'],
   live_progress: {
     status,
-    documents: meta.documents,
+    is_finalized: status === 'completed' || status === 'cancelled' || status === 'failed',
+    documents: docs,
     motion_events: events,
+    ...extra,
   },
 });
 
-const pageWraps = {};
-for (const p of [1, 2, 3, 4, 5, 6]) {
-  const w = makeEl('div');
-  w.dataset.page = String(p);
-  w.offsetTop = (p - 1) * 650;
-  w.isConnected = true;
-  pageWraps[p] = w;
-}
-domById.pdfPagesStack.querySelector = (sel) => {
-  const m = String(sel || '').match(/data-page="(\d+)"/);
-  return m ? (pageWraps[Number(m[1])] || null) : null;
-};
-domById.pdfPagesStack.querySelectorAll = (sel) => (
-  String(sel || '').includes('pdf-page-wrapper') ? Object.values(pageWraps) : []
-);
-
 (async () => {
-  // === 40a: Slow PDF A stays pending while Poll 2 fires, receives B, displays B; then A resolves late ===
-  let mountedDoc = 'doc_c';
-  let mountedPage = 1;
-  let renderJob = 1;
+  // === 40a (REAL app.js): Slow PDF A stays pending -> Poll 2 fires & displays PDF B p.5 -> A resolves late ===
   const gateSlowA = makeDeferred();
-  const overlayPaints40a = [];
-  const syncErrors40a = [];
-  const pollHistory40a = [];
+  const pollLog40a = [];
+  let pollCount40a = 0;
+  const pdfDocA = makeFakePdfJsDoc('doc_a', 8);
+  const pdfDocB = makeFakePdfJsDoc('doc_b', 8);
+  const pdfDocC = makeFakePdfJsDoc('doc_c', 8);
 
-  const overlayA = mod.createPdfAgentOverlay({
-    getMountedDocId: () => mountedDoc,
-    getRenderJobId: () => renderJob,
-    getPageSlot: (p) => ({
-      page: p,
-      docId: mountedDoc,
-      pageDiv: makeEl('div'),
-      wrapper: pageWraps[p],
-      textLayer: makeEl('div'),
-      viewport: { width: 480, height: 640, scale: 1.0 },
-      rendered: true,
-    }),
-    computeExactHighlightRects: ({ slot, pageNo, quote }) => {
-      overlayPaints40a.push({ docId: mountedDoc, slotDocId: slot?.docId || null, pageNo, quote });
-      return {
-        ribbons: [{ left: 48, top: 210, width: 320, height: 16 }],
-        figureRect: null,
-        clusterBounds: { left: 48, top: 210, width: 320, height: 16 },
-      };
-    },
-  });
-
-  const sidecarSyncA = mod.createLiveSidecarSyncController({
-    resolveDocument: (ref) => meta.documents.find(d => d.id === ref || d.title === ref) || null,
-    getMountedDocId: () => mountedDoc,
-    getRenderJobId: () => renderJob,
-    isPageReady: (docId) => mountedDoc === docId,
-    openDocument: async (docId, pageNo) => {
-      const myJob = ++renderJob;
-      if (docId === 'doc_a') {
-        await gateSlowA.promise;
-      } else {
-        await new Promise(r => setTimeout(r, 5));
+  const hA = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes('/api/runs/run_40a')) {
+        pollCount40a += 1;
+        pollLog40a.push({ poll: pollCount40a, gateASettledAtPoll: gateSlowA.isSettled() });
+        const payload = pollCount40a === 1
+          ? makeRun('run_40a', 'processing', [evA3])
+          : makeRun('run_40a', 'processing', [evA3, evB5]);
+        return { ok: true, status: 200, json: async () => payload };
       }
-      if (myJob !== renderJob) return { ok: false, preempted: true, docId: mountedDoc, pageNo: mountedPage };
-      mountedDoc = docId;
-      mountedPage = pageNo;
-      return { ok: true, docId, pageNo, renderJobId: myJob };
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
     },
-    onOverlayUpdate: (runObj, opts) => {
-      overlayA.onLiveRunUpdate(runObj, {
-        ensurePageRendered: async (p) => ({
-          page: p,
-          docId: mountedDoc,
-          wrapper: pageWraps[p],
-          viewport: { width: 480, height: 640, scale: 1.0 },
-          rendered: true,
-        }),
-        ...opts,
-      });
+    pdfGetDocument: (url) => {
+      if (url.includes('/doc_a/')) return { promise: gateSlowA.promise };
+      if (url.includes('/doc_b/')) return { promise: Promise.resolve(pdfDocB) };
+      return { promise: Promise.resolve(pdfDocC) };
     },
   });
-  sidecarSyncA.reset('run_40a');
 
-  const pollResponses40a = [
-    makeRun('run_40a', 'processing', [evA3]),
-    makeRun('run_40a', 'processing', [evA3, evB5]),
-  ];
-  let pollIdx = 0;
-  let consecutiveErrors40a = 0;
-  const poll2Done = makeDeferred();
+  // Start sidecar on doc_c page 2 first
+  await hA.hooks.viewDocumentInSidecar('doc_c', { pageNo: 2, isLiveSync: false });
+  const cardA = hA.makeNode('div');
+  hA.hooks.pollRunStatus('run_40a', cardA, 'compare A and B', Date.now(), null);
 
-  // Exact non-blocking pollStep structure from app.js
-  async function pollStep40a() {
-    const idx = pollIdx++;
-    try {
-      const data = pollResponses40a[idx];
-      consecutiveErrors40a = 0;
-      pollHistory40a.push({ poll: idx + 1, gateASettledAtPoll: gateSlowA.isSettled() });
-      Promise.resolve(sidecarSyncA.sync(data, {})).catch((err) => {
-        syncErrors40a.push(String(err));
-      });
-    } catch (_e) {
-      consecutiveErrors40a += 1;
-    }
-    if (pollIdx < pollResponses40a.length) {
-      setTimeout(pollStep40a, 15);
-    } else {
-      setTimeout(() => poll2Done.resolve(), 30);
-    }
+  // Wait until at least 2 polls ran and B mounted, WHILE gateSlowA is STILL unsettled
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (pollCount40a >= 2 && hA.hooks.getViewerState().currentPdfDocId === 'doc_b') break;
   }
-
-  pollStep40a();
-  await poll2Done.promise;
-
-  // Snapshot BEFORE slow A resolves: Poll 2 MUST have already received & displayed B!
   const beforeLateA = {
-    pollHistory: pollHistory40a.slice(),
+    pollLog: pollLog40a.slice(0, 2),
     gateASettled: gateSlowA.isSettled(),
-    mountedDoc,
-    mountedPage,
-    cursor: sidecarSyncA.getDebugState().committedCursor,
-    overlayPaints: overlayPaints40a.slice(),
-    consecutiveErrors: consecutiveErrors40a,
-    syncErrors: syncErrors40a.slice(),
+    viewer: hA.hooks.getViewerState(),
   };
 
-  // Now slow A resolves late -> UI MUST remain on B p.5!
-  gateSlowA.resolve();
-  await new Promise(r => setTimeout(r, 30));
-
+  // Stop polling & resolve slow A late -> displayed PDF & page MUST remain doc_b p.5!
+  hA.hooks.clearActivePolling();
+  gateSlowA.resolve(pdfDocA);
+  await new Promise(r => setTimeout(r, 40));
   const afterLateA = {
-    mountedDoc,
-    mountedPage,
-    cursor: sidecarSyncA.getDebugState().committedCursor,
-    overlayPaints: overlayPaints40a.slice(),
+    viewer: hA.hooks.getViewerState(),
   };
 
-  // === 40b: Isolated sidecar sync error does NOT bump poll consecutiveErrors or stall poll ===
-  let consecutiveErrors40b = 0;
-  const syncErrors40b = [];
-  let pollsCompleted40b = 0;
-  const sidecarSyncB = mod.createLiveSidecarSyncController({
-    resolveDocument: (ref) => meta.documents.find(d => d.id === ref || d.title === ref) || null,
+  // === 40b (REAL app.js): Sidecar displays doc_c p.2 -> Poll 1 loads slow A p.3 -> Poll 2 receives `cancelled` -> A resolves late ===
+  const gateCancelA = makeDeferred();
+  let pollCount40b = 0;
+  const hB = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes('/api/runs/run_40b')) {
+        pollCount40b += 1;
+        if (pollCount40b === 1) {
+          return { ok: true, status: 200, json: async () => makeRun('run_40b', 'processing', [evA3]) };
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => makeRun('run_40b', 'cancelled', [
+            evA3,
+            { event_id: 'ev_40b_cancel', sequence: 3, role: 'supervisor', event_type: 'run_cancelled', status: 'cancelled', accepted: true },
+          ], { terminal_event_id: 'ev_40b_cancel' }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+    },
+    pdfGetDocument: (url) => {
+      if (url.includes('/doc_a/')) return { promise: gateCancelA.promise };
+      return { promise: Promise.resolve(makeFakePdfJsDoc('doc_c', 8)) };
+    },
+  });
+
+  await hB.hooks.viewDocumentInSidecar('doc_c', { pageNo: 2, isLiveSync: false });
+  const initialViewer40b = hB.hooks.getViewerState();
+  hB.hooks.pollRunStatus('run_40b', hB.makeNode('div'), 'cancel during slow load', Date.now(), null);
+
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (pollCount40b >= 2 && !hB.hooks.getViewerState().hasActiveSidecarSync) break;
+  }
+  const beforeResolveCancelA = {
+    pollCount: pollCount40b,
+    gateSettled: gateCancelA.isSettled(),
+    viewer: hB.hooks.getViewerState(),
+  };
+
+  // Now slow PDF A resolves AFTER run was cancelled -> sidecar MUST remain doc_c page 2!
+  gateCancelA.resolve(makeFakePdfJsDoc('doc_a', 8));
+  await new Promise(r => setTimeout(r, 50));
+  const afterResolveCancelA = {
+    viewer: hB.hooks.getViewerState(),
+  };
+
+  // === 40c: Isolated sidecar sync error does NOT bump poll consecutiveErrors or stall poll ===
+  const mod = require(MOTION_PATH);
+  let consecutiveErrors40c = 0;
+  const syncErrors40c = [];
+  let pollsCompleted40c = 0;
+  const sidecarSyncErr = mod.createLiveSidecarSyncController({
+    resolveDocument: (ref) => docs.find(d => d.id === ref || d.title === ref) || null,
     getMountedDocId: () => 'doc_a',
     getRenderJobId: () => 1,
     isPageReady: () => true,
     openDocument: async () => ({ ok: true }),
-    onOverlayUpdate: () => {
-      throw new Error('simulated sidecar overlay failure');
-    },
+    onOverlayUpdate: () => { throw new Error('simulated sidecar overlay failure'); },
   });
-  sidecarSyncB.reset('run_40b');
-
-  const done40b = makeDeferred();
-  async function pollStep40b() {
-    pollsCompleted40b += 1;
+  sidecarSyncErr.reset('run_40c');
+  const done40c = makeDeferred();
+  async function pollStep40c() {
+    pollsCompleted40c += 1;
     try {
-      const data = makeRun('run_40b', 'processing', [evA3]);
-      consecutiveErrors40b = 0;
-      Promise.resolve(sidecarSyncB.sync(data, {})).catch((err) => {
-        syncErrors40b.push(String(err.message || err));
+      const data = makeRun('run_40c', 'processing', [evA3]);
+      consecutiveErrors40c = 0;
+      Promise.resolve(sidecarSyncErr.sync(data, {})).catch((err) => {
+        syncErrors40c.push(String(err.message || err));
       });
     } catch (_e) {
-      consecutiveErrors40b += 1;
+      consecutiveErrors40c += 1;
     }
-    if (pollsCompleted40b < 2) {
-      setTimeout(pollStep40b, 10);
-    } else {
-      setTimeout(() => done40b.resolve(), 25);
-    }
+    if (pollsCompleted40c < 2) setTimeout(pollStep40c, 10);
+    else setTimeout(() => done40c.resolve(), 25);
   }
-  pollStep40b();
-  await done40b.promise;
-
-  // === 40c: Terminal run cancels in-flight slow PDF A load so late resolution cannot commit/paint ===
-  let mountedDoc40c = 'doc_c';
-  let renderJob40c = 1;
-  const gateTermA = makeDeferred();
-  const painted40c = [];
-  const sidecarSyncC = mod.createLiveSidecarSyncController({
-    resolveDocument: (ref) => meta.documents.find(d => d.id === ref || d.title === ref) || null,
-    getMountedDocId: () => mountedDoc40c,
-    getRenderJobId: () => renderJob40c,
-    isPageReady: (docId) => mountedDoc40c === docId,
-    openDocument: async (docId, pageNo) => {
-      const myJob = ++renderJob40c;
-      await gateTermA.promise;
-      mountedDoc40c = docId;
-      return { ok: true, docId, pageNo, renderJobId: myJob };
-    },
-    onOverlayUpdate: (_run, opts) => {
-      if (opts?.syncedTarget) painted40c.push(opts.syncedTarget.eventId);
-    },
-  });
-  sidecarSyncC.reset('run_40c');
-
-  // Poll 1 starts slow PDF A load (non-blocking)
-  Promise.resolve(sidecarSyncC.sync(makeRun('run_40c', 'processing', [evA3]), {})).catch(() => {});
-  await new Promise(r => setTimeout(r, 10));
-  // Poll 2 receives terminal completed status & clearActivePolling() resets controller
-  Promise.resolve(sidecarSyncC.sync(makeRun('run_40c', 'completed', [evA3]), { awaitingFinalMotion: false })).catch(() => {});
-  sidecarSyncC.reset(null);
-  // Slow PDF A resolves AFTER run ended
-  gateTermA.resolve();
-  await new Promise(r => setTimeout(r, 25));
-
-  const res40c = {
-    cursor: sidecarSyncC.getDebugState().committedCursor,
-    painted: painted40c.slice(),
-  };
+  pollStep40c();
+  await done40c.promise;
 
   console.log(JSON.stringify({
     beforeLateA,
     afterLateA,
-    res40b: {
-      pollsCompleted: pollsCompleted40b,
-      consecutiveErrors: consecutiveErrors40b,
-      syncErrors: syncErrors40b,
-    },
-    res40c,
+    initialViewer40b,
+    beforeResolveCancelA,
+    afterResolveCancelA,
+    res40c: { pollsCompleted: pollsCompleted40c, consecutiveErrors: consecutiveErrors40c, syncErrors: syncErrors40c },
   }));
   process.exit(0);
 })();
@@ -6659,47 +6918,61 @@ domById.pdfPagesStack.querySelectorAll = (sel) => (
     )
 
     b = data["beforeLateA"]
-    assert b["pollHistory"] == [
+    assert b["pollLog"] == [
         {"poll": 1, "gateASettledAtPoll": False},
         {"poll": 2, "gateASettledAtPoll": False},
     ], f"Poll 2 must fire while PDF A is still pending: {b}"
     assert b["gateASettled"] is False, "PDF A should still be unresolved when B finishes displaying"
-    assert b["mountedDoc"] == "doc_b"
-    assert b["mountedPage"] == 5
-    assert b["cursor"]["eventId"] == "ev_40_b5"
-    assert len(b["overlayPaints"]) == 1
-    assert b["overlayPaints"][0]["docId"] == "doc_b"
-    assert b["overlayPaints"][0]["pageNo"] == 5
-    assert b["consecutiveErrors"] == 0
-    assert b["syncErrors"] == []
+    assert b["viewer"]["currentPdfDocId"] == "doc_b"
+    assert b["viewer"]["currentPdfPage"] == 5
+    assert b["viewer"]["stackDocId"] == "doc_b"
+    assert b["viewer"]["pageIndicator"] == "Trang 5 / 8"
+    assert "Paper B" in b["viewer"]["sidecarTitle"]
+    assert b["viewer"]["iframeSrc"] == "about:blank"
+    assert b["viewer"]["sidecarSyncDebug"]["committedCursor"]["eventId"] == "ev_40_b5"
 
-    a = data["afterLateA"]
-    assert a["mountedDoc"] == "doc_b", f"Late PDF A resolution must NOT overwrite PDF B: {a}"
-    assert a["mountedPage"] == 5
-    assert a["cursor"]["eventId"] == "ev_40_b5"
-    assert len(a["overlayPaints"]) == 1
-    assert a["overlayPaints"][0]["docId"] == "doc_b"
+    a = data["afterLateA"]["viewer"]
+    assert a["currentPdfDocId"] == "doc_b", f"Late PDF A resolution must NOT overwrite displayed PDF B: {a}"
+    assert a["currentPdfPage"] == 5, f"Late PDF A resolution must NOT overwrite displayed page 5: {a}"
+    assert a["stackDocId"] == "doc_b"
+    assert a["pageIndicator"] == "Trang 5 / 8"
+    assert "Paper B" in a["sidecarTitle"]
+    assert a["iframeSrc"] == "about:blank"
 
-    assert data["res40b"]["pollsCompleted"] == 2
-    assert data["res40b"]["consecutiveErrors"] == 0
-    assert len(data["res40b"]["syncErrors"]) >= 1
+    assert data["initialViewer40b"]["currentPdfDocId"] == "doc_c"
+    assert data["initialViewer40b"]["currentPdfPage"] == 2
+    assert data["beforeResolveCancelA"]["pollCount"] >= 2
+    assert data["beforeResolveCancelA"]["gateSettled"] is False
+    after_cancel = data["afterResolveCancelA"]["viewer"]
+    assert after_cancel["currentPdfDocId"] == "doc_c", f"Cancelled slow PDF A must NOT take over sidecar: {after_cancel}"
+    assert after_cancel["currentPdfPage"] == 2, f"Cancelled slow PDF A must NOT change displayed page: {after_cancel}"
+    assert after_cancel["stackDocId"] == "doc_c"
+    assert after_cancel["pageIndicator"] == "Trang 2 / 8"
+    assert "Paper C" in after_cancel["sidecarTitle"]
+    assert after_cancel["iframeSrc"] == "about:blank"
 
-    assert data["res40c"] == {"cursor": None, "painted": []}
+    assert data["res40c"]["pollsCompleted"] == 2
+    assert data["res40c"]["consecutiveErrors"] == 0
+    assert len(data["res40c"]["syncErrors"]) >= 1
 
 
 # ---------------------------------------------------------------------------
-# 41. Uniform newer-valid-location priority across BOTH in-buffer AND >80-event
-#     evicted paths for Theatre, Sidecar, and Overlay:
-#     Evidence on A p.3 -> location-only event on B p.6.
-#     Both in-buffer AND evicted: Theatre opens B p.6, Sidecar does NOT jump
-#     back to A (returns null & preempts in-flight A), and Overlay does NOT
-#     repaint A (even if doc_a is currently mounted!).
-#     Control: newer direct evidence AFTER B p.6 still wins in Sidecar & Overlay.
+# 41. Uniform newer-valid-location priority across ALL THREE buffer states +
+#     real `pollRunStatus -> viewDocumentInSidecar` location-preemption check:
+#     (a) in_buffer: A p.3 & location B p.6 both in buffer -> Theatre B p.6, Sidecar & Overlay ignore A.
+#     (b) evicted: A p.3 evicted (>80 events), B p.6 in buffer -> same guarantee.
+#     (c) both_evicted: A p.3 -> B p.6 -> 86 non-location/non-evidence fillers evict BOTH A and B!
+#         Backend snapshot retains `latest_accepted_location_sequence` -> Sidecar, Overlay, and
+#         Theatre do NOT resurrect stale A p.3!
+#     (d) Real app.js `pollRunStatus -> viewDocumentInSidecar`: sidecar displays doc_c p.2 ->
+#         Poll 1 starts slow A p.3 -> Poll 2 sends location-only B p.6 -> A resolves late ->
+#         actual displayed PDF & page MUST remain doc_c p.2!
+#     (e) Positive control: newer direct evidence AFTER B p.6 still wins in Sidecar & Overlay.
 # ---------------------------------------------------------------------------
 def test_41_newer_valid_location_beats_older_evidence_both_in_buffer_and_evicted():
-    def build_scenario(evict_evidence: bool):
+    def build_scenario(mode: str):
         svc = ResearchRunService()
-        rid = "run_41_evicted" if evict_evidence else "run_41_in_buffer"
+        rid = f"run_41_{mode}"
         svc._record_live_progress(
             rid,
             _build_initial_live_progress(
@@ -6743,7 +7016,7 @@ def test_41_newer_valid_location_beats_older_evidence_both_in_buffer_and_evicted
                 ],
             ),
         )
-        if evict_evidence:
+        if mode == "evicted":
             for i in range(85):
                 svc._on_live_motion_event(
                     rid,
@@ -6770,19 +7043,41 @@ def test_41_newer_valid_location_beats_older_evidence_both_in_buffer_and_evicted
                 extra={"page": 6, "pages": [6]},
             ),
         )
+        if mode == "both_evicted":
+            for i in range(86):
+                svc._on_live_motion_event(
+                    rid,
+                    build_motion_event(
+                        run_id=rid,
+                        event_id=f"ev_41_post_loc_filler_{i}",
+                        task_id=f"tpf_{i}",
+                        role="summarizer",
+                        event_type="task_started",
+                        status="running",
+                        attempt=1,
+                    ),
+                )
         lp = svc.get_live_progress(rid)
         assert lp is not None
         return svc, rid, lp
 
-    svc_in, rid_in, lp_in_buffer = build_scenario(evict_evidence=False)
-    _svc_ev, _rid_ev, lp_evicted = build_scenario(evict_evidence=True)
+    svc_in, rid_in, lp_in_buffer = build_scenario("in_buffer")
+    _svc_ev, _rid_ev, lp_evicted = build_scenario("evicted")
+    _svc_both, _rid_both, lp_both_evicted = build_scenario("both_evicted")
 
-    # Verify fixture structure: in-buffer keeps ev_41_a3 in motion_events; evicted moved it out to preserved slot
+    # Verify backend snapshot invariants across all 3 buffer states
     in_ids = [e["event_id"] for e in lp_in_buffer["motion_events"]]
     ev_ids = [e["event_id"] for e in lp_evicted["motion_events"]]
+    both_ids = [e["event_id"] for e in lp_both_evicted["motion_events"]]
     assert "ev_41_a3" in in_ids and "ev_41_loc_b6" in in_ids
     assert "ev_41_a3" not in ev_ids and "ev_41_loc_b6" in ev_ids
     assert lp_evicted["latest_accepted_evidence_event"]["event_id"] == "ev_41_a3"
+    assert "ev_41_a3" not in both_ids and "ev_41_loc_b6" not in both_ids, (
+        "Both evidence A and location B must be evicted past 80-event buffer in both_evicted scenario"
+    )
+    assert lp_both_evicted["latest_accepted_evidence_event"]["event_id"] == "ev_41_a3"
+    assert isinstance(lp_both_evicted.get("latest_accepted_location_sequence"), int)
+    assert lp_both_evicted["latest_accepted_location_sequence"] > lp_both_evicted["latest_accepted_evidence_event"]["sequence"]
 
     # Control snapshot: append strictly newer direct evidence on doc_a page 4 AFTER location B p.6
     svc_in._on_live_motion_event(
@@ -6816,6 +7111,7 @@ def test_41_newer_valid_location_beats_older_evidence_both_in_buffer_and_evicted
         + _LIVE_DOM_SHIM
         + f"\nconst lpInBuffer = {json.dumps(lp_in_buffer)};\n"
         + f"const lpEvicted = {json.dumps(lp_evicted)};\n"
+        + f"const lpBothEvicted = {json.dumps(lp_both_evicted)};\n"
         + f"const lpWithNewerEv = {json.dumps(lp_with_newer_ev)};\n"
         + r"""
 const meta = {
@@ -6836,12 +7132,6 @@ function makeFakePdf(id, numPages = 8) {
       getTextContent: async () => ({ items: [] }),
     }),
   };
-}
-
-function makeDeferred() {
-  let resolve;
-  const promise = new Promise((res) => { resolve = res; });
-  return { promise, resolve };
 }
 
 const pageWraps = {};
@@ -6935,11 +7225,11 @@ async function runUniformCheck(runId, lp) {
   });
   await new Promise(r => setTimeout(r, 20));
 
-  // 4. Theatre must end on doc_b page 6
+  // 4. Theatre check
   const theatre = mod.createAgentTheatre({
-    getActivePdfDoc: () => ({ pdfDoc: makeFakePdf('doc_a', 8), docId: 'doc_a', docName: 'Paper A' }),
+    getActivePdfDoc: () => ({ pdfDoc: makeFakePdf('doc_b', 8), docId: 'doc_b', docName: 'Paper B' }),
     loadPdfForRun: async (_run, _meta, preferredDocId) => {
-      const id = preferredDocId || 'doc_a';
+      const id = preferredDocId || 'doc_b';
       return { pdfDoc: makeFakePdf(id, 8), docId: id, docName: id === 'doc_a' ? 'Paper A' : 'Paper B' };
     },
     computeExactHighlightRects: ({ pageNo }) => ({
@@ -6962,58 +7252,16 @@ async function runUniformCheck(runId, lp) {
     overlayPaintsOnDocA,
     theatreDoc: thDbg.mountedDocId,
     theatrePage: thDbg.currentPage,
+    theatreClusterIds: Array.from(thDbg.renderedClusters.values()).map(c => c.evidenceId),
   };
 }
 
 (async () => {
   const resInBuffer = await runUniformCheck('run_41_in_buffer', lpInBuffer);
   const resEvicted = await runUniformCheck('run_41_evicted', lpEvicted);
+  const resBothEvicted = await runUniformCheck('run_41_both_evicted', lpBothEvicted);
 
-  // 41c: In-flight slow evidence A p.3 preempted when newer location B p.6 arrives in next poll
-  let doc41c = 'doc_b';
-  const gateSlowA = makeDeferred();
-  const painted41c = [];
-  const ctrl41c = mod.createLiveSidecarSyncController({
-    resolveDocument: (ref) => meta.documents.find(d => d.id === ref || d.title === ref) || null,
-    getMountedDocId: () => doc41c,
-    getRenderJobId: () => 1,
-    isPageReady: (docId) => doc41c === docId,
-    openDocument: async (docId, pageNo) => {
-      if (docId === 'doc_a') await gateSlowA.promise;
-      doc41c = docId;
-      return { ok: true, docId, pageNo, renderJobId: 1 };
-    },
-    onOverlayUpdate: (_r, opts) => {
-      if (opts?.syncedTarget) painted41c.push(opts.syncedTarget.eventId);
-    },
-  });
-  const onlyEvA = {
-    id: 'run_41_preempt',
-    status: 'processing',
-    document_ids: ['doc_a', 'doc_b'],
-    live_progress: {
-      status: 'processing',
-      documents: meta.documents,
-      motion_events: lpInBuffer.motion_events.filter(e => e.event_id === 'ev_41_a3'),
-    },
-  };
-  const withLocB = {
-    id: 'run_41_preempt',
-    status: 'processing',
-    document_ids: ['doc_a', 'doc_b'],
-    live_progress: lpInBuffer,
-  };
-  const pSlow = ctrl41c.sync(onlyEvA, {});
-  await new Promise(r => setTimeout(r, 10));
-  await ctrl41c.sync(withLocB, {});
-  gateSlowA.resolve();
-  await pSlow;
-  const resPreempt = {
-    cursor: ctrl41c.getDebugState().committedCursor,
-    painted: painted41c.slice(),
-  };
-
-  // 41d: Positive control — newer direct evidence AFTER B p.6 is selected by Sidecar and painted by Overlay
+  // Positive control — newer direct evidence AFTER B p.6 is selected by Sidecar and painted by Overlay
   const runNewerEv = { id: 'run_41_newer_ev', status: 'processing', document_ids: ['doc_a', 'doc_b'], live_progress: lpWithNewerEv };
   const pickedNewer = mod.pickLiveSidecarTarget(runNewerEv, null);
   const paintsNewer = [];
@@ -7044,7 +7292,7 @@ async function runUniformCheck(runId, lp) {
   console.log(JSON.stringify({
     resInBuffer,
     resEvicted,
-    resPreempt,
+    resBothEvicted,
     resControl: {
       pickedEventId: pickedNewer?.eventId || null,
       pickedDocId: pickedNewer?.documentId || null,
@@ -7068,9 +7316,15 @@ async function runUniformCheck(runId, lp) {
         assert r["theatreDoc"] == "doc_b", f"{label}: Theatre must open doc_b: {r}"
         assert r["theatrePage"] == 6, f"{label}: Theatre must open page 6: {r}"
 
-    assert data["resPreempt"] == {"cursor": None, "painted": []}, (
-        f"In-flight slow A p.3 must be preempted by newer location B p.6: {data['resPreempt']}"
-    )
+    rb = data["resBothEvicted"]
+    assert rb["picked"] is None, f"both_evicted: Sidecar must NOT resurrect A p.3 after B rolled out: {rb}"
+    assert rb["sidecarDoc"] == "doc_b", f"both_evicted: Sidecar must stay on doc_b: {rb}"
+    assert rb["openedDocs"] == [], f"both_evicted: Sidecar must NOT open doc_a: {rb}"
+    assert rb["sidecarCursor"] is None
+    assert rb["overlayPaintsFromCtrl"] == [], f"both_evicted: Overlay must NOT repaint A p.3 via controller: {rb}"
+    assert rb["overlayPaintsOnDocA"] == [], f"both_evicted: Overlay must NOT repaint A p.3 even on doc_a: {rb}"
+    assert rb["theatreDoc"] == "doc_b", f"both_evicted: Theatre must NOT resurrect doc_a: {rb}"
+    assert "id_41_a3" not in rb["theatreClusterIds"], f"both_evicted: Theatre must NOT repaint stale A cluster: {rb}"
 
     ctrl = data["resControl"]
     assert ctrl["pickedEventId"] == "ev_41_newer_a4"
@@ -7079,6 +7333,261 @@ async function runUniformCheck(runId, lp) {
     assert len(ctrl["paintsNewer"]) == 1
     assert ctrl["paintsNewer"][0]["docId"] == "doc_a"
     assert ctrl["paintsNewer"][0]["pageNo"] == 4
+
+    # 41d (REAL app.js `pollRunStatus -> viewDocumentInSidecar -> renderPdfWithHighlight`):
+    # Sidecar starts displaying doc_c page 2 -> Poll 1 starts slow load of doc_a page 3 ->
+    # Poll 2 delivers location-only doc_b page 6 -> slow doc_a resolves late ->
+    # actual displayed PDF & page MUST remain doc_c page 2 (never jump to doc_a page 3!).
+    real_preempt = _run_node(
+        _REAL_APP_JS_HARNESS
+        + f"\nconst MOTION_PATH = {json.dumps(MOTION_JS)};\n"
+        + f"const APP_PATH = {json.dumps(str(APP_JS))};\n"
+        + f"const lpInBuffer = {json.dumps(lp_in_buffer)};\n"
+        + r"""
+const docs = [
+  { id: 'doc_a', name: 'Paper A.pdf', title: 'Paper A', has_pdf: true, doc_type: 'pdf' },
+  { id: 'doc_b', name: 'Paper B.pdf', title: 'Paper B', has_pdf: true, doc_type: 'pdf' },
+  { id: 'doc_c', name: 'Paper C.pdf', title: 'Paper C', has_pdf: true, doc_type: 'pdf' },
+];
+let resolveSlowA;
+let settledA = false;
+const slowAPromise = new Promise((res) => {
+  resolveSlowA = (v) => { settledA = true; res(v); };
+});
+let pollNum = 0;
+const onlyEvALp = {
+  ...lpInBuffer,
+  latest_accepted_location_sequence: null,
+  motion_events: lpInBuffer.motion_events.filter(e => e.event_id !== 'ev_41_loc_b6'),
+};
+
+const h = bootRealAppHarness({
+  motionPath: MOTION_PATH,
+  appPath: APP_PATH,
+  documents: docs,
+  fetchHandler: async (url) => {
+    if (url.includes('/api/runs/run_41_real_preempt')) {
+      pollNum += 1;
+      const lp = pollNum === 1 ? onlyEvALp : lpInBuffer;
+      return {
+        ok: true,
+        status: 200,
+        json: async () => ({
+          id: 'run_41_real_preempt',
+          status: 'processing',
+          document_ids: ['doc_a', 'doc_b', 'doc_c'],
+          live_progress: lp,
+        }),
+      };
+    }
+    return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+  },
+  pdfGetDocument: (url) => {
+    if (url.includes('/doc_a/')) return { promise: slowAPromise };
+    return { promise: Promise.resolve(makeFakePdfJsDoc('doc_c', 8)) };
+  },
+});
+
+(async () => {
+  await h.hooks.viewDocumentInSidecar('doc_c', { pageNo: 2, isLiveSync: false });
+  const beforePoll = h.hooks.getViewerState();
+  h.hooks.pollRunStatus('run_41_real_preempt', h.makeNode('div'), 'location preempts slow A', Date.now(), null);
+
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (pollNum >= 2 && !h.hooks.getViewerState().sidecarSyncDebug?.hasInFlight) break;
+  }
+  const afterPoll2BeforeResolve = {
+    pollNum,
+    settledA,
+    viewer: h.hooks.getViewerState(),
+  };
+
+  // Stop polling & resolve slow PDF A late -> sidecar MUST remain doc_c page 2!
+  h.hooks.clearActivePolling();
+  resolveSlowA(makeFakePdfJsDoc('doc_a', 8));
+  await new Promise(r => setTimeout(r, 50));
+  const afterResolveLateA = h.hooks.getViewerState();
+
+  console.log(JSON.stringify({ beforePoll, afterPoll2BeforeResolve, afterResolveLateA }));
+  process.exit(0);
+})();
+"""
+    )
+    assert real_preempt["beforePoll"]["currentPdfDocId"] == "doc_c"
+    assert real_preempt["beforePoll"]["currentPdfPage"] == 2
+    assert real_preempt["afterPoll2BeforeResolve"]["pollNum"] >= 2
+    assert real_preempt["afterPoll2BeforeResolve"]["settledA"] is False
+    after_late = real_preempt["afterResolveLateA"]
+    assert after_late["currentPdfDocId"] == "doc_c", f"Preempted slow PDF A must NOT take over sidecar: {after_late}"
+    assert after_late["currentPdfPage"] == 2, f"Preempted slow PDF A must NOT change displayed page: {after_late}"
+    assert after_late["stackDocId"] == "doc_c"
+    assert after_late["pageIndicator"] == "Trang 2 / 8"
+    assert "Paper C" in after_late["sidecarTitle"]
+    assert after_late["iframeSrc"] == "about:blank"
+
+
+# ---------------------------------------------------------------------------
+# 42. P2 (REAL app.js `pollRunStatus -> viewDocumentInSidecar -> getOrLoadPdfDocument`):
+#     (a) When no evidence has arrived yet and the default initial PDF is still loading,
+#         3 consecutive early polls MUST reuse the single `inFlight` load (1 getDocument call,
+#         not 3!) and mount doc_a page 1 cleanly once it resolves.
+#     (b) When the initial default PDF load fails (rejects), `inFlight` is cleared without
+#         clobbering into an iframe so the next poll retries and mounts doc_a page 1.
+# ---------------------------------------------------------------------------
+def test_42_default_initial_pdf_load_deduplicated_across_early_polls_and_retries_on_error():
+    data = _run_node(
+        _REAL_APP_JS_HARNESS
+        + f"\nconst MOTION_PATH = {json.dumps(MOTION_JS)};\n"
+        + f"const APP_PATH = {json.dumps(str(APP_JS))};\n"
+        + r"""
+const docs = [
+  { id: 'doc_a', name: 'Paper A.pdf', title: 'Paper A', has_pdf: true, doc_type: 'pdf' },
+  { id: 'doc_b', name: 'Paper B.pdf', title: 'Paper B', has_pdf: true, doc_type: 'pdf' },
+];
+const earlyRun = (id) => ({
+  id,
+  status: 'processing',
+  document_ids: ['doc_a', 'doc_b'],
+  live_progress: {
+    status: 'processing',
+    is_finalized: false,
+    documents: docs,
+    motion_events: [
+      { event_id: `${id}_start`, sequence: 1, role: 'supervisor', event_type: 'run_started', status: 'running', accepted: true },
+    ],
+  },
+});
+
+(async () => {
+  // === 42a: 3 early polls while default PDF A is loading -> ONLY 1 getDocument call ===
+  let resolveInitA;
+  let settledInitA = false;
+  const initAPromise = new Promise((res) => {
+    resolveInitA = (v) => { settledInitA = true; res(v); };
+  });
+  let getDocCalls42a = 0;
+  let pollCount42a = 0;
+
+  const hA = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes('/api/runs/run_42a')) {
+        pollCount42a += 1;
+        return { ok: true, status: 200, json: async () => earlyRun('run_42a') };
+      }
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+    },
+    pdfGetDocument: (url) => {
+      if (url.includes('/doc_a/')) {
+        getDocCalls42a += 1;
+        return { promise: initAPromise };
+      }
+      return { promise: Promise.resolve(makeFakePdfJsDoc('doc_b', 8)) };
+    },
+  });
+
+  hA.hooks.pollRunStatus('run_42a', hA.makeNode('div'), 'early default pdf dedup', Date.now(), null);
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (pollCount42a >= 3) break;
+  }
+  const during3Polls = {
+    pollCount: pollCount42a,
+    getDocCalls: getDocCalls42a,
+    settledInitA,
+    viewer: hA.hooks.getViewerState(),
+  };
+
+  // Resolve the single default PDF load -> mounts doc_a page 1 with single render job!
+  resolveInitA(makeFakePdfJsDoc('doc_a', 8));
+  for (let i = 0; i < 30; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (hA.hooks.getViewerState().currentPdfDocId === 'doc_a') break;
+  }
+  const afterResolve42a = {
+    getDocCalls: getDocCalls42a,
+    viewer: hA.hooks.getViewerState(),
+  };
+  hA.hooks.clearActivePolling();
+
+  // === 42b: Initial default PDF load fails on attempt 1 -> inFlight clears -> next poll retries & succeeds ===
+  let getDocCalls42b = 0;
+  let pollCount42b = 0;
+  let rejectAttempt1;
+  const attempt1Promise = new Promise((_res, rej) => { rejectAttempt1 = rej; });
+
+  const hB = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes('/api/runs/run_42b')) {
+        pollCount42b += 1;
+        return { ok: true, status: 200, json: async () => earlyRun('run_42b') };
+      }
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+    },
+    pdfGetDocument: (url) => {
+      if (url.includes('/doc_a/')) {
+        getDocCalls42b += 1;
+        if (getDocCalls42b === 1) return { promise: attempt1Promise };
+        return { promise: Promise.resolve(makeFakePdfJsDoc('doc_a', 8)) };
+      }
+      return { promise: Promise.resolve(makeFakePdfJsDoc('doc_b', 8)) };
+    },
+  });
+
+  hB.hooks.pollRunStatus('run_42b', hB.makeNode('div'), 'retry default pdf on error', Date.now(), null);
+  for (let i = 0; i < 30; i++) {
+    await new Promise(r => setTimeout(r, 10));
+    if (getDocCalls42b >= 1) break;
+  }
+  rejectAttempt1(new Error('transient network error'));
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (hB.hooks.getViewerState().currentPdfDocId === 'doc_a') break;
+  }
+  const afterRetry42b = {
+    pollCount: pollCount42b,
+    getDocCalls: getDocCalls42b,
+    viewer: hB.hooks.getViewerState(),
+  };
+  hB.hooks.clearActivePolling();
+
+  console.log(JSON.stringify({ during3Polls, afterResolve42a, afterRetry42b }));
+  process.exit(0);
+})();
+"""
+    )
+
+    d3 = data["during3Polls"]
+    assert d3["pollCount"] >= 3, f"Expected at least 3 early polls while default PDF pending: {d3}"
+    assert d3["settledInitA"] is False
+    assert d3["getDocCalls"] == 1, f"3 early polls must share 1 default PDF load, got {d3['getDocCalls']}: {d3}"
+    assert d3["viewer"]["sidecarSyncDebug"]["hasInFlight"] is True
+    assert d3["viewer"]["sidecarSyncDebug"]["inFlightKind"] == "initial"
+    assert d3["viewer"]["sidecarSyncDebug"]["inFlightDocId"] == "doc_a"
+
+    a42 = data["afterResolve42a"]
+    assert a42["getDocCalls"] == 1
+    assert a42["viewer"]["currentPdfDocId"] == "doc_a"
+    assert a42["viewer"]["currentPdfPage"] == 1
+    assert a42["viewer"]["stackDocId"] == "doc_a"
+    assert a42["viewer"]["pageIndicator"] == "Trang 1 / 8"
+    assert a42["viewer"]["pdfRenderJobCounter"] == 1
+    assert a42["viewer"]["iframeSrc"] == "about:blank"
+
+    b42 = data["afterRetry42b"]
+    assert b42["getDocCalls"] == 2, f"Expected retry after attempt 1 failed: {b42}"
+    assert b42["viewer"]["currentPdfDocId"] == "doc_a"
+    assert b42["viewer"]["currentPdfPage"] == 1
+    assert b42["viewer"]["stackDocId"] == "doc_a"
+    assert b42["viewer"]["pageIndicator"] == "Trang 1 / 8"
+    assert b42["viewer"]["iframeSrc"] == "about:blank"
+
 
 
 

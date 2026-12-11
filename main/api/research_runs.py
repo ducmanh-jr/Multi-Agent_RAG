@@ -826,6 +826,7 @@ def _build_initial_live_progress(
         "retrying_tasks": [],
         "task_states": [],
         "latest_accepted_evidence_event": None,
+        "latest_accepted_location_sequence": None,
         "activity_source": "actual",
         "next_active_roles": [],
         "next_activity_source": "predicted",
@@ -987,6 +988,64 @@ def _has_direct_evidence_refs(motion_ev: Mapping[str, Any]) -> bool:
     return False
 
 
+_NON_LOCATION_LIFECYCLE_TYPES = frozenset({
+    "task_created",
+    "task_timed_out",
+    "task_failed",
+    "task_retried",
+    "task_skipped",
+    "task_cancelled",
+    "run_started",
+    "run_completed",
+    "run_failed",
+    "run_cancelled",
+})
+
+
+def _parse_positive_page(raw_val: Any) -> int | None:
+    if isinstance(raw_val, bool) or raw_val is None:
+        return None
+    try:
+        page_no = int(raw_val)
+    except (TypeError, ValueError):
+        return None
+    return page_no if page_no >= 1 else None
+
+
+def _has_valid_location_ref(motion_ev: Mapping[str, Any]) -> bool:
+    """Returns True when a non-supervisor, non-lifecycle event carries a valid page location without direct evidence."""
+    ev_type = str(motion_ev.get("event_type") or "").strip().lower()
+    if ev_type in _NON_LOCATION_LIFECYCLE_TYPES:
+        return False
+    role = str(motion_ev.get("role") or "").strip().lower()
+    if role in {"supervisor", "planner", "planner_node", "supervisor_node"}:
+        return False
+    if _has_direct_evidence_refs(motion_ev):
+        return False
+    top_page = motion_ev.get("page_no") if motion_ev.get("page_no") is not None else motion_ev.get("page")
+    if _parse_positive_page(top_page) is not None:
+        return True
+    loc_ref = motion_ev.get("location_ref")
+    if isinstance(loc_ref, Mapping):
+        loc_page = loc_ref.get("page") if loc_ref.get("page") is not None else loc_ref.get("page_no")
+        if _parse_positive_page(loc_page) is not None:
+            return True
+    for bucket_key in ("targets", "evidence_refs"):
+        items = motion_ev.get(bucket_key)
+        if isinstance(items, list):
+            for item in items:
+                if isinstance(item, Mapping):
+                    item_page = item.get("page") if item.get("page") is not None else item.get("page_no")
+                    if _parse_positive_page(item_page) is not None:
+                        return True
+    raw_pages = motion_ev.get("pages")
+    if isinstance(raw_pages, list):
+        for p in raw_pages:
+            if _parse_positive_page(p) is not None:
+                return True
+    return False
+
+
 def _serialize_task_states(task_states: Mapping[tuple[int, str], Mapping[str, Any]]) -> list[dict[str, Any]]:
     return [
         {
@@ -1072,8 +1131,18 @@ class ResearchRunService:
         m_events.append(committed)
         base["motion_events"] = m_events[-80:]
 
-        if committed.get("accepted") is not False and _has_direct_evidence_refs(committed):
-            base["latest_accepted_evidence_event"] = deepcopy(committed)
+        if committed.get("accepted") is not False:
+            if _has_direct_evidence_refs(committed):
+                base["latest_accepted_evidence_event"] = deepcopy(committed)
+            elif _has_valid_location_ref(committed):
+                prev_loc_seq = base.get("latest_accepted_location_sequence")
+                prev_loc_int = (
+                    prev_loc_seq
+                    if isinstance(prev_loc_seq, int) and not isinstance(prev_loc_seq, bool)
+                    else -1
+                )
+                if seq > prev_loc_int:
+                    base["latest_accepted_location_sequence"] = seq
 
         if mirror_legacy_event is not None:
             legacy = deepcopy(dict(mirror_legacy_event))
@@ -1127,6 +1196,23 @@ class ResearchRunService:
                     if isinstance(prev, dict)
                     else None
                 )
+            if "latest_accepted_location_sequence" not in snap:
+                prev_loc_seq = prev.get("latest_accepted_location_sequence") if isinstance(prev, dict) else None
+                best_loc_seq = (
+                    prev_loc_seq
+                    if isinstance(prev_loc_seq, int) and not isinstance(prev_loc_seq, bool)
+                    else None
+                )
+                for ev in snap.get("motion_events") or ():
+                    if not isinstance(ev, Mapping):
+                        continue
+                    if ev.get("accepted") is False or not _has_valid_location_ref(ev):
+                        continue
+                    raw_seq = ev.get("sequence")
+                    if isinstance(raw_seq, int) and not isinstance(raw_seq, bool):
+                        if best_loc_seq is None or raw_seq > best_loc_seq:
+                            best_loc_seq = raw_seq
+                snap["latest_accepted_location_sequence"] = best_loc_seq
 
             self._live_progress[run_id] = snap
             self._evict_old_live_progress_locked(run_id)
