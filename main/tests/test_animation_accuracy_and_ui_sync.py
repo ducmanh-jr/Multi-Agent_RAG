@@ -8392,3 +8392,397 @@ async function runRenderErrorThenRetry({ runId, failAt }) {
         assert any(g["docId"] == "doc_a" and g["page"] == 3 for g in ok_st["liveHighlightGroups"]), (
             f"{label}: missing doc_a p.3 evidence highlight after retry: {ok_st}"
         )
+
+
+# ---------------------------------------------------------------------------
+# Repro P2 & Rows 4 & 5 (must FAIL on 87e8c11, PASS after P2 fix):
+#   (4a) Repeated snapshot with location seq s=5 in motion_events across 5 polls
+#        (plus lower seq <= 5) -> getDocument() called ONCE, opens page 1 cleanly.
+#   (4b) Repeated snapshot where location seq s=9 exists ONLY in backend snapshot
+#        `latest_accepted_location_sequence` (evicted from motion_events) across
+#        5 polls -> getDocument() called ONCE, opens page 1 cleanly.
+#   (5a) Truly newer location s+1 (in buffer): cancels old default flight ONCE,
+#        replacement default load with baseline s+1 is shared across subsequent polls.
+#   (5b) Truly newer location s+1 (ONLY in backend snapshot): same guarantee.
+#   (5c) Cancellation paths preserved during default load: qualifying evidence B p.5,
+#        manual user switch, terminal run cancel, and error -> retry release.
+# ---------------------------------------------------------------------------
+def test_42_p2_repro_repeated_location_snapshot_reuses_default_load():
+    data = _run_node(
+        _REAL_APP_JS_HARNESS
+        + f"\nconst MOTION_PATH = {json.dumps(MOTION_JS)};\n"
+        + f"const APP_PATH = {json.dumps(str(APP_JS))};\n"
+        + r"""
+const docs = [
+  { id: 'doc_a', name: 'Paper A.pdf', title: 'Paper A', has_pdf: true, doc_type: 'pdf' },
+  { id: 'doc_b', name: 'Paper B.pdf', title: 'Paper B', has_pdf: true, doc_type: 'pdf' },
+];
+
+function makeDeferred() {
+  let resolve, reject;
+  let settled = false;
+  const promise = new Promise((res, rej) => {
+    resolve = (v) => { settled = true; res(v); };
+    reject = (e) => { settled = true; rej(e); };
+  });
+  return { promise, resolve, reject, isSettled: () => settled };
+}
+
+async function runRepeatedLocScenario({ runId, snapshotOnly }) {
+  const initGate = makeDeferred();
+  let getDocCalls = 0;
+  let pollCount = 0;
+
+  const h = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes(`/api/runs/${runId}`)) {
+        pollCount += 1;
+        const lp = snapshotOnly
+          ? {
+              status: 'processing',
+              is_finalized: false,
+              documents: docs,
+              latest_accepted_location_sequence: pollCount === 4 ? 7 : 9,
+              motion_events: [
+                { event_id: `${runId}_f1`, sequence: 10, role: 'summarizer', event_type: 'task_started', status: 'running', accepted: true },
+              ],
+            }
+          : {
+              status: 'processing',
+              is_finalized: false,
+              documents: docs,
+              latest_accepted_location_sequence: 5,
+              motion_events: [
+                { event_id: `${runId}_start`, sequence: 1, role: 'supervisor', event_type: 'run_started', status: 'running', accepted: true },
+                { event_id: `${runId}_loc5`, sequence: 5, role: 'reader', event_type: 'node_completed', status: 'completed', document_id: 'doc_b', accepted: true, location_ref: { document_id: 'doc_b', doc_name: 'Paper B', page: 4 } },
+              ],
+            };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: runId,
+            status: 'processing',
+            document_ids: ['doc_a', 'doc_b'],
+            live_progress: lp,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+    },
+    pdfGetDocument: (url) => {
+      if (url.includes('/doc_a/')) {
+        getDocCalls += 1;
+        return { promise: initGate.promise };
+      }
+      return { promise: Promise.resolve(makeFakePdfJsDoc('doc_b', 8)) };
+    },
+  });
+
+  h.hooks.pollRunStatus(runId, h.makeNode('div'), `p2 repeat ${snapshotOnly}`, Date.now(), null);
+  for (let i = 0; i < 80; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (pollCount >= 5) break;
+  }
+  const during5Polls = {
+    pollCount,
+    getDocCalls,
+    viewer: h.hooks.getViewerState(),
+  };
+
+  initGate.resolve(makeFakePdfJsDoc('doc_a', 8));
+  for (let i = 0; i < 50; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (h.hooks.getViewerState().currentPdfDocId === 'doc_a') break;
+  }
+  const afterResolve = {
+    getDocCalls,
+    viewer: h.hooks.getViewerState(),
+  };
+  h.hooks.clearActivePolling();
+
+  return { during5Polls, afterResolve };
+}
+
+async function runNewerLocScenario({ runId, snapshotOnly, baseSeq }) {
+  const gateFlight1 = makeDeferred();
+  const gateFlight2 = makeDeferred();
+  let getDocCalls = 0;
+  let pollCount = 0;
+  let currentSeq = baseSeq;
+
+  const h = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes(`/api/runs/${runId}`)) {
+        pollCount += 1;
+        // Poll 1..2: baseline seq s; Poll 3..6: truly newer seq s + 1 repeated
+        if (pollCount >= 3) currentSeq = baseSeq + 1;
+        const lp = snapshotOnly
+          ? {
+              status: 'processing',
+              is_finalized: false,
+              documents: docs,
+              latest_accepted_location_sequence: currentSeq,
+              motion_events: [
+                { event_id: `${runId}_fill`, sequence: currentSeq + 5, role: 'summarizer', event_type: 'task_started', status: 'running', accepted: true },
+              ],
+            }
+          : {
+              status: 'processing',
+              is_finalized: false,
+              documents: docs,
+              latest_accepted_location_sequence: currentSeq,
+              motion_events: [
+                { event_id: `${runId}_start`, sequence: 1, role: 'supervisor', event_type: 'run_started', status: 'running', accepted: true },
+                { event_id: `${runId}_loc_${currentSeq}`, sequence: currentSeq, role: 'reader', event_type: 'node_completed', status: 'completed', document_id: 'doc_b', accepted: true, location_ref: { document_id: 'doc_b', doc_name: 'Paper B', page: 4 } },
+              ],
+            };
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: runId,
+            status: 'processing',
+            document_ids: ['doc_a', 'doc_b'],
+            live_progress: lp,
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+    },
+    pdfGetDocument: (url) => {
+      if (url.includes('/doc_a/')) {
+        getDocCalls += 1;
+        if (getDocCalls === 1) return { promise: gateFlight1.promise };
+        return { promise: gateFlight2.promise };
+      }
+      return { promise: Promise.resolve(makeFakePdfJsDoc('doc_b', 8)) };
+    },
+  });
+
+  h.hooks.pollRunStatus(runId, h.makeNode('div'), `p2 newer loc ${snapshotOnly}`, Date.now(), null);
+  for (let i = 0; i < 100; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (pollCount >= 6) break;
+  }
+  const afterRepeatedNewerLoc = {
+    pollCount,
+    getDocCalls,
+    viewer: h.hooks.getViewerState(),
+  };
+
+  // Resolve cancelled flight 1 late -> MUST NOT mount doc_a (still waiting on flight 2!)
+  gateFlight1.resolve(makeFakePdfJsDoc('doc_a', 8));
+  await new Promise(r => setTimeout(r, 35));
+  const afterLateFlight1 = {
+    getDocCalls,
+    viewer: h.hooks.getViewerState(),
+  };
+
+  // Resolve replacement flight 2 -> MUST mount doc_a page 1 cleanly!
+  gateFlight2.resolve(makeFakePdfJsDoc('doc_a', 8));
+  for (let i = 0; i < 50; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (h.hooks.getViewerState().currentPdfDocId === 'doc_a') break;
+  }
+  const afterFlight2Resolve = {
+    getDocCalls,
+    viewer: h.hooks.getViewerState(),
+  };
+  h.hooks.clearActivePolling();
+
+  return { afterRepeatedNewerLoc, afterLateFlight1, afterFlight2Resolve };
+}
+
+async function runDefaultCancelPaths() {
+  const evB5 = {
+    event_id: 'ev_p2_b5',
+    sequence: 6,
+    role: 'reader',
+    event_type: 'task_completed',
+    status: 'completed',
+    document_id: 'doc_b',
+    accepted: true,
+    evidence_refs: [{
+      evidence_id: 'id_p2_b5',
+      document_id: 'doc_b',
+      doc_name: 'Paper B',
+      page: 5,
+      quote: 'Content of doc_b page 5',
+      bbox: [0.12, 0.40, 0.84, 0.50],
+    }],
+  };
+
+  // (a) Qualifying new evidence preempts default load
+  const gateInitEv = makeDeferred();
+  let sendEv = false;
+  const hEv = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes('/api/runs/run_p2_ev')) {
+        const evs = sendEv
+          ? [{ event_id: 'l5', sequence: 5, role: 'reader', event_type: 'node_completed', status: 'completed', document_id: 'doc_a', accepted: true, location_ref: { document_id: 'doc_a', page: 2 } }, evB5]
+          : [{ event_id: 'l5', sequence: 5, role: 'reader', event_type: 'node_completed', status: 'completed', document_id: 'doc_a', accepted: true, location_ref: { document_id: 'doc_a', page: 2 } }];
+        return { ok: true, status: 200, json: async () => ({ id: 'run_p2_ev', status: 'processing', document_ids: ['doc_a', 'doc_b'], live_progress: { status: 'processing', is_finalized: false, documents: docs, latest_accepted_location_sequence: 5, motion_events: evs } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+    },
+    pdfGetDocument: (url) => url.includes('/doc_a/') ? { promise: gateInitEv.promise } : { promise: Promise.resolve(makeFakePdfJsDoc('doc_b', 8)) },
+  });
+  hEv.hooks.pollRunStatus('run_p2_ev', hEv.makeNode('div'), 'p2 ev cancel', Date.now(), null);
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 10));
+    if (hEv.hooks.getViewerState().sidecarSyncDebug?.inFlightKind === 'initial') break;
+  }
+  sendEv = true;
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (hEv.hooks.getViewerState().currentPdfDocId === 'doc_b') break;
+  }
+  hEv.hooks.clearActivePolling();
+  gateInitEv.resolve(makeFakePdfJsDoc('doc_a', 8));
+  await new Promise(r => setTimeout(r, 40));
+  const byEvidence = hEv.hooks.getViewerState();
+
+  // (b) User switch cancels default load
+  const gateInitUser = makeDeferred();
+  const hUser = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes('/api/runs/run_p2_user')) {
+        return { ok: true, status: 200, json: async () => ({ id: 'run_p2_user', status: 'processing', document_ids: ['doc_a', 'doc_b'], live_progress: { status: 'processing', is_finalized: false, documents: docs, latest_accepted_location_sequence: 5, motion_events: [] } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+    },
+    pdfGetDocument: (url) => url.includes('/doc_a/') ? { promise: gateInitUser.promise } : { promise: Promise.resolve(makeFakePdfJsDoc('doc_b', 8)) },
+  });
+  hUser.hooks.pollRunStatus('run_p2_user', hUser.makeNode('div'), 'p2 user cancel', Date.now(), null);
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 10));
+    if (hUser.hooks.getViewerState().sidecarSyncDebug?.inFlightKind === 'initial') break;
+  }
+  await hUser.hooks.viewDocumentInSidecar('doc_b', { pageNo: 3, isLiveSync: false });
+  hUser.hooks.clearActivePolling();
+  gateInitUser.resolve(makeFakePdfJsDoc('doc_a', 8));
+  await new Promise(r => setTimeout(r, 40));
+  const byUserSwitch = hUser.hooks.getViewerState();
+
+  // (c) Run end cancels default load
+  const gateInitEnd = makeDeferred();
+  let endRun = false;
+  const hEnd = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes('/api/runs/run_p2_end')) {
+        if (!endRun) {
+          return { ok: true, status: 200, json: async () => ({ id: 'run_p2_end', status: 'processing', document_ids: ['doc_a', 'doc_b'], live_progress: { status: 'processing', is_finalized: false, documents: docs, latest_accepted_location_sequence: 5, motion_events: [] } }) };
+        }
+        return { ok: true, status: 200, json: async () => ({ id: 'run_p2_end', status: 'cancelled', document_ids: ['doc_a', 'doc_b'], live_progress: { status: 'cancelled', is_finalized: true, terminal_event_id: 't_end', documents: docs, motion_events: [{ event_id: 't_end', sequence: 6, role: 'supervisor', event_type: 'run_cancelled', status: 'cancelled', accepted: true }] } }) };
+      }
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+    },
+    pdfGetDocument: () => ({ promise: gateInitEnd.promise }),
+  });
+  hEnd.hooks.pollRunStatus('run_p2_end', hEnd.makeNode('div'), 'p2 run end', Date.now(), null);
+  for (let i = 0; i < 40; i++) {
+    await new Promise(r => setTimeout(r, 10));
+    if (hEnd.hooks.getViewerState().sidecarSyncDebug?.inFlightKind === 'initial') break;
+  }
+  endRun = true;
+  for (let i = 0; i < 50; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    if (!hEnd.hooks.getViewerState().hasActiveSidecarSync) break;
+  }
+  gateInitEnd.resolve(makeFakePdfJsDoc('doc_a', 8));
+  await new Promise(r => setTimeout(r, 40));
+  const byRunEnd = hEnd.hooks.getViewerState();
+
+  return { byEvidence, byUserSwitch, byRunEnd };
+}
+
+(async () => {
+  const repBuffer = await runRepeatedLocScenario({ runId: 'run_repro_p2_buf', snapshotOnly: false });
+  const repSnapshotOnly = await runRepeatedLocScenario({ runId: 'run_repro_p2_snap', snapshotOnly: true });
+  const newerBuffer = await runNewerLocScenario({ runId: 'run_p2_newer_buf', snapshotOnly: false, baseSeq: 5 });
+  const newerSnapshotOnly = await runNewerLocScenario({ runId: 'run_p2_newer_snap', snapshotOnly: true, baseSeq: 12 });
+  const cancelPaths = await runDefaultCancelPaths();
+
+  console.log(JSON.stringify({
+    repBuffer,
+    repSnapshotOnly,
+    newerBuffer,
+    newerSnapshotOnly,
+    cancelPaths,
+  }));
+  process.exit(0);
+})();
+"""
+    )
+
+    for label, expected_baseline in (("repBuffer", 5), ("repSnapshotOnly", 9)):
+        sc = data[label]
+        d = sc["during5Polls"]
+        assert d["pollCount"] >= 5
+        assert d["getDocCalls"] == 1, f"{label}: 5 polls with same location seq must call getDocument once, got {d['getDocCalls']}: {d}"
+        assert d["viewer"]["sidecarSyncDebug"]["hasInFlight"] is True
+        assert d["viewer"]["sidecarSyncDebug"]["inFlightKind"] == "initial"
+        assert d["viewer"]["sidecarSyncDebug"]["inFlightDocId"] == "doc_a"
+        assert d["viewer"]["sidecarSyncDebug"]["inFlightLocationBaselineSeq"] == expected_baseline
+
+        a = sc["afterResolve"]
+        assert a["getDocCalls"] == 1
+        assert a["viewer"]["currentPdfDocId"] == "doc_a"
+        assert a["viewer"]["currentPdfPage"] == 1
+        assert a["viewer"]["stackDocId"] == "doc_a"
+        assert a["viewer"]["pageIndicator"] == "Trang 1 / 8"
+        assert a["viewer"]["activeSlotCanvasTag"] == "doc_a:p1"
+        assert "Content of doc_a page 1" in a["viewer"]["activeSlotText"]
+
+    for label, next_seq in (("newerBuffer", 6), ("newerSnapshotOnly", 13)):
+        sc = data[label]
+        mid = sc["afterRepeatedNewerLoc"]
+        assert mid["pollCount"] >= 6
+        assert mid["getDocCalls"] == 2, (
+            f"{label}: expected 1 initial load + 1 shared replacement after s+1, got {mid['getDocCalls']}: {mid}"
+        )
+        assert mid["viewer"]["sidecarSyncDebug"]["hasInFlight"] is True
+        assert mid["viewer"]["sidecarSyncDebug"]["inFlightKind"] == "initial"
+        assert mid["viewer"]["sidecarSyncDebug"]["inFlightLocationBaselineSeq"] == next_seq
+
+        late1 = sc["afterLateFlight1"]
+        assert late1["viewer"]["currentPdfDocId"] is None, f"{label}: cancelled flight 1 must NOT mount: {late1}"
+
+        done2 = sc["afterFlight2Resolve"]
+        assert done2["getDocCalls"] == 2
+        assert done2["viewer"]["currentPdfDocId"] == "doc_a"
+        assert done2["viewer"]["currentPdfPage"] == 1
+        assert done2["viewer"]["activeSlotCanvasTag"] == "doc_a:p1"
+
+    cp = data["cancelPaths"]
+    assert cp["byEvidence"]["currentPdfDocId"] == "doc_b"
+    assert cp["byEvidence"]["currentPdfPage"] == 5
+    assert cp["byUserSwitch"]["currentPdfDocId"] == "doc_b"
+    assert cp["byUserSwitch"]["currentPdfPage"] == 3
+    assert cp["byRunEnd"]["currentPdfDocId"] is None
+
+
+
+
+
+
+
+
+
+

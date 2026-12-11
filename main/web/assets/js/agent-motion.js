@@ -2014,14 +2014,20 @@
         return await runAttempt;
       }
 
+      const normNow = normalizeMotionEvents(runData);
+      const msNow = reduceLiveMotionState(normNow, runData.live_progress || null, runData.status || "processing");
+      const latestValidLocationSeq = findLatestValidLocationSeq(normNow, msNow.acceptedEventIds, runData.live_progress || null);
+
       // No new direct-evidence target to switch to: if an older in-flight target has been superseded by
       // a newer valid location event (including backend-persisted sequence), preempt & cancel it immediately!
+      // For initial default loads, compare strictly against the location baseline recorded when that flight began;
+      // for evidence loads, continue comparing against the evidence event's sequence.
       let preemptedByLocation = false;
       if (ctrlState.inFlight) {
-        const normNow = normalizeMotionEvents(runData);
-        const msNow = reduceLiveMotionState(normNow, runData.live_progress || null, runData.status || "processing");
-        const newerLocSeq = findLatestValidLocationSeq(normNow, msNow.acceptedEventIds, runData.live_progress || null);
-        if (newerLocSeq > Number(ctrlState.inFlight.sequence || 0)) {
+        const flightBaselineSeq = ctrlState.inFlight.kind === "initial"
+          ? Number(ctrlState.inFlight.locationBaselineSeq ?? -1)
+          : Number(ctrlState.inFlight.sequence || 0);
+        if (latestValidLocationSeq > flightBaselineSeq) {
           ctrlState.navSeq += 1;
           abortInFlight();
           preemptedByLocation = true;
@@ -2036,12 +2042,12 @@
         if (initRef) {
           const resolvedInit = resolveDocument(initRef);
           const initDocId = resolvedInit?.id ? String(resolvedInit.id) : String(initRef);
-          if (
-            ctrlState.inFlight &&
-            ctrlState.inFlight.kind === "initial" &&
-            normId(ctrlState.inFlight.docId) === normId(initDocId)
-          ) {
-            return await ctrlState.inFlight.promise;
+          if (ctrlState.inFlight && ctrlState.inFlight.kind === "initial") {
+            if (normId(ctrlState.inFlight.docId) === normId(initDocId)) {
+              return await ctrlState.inFlight.promise;
+            }
+            ctrlState.navSeq += 1;
+            abortInFlight();
           }
           if (!ctrlState.inFlight) {
             const myNavSeq = ++ctrlState.navSeq;
@@ -2053,7 +2059,8 @@
               navSeq: myNavSeq,
               userSwitchSeq: myUserSeq,
               eventId: null,
-              sequence: 0,
+              sequence: latestValidLocationSeq >= 0 ? latestValidLocationSeq : 0,
+              locationBaselineSeq: latestValidLocationSeq,
               docId: initDocId,
               page: 1,
               cancelToken,
@@ -2113,6 +2120,9 @@
         hasInFlight: Boolean(ctrlState.inFlight),
         inFlightKind: ctrlState.inFlight?.kind || null,
         inFlightDocId: ctrlState.inFlight?.docId || null,
+        inFlightLocationBaselineSeq: ctrlState.inFlight?.kind === "initial"
+          ? (ctrlState.inFlight.locationBaselineSeq ?? -1)
+          : null,
       }),
     };
   }
