@@ -4656,4 +4656,467 @@ function readClusters(theatreInst) {
     assert "Đã kiểm toán 1 nguồn trích dẫn PDF hợp lệ." in wo["auditStepExcerpt"]
 
 
+# ---------------------------------------------------------------------------
+# 31. P1: Multi-PDF A3 source chips derive strictly from per-target (doc, page)
+#     pairs — NEVER combine multi-doc snapshot.pages with primary doc ID
+# ---------------------------------------------------------------------------
+def test_31_a3_multidoc_source_chips_no_phantom_cross_pdf_from_pages():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = {
+  documents: [
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+  ],
+};
+const spans = [
+  { id: 'ev_a2', document_id: 'doc_a', doc_name: 'Paper A', page_no: 2, quote: 'Finding A page 2.' },
+  { id: 'ev_b7', document_id: 'doc_b', doc_name: 'Paper B', page_no: 7, quote: 'Finding B page 7.' },
+];
+
+// Case 31a: targets on A p.2 & B p.7 + snapshot.pages=[2,7] & snapshot.document_id='doc_a'
+const run31a = {
+  id: 'run_31a',
+  status: 'completed',
+  document_ids: ['doc_a', 'doc_b'],
+  evidence_spans: spans,
+  reasoning_trace: [
+    {
+      agent: 'summarizer',
+      action: 'synthesize_claims',
+      round_index: 0,
+      approved_claims_count: 2,
+      live_pdf_snapshot: {
+        role: 'summarizer',
+        document_id: 'doc_a',
+        pages: [2, 7],
+        targets: [
+          { evidence_id: 'ev_a2', document_id: 'doc_a', doc_name: 'Paper A', page: 2, quote: 'Finding A page 2.' },
+          { evidence_id: 'ev_b7', document_id: 'doc_b', doc_name: 'Paper B', page: 7, quote: 'Finding B page 7.' },
+        ],
+      },
+    },
+  ],
+};
+const sb31a = mod.compileRunToStoryboard(run31a, meta);
+const sum31a = sb31a.steps.find(s => s.agentKey === 'summarizer');
+
+// Inline Stage rendering for 31a
+const stageHost = makeEl('div');
+const stage = mod.createInlineLiveMotionStage(stageHost, {});
+stage.loadCompletedRun(run31a, meta);
+const stageRoot = stageHost.querySelector('.inline-live-stage');
+stageRoot.isConnected = true;
+stage.startReplay(sb31a.steps.indexOf(sum31a));
+stage.stopReplay();
+const inlineChips31a = stageRoot.querySelector('.ils-evidence-chips').innerHTML;
+
+// Case 31b: evidence_ids ['ev_a2', 'ev_b7'] + snapshot.pages=[2,7] & snapshot.document_id='doc_a'
+const run31b = {
+  id: 'run_31b',
+  status: 'completed',
+  document_ids: ['doc_a', 'doc_b'],
+  evidence_spans: spans,
+  reasoning_trace: [
+    {
+      agent: 'summarizer',
+      action: 'synthesize_claims',
+      round_index: 0,
+      approved_claims_count: 2,
+      evidence_ids: ['ev_a2', 'ev_b7'],
+      live_pdf_snapshot: {
+        role: 'summarizer',
+        document_id: 'doc_a',
+        pages: [2, 7],
+      },
+    },
+  ],
+};
+const sum31b = mod.compileRunToStoryboard(run31b, meta).steps.find(s => s.agentKey === 'summarizer');
+
+// Case 31c: Single unambiguous document + bare pages=[2,5] (no targets) -> SHOULD infer A p.2 and A p.5
+const run31c = {
+  id: 'run_31c',
+  status: 'completed',
+  document_ids: ['doc_a', 'doc_b'],
+  evidence_spans: spans,
+  reasoning_trace: [
+    {
+      agent: 'summarizer',
+      action: 'synthesize_claims',
+      round_index: 0,
+      document_id: 'doc_a',
+      pages: [2, 5],
+    },
+  ],
+};
+const sum31c = mod.compileRunToStoryboard(run31c, meta).steps.find(s => s.agentKey === 'summarizer');
+
+// Case 31d: Multi-doc run with bare pages=[2,7] and NO document_id/targets -> ambiguous -> NO fabricated chips
+const run31d = {
+  id: 'run_31d',
+  status: 'completed',
+  document_ids: ['doc_a', 'doc_b'],
+  evidence_spans: spans,
+  reasoning_trace: [
+    {
+      agent: 'summarizer',
+      action: 'synthesize_claims',
+      round_index: 0,
+      pages: [2, 7],
+    },
+  ],
+};
+const sum31d = mod.compileRunToStoryboard(run31d, meta).steps.find(s => s.agentKey === 'summarizer');
+
+console.log(JSON.stringify({
+  labels31a: (sum31a.sourceChips || []).map(c => c.label),
+  inlineChips31a,
+  labels31b: (sum31b.sourceChips || []).map(c => c.label),
+  labels31c: (sum31c.sourceChips || []).map(c => c.label),
+  labels31d: (sum31d.sourceChips || []).map(c => c.label),
+}));
+process.exit(0);
+"""
+    )
+    assert data["labels31a"] == ["Paper A.pdf · Tr.2", "Paper B.pdf · Tr.7"], (
+        f"Unexpected cross-PDF phantom chip in 31a: {data['labels31a']}"
+    )
+    assert "Paper A.pdf · Tr.2" in data["inlineChips31a"]
+    assert "Paper B.pdf · Tr.7" in data["inlineChips31a"]
+    assert "Paper A.pdf · Tr.7" not in data["inlineChips31a"]
+
+    assert data["labels31b"] == ["Paper A.pdf · Tr.2", "Paper B.pdf · Tr.7"]
+    assert data["labels31c"] == ["Paper A.pdf · Tr.2", "Paper A.pdf · Tr.5"]
+    assert data["labels31d"] == []
+
+
+# ---------------------------------------------------------------------------
+# 32. P1: Multi-round A4 Fact-Checker replay uses strictly per-step / per-round
+#     sources & verdict counts (NEVER leaks end-of-run verified_claims / SUPPORT
+#     from Round 2 back onto Round 1)
+# ---------------------------------------------------------------------------
+def test_32_a4_replay_scoped_per_round_no_end_of_run_leak():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = {
+  documents: [
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+  ],
+};
+const run = {
+  id: 'run_32_fc_rounds',
+  status: 'completed',
+  document_ids: ['doc_a', 'doc_b'],
+  evidence_spans: [
+    { id: 'ev_a2', document_id: 'doc_a', doc_name: 'Paper A', page_no: 2, quote: 'Round 1 candidate text.' },
+    { id: 'ev_b7', document_id: 'doc_b', doc_name: 'Paper B', page_no: 7, quote: 'Verified benchmark on Paper B page 7.' },
+  ],
+  verified_claims: [
+    { claim_id: 'c_r2', claim: 'Paper B page 7 verified claim.', evidence_ids: ['ev_b7'] },
+  ],
+  rejected_claims: [],
+  reasoning_trace: [
+    // Round 1 Fact-Checker: missing sources & no verdict counts yet
+    {
+      agent: 'fact_checker',
+      action: 'verify_claims',
+      round_index: 0,
+      details: 'Thiếu bằng chứng, đề nghị truy hồi bổ sung.',
+    },
+    // Round 2 Fact-Checker: verifies Paper B page 7 with SUPPORT=1
+    {
+      agent: 'fact_checker',
+      action: 'verify_claims',
+      round_index: 1,
+      support_count: 1,
+      reject_count: 0,
+      verified_evidence_ids: ['ev_b7'],
+    },
+  ],
+};
+
+const sb = mod.compileRunToStoryboard(run, meta);
+const fcSteps = sb.steps.filter(s => s.agentKey === 'fact_checker');
+
+const stageHost = makeEl('div');
+const stage = mod.createInlineLiveMotionStage(stageHost, {});
+stage.loadCompletedRun(run, meta);
+const stageRoot = stageHost.querySelector('.inline-live-stage');
+stageRoot.isConnected = true;
+
+stage.startReplay(sb.steps.indexOf(fcSteps[0]));
+stage.stopReplay();
+const stageR1 = {
+  metricsHtml: stageRoot.querySelector('.ils-spotlight-metrics').innerHTML,
+  chipsHtml: stageRoot.querySelector('.ils-evidence-chips').innerHTML,
+};
+
+stage.startReplay(sb.steps.indexOf(fcSteps[1]));
+stage.stopReplay();
+const stageR2 = {
+  metricsHtml: stageRoot.querySelector('.ils-spotlight-metrics').innerHTML,
+  chipsHtml: stageRoot.querySelector('.ils-evidence-chips').innerHTML,
+};
+
+console.log(JSON.stringify({
+  fcCount: fcSteps.length,
+  r1: {
+    roundIndex: fcSteps[0]?.roundIndex,
+    pdfDocId: fcSteps[0]?.pdfDocId,
+    pdfPage: fcSteps[0]?.pdfPage,
+    quote: fcSteps[0]?.quote,
+    supportCount: fcSteps[0]?.supportCount,
+    rejectCount: fcSteps[0]?.rejectCount,
+    verificationState: fcSteps[0]?.verificationState,
+    sourceLabels: (fcSteps[0]?.sourceChips || []).map(c => c.label),
+    excerpt: fcSteps[0]?.excerpt,
+  },
+  r2: {
+    roundIndex: fcSteps[1]?.roundIndex,
+    pdfDocId: fcSteps[1]?.pdfDocId,
+    pdfPage: fcSteps[1]?.pdfPage,
+    quote: fcSteps[1]?.quote,
+    supportCount: fcSteps[1]?.supportCount,
+    rejectCount: fcSteps[1]?.rejectCount,
+    verificationState: fcSteps[1]?.verificationState,
+    sourceLabels: (fcSteps[1]?.sourceChips || []).map(c => c.label),
+    excerpt: fcSteps[1]?.excerpt,
+  },
+  stageR1,
+  stageR2,
+}));
+process.exit(0);
+"""
+    )
+    assert data["fcCount"] == 2
+    r1 = data["r1"]
+    assert r1["roundIndex"] == 1
+    assert r1["pdfDocId"] is None and r1["pdfPage"] is None and r1["quote"] is None
+    assert r1["supportCount"] is None and r1["rejectCount"] is None
+    assert r1["sourceLabels"] == []
+    assert "Vòng 1" in r1["excerpt"]
+    assert "SUPPORT(1)" not in r1["excerpt"]
+    assert "Paper B" not in r1["excerpt"] and "Tr.7" not in r1["excerpt"]
+    assert "✓ 1" not in data["stageR1"]["metricsHtml"]
+    assert "Paper B" not in data["stageR1"]["chipsHtml"]
+
+    r2 = data["r2"]
+    assert r2["roundIndex"] == 2
+    assert r2["pdfDocId"] == "doc_b" and r2["pdfPage"] == 7
+    assert r2["supportCount"] == 1 and r2["rejectCount"] == 0
+    assert r2["verificationState"] == "verified"
+    assert r2["sourceLabels"] == ["Paper B.pdf · Tr.7"]
+    assert "Vòng 2" in r2["excerpt"] and "SUPPORT(1)" in r2["excerpt"]
+    assert "✓ 1" in data["stageR2"]["metricsHtml"]
+    assert "Paper B.pdf · Tr.7" in data["stageR2"]["chipsHtml"]
+
+
+# ---------------------------------------------------------------------------
+# 33. P2: Late completion from an older retry attempt (attempt 1 with Source B
+#     arriving after attempt 2 completed with Source A) is rejected uniformly
+#     by reduceLiveMotionState (latestEvidenceEvent), pickLiveSidecarTarget,
+#     InlineLiveMotionStage chips, PdfAgentOverlay, and AgentTheatre
+# ---------------------------------------------------------------------------
+def test_33_live_stale_retry_attempt_ignored_by_reducer_chips_sidecar_and_overlay():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = {
+  documents: [
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+  ],
+};
+
+const evStart1 = {
+  event_id: 'ev_start_a1',
+  sequence: 1,
+  task_id: 't_ret',
+  role: 'retrieval',
+  attempt: 1,
+  event_type: 'task_started',
+  status: 'running',
+};
+const evTimeout1 = {
+  event_id: 'ev_timeout_a1',
+  sequence: 2,
+  task_id: 't_ret',
+  role: 'retrieval',
+  attempt: 1,
+  event_type: 'task_timed_out',
+  status: 'timed_out',
+  will_retry: true,
+};
+const evRetry2 = {
+  event_id: 'ev_retry_a2',
+  sequence: 3,
+  task_id: 't_ret',
+  role: 'retrieval',
+  attempt: 2,
+  event_type: 'task_retried',
+  status: 'running',
+};
+const evDone2SourceA = {
+  event_id: 'ev_done_a2_srcA',
+  sequence: 4,
+  task_id: 't_ret',
+  role: 'retrieval',
+  attempt: 2,
+  event_type: 'task_completed',
+  status: 'completed',
+  document_id: 'doc_a',
+  pages: [3],
+  targets: [
+    { evidence_id: 'ev_a3', document_id: 'doc_a', doc_name: 'Paper A', page: 3, quote: 'Fresh attempt-2 evidence in Source A.' },
+  ],
+};
+const evLate1SourceB = {
+  event_id: 'ev_late_a1_srcB',
+  sequence: 5,
+  task_id: 't_ret',
+  role: 'retrieval',
+  attempt: 1,
+  event_type: 'task_completed',
+  status: 'completed',
+  document_id: 'doc_b',
+  pages: [9],
+  targets: [
+    { evidence_id: 'ev_b9', document_id: 'doc_b', doc_name: 'Paper B', page: 9, quote: 'Stale attempt-1 evidence in Source B.' },
+  ],
+};
+
+const runPoll1 = {
+  id: 'run_33_retry',
+  status: 'processing',
+  document_ids: ['doc_a', 'doc_b'],
+  live_progress: {
+    status: 'processing',
+    running_tasks: [],
+    motion_events: [evStart1, evTimeout1, evRetry2, evDone2SourceA],
+  },
+};
+const runPoll2Late = {
+  id: 'run_33_retry',
+  status: 'processing',
+  document_ids: ['doc_a', 'doc_b'],
+  live_progress: {
+    status: 'processing',
+    running_tasks: [],
+    motion_events: [evStart1, evTimeout1, evRetry2, evDone2SourceA, evLate1SourceB],
+  },
+};
+
+const norm2 = mod.normalizeMotionEvents(runPoll2Late, meta);
+const ms2 = mod.reduceLiveMotionState(norm2, runPoll2Late.live_progress, 'processing');
+
+const sidecarNoCursor = mod.pickLiveSidecarTarget(runPoll2Late, null);
+const sidecarAfterA2 = mod.pickLiveSidecarTarget(runPoll2Late, { eventId: 'ev_done_a2_srcA', sequence: 4 });
+
+// Inline Stage
+const stageHost = makeEl('div');
+const stage = mod.createInlineLiveMotionStage(stageHost, {});
+stage.onLiveRunStart({ id: 'run_33_retry', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, meta);
+stage.onLiveRunUpdate(runPoll1, meta);
+stage.onLiveRunUpdate(runPoll2Late, meta);
+const inlineChipsAfterLate = stageHost.querySelector('.inline-live-stage').querySelector('.ils-evidence-chips').innerHTML;
+
+// Overlay
+const overlayPaintedTargets = [];
+const overlay = mod.createPdfAgentOverlay({
+  getPageSlot: (p) => {
+    const wrap = makeEl('div');
+    wrap.dataset.page = String(p);
+    wrap.isConnected = true;
+    return { pageDiv: makeEl('div'), wrapper: wrap, textLayer: makeEl('div'), viewport: { width: 480, height: 640 }, rendered: true };
+  },
+  computeExactHighlightRects: ({ pageNo, quote }) => {
+    overlayPaintedTargets.push({ pageNo, quote });
+    return { ribbons: [{ left: 10, top: 20, width: 90, height: 12 }], figureRect: null, clusterBounds: null };
+  },
+});
+overlay.onLiveRunStart({ id: 'run_33_retry', status: 'processing' });
+overlay.onLiveRunUpdate(runPoll1, {});
+const overlayAfterPoll1 = overlayPaintedTargets.slice();
+overlay.onLiveRunUpdate(runPoll2Late, {});
+const overlayAfterPoll2 = overlayPaintedTargets.slice();
+
+// Theatre
+const theatre = mod.createAgentTheatre({
+  loadPdfForRun: async (_run, _meta, preferredDocId) => {
+    const id = preferredDocId || 'doc_a';
+    return { pdfDoc: makeFakePdf(id, 10), docId: id, docName: id === 'doc_b' ? 'Paper B' : 'Paper A' };
+  },
+  computeExactHighlightRects: ({ pageNo }) => ({
+    ribbons: [{ left: 16, top: 30 + pageNo * 5, width: 110, height: 14 }],
+    figureRect: null,
+    clusterBounds: { left: 16, top: 30 + pageNo * 5, width: 110, height: 14 },
+  }),
+});
+
+(async () => {
+  theatre.setVisible(true);
+  theatre.onLiveRunStart({ id: 'run_33_retry', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, meta);
+  await new Promise(r => setTimeout(r, 20));
+  await theatre.onLiveRunUpdate(runPoll1, meta);
+  await new Promise(r => setTimeout(r, 30));
+  await theatre.onLiveRunUpdate(runPoll2Late, meta);
+  await new Promise(r => setTimeout(r, 30));
+  const thDbg = theatre.getDebugState();
+
+  console.log(JSON.stringify({
+    reducer: {
+      latestAcceptedId: ms2.latestAcceptedEvent?.event_id,
+      latestEvidenceId: ms2.latestEvidenceEvent?.event_id,
+      latestEvidenceDoc: ms2.latestEvidenceEvent?.document_id,
+      acceptedHasA2: ms2.acceptedEventIds.has('ev_done_a2_srcA'),
+      acceptedHasLateA1: ms2.acceptedEventIds.has('ev_late_a1_srcB'),
+    },
+    sidecarNoCursor: sidecarNoCursor ? { eventId: sidecarNoCursor.eventId, docRef: sidecarNoCursor.docRef, page: sidecarNoCursor.page } : null,
+    sidecarAfterA2,
+    inlineChipsAfterLate,
+    overlayAfterPoll1,
+    overlayAfterPoll2,
+    theatre: {
+      mountedDocId: thDbg.mountedDocId,
+      currentPage: thDbg.currentPage,
+      clusterDocs: Array.from(thDbg.renderedClusters.values()).map(c => c.docId),
+      clusterPages: Array.from(thDbg.renderedClusters.values()).map(c => c.pageNo),
+    },
+  }));
+  process.exit(0);
+})();
+"""
+    )
+    red = data["reducer"]
+    assert red["latestAcceptedId"] == "ev_done_a2_srcA"
+    assert red["latestEvidenceId"] == "ev_done_a2_srcA", f"Stale attempt 1 polluted latestEvidenceEvent: {red}"
+    assert red["latestEvidenceDoc"] == "doc_a"
+    assert red["acceptedHasA2"] is True
+    assert red["acceptedHasLateA1"] is False
+
+    assert data["sidecarNoCursor"] == {"eventId": "ev_done_a2_srcA", "docRef": "doc_a", "page": 3}
+    assert data["sidecarAfterA2"] is None, f"Stale attempt 1 must NOT trigger sidecar navigation: {data['sidecarAfterA2']}"
+
+    assert "Tr.3" in data["inlineChipsAfterLate"]
+    assert "Tr.9" not in data["inlineChipsAfterLate"]
+    assert "Paper B" not in data["inlineChipsAfterLate"]
+
+    assert len(data["overlayAfterPoll1"]) == 1 and data["overlayAfterPoll1"][0]["pageNo"] == 3
+    assert data["overlayAfterPoll2"] == data["overlayAfterPoll1"], (
+        f"Stale attempt 1 must NOT repaint overlay: {data['overlayAfterPoll2']}"
+    )
+
+    th = data["theatre"]
+    assert th["mountedDocId"] == "doc_a" and th["currentPage"] == 3
+    assert th["clusterDocs"] == ["doc_a"] and th["clusterPages"] == [3]
+
+
+
 

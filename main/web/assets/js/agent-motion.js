@@ -1351,6 +1351,8 @@
     const waitingRetryByTask = new Map();
     const taskStates = new Map();
     const completedRolesSet = new Set();
+    const acceptedEventIds = new Set();
+    const acceptedEvents = [];
     let latestEvidenceEvent = null;
     let latestAcceptedEvent = null;
     let terminalEvent = null;
@@ -1363,7 +1365,6 @@
       const tid = ev.task_id ? String(ev.task_id) : "";
       const role = normalizeRoleKey(ev.role || ev.node) || "supervisor";
       if (role !== "supervisor") sawNonSupervisor = true;
-      if (ev.has_direct_evidence) latestEvidenceEvent = ev;
 
       const roundIdx = taskRoundOf(ev);
       const tKey = tid ? taskStateKey(ev) : "";
@@ -1373,7 +1374,7 @@
         ? canTransitionTaskState(prevTaskState, transitionTarget.attempt, transitionTarget.status)
         : true;
 
-      if ((evType === "task_started" || evType === "task_retried") && tid && transitionAccepted) {
+      if ((evType === "task_started" || evType === "task_retried") && tid && transitionAccepted && !terminalEvent) {
         const queuedKey = taskRowKey(ev, 0);
         const queuedRow = rowsByKey.get(queuedKey);
         if (queuedRow && queuedRow.phase === "queued") {
@@ -1435,10 +1436,12 @@
         });
       }
 
+      let eventAccepted = false;
       if (RUN_LIFECYCLE_TYPES.has(evType)) {
         if (evType === "run_completed" || evType === "run_failed" || evType === "run_cancelled") {
           terminalEvent = ev;
           latestAcceptedEvent = ev;
+          eventAccepted = true;
           runningByTask.clear();
           queuedByTask.clear();
           waitingRetryByTask.clear();
@@ -1449,13 +1452,13 @@
           }
         } else if (!terminalEvent) {
           latestAcceptedEvent = ev;
+          eventAccepted = true;
         }
       } else if (tid && pres.isTaskLifecycle && transitionTarget) {
-        if (transitionAccepted) {
+        if (transitionAccepted && !terminalEvent) {
           const { attempt: tAtt, status: tStatus } = transitionTarget;
-          if (!terminalEvent) {
-            latestAcceptedEvent = ev;
-          }
+          latestAcceptedEvent = ev;
+          eventAccepted = true;
           taskStates.set(tKey, { attempt: tAtt, status: tStatus });
           queuedByTask.delete(tKey);
           runningByTask.delete(tKey);
@@ -1493,14 +1496,30 @@
           }
         }
       } else if (!pres.isTaskLifecycle && !pres.isRunLifecycle) {
-        if (!terminalEvent) {
+        const prevForNonLc = tid ? taskStates.get(tKey) : null;
+        const nonLcStale = Boolean(
+          prevForNonLc &&
+          Number.isInteger(ev.attempt) &&
+          ev.attempt < prevForNonLc.attempt
+        );
+        if (!terminalEvent && !nonLcStale) {
           latestAcceptedEvent = ev;
-        }
-        if (ev.status === "completed") {
-          completedRolesSet.add(role);
+          eventAccepted = true;
+          if (ev.status === "completed") {
+            completedRolesSet.add(role);
+          }
         }
       } else if (!tid && !terminalEvent) {
         latestAcceptedEvent = ev;
+        eventAccepted = true;
+      }
+
+      if (eventAccepted) {
+        acceptedEventIds.add(String(ev.event_id));
+        acceptedEvents.push(ev);
+        if (ev.has_direct_evidence) {
+          latestEvidenceEvent = ev;
+        }
       }
     }
 
@@ -1582,6 +1601,8 @@
       activeRoles,
       activeSource,
       completedRoles: Array.from(completedRolesSet),
+      acceptedEventIds,
+      acceptedEvents,
       latestEvidenceEvent,
       latestAcceptedEvent,
       terminalEvent,
@@ -1593,6 +1614,8 @@
     if (!runData || typeof runData !== "object") return null;
     const events = normalizeMotionEvents(runData);
     if (events.length === 0) return null;
+    const motionState = reduceLiveMotionState(events, runData.live_progress || null, runData.status || "processing");
+    const acceptedIds = motionState.acceptedEventIds;
 
     let lastId = null;
     let lastSeq = null;
@@ -1616,7 +1639,10 @@
 
     for (let i = events.length - 1; i >= startIdx; i--) {
       const ev = events[i];
-      if (!ev || !ev.has_direct_evidence || !Array.isArray(ev.evidence_refs) || ev.evidence_refs.length === 0) {
+      if (!ev || (acceptedIds && !acceptedIds.has(String(ev.event_id)))) {
+        continue;
+      }
+      if (!ev.has_direct_evidence || !Array.isArray(ev.evidence_refs) || ev.evidence_refs.length === 0) {
         continue;
       }
       const target = ev.evidence_refs.find(r => r && (r.document_id || r.doc_name)) || ev.evidence_refs[0];
@@ -1957,15 +1983,64 @@
         };
       }
 
-      // 5. Fact-Checker's own verified/rejected claims (explicit IDs from Fact-Checker output)
+      // 5. Fact-Checker's own per-event verdict IDs (NEVER leak end-of-run runData.verified_claims onto earlier rounds!)
       if (roleKey === "fact_checker") {
-        for (const eid of fcClaimSets.evIds) {
-          const hit = poolById.get(eid);
-          if (hit) return { ...hit, hasDirectEvidence: true, locationOnly: false };
+        const ownClaimVerifs = Array.isArray(ev.claim_verifications)
+          ? ev.claim_verifications
+          : (Array.isArray(ev.live_pdf_snapshot?.claim_verifications) ? ev.live_pdf_snapshot.claim_verifications : []);
+        const ownClaimMap = resolveEvidenceVerdictMapFromClaims(ownClaimVerifs);
+        const ownVerifiedClaims = Array.isArray(ev.verified_claims) ? ev.verified_claims : [];
+        const ownRejectedClaims = Array.isArray(ev.rejected_claims) ? ev.rejected_claims : [];
+        const ownClaimSets = collectClaimEvidenceSets([...ownVerifiedClaims, ...ownRejectedClaims]);
+        const ownVerEvIds = [
+          ...(Array.isArray(ev.verified_evidence_ids) ? ev.verified_evidence_ids : []),
+          ...(Array.isArray(ev.live_pdf_snapshot?.verified_evidence_ids) ? ev.live_pdf_snapshot.verified_evidence_ids : []),
+        ].map(v => String(v || "").trim()).filter(Boolean);
+        const ownRejEvIds = [
+          ...(Array.isArray(ev.rejected_evidence_ids) ? ev.rejected_evidence_ids : []),
+          ...(Array.isArray(ev.live_pdf_snapshot?.rejected_evidence_ids) ? ev.live_pdf_snapshot.rejected_evidence_ids : []),
+        ].map(v => String(v || "").trim()).filter(Boolean);
+        const ownVerUnitIds = [
+          ...(Array.isArray(ev.verified_unit_ids) ? ev.verified_unit_ids : []),
+          ...(Array.isArray(ev.live_pdf_snapshot?.verified_unit_ids) ? ev.live_pdf_snapshot.verified_unit_ids : []),
+        ].map(v => String(v || "").trim()).filter(Boolean);
+        const ownRejUnitIds = [
+          ...(Array.isArray(ev.rejected_unit_ids) ? ev.rejected_unit_ids : []),
+          ...(Array.isArray(ev.live_pdf_snapshot?.rejected_unit_ids) ? ev.live_pdf_snapshot.rejected_unit_ids : []),
+        ].map(v => String(v || "").trim()).filter(Boolean);
+
+        const ownEvCandidates = [
+          ...ownVerEvIds.map(id => ({ id, state: "verified" })),
+          ...ownRejEvIds.map(id => ({ id, state: "rejected" })),
+          ...Array.from(ownClaimMap.entries()).map(([id, info]) => ({ id, state: info?.verificationState || "retrieved" })),
+          ...Array.from(ownClaimSets.evIds).map(id => ({ id, state: null })),
+        ];
+        for (const cand of ownEvCandidates) {
+          const hit = poolById.get(cand.id) || poolByUnitId.get(cand.id);
+          if (hit) {
+            return {
+              ...hit,
+              hasDirectEvidence: true,
+              locationOnly: false,
+              verificationState: cand.state || hit.verificationState || "retrieved",
+            };
+          }
         }
-        for (const uid of fcClaimSets.unitIds) {
-          const hit = poolByUnitId.get(uid);
-          if (hit) return { ...hit, hasDirectEvidence: true, locationOnly: false };
+        const ownUnitCandidates = [
+          ...ownVerUnitIds.map(id => ({ id, state: "verified" })),
+          ...ownRejUnitIds.map(id => ({ id, state: "rejected" })),
+          ...Array.from(ownClaimSets.unitIds).map(id => ({ id, state: null })),
+        ];
+        for (const cand of ownUnitCandidates) {
+          const hit = poolByUnitId.get(cand.id);
+          if (hit) {
+            return {
+              ...hit,
+              hasDirectEvidence: true,
+              locationOnly: false,
+              verificationState: cand.state || hit.verificationState || "retrieved",
+            };
+          }
         }
       }
 
@@ -2030,28 +2105,50 @@
         });
       }
 
+      const ownClaimsSets = collectClaimEvidenceSets([
+        ...(Array.isArray(ev?.claims) ? ev.claims : []),
+        ...(Array.isArray(ev?.verified_claims) ? ev.verified_claims : []),
+        ...(Array.isArray(ev?.rejected_claims) ? ev.rejected_claims : []),
+      ]);
+      const ownClaimVerifs = Array.isArray(ev?.claim_verifications)
+        ? ev.claim_verifications
+        : (Array.isArray(ev?.live_pdf_snapshot?.claim_verifications) ? ev.live_pdf_snapshot.claim_verifications : []);
+      const ownClaimMap = resolveEvidenceVerdictMapFromClaims(ownClaimVerifs);
+
       const evIds = [
         ...(Array.isArray(ev?.evidence_ids) ? ev.evidence_ids : []),
         ...(Array.isArray(ev?.live_pdf_snapshot?.evidence_ids) ? ev.live_pdf_snapshot.evidence_ids : []),
+        ...(Array.isArray(ev?.verified_evidence_ids) ? ev.verified_evidence_ids : []),
+        ...(Array.isArray(ev?.rejected_evidence_ids) ? ev.rejected_evidence_ids : []),
+        ...(Array.isArray(ev?.live_pdf_snapshot?.verified_evidence_ids) ? ev.live_pdf_snapshot.verified_evidence_ids : []),
+        ...(Array.isArray(ev?.live_pdf_snapshot?.rejected_evidence_ids) ? ev.live_pdf_snapshot.rejected_evidence_ids : []),
+        ...Array.from(ownClaimsSets.evIds),
+        ...Array.from(ownClaimMap.keys()),
         ...(ev?.evidence_id ? [ev.evidence_id] : []),
       ];
       for (const eid of evIds) {
-        const hit = poolById.get(String(eid).trim());
+        const cleanEid = String(eid || "").trim();
+        if (!cleanEid) continue;
+        const hit = poolById.get(cleanEid) || poolByUnitId.get(cleanEid);
         if (hit) pushSource(hit);
       }
       const unitIds = [
         ...(Array.isArray(ev?.source_unit_ids) ? ev.source_unit_ids : []),
         ...(Array.isArray(ev?.live_pdf_snapshot?.source_unit_ids) ? ev.live_pdf_snapshot.source_unit_ids : []),
+        ...(Array.isArray(ev?.verified_unit_ids) ? ev.verified_unit_ids : []),
+        ...(Array.isArray(ev?.rejected_unit_ids) ? ev.rejected_unit_ids : []),
+        ...(Array.isArray(ev?.live_pdf_snapshot?.verified_unit_ids) ? ev.live_pdf_snapshot.verified_unit_ids : []),
+        ...(Array.isArray(ev?.live_pdf_snapshot?.rejected_unit_ids) ? ev.live_pdf_snapshot.rejected_unit_ids : []),
+        ...Array.from(ownClaimsSets.unitIds),
         ...(ev?.source_unit_id ? [ev.source_unit_id] : []),
       ];
       for (const uid of unitIds) {
-        const hit = poolByUnitId.get(String(uid).trim());
+        const cleanUid = String(uid || "").trim();
+        if (!cleanUid) continue;
+        const hit = poolByUnitId.get(cleanUid);
         if (hit) pushSource(hit);
       }
 
-      if (evHit && evHit.page) {
-        pushSource(evHit);
-      }
       if (ev?.location_ref?.page) {
         pushSource({
           page: ev.location_ref.page,
@@ -2059,16 +2156,54 @@
           docName: ev.location_ref.doc_name || ev.document_name || null,
         });
       }
-      const pageList = [
-        ...(Array.isArray(ev?.pages) ? ev.pages : []),
-        ...(Array.isArray(ev?.live_pdf_snapshot?.pages) ? ev.live_pdf_snapshot.pages : []),
-      ];
-      for (const pg of pageList) {
-        pushSource({
-          page: pg,
-          docId: ev?.catalog_id || ev?.document_id || ev?.doc_id || ev?.live_pdf_snapshot?.document_id || null,
-          docName: ev?.doc_name || ev?.document_name || ev?.source_name || null,
-        });
+
+      // Structured (doc, page) pairs already collected from targets/IDs/claims/location_ref -> NEVER invent cross-PDF chips from bare snapshot.pages!
+      const hasStructuredPairSources = out.length > 0;
+      if (evHit && evHit.page && (evHit.hasDirectEvidence || evHit.docId || evHit.docName || isSingleDocRun)) {
+        pushSource(evHit);
+      }
+
+      if (!hasStructuredPairSources) {
+        const pageList = [
+          ...(Array.isArray(ev?.pages) ? ev.pages : []),
+          ...(Array.isArray(ev?.live_pdf_snapshot?.pages) ? ev.live_pdf_snapshot.pages : []),
+        ];
+        if (pageList.length > 0) {
+          // Only infer chips from bare `pages` when a SINGLE unambiguous document source is known!
+          const candidateDocKeys = new Set();
+          const addDocCandidate = (id, name) => {
+            const k = canonicalMotionDocKey({ docId: id, docName: name });
+            if (k) candidateDocKeys.add(k);
+          };
+          if (Array.isArray(ev?.document_ids)) ev.document_ids.forEach(d => addDocCandidate(d, null));
+          if (Array.isArray(ev?.live_pdf_snapshot?.document_ids)) ev.live_pdf_snapshot.document_ids.forEach(d => addDocCandidate(d, null));
+          if (Array.isArray(ev?.dispatched_tasks)) ev.dispatched_tasks.forEach(t => addDocCandidate(t?.document_id || t?.target_doc, t?.doc_name));
+          if (Array.isArray(ev?.live_pdf_snapshot?.dispatched_tasks)) ev.live_pdf_snapshot.dispatched_tasks.forEach(t => addDocCandidate(t?.document_id || t?.target_doc, t?.doc_name));
+
+          const explicitDocId = ev?.catalog_id || ev?.document_id || ev?.doc_id || ev?.live_pdf_snapshot?.document_id || null;
+          const explicitDocName = ev?.doc_name || ev?.document_name || ev?.source_name || ev?.live_pdf_snapshot?.doc_name || null;
+          addDocCandidate(explicitDocId, explicitDocName);
+
+          const singleDocFallbackId = (!explicitDocId && !explicitDocName && isSingleDocRun)
+            ? (Array.from(docNameById.keys())[0] || null)
+            : null;
+          const singleDocFallbackName = (!explicitDocId && !explicitDocName && isSingleDocRun)
+            ? (docsSet.size === 1 ? Array.from(docsSet)[0] : null)
+            : null;
+          const uniqueDocId = explicitDocId || singleDocFallbackId;
+          const uniqueDocName = explicitDocName || singleDocFallbackName;
+          const hasUniqueSource = candidateDocKeys.size <= 1 && Boolean(uniqueDocId || uniqueDocName || isSingleDocRun);
+
+          if (hasUniqueSource) {
+            for (const pg of pageList) {
+              pushSource({
+                page: pg,
+                docId: uniqueDocId,
+                docName: uniqueDocName,
+              });
+            }
+          }
+        }
       }
       return out.slice(0, 6);
     }
@@ -2216,8 +2351,20 @@
           evidenceId: evHit?.evidenceId || null,
           quote: evHit?.quote || null,
           evidenceBbox: evHit?.bbox || null,
-          supportCount: fromRole === "fact_checker" ? supportCount : null,
-          rejectCount: fromRole === "fact_checker" ? rejectCount : null,
+          supportCount: fromRole === "fact_checker"
+            ? ((ev.support_count !== null && ev.support_count !== undefined && ev.support_count !== "" && Number.isFinite(Number(ev.support_count)))
+                ? Number(ev.support_count)
+                : ((ev.stats?.support_count ?? ev.live_pdf_snapshot?.stats?.support_count) !== undefined
+                    ? Number(ev.stats?.support_count ?? ev.live_pdf_snapshot?.stats?.support_count)
+                    : null))
+            : null,
+          rejectCount: fromRole === "fact_checker"
+            ? ((ev.reject_count !== null && ev.reject_count !== undefined && ev.reject_count !== "" && Number.isFinite(Number(ev.reject_count)))
+                ? Number(ev.reject_count)
+                : ((ev.stats?.reject_count ?? ev.live_pdf_snapshot?.stats?.reject_count) !== undefined
+                    ? Number(ev.stats?.reject_count ?? ev.live_pdf_snapshot?.stats?.reject_count)
+                    : null))
+            : null,
         });
         prevIncludedTrace = ev;
         continue;
@@ -2528,38 +2675,95 @@
 
       // 7. Fact-Checker & NLI Verification (Station 4)
       if (detectedRole === "fact_checker") {
+        const evDetailsObj = (ev.details && typeof ev.details === "object" && !Array.isArray(ev.details)) ? ev.details : null;
         const detailText = typeof ev.details === "string" ? ev.details : "";
         const evHit = resolveEvidenceForEvent(ev, "fact_checker");
         const stepSources = resolveStepSources(ev, evHit);
         const snapStats = (ev.live_pdf_snapshot?.stats && typeof ev.live_pdf_snapshot.stats === "object")
           ? ev.live_pdf_snapshot.stats
           : ((ev.stats && typeof ev.stats === "object") ? ev.stats : null);
-        const stepSupportCount = Number.isFinite(Number(ev.support_count))
-          ? Number(ev.support_count)
-          : (snapStats && snapStats.support_count !== undefined ? Number(snapStats.support_count) : supportCount);
-        const stepRejectCount = Number.isFinite(Number(ev.reject_count))
-          ? Number(ev.reject_count)
-          : (snapStats && snapStats.reject_count !== undefined ? Number(snapStats.reject_count) : rejectCount);
+        const stepRound = Number.isInteger(ev.round_index) && ev.round_index >= 0
+          ? ev.round_index + 1
+          : (Number.isInteger(ev.live_pdf_snapshot?.round_index) && ev.live_pdf_snapshot.round_index >= 0
+              ? ev.live_pdf_snapshot.round_index + 1
+              : currentRound);
+        const parseNonNegInt = (val) => {
+          if (val === null || val === undefined || val === "") return null;
+          const n = Number(val);
+          return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+        };
+        const stepClaimVerifications = Array.isArray(ev.claim_verifications)
+          ? ev.claim_verifications
+          : (Array.isArray(ev.live_pdf_snapshot?.claim_verifications) ? ev.live_pdf_snapshot.claim_verifications : []);
+        const stepClaimMap = resolveEvidenceVerdictMapFromClaims(stepClaimVerifications);
         const stepVerIds = [
           ...(Array.isArray(ev.verified_evidence_ids) ? ev.verified_evidence_ids : []),
           ...(Array.isArray(ev.verified_unit_ids) ? ev.verified_unit_ids : []),
           ...(Array.isArray(ev.live_pdf_snapshot?.verified_evidence_ids) ? ev.live_pdf_snapshot.verified_evidence_ids : []),
           ...(Array.isArray(ev.live_pdf_snapshot?.verified_unit_ids) ? ev.live_pdf_snapshot.verified_unit_ids : []),
-        ].map(String);
+        ].map(v => String(v || "").trim()).filter(Boolean);
         const stepRejIds = [
           ...(Array.isArray(ev.rejected_evidence_ids) ? ev.rejected_evidence_ids : []),
           ...(Array.isArray(ev.rejected_unit_ids) ? ev.rejected_unit_ids : []),
           ...(Array.isArray(ev.live_pdf_snapshot?.rejected_evidence_ids) ? ev.live_pdf_snapshot.rejected_evidence_ids : []),
           ...(Array.isArray(ev.live_pdf_snapshot?.rejected_unit_ids) ? ev.live_pdf_snapshot.rejected_unit_ids : []),
-        ].map(String);
+        ].map(v => String(v || "").trim()).filter(Boolean);
+
+        // Strictly per-event / per-snapshot counts — NEVER leak end-of-run totals onto earlier rounds!
+        let stepSupportCount =
+          parseNonNegInt(ev.support_count) ??
+          parseNonNegInt(evDetailsObj?.support_count) ??
+          parseNonNegInt(evDetailsObj?.supported_count) ??
+          parseNonNegInt(evDetailsObj?.verified_claims_count) ??
+          parseNonNegInt(snapStats?.support_count) ??
+          (Array.isArray(ev.verified_claims) ? ev.verified_claims.length : null);
+        let stepRejectCount =
+          parseNonNegInt(ev.reject_count) ??
+          parseNonNegInt(evDetailsObj?.reject_count) ??
+          parseNonNegInt(evDetailsObj?.rejected_count) ??
+          parseNonNegInt(evDetailsObj?.rejected_claims_count) ??
+          parseNonNegInt(snapStats?.reject_count) ??
+          (Array.isArray(ev.rejected_claims) ? ev.rejected_claims.length : null);
+        if (stepSupportCount === null && stepRejectCount === null && stepClaimVerifications.length > 0) {
+          let supFromClaims = 0;
+          let rejFromClaims = 0;
+          for (const cv of stepClaimVerifications) {
+            const rawV = String(cv?.verdict || "").trim().toUpperCase();
+            if (rawV === "SUPPORT" || rawV === "SUPPORTED" || rawV === "VERIFIED") supFromClaims += 1;
+            else if (rawV === "CONTRADICT" || rawV === "REJECT" || rawV === "REJECTED") rejFromClaims += 1;
+          }
+          stepSupportCount = supFromClaims;
+          stepRejectCount = rejFromClaims;
+        }
+        const hasStepCounts = stepSupportCount !== null || stepRejectCount !== null;
+
         const hasDirectEv = Boolean(
           evHit &&
           evHit.hasDirectEvidence !== false &&
           (evHit.quote || evHit.bbox || evHit.evidenceId || evHit.sourceUnitId)
         );
-        const evHitState = hasDirectEv && ["verified", "rejected", "cited"].includes(String(evHit?.verificationState || "").toLowerCase())
-          ? String(evHit.verificationState).toLowerCase()
-          : "retrieved";
+        const stepVerSet = new Set(stepVerIds);
+        const stepRejSet = new Set(stepRejIds);
+        const hitEvId = String(evHit?.evidenceId || "").trim();
+        const hitUnitId = String(evHit?.sourceUnitId || "").trim();
+        const hitClaimVerdict = (hitEvId && stepClaimMap.get(hitEvId)) || (hitUnitId && stepClaimMap.get(hitUnitId)) || null;
+        const rawOwnTargetState = String(evHit?.raw?.verification_state || "").trim().toLowerCase();
+        let evHitState = "retrieved";
+        if (hasDirectEv) {
+          if (hitClaimVerdict?.verificationState) {
+            evHitState = hitClaimVerdict.verificationState;
+          } else if ((hitEvId && stepRejSet.has(hitEvId)) || (hitUnitId && stepRejSet.has(hitUnitId))) {
+            evHitState = "rejected";
+          } else if ((hitEvId && stepVerSet.has(hitEvId)) || (hitUnitId && stepVerSet.has(hitUnitId))) {
+            evHitState = "verified";
+          } else if (["verified", "rejected", "cited"].includes(rawOwnTargetState)) {
+            evHitState = rawOwnTargetState;
+          }
+        }
+
+        const verdictLine = hasStepCounts
+          ? `Vòng ${stepRound}: Kết quả thẩm định thực tế: SUPPORT(${stepSupportCount ?? 0}) • REJECT(${stepRejectCount ?? 0})`
+          : `Vòng ${stepRound}: Chưa có kết quả verdict NLI ở bước này.`;
 
         steps.push({
           step: steps.length + 1,
@@ -2574,12 +2778,12 @@
           tools: "Cross-NLI Verification",
           excerpt: [
             detailText,
-            `Kết quả thẩm định thực tế: SUPPORT(${stepSupportCount}) • REJECT(${stepRejectCount})`,
+            verdictLine,
             hasDirectEv && evHit?.quote
               ? `Đối chiếu ${formatDocPageLabel(evHit.docName, evHit.docId, evHit.page, { includeDocName: !isSingleDocRun })}: "${truncate(evHit.quote, 130)}"`
               : "Đang xử lý evidence cho bước thẩm định NLI.",
           ].filter(Boolean).join("\n"),
-          roundIndex: currentRound,
+          roundIndex: stepRound,
           hasDirectEvidence: hasDirectEv,
           locationOnly: Boolean(evHit?.page && !hasDirectEv),
           sourceChips: stepSources,
@@ -2592,9 +2796,7 @@
           verificationState: evHitState,
           verifiedEvidenceIds: stepVerIds,
           rejectedEvidenceIds: stepRejIds,
-          claimVerifications: Array.isArray(ev.claim_verifications)
-            ? ev.claim_verifications
-            : (Array.isArray(ev.live_pdf_snapshot?.claim_verifications) ? ev.live_pdf_snapshot.claim_verifications : []),
+          claimVerifications: stepClaimVerifications,
           handoff: null,
           handoffKind: null,
           handoffFrom: null,
@@ -2710,6 +2912,8 @@
         prev.title === s.title &&
         prev.roundIndex === s.roundIndex &&
         prev.stepClaimsCount === s.stepClaimsCount &&
+        prev.supportCount === s.supportCount &&
+        prev.rejectCount === s.rejectCount &&
         !s.handoffKind &&
         !s.handoff
       ) {
@@ -5358,11 +5562,13 @@
       if (normalized.length > 0) {
         const renderer = ensurePageRendered || defaultEnsurePageRendered;
         const motionState = reduceLiveMotionState(normalized, lp, awaitingFinalMotion ? "processing" : status);
+        const acceptedIds = motionState.acceptedEventIds;
         let latestPaintEv = null;
         for (const ev of normalized) {
           const stepKey = String(ev.event_id);
           if (state.appliedSteps.has(stepKey)) continue;
           state.appliedSteps.add(stepKey);
+          if (acceptedIds && !acceptedIds.has(stepKey)) continue;
           const isTaskLC = TASK_LIFECYCLE_TYPES.has(ev.event_type);
           const isRunLC = RUN_LIFECYCLE_TYPES.has(ev.event_type);
           const fcHasVerdict = ev.role === "fact_checker" && !isRunLC && (
@@ -8908,7 +9114,8 @@
           feedUpdated = true;
         }
 
-        if (pres.isTaskLifecycle && ev.task_id && !transitionAccepted) {
+        const rejectedByReducer = Boolean(ms?.acceptedEventIds && !ms.acceptedEventIds.has(stepKey));
+        if ((pres.isTaskLifecycle && ev.task_id && !transitionAccepted) || rejectedByReducer) {
           state.liveVisualAppliedSteps.add(stepKey);
           if (feedUpdated) {
             const reducedHeadline = ms ? resolveReducedTheatreHeadline(ms, lp) : state.lastBannerHeadline;
@@ -10545,7 +10752,7 @@
       const metrics = [];
       if (step.pdfPage) {
         const includeStepDoc = (state.storyboard.documents || []).length > 1
-          || (roleKey === "summarizer" && Boolean(step.pdfDocName || step.pdfDocId));
+          || ((roleKey === "summarizer" || roleKey === "fact_checker") && Boolean(step.pdfDocName || step.pdfDocId));
         const stepPageLbl = formatDocPageLabel(step.pdfDocName, step.pdfDocId, step.pdfPage, { includeDocName: includeStepDoc });
         metrics.push({ text: stepPageLbl, tone: "blue" });
       }
@@ -10555,10 +10762,12 @@
           tone: "teal",
         });
       }
-      if (step.supportCount !== null && step.supportCount !== undefined) {
+      if ((step.supportCount !== null && step.supportCount !== undefined) || (step.rejectCount !== null && step.rejectCount !== undefined)) {
+        const sc = Number(step.supportCount || 0);
+        const rc = Number(step.rejectCount || 0);
         metrics.push({
-          text: `✓ ${step.supportCount}${step.rejectCount ? ` / ✕ ${step.rejectCount}` : ""}`,
-          tone: step.rejectCount && !step.supportCount ? "amber" : "green",
+          text: `✓ ${sc}${rc ? ` / ✕ ${rc}` : ""}`,
+          tone: rc && !sc ? "amber" : "green",
         });
       }
       if (roleKey === "writer") {
@@ -10583,12 +10792,12 @@
         title: step.title || STATION_MAP.get(roleKey)?.idleDesc || "",
         metrics,
       });
-      if (roleKey === "summarizer") {
-        const sumSources = Array.isArray(step.sourceChips) ? step.sourceChips : [];
+      if (roleKey === "summarizer" || roleKey === "fact_checker") {
+        const scopedSources = Array.isArray(step.sourceChips) ? step.sourceChips : [];
         renderEvidenceChips(
-          sumSources,
-          step.pdfPage || sumSources[0]?.page || null,
-          step.pdfDocId || sumSources[0]?.docId || null,
+          scopedSources,
+          step.pdfPage || scopedSources[0]?.page || null,
+          step.pdfDocId || scopedSources[0]?.docId || null,
           { alwaysIncludeDocName: true }
         );
       } else {
