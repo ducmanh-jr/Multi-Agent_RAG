@@ -323,6 +323,18 @@
     return pagePart ? `${shortName} · ${pagePart}` : shortName;
   }
 
+  function formatPublicationStatus(status) {
+    const raw = String(status || "").trim();
+    if (!raw) return "";
+    const up = raw.toUpperCase();
+    if (up === "ANSWERED" || up === "PUBLISHED") return "Đã xuất bản";
+    if (up === "PARTIAL" || up === "PARTIAL_ANSWER" || up === "PARTIAL_EVIDENCE") return "Xuất bản một phần";
+    if (up === "INSUFFICIENT_EVIDENCE" || up === "ABSTAINED" || up === "REFUSED" || up === "NOT_FOUND") return "Chưa đủ chứng cứ";
+    if (up === "BLOCKED" || up === "BLOCKED_BY_GATE") return "Bị chặn xuất bản";
+    if (up === "COMPLETED") return "Hoàn tất";
+    return raw;
+  }
+
   function collectClaimEvidenceSets(claims) {
     const evIds = new Set();
     const unitIds = new Set();
@@ -974,8 +986,18 @@
         evidence_refs: refs,
         location_ref: locationRef,
         has_direct_evidence: refs.length > 0,
-        verified_evidence_ids: Array.isArray(mergedEv.verified_evidence_ids) ? mergedEv.verified_evidence_ids.map(String) : [],
-        rejected_evidence_ids: Array.isArray(mergedEv.rejected_evidence_ids) ? mergedEv.rejected_evidence_ids.map(String) : [],
+        verified_evidence_ids: Array.isArray(mergedEv.verified_evidence_ids)
+          ? mergedEv.verified_evidence_ids.map(String)
+          : (Array.isArray(mergedEv.live_pdf_snapshot?.verified_evidence_ids) ? mergedEv.live_pdf_snapshot.verified_evidence_ids.map(String) : []),
+        verified_unit_ids: Array.isArray(mergedEv.verified_unit_ids)
+          ? mergedEv.verified_unit_ids.map(String)
+          : (Array.isArray(mergedEv.live_pdf_snapshot?.verified_unit_ids) ? mergedEv.live_pdf_snapshot.verified_unit_ids.map(String) : []),
+        rejected_evidence_ids: Array.isArray(mergedEv.rejected_evidence_ids)
+          ? mergedEv.rejected_evidence_ids.map(String)
+          : (Array.isArray(mergedEv.live_pdf_snapshot?.rejected_evidence_ids) ? mergedEv.live_pdf_snapshot.rejected_evidence_ids.map(String) : []),
+        rejected_unit_ids: Array.isArray(mergedEv.rejected_unit_ids)
+          ? mergedEv.rejected_unit_ids.map(String)
+          : (Array.isArray(mergedEv.live_pdf_snapshot?.rejected_unit_ids) ? mergedEv.live_pdf_snapshot.rejected_unit_ids.map(String) : []),
         claim_verifications: Array.isArray(mergedEv.claim_verifications)
           ? mergedEv.claim_verifications
           : (Array.isArray(mergedEv.live_pdf_snapshot?.claim_verifications) ? mergedEv.live_pdf_snapshot.claim_verifications : []),
@@ -1248,11 +1270,43 @@
     };
   }
 
+  function resolveTargetedVerdictsFromEvent(ev) {
+    const claimVers = Array.isArray(ev?.claim_verifications) ? ev.claim_verifications : [];
+    const perClaimMap = resolveEvidenceVerdictMapFromClaims(claimVers);
+    const verSet = new Set([
+      ...(Array.isArray(ev?.verified_evidence_ids) ? ev.verified_evidence_ids : []),
+      ...(Array.isArray(ev?.verified_unit_ids) ? ev.verified_unit_ids : []),
+    ].map(v => String(v || "").trim()).filter(Boolean));
+    const rejSet = new Set([
+      ...(Array.isArray(ev?.rejected_evidence_ids) ? ev.rejected_evidence_ids : []),
+      ...(Array.isArray(ev?.rejected_unit_ids) ? ev.rejected_unit_ids : []),
+    ].map(v => String(v || "").trim()).filter(Boolean));
+    const refs = Array.isArray(ev?.evidence_refs) ? ev.evidence_refs : [];
+    for (const r of refs) {
+      if (!r || typeof r !== "object") continue;
+      const vs = String(r.verification_state || r.verificationState || "").trim().toLowerCase();
+      const vd = String(r.verdict || "").trim().toUpperCase();
+      const ids = [r.evidence_id, r.evidenceId, r.id, r.source_unit_id, r.sourceUnitId, r.unit_id]
+        .map(v => String(v || "").trim())
+        .filter(Boolean);
+      if (ids.length === 0) continue;
+      if (vs === "rejected" || vd === "REJECT" || vd === "REJECTED" || vd === "CONTRADICT" || vd === "CONTRADICTED" || vd === "REFUTE") {
+        ids.forEach(id => rejSet.add(id));
+      } else if (vs === "verified" || vd === "SUPPORT" || vd === "SUPPORTED" || vd === "VERIFIED") {
+        ids.forEach(id => verSet.add(id));
+      }
+    }
+    return {
+      perClaimMap,
+      verSet,
+      rejSet,
+      hasExplicitIds: perClaimMap.size > 0 || verSet.size > 0 || rejSet.size > 0,
+    };
+  }
+
   function hasOwnFactCheckerVerdictPayload(ev) {
     if (!ev || ev.role !== "fact_checker") return false;
-    if (Array.isArray(ev.claim_verifications) && ev.claim_verifications.length > 0) return true;
-    if (Array.isArray(ev.verified_evidence_ids) && ev.verified_evidence_ids.length > 0) return true;
-    if (Array.isArray(ev.rejected_evidence_ids) && ev.rejected_evidence_ids.length > 0) return true;
+    if (resolveTargetedVerdictsFromEvent(ev).hasExplicitIds) return true;
     const ownStats = ev.stats && typeof ev.stats === "object" ? ev.stats : null;
     if (ownStats && (Number(ownStats.support_count || 0) > 0 || Number(ownStats.reject_count || 0) > 0)) return true;
     return false;
@@ -1677,6 +1731,7 @@
     let totalTokens = 0;
     const servedModels = {};
     let citationRefs = [];
+    let hasCitationAudit = false;
     let figuresList = Array.isArray(runData.figures) ? runData.figures : (Array.isArray(runData?.result?.figures) ? runData.result.figures : []);
     let plannerSubQueries = [];
     let plannerIntent = "";
@@ -1684,16 +1739,23 @@
     let answerStatus = String(runData.answer_status || "").trim();
     let verificationStatus = String(runData.verification_status || runData?.result?.verification_status || "").trim();
     const docNameMap = new Map();
-    function addDocName(raw) {
+    const docNameById = new Map();
+    function addDocName(raw, idHint = null) {
       const cleaned = cleanDocDisplayName(raw);
       const key = docDedupeKey(raw);
       if (cleaned && key && !docNameMap.has(key)) {
         docNameMap.set(key, cleaned);
       }
+      if (idHint && cleaned) {
+        const normIdKey = canonicalMotionDocKey({ docId: idHint });
+        if (normIdKey && !docNameById.has(normIdKey)) {
+          docNameById.set(normIdKey, cleaned);
+        }
+      }
     }
 
     if (Array.isArray(sessionMeta?.documents)) {
-      sessionMeta.documents.forEach(d => addDocName(d?.title || d?.name));
+      sessionMeta.documents.forEach(d => addDocName(d?.title || d?.name || d?.id, d?.id));
     }
 
     for (const ev of rawTraces) {
@@ -1713,10 +1775,11 @@
       } else if (act === "citation_audit") {
         const refs = Array.isArray(ev.citation_audit?.references)
           ? ev.citation_audit.references
-          : (Array.isArray(ev.references) ? ev.references : []);
-        if (refs.length > 0) {
+          : (Array.isArray(ev.references) ? ev.references : null);
+        if (refs !== null) {
+          hasCitationAudit = true;
           citationRefs = refs;
-          citationRefs.forEach(r => addDocName(r && (r.source_name || r.document_name || r.document_id || r.doc_id)));
+          citationRefs.forEach(r => addDocName(r && (r.source_name || r.document_name || r.document_id || r.doc_id), r && (r.catalog_id || r.document_id || r.doc_id)));
         }
       } else if ((act === "answer_figures" || act === "figure_reading") && Array.isArray(ev.figures) && ev.figures.length > 0) {
         if (figuresList.length === 0) figuresList = ev.figures;
@@ -1730,15 +1793,22 @@
       if (ev.intent && !plannerIntent) plannerIntent = String(ev.intent);
       if (ev.complexity && !plannerComplexity) plannerComplexity = String(ev.complexity);
     }
+    if (!hasCitationAudit && Array.isArray(runData.citation_audit?.references)) {
+      hasCitationAudit = true;
+      citationRefs = runData.citation_audit.references;
+      citationRefs.forEach(r => addDocName(r && (r.source_name || r.document_name || r.document_id || r.doc_id), r && (r.catalog_id || r.document_id || r.doc_id)));
+    }
 
     const evidencePool = extractRealEvidencePool(runData, rawTraces);
-    evidencePool.forEach(item => addDocName(item.docName));
+    evidencePool.forEach(item => addDocName(item.docName, item.docId));
 
     const verifiedClaims = Array.isArray(runData.verified_claims) ? runData.verified_claims : [];
     const rejectedClaims = Array.isArray(runData.rejected_claims) ? runData.rejected_claims : [];
     const supportCount = verifiedClaims.length;
     const rejectCount = rejectedClaims.length;
     const documents = Array.from(docNameMap.values());
+    const citedPoolCount = evidencePool.filter(e => e && e.isCited).length;
+    const runCitationCount = hasCitationAudit ? citationRefs.length : citedPoolCount;
 
     const steps = [];
     const handoffCounts = { revise_rejected_claims: 0, revise_draft: 0, expand_retrieval: 0 };
@@ -1748,17 +1818,25 @@
     // Build exact ID / unit / (docKey, page) indexes from evidencePool — NEVER round-robin!
     const poolById = new Map();
     const poolByUnitId = new Map();
-    const poolByDocPage = new Map();
     const distinctDocKeys = new Set();
     for (const item of evidencePool) {
       if (item.evidenceId && !poolById.has(item.evidenceId)) poolById.set(item.evidenceId, item);
       if (item.sourceUnitId && !poolByUnitId.has(item.sourceUnitId)) poolByUnitId.set(item.sourceUnitId, item);
       if (item.docKey && item.docKey !== "unknown") distinctDocKeys.add(item.docKey);
-      const dpKey = `${item.docKey || "unknown"}:${item.page}`;
-      if (!poolByDocPage.has(dpKey)) poolByDocPage.set(dpKey, item);
     }
     const isSingleDocRun = distinctDocKeys.size <= 1;
     const fcClaimSets = collectClaimEvidenceSets([...verifiedClaims, ...rejectedClaims]);
+
+    function resolveDisplayDocName(docName, docId) {
+      const cleanedExplicit = cleanDocDisplayName(docName);
+      if (cleanedExplicit) return cleanedExplicit;
+      const normId = canonicalMotionDocKey({ docId });
+      if (normId && docNameById.has(normId)) return docNameById.get(normId);
+      const cleanedId = cleanDocDisplayName(docId);
+      if (cleanedId) return cleanedId;
+      if (documents.length === 1) return documents[0];
+      return null;
+    }
 
     function normalizeTargetCandidate(t) {
       if (!t || typeof t !== "object") return null;
@@ -1768,10 +1846,13 @@
       const uid = String(t.source_unit_id || t.unit_id || "").trim();
       const fromPool = (eid && poolById.get(eid)) || (uid && poolByUnitId.get(uid)) || null;
       const docId = t.catalog_id || t.document_id || t.documentId || t.doc_id || fromPool?.docId || null;
-      const docName = t.doc_name || t.source_name || t.document_name || fromPool?.docName || docId || null;
+      const rawDocName = t.doc_name || t.source_name || t.document_name || fromPool?.docName || null;
+      const docName = resolveDisplayDocName(rawDocName, docId);
       const quote = String(t.quote || t.text || t.caption || fromPool?.quote || "").replace(/\s+/g, " ").trim();
+      const bbox = t.normalized_bbox || t.visual_bbox || t.bbox || fromPool?.bbox || null;
+      const hasValidBbox = Array.isArray(bbox) && bbox.length >= 4;
       const isFig = Boolean(t.figure_id || t.label || t.image_url || fromPool?.isFigure);
-      if (!quote && !isFig && !t.bbox && !fromPool?.bbox) return null;
+      if (!quote && !isFig && !hasValidBbox && !eid && !uid) return null;
       return {
         evidenceId: eid || fromPool?.evidenceId || null,
         sourceUnitId: uid || fromPool?.sourceUnitId || null,
@@ -1780,8 +1861,10 @@
         docKey: canonicalMotionDocKey({ catalog_id: docId, doc_id: docId, doc_name: docName }) || fromPool?.docKey || "unknown",
         docName: docName ? String(docName) : null,
         quote: quote.slice(0, 320),
-        bbox: t.normalized_bbox || t.visual_bbox || t.bbox || fromPool?.bbox || null,
+        bbox: hasValidBbox ? bbox : null,
         isFigure: isFig,
+        hasDirectEvidence: true,
+        locationOnly: false,
         verificationState: t.verification_state || fromPool?.verificationState || "retrieved",
         raw: t,
       };
@@ -1799,11 +1882,24 @@
       // 2. Explicit target attached directly to THIS event or its live_pdf_snapshot
       const directTargets = Array.isArray(ev.targets) && ev.targets.length
         ? ev.targets
-        : (Array.isArray(ev.live_pdf_snapshot?.targets) ? ev.live_pdf_snapshot.targets : []);
+        : (Array.isArray(ev.evidence_refs) && ev.evidence_refs.length
+            ? ev.evidence_refs
+            : (Array.isArray(ev.live_pdf_snapshot?.targets) ? ev.live_pdf_snapshot.targets : []));
+      let firstLocationCandidate = null;
       if (directTargets.length > 0) {
         for (const t of directTargets) {
           const hit = normalizeTargetCandidate(t);
           if (hit) return hit;
+          if (!firstLocationCandidate && t && typeof t === "object") {
+            const tp = parseInt(t.page ?? t.page_no ?? t.page_number, 10);
+            if (Number.isSafeInteger(tp) && tp >= 1) {
+              firstLocationCandidate = {
+                page: tp,
+                docId: t.catalog_id || t.document_id || t.documentId || t.doc_id || null,
+                docName: t.doc_name || t.source_name || t.document_name || null,
+              };
+            }
+          }
         }
       }
 
@@ -1815,7 +1911,7 @@
       ];
       for (const eid of evIds) {
         const hit = poolById.get(String(eid).trim());
-        if (hit) return hit;
+        if (hit) return { ...hit, hasDirectEvidence: true, locationOnly: false };
       }
       const unitIds = [
         ...(Array.isArray(ev.source_unit_ids) ? ev.source_unit_ids : []),
@@ -1824,31 +1920,38 @@
       ];
       for (const uid of unitIds) {
         const hit = poolByUnitId.get(String(uid).trim());
-        if (hit) return hit;
+        if (hit) return { ...hit, hasDirectEvidence: true, locationOnly: false };
       }
 
-      // 4. Explicit page (+ doc identity) directly on THIS event
-      const explicitPage = parseInt(ev.page_no ?? ev.page, 10);
+      // 4. Explicit page/location directly on THIS event (NEVER steal unrelated quotes/bboxes/figures from evidencePool!)
+      const snapPages = Array.isArray(ev.live_pdf_snapshot?.pages) ? ev.live_pdf_snapshot.pages : [];
+      const evPages = Array.isArray(ev.pages) ? ev.pages : [];
+      const explicitPage = parseInt(
+        ev.page_no ?? ev.page ?? ev.location_ref?.page ?? firstLocationCandidate?.page ?? evPages[0] ?? snapPages[0],
+        10
+      );
       if (Number.isSafeInteger(explicitPage) && explicitPage >= 1) {
-        const evDocKey = canonicalMotionDocKey(ev);
-        if (evDocKey && poolByDocPage.has(`${evDocKey}:${explicitPage}`)) {
-          return poolByDocPage.get(`${evDocKey}:${explicitPage}`);
-        }
-        if (!evDocKey && isSingleDocRun) {
-          const singleKey = Array.from(distinctDocKeys)[0] || "unknown";
-          const hit = poolByDocPage.get(`${singleKey}:${explicitPage}`) || poolByDocPage.get(`unknown:${explicitPage}`);
-          if (hit) return hit;
-        }
+        const locDocId = ev.catalog_id || ev.document_id || ev.doc_id
+          || ev.location_ref?.document_id || firstLocationCandidate?.docId
+          || ev.live_pdf_snapshot?.document_id || null;
+        const locRawName = ev.doc_name || ev.document_name || ev.source_name
+          || ev.location_ref?.doc_name || firstLocationCandidate?.docName || null;
+        const locDocName = resolveDisplayDocName(locRawName, locDocId);
+        const ownQuote = String(ev.quote || "").replace(/\s+/g, " ").trim();
+        const ownBbox = Array.isArray(ev.bbox) && ev.bbox.length >= 4 ? ev.bbox : null;
+        const hasOwnEvidence = Boolean(ownQuote || ownBbox);
         return {
           evidenceId: null,
           sourceUnitId: null,
           page: explicitPage,
-          docId: ev.catalog_id || ev.document_id || ev.doc_id || null,
-          docKey: evDocKey || "unknown",
-          docName: ev.doc_name || ev.document_id || ev.doc_id || null,
-          quote: String(ev.quote || "").trim(),
-          bbox: ev.bbox || null,
+          docId: locDocId ? String(locDocId) : null,
+          docKey: canonicalMotionDocKey({ catalog_id: locDocId, doc_id: locDocId, doc_name: locDocName }) || "unknown",
+          docName: locDocName,
+          quote: ownQuote,
+          bbox: ownBbox,
           isFigure: false,
+          hasDirectEvidence: hasOwnEvidence,
+          locationOnly: !hasOwnEvidence,
           verificationState: "retrieved",
           raw: ev,
         };
@@ -1858,11 +1961,11 @@
       if (roleKey === "fact_checker") {
         for (const eid of fcClaimSets.evIds) {
           const hit = poolById.get(eid);
-          if (hit) return hit;
+          if (hit) return { ...hit, hasDirectEvidence: true, locationOnly: false };
         }
         for (const uid of fcClaimSets.unitIds) {
           const hit = poolByUnitId.get(uid);
-          if (hit) return hit;
+          if (hit) return { ...hit, hasDirectEvidence: true, locationOnly: false };
         }
       }
 
@@ -1879,6 +1982,95 @@
 
       // No verified binding for this event -> return null (NEVER assign an unrelated document/page!)
       return null;
+    }
+
+    function resolveStepSources(ev, evHit) {
+      const out = [];
+      const seen = new Set();
+      const pushSource = ({ page, docId = null, docName = null, quote = "", bbox = null, verificationState = "retrieved" }) => {
+        const p = parseInt(page, 10);
+        if (!Number.isSafeInteger(p) || p < 1) return;
+        const cleanId = docId ? String(docId).trim() : null;
+        const resolvedName = resolveDisplayDocName(docName, cleanId);
+        const dKey = canonicalMotionDocKey({ docId: cleanId, docName: resolvedName }) || "_single";
+        const dpKey = `${dKey}:${p}`;
+        if (seen.has(dpKey)) return;
+        seen.add(dpKey);
+        const label = formatDocPageLabel(resolvedName, cleanId, p, { includeDocName: Boolean(resolvedName || cleanId) });
+        out.push({
+          label,
+          page: p,
+          docId: cleanId,
+          docName: resolvedName,
+          quote: String(quote || "").trim(),
+          bbox: Array.isArray(bbox) && bbox.length >= 4 ? bbox : null,
+          verificationState: verificationState || "retrieved",
+        });
+      };
+
+      const targetLists = [
+        ...(Array.isArray(ev?.evidence_refs) ? ev.evidence_refs : []),
+        ...(Array.isArray(ev?.targets) ? ev.targets : []),
+        ...(Array.isArray(ev?.live_pdf_snapshot?.targets) ? ev.live_pdf_snapshot.targets : []),
+        ...(Array.isArray(ev?.citation_audit?.references) ? ev.citation_audit.references : []),
+        ...(Array.isArray(ev?.references) ? ev.references : []),
+      ];
+      for (const t of targetLists) {
+        if (!t || typeof t !== "object") continue;
+        const eid = String(t.evidence_id || t.id || "").trim();
+        const uid = String(t.source_unit_id || t.unit_id || "").trim();
+        const fromPool = (eid && poolById.get(eid)) || (uid && poolByUnitId.get(uid)) || null;
+        pushSource({
+          page: t.page ?? t.page_no ?? t.page_number ?? fromPool?.page,
+          docId: t.catalog_id || t.document_id || t.doc_id || fromPool?.docId || null,
+          docName: t.doc_name || t.source_name || t.document_name || fromPool?.docName || null,
+          quote: t.quote || t.text || fromPool?.quote || "",
+          bbox: t.bbox || fromPool?.bbox || null,
+          verificationState: t.verification_state || fromPool?.verificationState || "retrieved",
+        });
+      }
+
+      const evIds = [
+        ...(Array.isArray(ev?.evidence_ids) ? ev.evidence_ids : []),
+        ...(Array.isArray(ev?.live_pdf_snapshot?.evidence_ids) ? ev.live_pdf_snapshot.evidence_ids : []),
+        ...(ev?.evidence_id ? [ev.evidence_id] : []),
+      ];
+      for (const eid of evIds) {
+        const hit = poolById.get(String(eid).trim());
+        if (hit) pushSource(hit);
+      }
+      const unitIds = [
+        ...(Array.isArray(ev?.source_unit_ids) ? ev.source_unit_ids : []),
+        ...(Array.isArray(ev?.live_pdf_snapshot?.source_unit_ids) ? ev.live_pdf_snapshot.source_unit_ids : []),
+        ...(ev?.source_unit_id ? [ev.source_unit_id] : []),
+      ];
+      for (const uid of unitIds) {
+        const hit = poolByUnitId.get(String(uid).trim());
+        if (hit) pushSource(hit);
+      }
+
+      if (evHit && evHit.page) {
+        pushSource(evHit);
+      }
+      if (ev?.location_ref?.page) {
+        pushSource({
+          page: ev.location_ref.page,
+          docId: ev.location_ref.document_id || ev.document_id || null,
+          docName: ev.location_ref.doc_name || ev.document_name || null,
+        });
+      }
+      const pageList = [
+        ...(Array.isArray(ev?.pages) ? ev.pages : []),
+        ...(Array.isArray(ev?.live_pdf_snapshot?.pages) ? ev.live_pdf_snapshot.pages : []),
+      ];
+      for (const pg of pageList) {
+        pushSource({
+          page: pg,
+          docId: ev?.catalog_id || ev?.document_id || ev?.doc_id || ev?.live_pdf_snapshot?.document_id || null,
+          docName: ev?.doc_name || ev?.document_name || ev?.source_name || null,
+        });
+      }
+      return out.slice(0, 6);
     }
 
     for (let i = 0; i < rawTraces.length; i++) {
@@ -2180,6 +2372,16 @@
         const isEq = lowAction.includes("equation");
         const isFig = lowAction.includes("figure") || evFigures.length > 0;
         const detailText = typeof ev.details === "string" ? ev.details : "";
+        const hasDirectEv = Boolean(
+          evHit &&
+          evHit.hasDirectEvidence !== false &&
+          (evHit.quote || evHit.bbox || evHit.isFigure || evHit.evidenceId || evHit.sourceUnitId)
+        );
+        const isLocOnly = Boolean(evHit?.page && !hasDirectEv);
+        const stepSources = resolveStepSources(ev, evHit);
+        const readerLocLabel = evHit?.page
+          ? formatDocPageLabel(evHit.docName, evHit.docId, evHit.page, { includeDocName: !isSingleDocRun || Boolean(evHit.docName) })
+          : "";
 
         steps.push({
           step: steps.length + 1,
@@ -2191,23 +2393,28 @@
           title: humanizeActionTitle(rawAction, ev),
           duration: formatDurationLabel(ev, prevIncludedTrace),
           model: inferEngineLabel(ev, servedModels, runMode),
-          tools: isEq ? "Vision Equation OCR" : (isFig ? `Figure Extraction (${evFigures.length || figuresList.length})` : "PyMuPDF Layout & Table Parser"),
+          tools: isEq ? "Vision Equation OCR" : (isFig ? (evFigures.length > 0 ? `Figure Extraction (${evFigures.length})` : "Figure Vision") : "PyMuPDF Layout & Table Parser"),
           excerpt: [
             detailText,
-            evHit?.page ? `Nguồn PDF đang đọc: ${formatDocPageLabel(evHit.docName, evHit.docId, evHit.page, { includeDocName: !isSingleDocRun })}` : "Đang xử lý evidence từ tài liệu nguồn.",
-            evHit?.quote ? `Trích đoạn: "${truncate(evHit.quote, 150)}"` : "",
+            evHit?.page
+              ? (isLocOnly ? `Mở trang ${readerLocLabel} (định vị trang, chưa có vùng trích đoạn).` : `Nguồn PDF đang đọc: ${readerLocLabel}`)
+              : "Đang xử lý evidence từ tài liệu nguồn.",
+            hasDirectEv && evHit?.quote ? `Trích đoạn: "${truncate(evHit.quote, 150)}"` : "",
           ].filter(Boolean).join("\n") || "Đọc hiểu văn bản, công thức và bảng biểu từ PDF gốc.",
           roundIndex: currentRound,
           isEquationOcr: isEq,
           isFigureReading: isFig,
-          figureBox: (evHit?.isFigure && (isFig || evFigures.length > 0)) ? evHit.raw : null,
+          hasDirectEvidence: hasDirectEv,
+          locationOnly: isLocOnly,
+          sourceChips: stepSources,
+          figureBox: (hasDirectEv && evHit?.isFigure && (isFig || evFigures.length > 0)) ? evHit.raw : null,
           pdfPage: evHit?.page || null,
           pdfDocId: evHit?.docId || null,
           pdfDocName: evHit?.docName || null,
-          evidenceId: evHit?.evidenceId || null,
-          quote: evHit?.quote || null,
-          evidenceBbox: evHit?.bbox || null,
-          verificationState: evHit?.verificationState || "retrieved",
+          evidenceId: hasDirectEv ? (evHit?.evidenceId || null) : null,
+          quote: hasDirectEv ? (evHit?.quote || null) : null,
+          evidenceBbox: hasDirectEv ? (evHit?.bbox || null) : null,
+          verificationState: hasDirectEv ? (evHit?.verificationState || "retrieved") : "retrieved",
           handoff: null,
           handoffKind: null,
           handoffFrom: null,
@@ -2226,11 +2433,53 @@
 
       // 6. Summarizer & Inner Critic (Station 3)
       if (detectedRole === "summarizer") {
+        const evDetailsObj = (ev.details && typeof ev.details === "object" && !Array.isArray(ev.details)) ? ev.details : null;
         const detailText = typeof ev.details === "string" ? ev.details : "";
+        const snapStats = (ev.live_pdf_snapshot?.stats && typeof ev.live_pdf_snapshot.stats === "object")
+          ? ev.live_pdf_snapshot.stats
+          : ((ev.stats && typeof ev.stats === "object") ? ev.stats : null);
+        const stepRound = Number.isInteger(ev.round_index) && ev.round_index >= 0
+          ? ev.round_index + 1
+          : (Number.isInteger(ev.live_pdf_snapshot?.round_index) && ev.live_pdf_snapshot.round_index >= 0
+              ? ev.live_pdf_snapshot.round_index + 1
+              : currentRound);
+        const parseNonNegInt = (val) => {
+          if (val === null || val === undefined || val === "") return null;
+          const n = Number(val);
+          return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+        };
+        const approvedClaimsCount =
+          parseNonNegInt(ev.approved_claims_count) ??
+          parseNonNegInt(evDetailsObj?.approved_claims_count) ??
+          parseNonNegInt(ev.claims_count) ??
+          parseNonNegInt(evDetailsObj?.claims_count) ??
+          parseNonNegInt(ev.candidate_claims_count) ??
+          parseNonNegInt(evDetailsObj?.candidate_claims_count) ??
+          (Array.isArray(ev.claims) ? ev.claims.length : null) ??
+          parseNonNegInt(snapStats?.claims_count);
+        const extractedClaimsCount =
+          parseNonNegInt(ev.extracted_claims_count) ??
+          parseNonNegInt(evDetailsObj?.extracted_claims_count);
+        const stepClaimsCount = approvedClaimsCount !== null ? approvedClaimsCount : extractedClaimsCount;
+
         const evHit = resolveEvidenceForEvent(ev, "summarizer");
-        const claimPreview = verifiedClaims[0]
-          ? truncate(verifiedClaims[0].claim || verifiedClaims[0].text || "", 140)
+        const stepSources = resolveStepSources(ev, evHit);
+        const rawStepPreview = (Array.isArray(ev.claims) && ev.claims[0])
+          ? (typeof ev.claims[0] === "string" ? ev.claims[0] : (ev.claims[0].claim || ev.claims[0].text || ""))
+          : (ev.claim_preview || evDetailsObj?.claim_preview || "");
+        const claimPreview = rawStepPreview ? truncate(String(rawStepPreview), 140) : "";
+        const hasDirectEv = Boolean(
+          evHit &&
+          evHit.hasDirectEvidence !== false &&
+          (evHit.quote || evHit.bbox || evHit.evidenceId || evHit.sourceUnitId)
+        );
+        const claimsLine = stepClaimsCount !== null
+          ? `Vòng ${stepRound}: Tổng hợp ${stepClaimsCount} luận điểm ứng viên${extractedClaimsCount !== null && extractedClaimsCount !== stepClaimsCount ? ` (lọc từ ${extractedClaimsCount})` : ""}.`
+          : `Vòng ${stepRound}: Đang tổng hợp luận điểm từ chứng cứ của bước này.`;
+        const sourcesLine = stepSources.length > 0
+          ? `Nguồn PDF: ${stepSources.map(s => s.label).join(" • ")}`
           : "";
+
         steps.push({
           step: steps.length + 1,
           station: "3",
@@ -2244,19 +2493,23 @@
           tools: "Synthesis & Inner Critic",
           excerpt: [
             detailText,
-            verifiedClaims.length + rejectedClaims.length > 0
-              ? `Tổng hợp ${verifiedClaims.length + rejectedClaims.length} luận điểm ứng viên từ chứng cứ.`
-              : "Đang xử lý evidence và tổng hợp luận điểm.",
-            claimPreview ? `Luận điểm tiêu biểu: "${claimPreview}"` : "",
+            claimsLine,
+            sourcesLine,
+            claimPreview ? `Luận điểm bước này: "${claimPreview}"` : "",
           ].filter(Boolean).join("\n") || "Đúc kết luận điểm khoa học và tự phản biện Inner Critic.",
-          roundIndex: currentRound,
-          pdfPage: evHit?.page || null,
-          pdfDocId: evHit?.docId || null,
-          pdfDocName: evHit?.docName || null,
-          evidenceId: evHit?.evidenceId || null,
-          quote: evHit?.quote || null,
-          evidenceBbox: evHit?.bbox || null,
-          verificationState: evHit?.verificationState || "retrieved",
+          roundIndex: stepRound,
+          stepClaimsCount,
+          extractedClaimsCount,
+          sourceChips: stepSources,
+          hasDirectEvidence: hasDirectEv,
+          locationOnly: Boolean((evHit?.page || stepSources[0]?.page) && !hasDirectEv),
+          pdfPage: evHit?.page || stepSources[0]?.page || null,
+          pdfDocId: evHit?.docId || stepSources[0]?.docId || null,
+          pdfDocName: evHit?.docName || stepSources[0]?.docName || null,
+          evidenceId: hasDirectEv ? (evHit?.evidenceId || null) : null,
+          quote: hasDirectEv ? (evHit?.quote || null) : null,
+          evidenceBbox: hasDirectEv ? (evHit?.bbox || null) : null,
+          verificationState: hasDirectEv ? (evHit?.verificationState || "retrieved") : "retrieved",
           handoff: null,
           handoffKind: null,
           handoffFrom: null,
@@ -2277,6 +2530,37 @@
       if (detectedRole === "fact_checker") {
         const detailText = typeof ev.details === "string" ? ev.details : "";
         const evHit = resolveEvidenceForEvent(ev, "fact_checker");
+        const stepSources = resolveStepSources(ev, evHit);
+        const snapStats = (ev.live_pdf_snapshot?.stats && typeof ev.live_pdf_snapshot.stats === "object")
+          ? ev.live_pdf_snapshot.stats
+          : ((ev.stats && typeof ev.stats === "object") ? ev.stats : null);
+        const stepSupportCount = Number.isFinite(Number(ev.support_count))
+          ? Number(ev.support_count)
+          : (snapStats && snapStats.support_count !== undefined ? Number(snapStats.support_count) : supportCount);
+        const stepRejectCount = Number.isFinite(Number(ev.reject_count))
+          ? Number(ev.reject_count)
+          : (snapStats && snapStats.reject_count !== undefined ? Number(snapStats.reject_count) : rejectCount);
+        const stepVerIds = [
+          ...(Array.isArray(ev.verified_evidence_ids) ? ev.verified_evidence_ids : []),
+          ...(Array.isArray(ev.verified_unit_ids) ? ev.verified_unit_ids : []),
+          ...(Array.isArray(ev.live_pdf_snapshot?.verified_evidence_ids) ? ev.live_pdf_snapshot.verified_evidence_ids : []),
+          ...(Array.isArray(ev.live_pdf_snapshot?.verified_unit_ids) ? ev.live_pdf_snapshot.verified_unit_ids : []),
+        ].map(String);
+        const stepRejIds = [
+          ...(Array.isArray(ev.rejected_evidence_ids) ? ev.rejected_evidence_ids : []),
+          ...(Array.isArray(ev.rejected_unit_ids) ? ev.rejected_unit_ids : []),
+          ...(Array.isArray(ev.live_pdf_snapshot?.rejected_evidence_ids) ? ev.live_pdf_snapshot.rejected_evidence_ids : []),
+          ...(Array.isArray(ev.live_pdf_snapshot?.rejected_unit_ids) ? ev.live_pdf_snapshot.rejected_unit_ids : []),
+        ].map(String);
+        const hasDirectEv = Boolean(
+          evHit &&
+          evHit.hasDirectEvidence !== false &&
+          (evHit.quote || evHit.bbox || evHit.evidenceId || evHit.sourceUnitId)
+        );
+        const evHitState = hasDirectEv && ["verified", "rejected", "cited"].includes(String(evHit?.verificationState || "").toLowerCase())
+          ? String(evHit.verificationState).toLowerCase()
+          : "retrieved";
+
         steps.push({
           step: steps.length + 1,
           station: "4",
@@ -2290,19 +2574,27 @@
           tools: "Cross-NLI Verification",
           excerpt: [
             detailText,
-            `Kết quả thẩm định thực tế: SUPPORT(${supportCount}) • REJECT(${rejectCount})`,
-            evHit?.quote
+            `Kết quả thẩm định thực tế: SUPPORT(${stepSupportCount}) • REJECT(${stepRejectCount})`,
+            hasDirectEv && evHit?.quote
               ? `Đối chiếu ${formatDocPageLabel(evHit.docName, evHit.docId, evHit.page, { includeDocName: !isSingleDocRun })}: "${truncate(evHit.quote, 130)}"`
               : "Đang xử lý evidence cho bước thẩm định NLI.",
           ].filter(Boolean).join("\n"),
           roundIndex: currentRound,
+          hasDirectEvidence: hasDirectEv,
+          locationOnly: Boolean(evHit?.page && !hasDirectEv),
+          sourceChips: stepSources,
           pdfPage: evHit?.page || null,
           pdfDocId: evHit?.docId || null,
           pdfDocName: evHit?.docName || null,
-          evidenceId: evHit?.evidenceId || null,
-          quote: evHit?.quote || null,
-          evidenceBbox: evHit?.bbox || null,
-          verificationState: evHit?.verificationState || (supportCount > 0 && rejectCount === 0 ? "verified" : (rejectCount > 0 ? "rejected" : "retrieved")),
+          evidenceId: hasDirectEv ? (evHit?.evidenceId || null) : null,
+          quote: hasDirectEv ? (evHit?.quote || null) : null,
+          evidenceBbox: hasDirectEv ? (evHit?.bbox || null) : null,
+          verificationState: evHitState,
+          verifiedEvidenceIds: stepVerIds,
+          rejectedEvidenceIds: stepRejIds,
+          claimVerifications: Array.isArray(ev.claim_verifications)
+            ? ev.claim_verifications
+            : (Array.isArray(ev.live_pdf_snapshot?.claim_verifications) ? ev.live_pdf_snapshot.claim_verifications : []),
           handoff: null,
           handoffKind: null,
           handoffFrom: null,
@@ -2312,8 +2604,8 @@
           isP2P: false,
           dispatchTarget: null,
           parallelBranches: 1,
-          supportCount,
-          rejectCount,
+          supportCount: stepSupportCount,
+          rejectCount: stepRejectCount,
         });
         prevIncludedTrace = ev;
         continue;
@@ -2321,28 +2613,47 @@
 
       // 8. Writer, Citation Audit & PublicationGate (Station 5)
       if (detectedRole === "writer" || lowAction === "citation_audit" || lowAction === "publication_gate_applied" || lowAction === "run_outcome") {
+        const stepAnswerStatus = String(ev.answer_status || answerStatus || "").trim();
+        const stepPubLabel = formatPublicationStatus(stepAnswerStatus);
         // Avoid adding duplicate run_outcome right after publication_gate/writer
         if (lowAction === "run_outcome" && steps.length > 0 && steps[steps.length - 1].station === "5") {
-          steps[steps.length - 1].answerStatus = answerStatus || steps[steps.length - 1].answerStatus;
+          steps[steps.length - 1].answerStatus = stepAnswerStatus || steps[steps.length - 1].answerStatus;
+          steps[steps.length - 1].publicationStatus = stepAnswerStatus || steps[steps.length - 1].publicationStatus;
+          steps[steps.length - 1].publicationStatusLabel = stepPubLabel || steps[steps.length - 1].publicationStatusLabel;
           steps[steps.length - 1].verificationStatus = verificationStatus || steps[steps.length - 1].verificationStatus;
           continue;
         }
         const evHit = resolveEvidenceForEvent(ev, "writer");
+        const stepSources = resolveStepSources(ev, evHit);
+        const hasDirectEv = Boolean(
+          evHit &&
+          evHit.hasDirectEvidence !== false &&
+          (evHit.quote || evHit.bbox || evHit.evidenceId || evHit.sourceUnitId)
+        );
         const refPage = evHit?.page || null;
-        const resolvedQuote = evHit?.quote || null;
+        const resolvedQuote = hasDirectEv ? (evHit?.quote || null) : null;
         const detailText = typeof ev.details === "string" ? ev.details : "";
+        const ownAuditRefs = Array.isArray(ev.citation_audit?.references)
+          ? ev.citation_audit.references
+          : (Array.isArray(ev.references) ? ev.references : null);
+        const stepCitationCount = lowAction === "citation_audit"
+          ? (ownAuditRefs !== null ? ownAuditRefs.length : (hasCitationAudit ? citationRefs.length : 0))
+          : runCitationCount;
         const gateInfo = lowAction === "publication_gate_applied"
           ? `Policy: ${ev.policy || "default"} • Allowed: ${(ev.allowed_claim_ids || []).length} • Blocked: ${(ev.blocked_claim_ids || []).length}`
           : "";
         const auditInfo = lowAction === "citation_audit"
-          ? `Đã kiểm toán ${citationRefs.length || evidencePool.length} nguồn trích dẫn PDF hợp lệ.`
+          ? `Đã kiểm toán ${stepCitationCount} nguồn trích dẫn PDF hợp lệ.`
+          : "";
+        const pubLine = (lowAction !== "citation_audit" && stepAnswerStatus)
+          ? `Trạng thái xuất bản: ${stepPubLabel || stepAnswerStatus}`
           : "";
 
         steps.push({
           step: steps.length + 1,
           station: "5",
           agentKey: "writer",
-          agentLabel: lowAction === "publication_gate_applied" ? "Writer • Gate" : "Writer",
+          agentLabel: lowAction === "publication_gate_applied" ? "Writer • Gate" : (lowAction === "citation_audit" ? "Writer • Audit" : "Writer"),
           action: rawAction,
           activitySource: "actual",
           title: humanizeActionTitle(rawAction, ev),
@@ -2353,19 +2664,25 @@
             detailText,
             auditInfo,
             gateInfo,
-            answerStatus ? `Trạng thái xuất bản: ${answerStatus}` : "",
+            pubLine,
           ].filter(Boolean).join("\n") || "Biên soạn báo cáo học thuật & gắn trích dẫn trang PDF gốc.",
           roundIndex: currentRound,
-          answerStatus,
+          answerStatus: stepAnswerStatus,
+          publicationStatus: stepAnswerStatus,
+          publicationStatusLabel: stepPubLabel,
           verificationStatus,
-          citationCount: citationRefs.length || evidencePool.length,
+          citationCount: stepCitationCount,
+          hasCitationAudit: lowAction === "citation_audit" || hasCitationAudit,
+          hasDirectEvidence: hasDirectEv,
+          locationOnly: Boolean(refPage && !hasDirectEv),
+          sourceChips: stepSources,
           pdfPage: refPage,
           pdfDocId: evHit?.docId || null,
           pdfDocName: evHit?.docName || null,
-          evidenceId: evHit?.evidenceId || null,
+          evidenceId: hasDirectEv ? (evHit?.evidenceId || null) : null,
           quote: resolvedQuote,
-          evidenceBbox: evHit?.bbox || null,
-          verificationState: evHit?.verificationState || "cited",
+          evidenceBbox: hasDirectEv ? (evHit?.bbox || null) : null,
+          verificationState: hasDirectEv ? (evHit?.verificationState || "cited") : "cited",
           handoff: null,
           handoffKind: null,
           handoffFrom: null,
@@ -2382,11 +2699,20 @@
       }
     }
 
-    // Collapse back-to-back identical (station, agentKey, title) rows to keep animation crisp
+    // Collapse back-to-back identical (station, agentKey, title, roundIndex) rows to keep animation crisp
     const compacted = [];
     for (const s of steps) {
       const prev = compacted[compacted.length - 1];
-      if (prev && prev.station === s.station && prev.agentKey === s.agentKey && prev.title === s.title && !s.handoffKind && !s.handoff) {
+      if (
+        prev &&
+        prev.station === s.station &&
+        prev.agentKey === s.agentKey &&
+        prev.title === s.title &&
+        prev.roundIndex === s.roundIndex &&
+        prev.stepClaimsCount === s.stepClaimsCount &&
+        !s.handoffKind &&
+        !s.handoff
+      ) {
         continue;
       }
       s.step = compacted.length + 1;
@@ -2573,10 +2899,13 @@
       intent: plannerIntent,
       complexity: plannerComplexity,
       answerStatus,
+      publicationStatus: answerStatus,
+      publicationStatusLabel: formatPublicationStatus(answerStatus),
       verificationStatus,
       supportCount,
       rejectCount,
-      citationCount: citationRefs.length || evidencePool.length,
+      hasCitationAudit,
+      citationCount: runCitationCount,
       figureCount: figuresList.length,
       totalTokens,
       servedModels,
@@ -2591,13 +2920,14 @@
 
   /* ==================== LIVE 5-STAGE RESOLVER (RESEARCH VIEW BAR) ==================== */
   function resolveLiveStageIndex(runData) {
-    if (!runData || typeof runData !== "object") return { index: 0, text: "Đang khởi tạo quy trình điều phối..." };
+    if (!runData || typeof runData !== "object") return { index: 0, role: "supervisor", text: "Supervisor Hub • Đang điều phối..." };
     if (runData.status === "completed") {
-      return { index: 5, text: "Đã hoàn tất phân tích & kiểm chứng nguồn PDF" };
+      return { index: 5, role: "writer", text: "Đã hoàn tất phân tích & kiểm chứng nguồn PDF" };
     }
     const traces = Array.isArray(runData.reasoning_trace) ? runData.reasoning_trace : [];
     let lastStageIdx = 0;
-    let statusText = "Supervisor & Scout đang kiểm tra phạm vi tài liệu...";
+    let lastStageRole = "supervisor";
+    let statusText = "Supervisor Hub • Đang điều phối & kiểm tra phạm vi tài liệu...";
 
     for (let i = traces.length - 1; i >= 0; i--) {
       const ev = traces[i];
@@ -2607,43 +2937,55 @@
       const role = normalizeRoleKey(ev.agent || ev.node || act);
       if (act === "agent_handoff" && ev.recipient) {
         const rec = normalizeRoleKey(ev.recipient);
-        if (rec === "retrieval") { lastStageIdx = 1; statusText = "Đang quay lại Retrieval để bổ sung chứng cứ còn thiếu..."; break; }
-        if (rec === "summarizer") { lastStageIdx = 3; statusText = "Đang phản hồi Summarizer chỉnh sửa luận điểm..."; break; }
+        if (rec === "retrieval") { lastStageIdx = 1; lastStageRole = "retrieval"; statusText = "Đang quay lại Agent 1 • Retrieval để truy hồi bổ sung..."; break; }
+        if (rec === "summarizer") { lastStageIdx = 3; lastStageRole = "summarizer"; statusText = "Đang phản hồi Agent 3 • Summarizer chỉnh sửa luận điểm..."; break; }
       }
       if (role === "writer" || act === "citation_audit" || act === "publication_gate_applied") {
         lastStageIdx = 4;
-        statusText = "Writer đang biên soạn báo cáo & kiểm toán trích dẫn...";
+        lastStageRole = "writer";
+        statusText = "Agent 5 • Writer đang biên soạn báo cáo & kiểm toán trích dẫn...";
         break;
       }
       if (role === "fact_checker") {
         lastStageIdx = 3;
-        statusText = "Fact-Checker đang thẩm định NLI từng luận điểm...";
+        lastStageRole = "fact_checker";
+        statusText = "Agent 4 • Fact-Checker đang thẩm định NLI từng luận điểm...";
         break;
       }
       if (role === "summarizer") {
         lastStageIdx = 3;
-        statusText = "Summarizer & Fact-Checker đang tổng hợp và đối soát...";
+        lastStageRole = "summarizer";
+        statusText = "Agent 3 • Summarizer đang tổng hợp luận điểm ứng viên...";
         break;
       }
       if (role === "reader") {
         lastStageIdx = 2;
+        lastStageRole = "reader";
         statusText = act.includes("equation")
-          ? "Reader đang nhận diện công thức toán (Equation OCR)..."
-          : (act.includes("figure") ? "Reader đang phân tích hình minh họa (Figure Vision)..." : "Reader đang đọc hiểu bảng biểu & văn bản PDF...");
+          ? "Agent 2 • Reader đang nhận diện công thức toán (Equation OCR)..."
+          : (act.includes("figure") ? "Agent 2 • Reader đang phân tích hình minh họa (Figure Vision)..." : "Agent 2 • Reader đang đọc hiểu bảng biểu & văn bản PDF...");
         break;
       }
       if (role === "retrieval") {
         lastStageIdx = 1;
-        statusText = "Retrieval đang truy hồi đa tầng (BM25 + Dense + RRF)...";
+        lastStageRole = "retrieval";
+        statusText = "Agent 1 • Retrieval đang truy hồi đoạn liên quan (BM25 + Dense + RRF)...";
         break;
       }
-      if (role === "scout" || role === "supervisor") {
+      if (role === "scout") {
         lastStageIdx = 0;
-        statusText = "Supervisor & Scout đang phân rã truy vấn & xác định tài liệu...";
+        lastStageRole = "scout";
+        statusText = "Agent 0 • Scout đang tìm kiếm & tuyển chọn nguồn tài liệu...";
+        break;
+      }
+      if (role === "supervisor") {
+        lastStageIdx = 0;
+        lastStageRole = "supervisor";
+        statusText = "Supervisor Hub • Đang điều phối & phân rã truy vấn...";
         break;
       }
     }
-    return { index: lastStageIdx, text: statusText };
+    return { index: lastStageIdx, role: lastStageRole, text: statusText };
   }
 
   /* ==================== SMOOTH RAF SCROLL (USER V2, AUTO-CANCELS ON WHEEL/TOUCH) ==================== */
@@ -3188,16 +3530,26 @@
         `;
       }
 
-      // Trạm 3: Summarizer & Inner Critic
+      // Trạm 3: Summarizer & Inner Critic (per-step & per-round counts + source chips!)
       const st3 = document.getElementById("amsSt3Body");
       if (st3) {
         const sumModel = sb.servedModels?.summarizer || sb.mode || "Summarizer";
-        const totalClaims = sb.supportCount + sb.rejectCount;
+        const activeSumStep = curStep?.agentKey === "summarizer"
+          ? curStep
+          : ([...(sb.steps || [])].reverse().find(s => s && s.agentKey === "summarizer") || null);
+        const stepClaims = activeSumStep && activeSumStep.stepClaimsCount !== null && activeSumStep.stepClaimsCount !== undefined
+          ? activeSumStep.stepClaimsCount
+          : null;
+        const stepRound = activeSumStep?.roundIndex || curStep?.roundIndex || 1;
+        const sumChipsHtml = (activeSumStep?.sourceChips || []).slice(0, 3).map(src =>
+          `<span class="ams-mini-pill highlight" title="${escapeHtml(src.label)}">${escapeHtml(src.label)}</span>`
+        ).join("");
         st3.innerHTML = `
           <div class="ams-pill-group">
             <span class="ams-mini-pill violet">${escapeHtml(truncate(sumModel, 26))}</span>
-            ${totalClaims > 0 ? `<span class="ams-mini-pill">${totalClaims} luận điểm</span>` : ""}
+            ${stepClaims !== null ? `<span class="ams-mini-pill">${stepClaims} luận điểm • Vòng ${stepRound}</span>` : `<span class="ams-mini-pill">Vòng ${stepRound}</span>`}
           </div>
+          ${sumChipsHtml ? `<div class="ams-pill-group">${sumChipsHtml}</div>` : ""}
           <div style="font-size:11px;color:#52525b;">
             ${sb.handoffCounts.revise_rejected_claims > 0
               ? `Nhận ${sb.handoffCounts.revise_rejected_claims} yêu cầu chỉnh sửa từ NLI`
@@ -3221,15 +3573,17 @@
         `;
       }
 
-      // Trạm 5: Writer & PublicationGate
+      // Trạm 5: Writer & PublicationGate (separate publication status & audited citation count)
       const st5 = document.getElementById("amsSt5Body");
       if (st5) {
-        const verdict = sb.answerStatus || (sb.isLive ? "ĐANG XỬ LÝ" : "COMPLETED");
-        const verdictCls = verdict.includes("INSUFFICIENT") || verdict.includes("NOT_FOUND") ? "amber" : "support";
+        const rawVerdict = sb.answerStatus || (sb.isLive ? "ĐANG XỬ LÝ" : "COMPLETED");
+        const verdictLabel = sb.publicationStatusLabel || formatPublicationStatus(rawVerdict) || rawVerdict;
+        const verdictUp = rawVerdict.toUpperCase();
+        const verdictCls = verdictUp.includes("INSUFFICIENT") || verdictUp.includes("NOT_FOUND") || verdictUp.includes("BLOCKED") || verdictUp.includes("REFUSED") ? "amber" : "support";
         st5.innerHTML = `
           <div class="ams-pill-group">
-            <span class="ams-mini-pill ${verdictCls}">${escapeHtml(verdict)}</span>
-            <span class="ams-mini-pill highlight">${sb.citationCount} trích dẫn</span>
+            <span class="ams-mini-pill ${verdictCls}">Xuất bản: ${escapeHtml(verdictLabel)}</span>
+            <span class="ams-mini-pill highlight">Kiểm toán: ${sb.citationCount} nguồn</span>
           </div>
           <div style="font-size:11px;color:#52525b;">
             ${sb.totalTokens > 0 ? `Tổng token thực tế: ${sb.totalTokens.toLocaleString("vi-VN")}` : "Kiểm toán trích dẫn & xuất báo cáo"}
@@ -4803,26 +5157,28 @@
       return true;
     }
 
-    function markLiveOverlaysVerified(ok = true, badgeText = "", { verifiedIds = null, rejectedIds = null } = {}) {
+    function markLiveOverlaysVerified(ok = true, badgeText = "", { verifiedIds = null, rejectedIds = null, perClaimMap = null } = {}) {
       const verSet = Array.isArray(verifiedIds) && verifiedIds.length ? new Set(verifiedIds.map(String)) : null;
       const rejSet = Array.isArray(rejectedIds) && rejectedIds.length ? new Set(rejectedIds.map(String)) : null;
-      const hasTargetedIds = Boolean(verSet || rejSet);
+      const claimMap = perClaimMap instanceof Map && perClaimMap.size > 0 ? perClaimMap : null;
+      const hasTargetedIds = Boolean(verSet || rejSet || claimMap);
+      // Never blanket-color open PDF passages when Fact-Checker only reported aggregate counts without passage IDs!
+      if (!hasTargetedIds) return;
 
       state.renderedBoxes.forEach((groupEl) => {
         if (!groupEl || !groupEl.isConnected) return;
         const evId = groupEl.dataset.evidenceId || "";
         const unitId = groupEl.dataset.sourceUnitId || "";
         let itemState = null;
-        if (hasTargetedIds) {
-          if ((rejSet && ((evId && rejSet.has(evId)) || (unitId && rejSet.has(unitId))))) {
-            itemState = "rejected";
-          } else if ((verSet && ((evId && verSet.has(evId)) || (unitId && verSet.has(unitId))))) {
-            itemState = "verified";
-          } else {
-            return; // Leave unmatched clusters untouched!
-          }
+        const perClaimHit = claimMap && ((evId && claimMap.get(evId)) || (unitId && claimMap.get(unitId)));
+        if (perClaimHit && (perClaimHit.verificationState === "verified" || perClaimHit.verificationState === "rejected")) {
+          itemState = perClaimHit.verificationState;
+        } else if (rejSet && ((evId && rejSet.has(evId)) || (unitId && rejSet.has(unitId)))) {
+          itemState = "rejected";
+        } else if (verSet && ((evId && verSet.has(evId)) || (unitId && verSet.has(unitId)))) {
+          itemState = "verified";
         } else {
-          itemState = ok ? "verified" : "rejected";
+          return; // Leave unmatched clusters untouched!
         }
         groupEl.classList.remove("state-retrieved", "state-cited", "state-verified", "state-rejected");
         groupEl.classList.add(`state-${itemState}`);
@@ -4915,10 +5271,17 @@
           const ok = isRunVerificationPositive(sb);
           const noClaimsVerified = sb.supportCount === 0 && sb.rejectCount === 0;
           if (sb.supportCount > 0 || sb.rejectCount > 0) {
-            markLiveOverlaysVerified(
-              ok,
-              ok ? `✓ Đã xác minh (${sb.supportCount})` : `⚠ Cần đối chiếu (✕${sb.rejectCount})`
-            );
+            const verSets = collectClaimEvidenceSets(runData.verified_claims || []);
+            const rejSets = collectClaimEvidenceSets(runData.rejected_claims || []);
+            const verIds = [...verSets.evIds, ...verSets.unitIds];
+            const rejIds = [...rejSets.evIds, ...rejSets.unitIds];
+            if (verIds.length > 0 || rejIds.length > 0) {
+              markLiveOverlaysVerified(
+                ok,
+                ok ? `✓ Đã xác minh (${sb.supportCount})` : `⚠ Cần đối chiếu (✕${sb.rejectCount})`,
+                { verifiedIds: verIds, rejectedIds: rejIds }
+              );
+            }
           }
           const firstEv = sb.evidencePool?.[0];
           const evPages = (sb.evidencePool || []).map(e => e.page).filter(Boolean);
@@ -5025,19 +5388,27 @@
             const sup = Number(ownStats.support_count || 0);
             const rej = Number(ownStats.reject_count || 0);
             const ok = sup > 0 && rej === 0;
-            const verIds = Array.isArray(ev.verified_evidence_ids) ? ev.verified_evidence_ids : [];
-            const rejIds = Array.isArray(ev.rejected_evidence_ids) ? ev.rejected_evidence_ids : [];
-            if (verIds.length > 0 || rejIds.length > 0 || sup > 0 || rej > 0) {
+            const targeted = resolveTargetedVerdictsFromEvent(ev);
+            if (targeted.hasExplicitIds) {
               markLiveOverlaysVerified(ok, `NLI: ✓${sup}${rej > 0 ? ` / ✕${rej}` : ""}${roundTag}`, {
-                verifiedIds: verIds,
-                rejectedIds: rejIds,
+                verifiedIds: Array.from(targeted.verSet),
+                rejectedIds: Array.from(targeted.rejSet),
+                perClaimMap: targeted.perClaimMap,
               });
             }
             if (targets[0]) {
-              paintEvidenceOnPdf(targets[0], {
+              const t0 = targets[0];
+              const t0Id = String(t0.evidence_id || t0.evidenceId || t0.id || "").trim();
+              const t0Uid = String(t0.source_unit_id || t0.sourceUnitId || t0.unit_id || "").trim();
+              const t0Claim = (t0Id && targeted.perClaimMap.get(t0Id)) || (t0Uid && targeted.perClaimMap.get(t0Uid)) || null;
+              const t0State = t0Claim?.verificationState
+                || ((t0Id && targeted.rejSet.has(t0Id)) || (t0Uid && targeted.rejSet.has(t0Uid)) ? "rejected" : null)
+                || ((t0Id && targeted.verSet.has(t0Id)) || (t0Uid && targeted.verSet.has(t0Uid)) ? "verified" : null)
+                || (["verified", "rejected", "cited"].includes(String(t0.verification_state || "").toLowerCase()) ? String(t0.verification_state).toLowerCase() : "retrieved");
+              paintEvidenceOnPdf({ ...t0, verification_state: t0State }, {
                 roleKey: "fact_checker",
                 actionText: `Thẩm định NLI (✓${sup}/✕${rej})${roundTag}`,
-                tagText: `A4 • NLI Tr.${targets[0].page || 1}`,
+                tagText: `A4 • NLI Tr.${t0.page || 1}`,
                 ensurePageRendered: renderer,
                 autoScroll: true,
               });
@@ -5053,7 +5424,7 @@
             });
             if (motionState.runningTasks.length > 1) {
               const secTask = motionState.runningTasks[1];
-              const secRole = normalizeRoleKey(secTask.role) || "reader";
+              const secRole = normalizeRoleKey(secTask.role) || roleKey;
               const secProf = AGENT_PROFILES[secRole] || AGENT_PROFILES.reader;
               const secPage = targets[1]?.page || primaryTarget.page || 1;
               renderCursorOnPage(secPage, {
@@ -5190,13 +5561,25 @@
       if (roleKey === "fact_checker") {
         const sup = Number(step.supportCount || 0);
         const rej = Number(step.rejectCount || 0);
-        if (sup > 0 || rej > 0) {
+        const stepVerIds = Array.isArray(step.verifiedEvidenceIds) ? step.verifiedEvidenceIds.slice() : [];
+        const stepRejIds = Array.isArray(step.rejectedEvidenceIds) ? step.rejectedEvidenceIds.slice() : [];
+        const claimMap = resolveEvidenceVerdictMapFromClaims(step.claimVerifications || []);
+        if (step.evidenceId) {
+          if (step.verificationState === "verified" && !stepVerIds.includes(String(step.evidenceId))) stepVerIds.push(String(step.evidenceId));
+          if (step.verificationState === "rejected" && !stepRejIds.includes(String(step.evidenceId))) stepRejIds.push(String(step.evidenceId));
+        }
+        if (stepVerIds.length > 0 || stepRejIds.length > 0 || claimMap.size > 0) {
           const ok = (step.status !== "warning" && step.status !== "error" && sup > 0 && rej === 0);
-          markLiveOverlaysVerified(ok, ok ? `✓ NLI Xác minh (Tr.${targetPage})` : `⚠ Cần bổ sung`);
+          markLiveOverlaysVerified(ok, ok ? `✓ NLI Xác minh (Tr.${targetPage})` : `⚠ Cần bổ sung`, {
+            verifiedIds: stepVerIds,
+            rejectedIds: stepRejIds,
+            perClaimMap: claimMap,
+          });
         }
       }
 
-      if (quote || bbox || figureBox || (step.pdfPage && roleKey !== "supervisor")) {
+      const hasRenderableEvidence = !step.locationOnly && Boolean(quote || bbox || figureBox);
+      if (hasRenderableEvidence) {
         await paintEvidenceOnPdf(
           {
             page: targetPage,
@@ -5217,6 +5600,9 @@
           }
         );
       } else {
+        if (step.pdfPage && typeof renderer === "function") {
+          try { await renderer(targetPage); } catch (_) {}
+        }
         state.paintToken += 1;
         cancelSweepTimer();
         renderCursorOnPage(targetPage, {
@@ -5254,10 +5640,12 @@
       });
       const hasBoxes = state.renderedBoxes.length > 0 && state.renderedBoxes.some(el => el && el.isConnected);
       if (!hasBoxes && firstEv && firstEv.quote && pagesStack?.querySelector(`.pdf-page-wrapper[data-page="${firstEv.page || pageNo}"]`)) {
+        const isEvVer = firstEv.verificationState === "verified";
+        const isEvRej = firstEv.verificationState === "rejected";
         paintEvidenceOnPdf(firstEv, {
           roleKey: "writer",
-          actionText: finalStep?.title || (ok ? `Đã xác minh trích dẫn Trang ${firstEv.page || pageNo}` : `Trích dẫn nguồn Trang ${firstEv.page || pageNo}`),
-          tagText: `${ok ? "✓ " : ""}Writer · Tr.${firstEv.page || pageNo}`,
+          actionText: finalStep?.title || (isEvVer ? `Đã xác minh trích dẫn Trang ${firstEv.page || pageNo}` : `Trích dẫn nguồn Trang ${firstEv.page || pageNo}`),
+          tagText: `${isEvVer ? "✓ " : (isEvRej ? "✕ " : "")}Writer · Tr.${firstEv.page || pageNo}`,
           autoScroll: false,
         });
       } else if (state.lastEvidenceAnchor && state.lastEvidenceAnchor.pageNo === pageNo) {
@@ -5617,6 +6005,13 @@
       fact_checker: { label: "Agent 4 • Fact-Checker", short: "A4", color: "#059669" },
       writer: { label: "Agent 5 • Writer", short: "A5", color: "#1d4ed8" },
     };
+    const SUPERVISOR_HUB_META = { label: "Supervisor Hub", short: "Hub", color: "#1d3b8b" };
+
+    function resolveTheatreRoleMeta(roleKey) {
+      const norm = String(roleKey || "").trim().toLowerCase();
+      if (norm === "supervisor") return SUPERVISOR_HUB_META;
+      return THEATRE_CURSORS[norm] || SUPERVISOR_HUB_META;
+    }
 
     const els = {
       root: document.getElementById("agentTheatreView"),
@@ -5671,6 +6066,8 @@
       pdfSwitchGen: 0,
       renderGenerationId: 0,
       renderTheatreSeq: 0,
+      stageIdx: 0,
+      stageText: "",
       lastBannerHeadline: "",
       availableDocs: [],
       citeFilter: "all",
@@ -5683,6 +6080,8 @@
       pageSlots: new Map(),
       pageObserver: null,
       pdfJobId: 0,
+      pdfMountSeq: 0,
+      pendingPdfMount: null,
       userScrolledPdf: false,
       userScrolledReport: false,
       cancelPdfScroll: null,
@@ -5708,6 +6107,7 @@
       livePdfDocForRunId: null,
       livePdfPromise: null,
       liveAppliedSteps: new Set(),
+      liveVisualAppliedSteps: new Set(),
       liveTaskStates: new Map(),
       liveLastStep: -1,
       livePatrolTimer: null,
@@ -5802,12 +6202,17 @@
     }
 
     function cancelAllCursorAnims() {
-      state.cursorAnims.forEach(rafId => cancelAnimationFrame(rafId));
+      state.cursorAnims.forEach(entry => {
+        const rafId = typeof entry === "object" && entry !== null ? entry.rafId : entry;
+        if (rafId) cancelAnimationFrame(rafId);
+      });
       state.cursorAnims.clear();
     }
 
     function stopTheatre({ clearTypewriter = true } = {}) {
       state.choreoGen++;
+      state.pdfMountSeq++;
+      state.pendingPdfMount = null;
       clearTimers();
       cancelAllCursorAnims();
       if (state.cancelPdfScroll) {
@@ -5823,6 +6228,8 @@
     }
 
     function setStageRibbon(activeIdx, statusText, isComplete = false) {
+      state.stageIdx = activeIdx;
+      state.stageText = String(statusText || "");
       if (els.stageStatusText) els.stageStatusText.textContent = statusText;
       if (els.stageDot) {
         els.stageDot.classList.toggle("running", !isComplete);
@@ -6138,14 +6545,19 @@
       arcSide = 1,
       straight = false,
       onArrive = null,
+      onCancel = null,
     } = {}) {
       ensureTheatreCursorsLayer();
       const node = state.cursorNodes.get(agentKey);
       if (!node) return;
-      const prevRaf = state.cursorAnims.get(agentKey);
-      if (prevRaf) {
-        cancelAnimationFrame(prevRaf);
+      const prevAnim = state.cursorAnims.get(agentKey);
+      if (prevAnim) {
+        const prevRaf = typeof prevAnim === "object" && prevAnim !== null ? prevAnim.rafId : prevAnim;
+        if (prevRaf) cancelAnimationFrame(prevRaf);
         state.cursorAnims.delete(agentKey);
+        if (typeof prevAnim === "object" && prevAnim !== null && typeof prevAnim.onCancel === "function") {
+          try { prevAnim.onCancel(); } catch (_) {}
+        }
       }
 
       state.cursorAnchors.set(agentKey, { pageNo, localX, localY });
@@ -6201,14 +6613,14 @@
         const y = inv * inv * start.y + 2 * inv * u * cy + u * u * liveTarget.y;
         setTheatreCursorPos(agentKey, x, y, liveTarget.pageRight);
         if (t < 1) {
-          state.cursorAnims.set(agentKey, requestAnimationFrame(frame));
+          state.cursorAnims.set(agentKey, { rafId: requestAnimationFrame(frame), onCancel });
         } else {
           state.cursorAnims.delete(agentKey);
           rebalancePageCursors(pageNo);
           if (typeof onArrive === "function") onArrive();
         }
       }
-      state.cursorAnims.set(agentKey, requestAnimationFrame(frame));
+      state.cursorAnims.set(agentKey, { rafId: requestAnimationFrame(frame), onCancel });
     }
 
     // Dynamic rAF scroll: recalculates target offsetTop every frame so lazy page resizes NEVER overshoot/undershoot!
@@ -6260,7 +6672,7 @@
       });
     }
 
-    async function ensureTheatrePageRendered(pageNo, jobId) {
+    async function ensureTheatrePageRendered(pageNo, jobId, preloadedPage = null) {
       if (!state.pdfDoc || jobId !== state.pdfJobId) return null;
       const slot = state.pageSlots.get(pageNo);
       if (!slot) return null;
@@ -6269,7 +6681,7 @@
 
       slot.renderPromise = (async () => {
         try {
-          const page = await state.pdfDoc.getPage(pageNo);
+          const page = preloadedPage || await state.pdfDoc.getPage(pageNo);
           if (jobId !== state.pdfJobId) return null;
           const viewport = page.getViewport({ scale: state.pdfScale });
           const dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -6326,8 +6738,10 @@
       tagText,
       arcSide,
       gen,
+      targetEls = null,
+      getVerificationState = null,
     }) {
-      const createdEls = [];
+      const createdEls = Array.isArray(targetEls) ? targetEls : [];
       if (!slot || !slot.extractLayer || !ribbonsSlice || ribbonsSlice.length === 0) return createdEls;
       const color = (THEATRE_CURSORS[agentKey] || THEATRE_CURSORS.retrieval).color;
 
@@ -6346,6 +6760,12 @@
       const paintRibbonAt = (r, delayMs = 0) => {
         const el = document.createElement("div");
         el.className = `theatre-hl-ribbon tone-${tone}`;
+        const curVState = typeof getVerificationState === "function" ? String(getVerificationState() || "").toLowerCase() : "";
+        if (curVState) {
+          el.classList.add(`state-${curVState}`);
+          if (curVState === "verified") el.classList.add("is-verified");
+          if (curVState === "rejected") el.classList.add("is-rejected");
+        }
         el.style.left = `${Math.round(r.left)}px`;
         el.style.top = `${Math.round(r.top)}px`;
         el.style.width = `${Math.round(r.width)}px`;
@@ -6355,36 +6775,55 @@
         createdEls.push(el);
       };
 
+      let lineIdx = 0;
+      let extrasPainted = false;
+      const flushRemainingRibbons = () => {
+        if (gen !== state.choreoGen || state.pageSlots.get(pageNo) !== slot || !slot.extractLayer) return;
+        while (lineIdx < ribbonsSlice.length) {
+          paintRibbonAt(ribbonsSlice[lineIdx], 0);
+          lineIdx++;
+        }
+        if (!extrasPainted) {
+          extrasPainted = true;
+          extraRibbons.forEach((r, idx) => paintRibbonAt(r, idx * 25));
+        }
+      };
+
       const r0 = ribbonsSlice[0];
       moveTheatreCursor(agentKey, pageNo, r0.left, r0.top + r0.height * 0.55, {
         actionText,
         durationMs: 480,
         arcSide,
+        onCancel: flushRemainingRibbons,
         onArrive: () => {
           if (gen !== state.choreoGen) return;
-          let lineIdx = 0;
           const sweepNextLine = () => {
             if (gen !== state.choreoGen) return;
             if (lineIdx >= ribbonsSlice.length) {
-              extraRibbons.forEach((r, idx) => paintRibbonAt(r, idx * 40));
+              if (!extrasPainted) {
+                extrasPainted = true;
+                extraRibbons.forEach((r, idx) => paintRibbonAt(r, idx * 40));
+              }
               return;
             }
             const ln = ribbonsSlice[lineIdx];
             paintRibbonAt(ln, 0);
+            lineIdx++;
             const sweepMs = Math.min(440, Math.max(190, Math.round(ln.width * 1.05)));
             moveTheatreCursor(agentKey, pageNo, ln.left + ln.width, ln.top + ln.height * 0.55, {
               actionText,
               durationMs: sweepMs,
               straight: true,
               roleMode: "sweeping",
+              onCancel: flushRemainingRibbons,
               onArrive: () => {
-                lineIdx++;
                 if (lineIdx < ribbonsSlice.length) {
                   const nextLn = ribbonsSlice[lineIdx];
                   moveTheatreCursor(agentKey, pageNo, nextLn.left, nextLn.top + nextLn.height * 0.55, {
                     actionText,
                     durationMs: 160,
                     arcSide: -1,
+                    onCancel: flushRemainingRibbons,
                     onArrive: sweepNextLine,
                   });
                 } else {
@@ -6413,15 +6852,25 @@
         ...(Array.isArray(state.availableDocs) ? state.availableDocs : []),
       ].filter(Boolean);
 
+      const findUniqueByName = (token) => {
+        if (!token) return null;
+        const matches = knownDocs.filter(d =>
+          (d.title && normDocToken(d.title) === token) ||
+          (d.name && normDocToken(d.name) === token)
+        );
+        if (matches.length === 0) return null;
+        const uniqueIds = new Set(matches.map(d => normDocToken(d.id)).filter(Boolean));
+        return uniqueIds.size === 1 ? matches[0] : null;
+      };
+
       let matched = null;
       if (normId) {
         matched = knownDocs.find(d => normDocToken(d.id) === normId)
-          || knownDocs.find(d => normDocToken(d.title || d.name) === normId)
+          || findUniqueByName(normId)
           || null;
-      }
-      if (!matched && normName) {
+      } else if (normName) {
         matched = knownDocs.find(d => normDocToken(d.id) === normName)
-          || knownDocs.find(d => normDocToken(d.title || d.name) === normName)
+          || findUniqueByName(normName)
           || null;
       }
 
@@ -6429,7 +6878,7 @@
       const displayName = (matched?.title || matched?.name)
         ? String(matched.title || matched.name).trim()
         : (rawName || null);
-      const queryRef = (matched?.id ? String(matched.id).trim() : "") || rawId || rawName || null;
+      const queryRef = canonicalId || rawName || null;
       return {
         canonicalId,
         displayName,
@@ -6441,20 +6890,29 @@
     function targetDocMatchesMounted(ref, mId = state.mountedDocId, mName = state.mountedDocName, refName = null) {
       const resolved = resolveTheatreDocRef(ref, refName);
       if (!resolved.hasRef) return true;
-      if (!mId && !mName) return true;
-      const normMountedId = normDocToken(mId);
-      const normMountedName = normDocToken(mName);
-      const candidates = Array.from(new Set([
-        normDocToken(resolved.canonicalId),
+      const mountedResolved = resolveTheatreDocRef(mId, mName);
+      if (!mountedResolved.hasRef) return true;
+
+      const targetId = normDocToken(resolved.canonicalId);
+      const mountedId = normDocToken(mountedResolved.canonicalId);
+      if (targetId && mountedId) {
+        return targetId === mountedId;
+      }
+
+      const targetNames = Array.from(new Set([
         normDocToken(resolved.displayName),
-        normDocToken(resolved.queryRef),
-        normDocToken(ref),
         normDocToken(refName),
+        targetId,
       ].filter(Boolean)));
-      return candidates.some(c =>
-        (normMountedId && c === normMountedId) ||
-        (normMountedName && c === normMountedName)
-      );
+      const mountedNames = Array.from(new Set([
+        normDocToken(mountedResolved.displayName),
+        normDocToken(mName),
+        mountedId,
+      ].filter(Boolean)));
+      if (targetNames.length === 0 || mountedNames.length === 0) {
+        return true;
+      }
+      return targetNames.some(c => mountedNames.includes(c));
     }
 
     function beginNavigationToken() {
@@ -6481,7 +6939,7 @@
     function createRenderContext(documentId = null, navToken = null, documentName = null) {
       return {
         runId: navToken?.runId || state.selectedRun?.id || state.liveRunId || null,
-        documentId: documentId || state.mountedDocId || null,
+        documentId: documentId || (documentName ? null : (state.mountedDocId || null)),
         documentName: documentName || null,
         generationId: navToken ? navToken.renderGen : state.renderGenerationId,
         switchGen: navToken ? navToken.switchGen : state.pdfSwitchGen,
@@ -6504,24 +6962,60 @@
       return true;
     }
 
+    function isMountedPdfReady() {
+      return Boolean(
+        state.pdfDoc &&
+        Number(state.pdfDoc.numPages || 0) > 0 &&
+        state.pageSlots.size === state.pdfDoc.numPages
+      );
+    }
+
     async function ensureTheatreDocMounted(targetDocRef, { gen = state.choreoGen, navToken = null, docName = null } = {}) {
       const resolved = resolveTheatreDocRef(targetDocRef, docName);
-      if (!resolved.hasRef) return true;
+      if (!resolved.hasRef) {
+        if (state.pendingPdfMount) {
+          const activeNav = navToken || beginNavigationToken();
+          if (gen !== state.choreoGen || !isNavigationTokenValid(activeNav)) return false;
+          state.pendingPdfMount.navToken = activeNav;
+          const ok = await state.pendingPdfMount.promise;
+          return Boolean(ok && gen === state.choreoGen && isNavigationTokenValid(activeNav) && isMountedPdfReady());
+        }
+        return true;
+      }
       const activeNav = navToken || beginNavigationToken();
       if (gen !== state.choreoGen || !isNavigationTokenValid(activeNav)) {
         return false;
       }
       if (
-        state.pdfDoc &&
+        state.pendingPdfMount &&
+        targetDocMatchesMounted(
+          resolved.canonicalId,
+          state.pendingPdfMount.docId,
+          state.pendingPdfMount.docName,
+          resolved.displayName
+        )
+      ) {
+        state.pendingPdfMount.navToken = activeNav;
+        const ok = await state.pendingPdfMount.promise;
+        if (!ok || gen !== state.choreoGen || !isNavigationTokenValid(activeNav)) {
+          return false;
+        }
+        return Boolean(
+          isMountedPdfReady() &&
+          targetDocMatchesMounted(resolved.canonicalId, state.mountedDocId, state.mountedDocName, resolved.displayName)
+        );
+      }
+      if (
+        isMountedPdfReady() &&
         (state.mountedDocId || state.mountedDocName) &&
-        targetDocMatchesMounted(resolved.queryRef, state.mountedDocId, state.mountedDocName, resolved.displayName)
+        targetDocMatchesMounted(resolved.canonicalId, state.mountedDocId, state.mountedDocName, resolved.displayName)
       ) {
         return isNavigationTokenValid(activeNav);
       }
       if (typeof loadPdfForRun !== "function" || !state.selectedRun) {
         return false;
       }
-      const switchCtx = createRenderContext(resolved.canonicalId || resolved.queryRef, activeNav, resolved.displayName);
+      const switchCtx = createRenderContext(resolved.canonicalId, activeNav, resolved.displayName);
       try {
         const switched = await loadPdfForRun(state.selectedRun, state.sessionMeta, resolved.queryRef);
         if (gen !== state.choreoGen || !isNavigationTokenValid(activeNav)) {
@@ -6529,21 +7023,37 @@
         }
         if (switched && switched.pdfDoc) {
           const switchedMatches = targetDocMatchesMounted(
-            resolved.queryRef,
+            resolved.canonicalId,
             switched.docId,
             switched.docName,
             resolved.displayName
           );
           if (!switchedMatches) return false;
-          if (switched.docId !== state.mountedDocId || switched.pdfDoc !== state.pdfDoc) {
-            await mountTheatrePdf(
+          if (
+            state.pendingPdfMount &&
+            !state.pendingPdfMount.forceRebuild &&
+            state.pendingPdfMount.pdfDoc === switched.pdfDoc &&
+            targetDocMatchesMounted(
+              resolved.canonicalId,
+              state.pendingPdfMount.docId,
+              state.pendingPdfMount.docName,
+              resolved.displayName
+            )
+          ) {
+            state.pendingPdfMount.navToken = activeNav;
+            const pendingOk = await state.pendingPdfMount.promise;
+            if (!pendingOk || !isNavigationTokenValid(activeNav) || !isRenderContextValid(switchCtx)) return false;
+            return isMountedPdfReady();
+          }
+          if (switched.docId !== state.mountedDocId || switched.pdfDoc !== state.pdfDoc || !isMountedPdfReady()) {
+            const mountedOk = await mountTheatrePdf(
               switched.pdfDoc,
               switched.docName || resolved.displayName || resolved.queryRef,
-              { docId: switched.docId || resolved.canonicalId || resolved.queryRef }
+              { docId: switched.docId || resolved.canonicalId || null, navToken: activeNav }
             );
-            if (!isNavigationTokenValid(activeNav) || !isRenderContextValid(switchCtx)) return false;
+            if (!mountedOk || !isNavigationTokenValid(activeNav) || !isRenderContextValid(switchCtx)) return false;
           }
-          return true;
+          return isMountedPdfReady();
         }
         return false;
       } catch (_) {
@@ -6566,14 +7076,18 @@
       const gen = activeNav.choreoGen;
       const resolved = resolveTheatreDocRef(docId, docName);
       if (resolved.hasRef) {
-        const switched = await ensureTheatreDocMounted(resolved.queryRef, {
+        const switched = await ensureTheatreDocMounted(resolved.canonicalId, {
           gen,
           navToken: activeNav,
           docName: resolved.displayName,
         });
         if (!switched || !isNavigationTokenValid(activeNav)) return false;
+      } else if (state.pendingPdfMount) {
+        state.pendingPdfMount.navToken = activeNav;
+        const ok = await state.pendingPdfMount.promise;
+        if (!ok || !isNavigationTokenValid(activeNav)) return false;
       }
-      if (!state.pdfDoc || !isNavigationTokenValid(activeNav)) return false;
+      if (!isMountedPdfReady() || !isNavigationTokenValid(activeNav)) return false;
       const renderCtx = createRenderContext(resolved.canonicalId || state.mountedDocId, activeNav, resolved.displayName);
       const p = Math.min(state.pdfDoc.numPages, Math.max(1, parsedPage));
       const slot = await ensureTheatrePageRendered(p, state.pdfJobId);
@@ -6612,7 +7126,7 @@
       navToken = null,
       allowDocSwitch = true,
     } = {}) {
-      if (!state.pdfDoc || !target) return null;
+      if ((!state.pdfDoc && !state.pendingPdfMount) || !target) return null;
       const activeNav = navToken || beginNavigationToken();
       const gen = activeNav.choreoGen;
       const targetDocRef = String(target.docId || target.catalog_id || target.document_id || "").trim();
@@ -6620,22 +7134,42 @@
       const resolved = resolveTheatreDocRef(targetDocRef, targetDocName);
       if (resolved.hasRef) {
         if (!allowDocSwitch) {
-          if (!targetDocMatchesMounted(resolved.queryRef, state.mountedDocId, state.mountedDocName, resolved.displayName)) {
+          if (
+            state.pendingPdfMount &&
+            targetDocMatchesMounted(
+              resolved.canonicalId,
+              state.pendingPdfMount.docId,
+              state.pendingPdfMount.docName,
+              resolved.displayName
+            )
+          ) {
+            state.pendingPdfMount.navToken = activeNav;
+            const ok = await state.pendingPdfMount.promise;
+            if (!ok || !isNavigationTokenValid(activeNav)) return null;
+          }
+          if (
+            !isMountedPdfReady() ||
+            !targetDocMatchesMounted(resolved.canonicalId, state.mountedDocId, state.mountedDocName, resolved.displayName)
+          ) {
             return null;
           }
         } else {
           // Multi-document Theatre accuracy guard (Điểm 3): ALWAYS bind a fresh navToken
           // (`runId + switchGen + renderGen + choreoGen`) so a late PDF load can NEVER
           // overwrite or paint onto a newer target (even when the newer target is already mounted)!
-          const switched = await ensureTheatreDocMounted(resolved.queryRef, {
+          const switched = await ensureTheatreDocMounted(resolved.canonicalId, {
             gen,
             navToken: activeNav,
             docName: resolved.displayName,
           });
           if (!switched || !isNavigationTokenValid(activeNav)) return null;
         }
+      } else if (state.pendingPdfMount) {
+        state.pendingPdfMount.navToken = activeNav;
+        const ok = await state.pendingPdfMount.promise;
+        if (!ok || !isNavigationTokenValid(activeNav)) return null;
       }
-      if (!state.pdfDoc || !isNavigationTokenValid(activeNav)) return null;
+      if (!isMountedPdfReady() || !isNavigationTokenValid(activeNav)) return null;
       const renderCtx = createRenderContext(resolved.canonicalId || state.mountedDocId, activeNav, resolved.displayName);
       const p = Math.min(state.pdfDoc.numPages, Math.max(1, parseInt(target.page, 10) || 1));
       const slot = await ensureTheatrePageRendered(p, state.pdfJobId);
@@ -6755,6 +7289,25 @@
         });
       }
 
+      const vState = String(
+        target.verificationState || target.verification_state || (agentKey === "writer" ? "cited" : "retrieved")
+      ).toLowerCase();
+      const record = {
+        pageNo: p,
+        agentKey,
+        tagText: tagText || "",
+        docId: target.docId || target.catalog_id || state.mountedDocId || null,
+        evidenceId: target.evidenceId || target.evidence_id || null,
+        sourceUnitId: target.sourceUnitId || target.source_unit_id || null,
+        verificationState: vState,
+        clusterBounds,
+        ribbons,
+        figureRect,
+        els: createdEls,
+        noteEl: null,
+      };
+      const getRecordVState = () => record.verificationState;
+
       if (ribbons.length > 0 && slot.extractLayer) {
         if (instant) {
           if (tagText && !figureRect) {
@@ -6791,33 +7344,32 @@
           const bottomSlice = ribbons.slice(splitAt, Math.min(ribbons.length, splitAt + 3));
           const remainder = ribbons.slice(splitAt + bottomSlice.length);
 
-          createdEls.push(...paintAndSweepRibbonSlice({
+          paintAndSweepRibbonSlice({
             slot, pageNo: p, ribbonsSlice: topSlice, extraRibbons: [],
             agentKey, tone, actionText, tagText: figureRect ? "" : tagText, arcSide, gen,
-          }));
+            targetEls: createdEls, getVerificationState: getRecordVState,
+          });
           const coDelay = Math.round(240 / Math.max(0.6, state.speed));
           const tid = setTimeout(() => {
             if (gen !== state.choreoGen || !state.isVisible) return;
-            const coEls = paintAndSweepRibbonSlice({
+            paintAndSweepRibbonSlice({
               slot, pageNo: p, ribbonsSlice: bottomSlice, extraRibbons: remainder,
               agentKey: coAgentKey, tone: coTone, actionText: coActionText, tagText: coTagText, arcSide: -arcSide, gen,
+              targetEls: createdEls, getVerificationState: getRecordVState,
             });
-            createdEls.push(...coEls);
           }, coDelay);
           state.timers.push(tid);
         } else {
           const sweepLines = ribbons.slice(0, 4);
           const remainder = ribbons.slice(4);
-          createdEls.push(...paintAndSweepRibbonSlice({
+          paintAndSweepRibbonSlice({
             slot, pageNo: p, ribbonsSlice: sweepLines, extraRibbons: remainder,
             agentKey, tone, actionText, tagText: figureRect ? "" : tagText, arcSide, gen,
-          }));
+            targetEls: createdEls, getVerificationState: getRecordVState,
+          });
         }
       }
 
-      const vState = String(
-        target.verificationState || target.verification_state || (agentKey === "writer" ? "cited" : "retrieved")
-      ).toLowerCase();
       createdEls.forEach((el) => {
         if (el.classList.contains("theatre-hl-ribbon") || el.classList.contains("theatre-figure-frame")) {
           el.classList.add(`state-${vState}`);
@@ -6825,19 +7377,6 @@
           if (vState === "rejected") el.classList.add("is-rejected");
         }
       });
-
-      const record = {
-        pageNo: p,
-        docId: target.docId || target.catalog_id || state.mountedDocId || null,
-        evidenceId: target.evidenceId || target.evidence_id || null,
-        sourceUnitId: target.sourceUnitId || target.source_unit_id || null,
-        verificationState: vState,
-        clusterBounds,
-        ribbons,
-        figureRect,
-        els: createdEls,
-        noteEl: null,
-      };
       if (clusterKey) {
         state.renderedClusters.set(clusterKey, record);
         state.activeExtractions.set(clusterKey, {
@@ -7091,9 +7630,8 @@
       });
     }
 
-    function annotateCitationChipsState(targets = [], sb = null) {
+    function annotateCitationChipsState(targets = [], _sb = null) {
       if (!els.typewriterBody) return;
-      const runPositive = sb ? isRunVerificationPositive(sb) : false;
       const counts = { all: 0, verified: 0, cited: 0, rejected: 0 };
       els.typewriterBody.querySelectorAll(".inline-citation-badge, .citation-chip, .pdf-cite-chip").forEach((chip) => {
         const p = parseInt(chip.dataset.page || chip.getAttribute("data-page") || "", 10)
@@ -7107,9 +7645,10 @@
         ) || (Array.isArray(targets) ? targets : []).find(t =>
           t && t.page === p && (!chipDocId || !t.docId || String(t.docId).toLowerCase() === String(chipDocId).toLowerCase())
         );
+        // Only mark a citation chip "verified" or "rejected" when its matched passage actually carries that verdict!
         let st = String(matched?.verificationState || "").toLowerCase();
         if (!["verified", "rejected", "cited"].includes(st)) {
-          st = runPositive ? "verified" : "cited";
+          st = "cited";
         }
         chip.dataset.verificationState = st;
         chip.classList.remove("cite-state-verified", "cite-state-cited", "cite-state-rejected");
@@ -7128,107 +7667,158 @@
       applyCitationFilter(state.citeFilter);
     }
 
-    async function mountTheatrePdf(pdfDoc, docName, { forceRebuild = false, recalcAutoScale = false, docId = null } = {}) {
-      if (!els.pdfStack || !pdfDoc) return;
-      if (els.pdfDocName) els.pdfDocName.textContent = docName || "Tài liệu PDF gốc";
-      if (docId) state.mountedDocId = docId;
-      if (docName) state.mountedDocName = docName;
-      if (els.pdfDocSelect && state.mountedDocId) {
-        const matchOpt = Array.from(els.pdfDocSelect.options || []).find(
-          o => String(o.value).toLowerCase() === String(state.mountedDocId).toLowerCase()
-        );
-        if (matchOpt) els.pdfDocSelect.value = matchOpt.value;
-      }
+    async function mountTheatrePdf(pdfDoc, docName, { forceRebuild = false, recalcAutoScale = false, docId = null, navToken = null } = {}) {
+      if (!els.pdfStack || !pdfDoc) return false;
+      const targetDocId = docId !== null && docId !== undefined
+        ? (String(docId).trim() || null)
+        : (state.pdfDoc === pdfDoc ? state.mountedDocId : null);
+      const targetDocName = String(
+        docName || (state.pdfDoc === pdfDoc ? state.mountedDocName : "") || "Tài liệu PDF gốc"
+      ).trim();
+
       if (!forceRebuild && state.pdfDoc === pdfDoc && state.pageSlots.size === pdfDoc.numPages) {
-        ensureTheatreCursorsLayer();
-        return;
-      }
-
-      const myJob = ++state.pdfJobId;
-      state.pdfDoc = pdfDoc;
-      if (state.pageObserver) {
-        try { state.pageObserver.disconnect(); } catch (_) {}
-        state.pageObserver = null;
-      }
-      state.pageSlots.clear();
-      state.renderedClusters.clear();
-      els.pdfStack.innerHTML = "";
-      state.cursorsLayer = null;
-
-      const page1 = await pdfDoc.getPage(1);
-      if (myJob !== state.pdfJobId) return;
-      const baseVp = page1.getViewport({ scale: 1.0 });
-      const paneW = Math.max(260, (els.pdfScroll?.clientWidth || 480) - 26);
-      if (!forceRebuild || recalcAutoScale) {
-        if (state.pdfLayout === "overview") {
-          const colW = Math.max(120, Math.floor((paneW - 24) / 2));
-          state.pdfScale = Math.min(0.82, Math.max(0.28, Math.round((colW / Math.max(1, baseVp.width)) * 100) / 100));
-        } else {
-          state.pdfScale = Math.min(1.55, Math.max(0.62, Math.round((paneW / Math.max(1, baseVp.width)) * 100) / 100));
+        if (navToken && !isNavigationTokenValid(navToken)) return false;
+        if (els.pdfDocName) els.pdfDocName.textContent = targetDocName;
+        if (targetDocId) state.mountedDocId = targetDocId;
+        state.mountedDocName = targetDocName;
+        if (els.pdfDocSelect && state.mountedDocId) {
+          const matchOpt = Array.from(els.pdfDocSelect.options || []).find(
+            o => String(o.value).toLowerCase() === String(state.mountedDocId).toLowerCase()
+          );
+          if (matchOpt) els.pdfDocSelect.value = matchOpt.value;
         }
+        ensureTheatreCursorsLayer();
+        return true;
       }
-      const scaledVp = page1.getViewport({ scale: state.pdfScale });
 
-      const frag = document.createDocumentFragment();
-      for (let p = 1; p <= pdfDoc.numPages; p++) {
-        const wrapper = document.createElement("div");
-        wrapper.className = "theatre-pdf-page";
-        wrapper.dataset.page = String(p);
-        wrapper.style.width = `${scaledVp.width}px`;
-        wrapper.style.height = `${scaledVp.height}px`;
-        wrapper.addEventListener("click", () => {
-          if (state.pdfLayout === "overview") {
-            setPdfLayout("detail", p);
-          }
-        });
+      const mountSeq = ++state.pdfMountSeq;
+      const mountRecord = {
+        mountSeq,
+        pdfDoc,
+        docId: targetDocId,
+        docName: targetDocName,
+        navToken: navToken || null,
+        forceRebuild: Boolean(forceRebuild),
+        promise: null,
+      };
+      const isMountStillCurrent = () => {
+        if (mountSeq !== state.pdfMountSeq) return false;
+        if (mountRecord.navToken && !isNavigationTokenValid(mountRecord.navToken)) return false;
+        return true;
+      };
 
-        const canvas = document.createElement("canvas");
-        canvas.style.width = `${scaledVp.width}px`;
-        canvas.style.height = `${scaledVp.height}px`;
+      const mountPromise = (async () => {
+        try {
+          const page1 = await pdfDoc.getPage(1);
+          if (!isMountStillCurrent()) return false;
 
-        const extractLayer = document.createElement("div");
-        extractLayer.className = "theatre-pdf-extract-layer";
-
-        const badge = document.createElement("span");
-        badge.className = "theatre-page-badge";
-        badge.textContent = `Trang ${p}`;
-
-        wrapper.append(canvas, extractLayer, badge);
-        frag.appendChild(wrapper);
-
-        state.pageSlots.set(p, {
-          pageNo: p,
-          wrapper,
-          canvas,
-          extractLayer,
-          rendered: false,
-          renderPromise: null,
-          viewport: null,
-          textContent: null,
-        });
-      }
-      els.pdfStack.appendChild(frag);
-      els.pdfStack.classList.toggle("is-overview-grid", state.pdfLayout === "overview");
-      ensureTheatreCursorsLayer();
-      renderMinimapStructure();
-      updatePageIndicator(1);
-
-      if (typeof IntersectionObserver !== "undefined" && els.pdfScroll) {
-        state.pageObserver = new IntersectionObserver(
-          (entries) => {
-            if (myJob !== state.pdfJobId) return;
-            for (const entry of entries) {
-              if (!entry.isIntersecting) continue;
-              const pNo = parseInt(entry.target.dataset.page || "", 10);
-              if (Number.isSafeInteger(pNo)) ensureTheatrePageRendered(pNo, myJob);
+          const baseVp = page1.getViewport({ scale: 1.0 });
+          const paneW = Math.max(260, (els.pdfScroll?.clientWidth || 480) - 26);
+          if (!forceRebuild || recalcAutoScale) {
+            if (state.pdfLayout === "overview") {
+              const colW = Math.max(120, Math.floor((paneW - 24) / 2));
+              state.pdfScale = Math.min(0.82, Math.max(0.28, Math.round((colW / Math.max(1, baseVp.width)) * 100) / 100));
+            } else {
+              state.pdfScale = Math.min(1.55, Math.max(0.62, Math.round((paneW / Math.max(1, baseVp.width)) * 100) / 100));
             }
-          },
-          { root: els.pdfScroll, rootMargin: "650px 0px", threshold: 0.01 }
-        );
-        state.pageSlots.forEach(s => state.pageObserver.observe(s.wrapper));
-      }
+          }
+          const scaledVp = page1.getViewport({ scale: state.pdfScale });
 
-      await ensureTheatrePageRendered(1, myJob);
+          // Commit pdfDoc, mountedDocId/Name, and ALL pageSlots atomically once page 1 is ready.
+          const myJob = ++state.pdfJobId;
+          state.pdfDoc = pdfDoc;
+          state.mountedDocId = targetDocId;
+          state.mountedDocName = targetDocName;
+          if (els.pdfDocName) els.pdfDocName.textContent = targetDocName;
+          if (els.pdfDocSelect && state.mountedDocId) {
+            const matchOpt = Array.from(els.pdfDocSelect.options || []).find(
+              o => String(o.value).toLowerCase() === String(state.mountedDocId).toLowerCase()
+            );
+            if (matchOpt) els.pdfDocSelect.value = matchOpt.value;
+          }
+          if (state.pageObserver) {
+            try { state.pageObserver.disconnect(); } catch (_) {}
+            state.pageObserver = null;
+          }
+          state.pageSlots.clear();
+          state.renderedClusters.clear();
+          els.pdfStack.innerHTML = "";
+          state.cursorsLayer = null;
+
+          const frag = document.createDocumentFragment();
+          for (let p = 1; p <= pdfDoc.numPages; p++) {
+            const wrapper = document.createElement("div");
+            wrapper.className = "theatre-pdf-page";
+            wrapper.dataset.page = String(p);
+            wrapper.style.width = `${scaledVp.width}px`;
+            wrapper.style.height = `${scaledVp.height}px`;
+            wrapper.addEventListener("click", () => {
+              if (state.pdfLayout === "overview") {
+                setPdfLayout("detail", p);
+              }
+            });
+
+            const canvas = document.createElement("canvas");
+            canvas.style.width = `${scaledVp.width}px`;
+            canvas.style.height = `${scaledVp.height}px`;
+
+            const extractLayer = document.createElement("div");
+            extractLayer.className = "theatre-pdf-extract-layer";
+
+            const badge = document.createElement("span");
+            badge.className = "theatre-page-badge";
+            badge.textContent = `Trang ${p}`;
+
+            wrapper.append(canvas, extractLayer, badge);
+            frag.appendChild(wrapper);
+
+            state.pageSlots.set(p, {
+              pageNo: p,
+              wrapper,
+              canvas,
+              extractLayer,
+              rendered: false,
+              renderPromise: null,
+              viewport: null,
+              textContent: null,
+            });
+          }
+          els.pdfStack.appendChild(frag);
+          els.pdfStack.classList.toggle("is-overview-grid", state.pdfLayout === "overview");
+          ensureTheatreCursorsLayer();
+          renderMinimapStructure();
+          updatePageIndicator(1);
+
+          if (state.pendingPdfMount === mountRecord) {
+            state.pendingPdfMount = null;
+          }
+
+          if (typeof IntersectionObserver !== "undefined" && els.pdfScroll) {
+            state.pageObserver = new IntersectionObserver(
+              (entries) => {
+                if (myJob !== state.pdfJobId) return;
+                for (const entry of entries) {
+                  if (!entry.isIntersecting) continue;
+                  const pNo = parseInt(entry.target.dataset.page || "", 10);
+                  if (Number.isSafeInteger(pNo)) ensureTheatrePageRendered(pNo, myJob);
+                }
+              },
+              { root: els.pdfScroll, rootMargin: "650px 0px", threshold: 0.01 }
+            );
+            state.pageSlots.forEach(s => state.pageObserver.observe(s.wrapper));
+          }
+
+          await ensureTheatrePageRendered(1, myJob, page1);
+          return myJob === state.pdfJobId;
+        } finally {
+          if (state.pendingPdfMount === mountRecord) {
+            state.pendingPdfMount = null;
+          }
+        }
+      })();
+      mountRecord.promise = mountPromise;
+      state.pendingPdfMount = mountRecord;
+      return mountPromise;
     }
 
     async function startChoreography({ skipToEnd = false } = {}) {
@@ -7272,11 +7862,16 @@
       }
       if (els.manuscriptMeta) {
         const docLabel = sb.documents?.[0] || "Tài liệu gốc";
+        const pubLabel = sb.publicationStatusLabel || formatPublicationStatus(sb.answerStatus);
+        const pubUp = String(sb.answerStatus || "").toUpperCase();
+        const pubTone = (pubUp.includes("INSUFFICIENT") || pubUp.includes("NOT_FOUND") || pubUp.includes("BLOCKED") || pubUp.includes("REFUSED")) ? "reject" : "support";
+        const citeLabel = sb.hasCitationAudit ? `Kiểm toán: ${sb.citationCount} nguồn` : `${sb.citationCount} nguồn trích dẫn`;
         els.manuscriptMeta.innerHTML = `
           <span class="ams-mini-pill">Tài liệu: ${escapeHtml(truncate(docLabel, 38))}</span>
           <span class="ams-mini-pill support">✓ SUPPORT (${sb.supportCount})</span>
           ${sb.rejectCount > 0 ? `<span class="ams-mini-pill reject">✕ REJECT (${sb.rejectCount})</span>` : ""}
-          <span class="ams-mini-pill highlight">${sb.citationCount} nguồn trích dẫn</span>
+          <span class="ams-mini-pill highlight">${escapeHtml(citeLabel)}</span>
+          ${pubLabel ? `<span class="ams-mini-pill ${pubTone}">Xuất bản: ${escapeHtml(pubLabel)}</span>` : ""}
         `;
       }
 
@@ -7355,9 +7950,9 @@
       if (skipToEnd) {
         if (els.waitingBanner) els.waitingBanner.style.display = "none";
         if (els.typewriterBody) els.typewriterBody.style.display = "block";
-        setStageRibbon(4, "Đã hoàn tất trích xuất PDF & biên soạn báo cáo học thuật", true);
+        setStageRibbon(roleToTheatreStageIdx("writer"), "Đã hoàn tất trích xuất PDF & biên soạn báo cáo học thuật", true);
         if (primaryT && state.pdfDoc) {
-          const isVer = primaryT.verificationState === "verified" || isRunVerificationPositive(sb);
+          const isVer = primaryT.verificationState === "verified";
           const isRej = primaryT.verificationState === "rejected";
           await extractAndSweepTarget({
             agentKey: "writer",
@@ -7413,12 +8008,29 @@
           const allowBarePageFallback = distinctTargetDocs.size <= 1;
           const looksLikeRunningHeader = (q) => {
             const s = String(q || "").trim();
-            if (!s) return true;
+            if (!s) return false;
             return /^(?:TẠ\s*P\s*CHÍ|TẠP\s+CHÍ|TCNCYH|JOURNAL\s+OF|ISSN|DOI:|Vol\.|Tập\s+\d|Published\s+as\s+a\s+conference\s+paper|Preprint\.?\s+Under\s+review|arXiv:\d|Proceedings\s+of\s+the\s+|IEEE\s+TRANSACTIONS\s+ON|©\s*\d{4}|Copyright\s+©)/i.test(s);
           };
           return snapshots.map((snap) => {
-            const rawTargets = Array.isArray(snap.targets) ? snap.targets.map(normalizeLiveTarget) : [];
-            const refinedTargets = rawTargets.map((t) => {
+            const snapRawTargets = Array.isArray(snap.targets) ? snap.targets : [];
+            const usableTargets = [];
+            let firstLocationRef = null;
+            for (const rawT of snapRawTargets) {
+              if (!rawT || typeof rawT !== "object") continue;
+              const p = parseInt(rawT.page ?? rawT.page_no, 10);
+              if (!Number.isSafeInteger(p) || p < 1) continue;
+              const hasDirectRegionOrEv = isUsableEvidenceRef(rawT) || Boolean(rawT.figureBox);
+              if (hasDirectRegionOrEv) {
+                usableTargets.push(normalizeLiveTarget(rawT));
+              } else if (!firstLocationRef) {
+                firstLocationRef = {
+                  document_id: rawT.catalog_id || rawT.document_id || rawT.docId || rawT.doc_id || snap.document_id || null,
+                  doc_name: rawT.doc_name || rawT.docName || rawT.document_name || snap.doc_name || null,
+                  page: p,
+                };
+              }
+            }
+            const refinedTargets = usableTargets.map((t) => {
               if (!t || !t.page) return t;
               // Replace generic running-header chunk prefixes with the exact verified sentence on that SAME (doc, page)!
               if (looksLikeRunningHeader(t.quote)) {
@@ -7431,15 +8043,38 @@
               }
               return t;
             });
+            const snapPages = Array.isArray(snap.pages) ? snap.pages.map(p => parseInt(p, 10)).filter(p => Number.isSafeInteger(p) && p >= 1) : [];
+            let locationRef = null;
+            if (refinedTargets.length === 0) {
+              if (snap.location_ref && snap.location_ref.page) {
+                locationRef = {
+                  document_id: snap.location_ref.document_id || snap.document_id || null,
+                  doc_name: snap.location_ref.doc_name || snap.doc_name || null,
+                  page: parseInt(snap.location_ref.page, 10),
+                };
+              } else if (firstLocationRef) {
+                locationRef = firstLocationRef;
+              } else if (snapPages.length > 0) {
+                locationRef = {
+                  document_id: snap.document_id || null,
+                  doc_name: snap.doc_name || null,
+                  page: snapPages[0],
+                };
+              }
+            }
             return {
               role: snap.role || "retrieval",
               activeRoles: Array.isArray(snap.active_roles) && snap.active_roles.length ? snap.active_roles : [snap.role || "retrieval"],
               dispatchedTasks: Array.isArray(snap.dispatched_tasks) ? snap.dispatched_tasks : [],
               roundIndex: Number(snap.round_index || 0),
-              pages: Array.isArray(snap.pages) ? snap.pages : [],
+              pages: snapPages,
               targets: refinedTargets,
+              locationRef,
               verifiedEvidenceIds: Array.isArray(snap.verified_evidence_ids) ? snap.verified_evidence_ids : [],
+              verifiedUnitIds: Array.isArray(snap.verified_unit_ids) ? snap.verified_unit_ids : [],
               rejectedEvidenceIds: Array.isArray(snap.rejected_evidence_ids) ? snap.rejected_evidence_ids : [],
+              rejectedUnitIds: Array.isArray(snap.rejected_unit_ids) ? snap.rejected_unit_ids : [],
+              claimVerifications: Array.isArray(snap.claim_verifications) ? snap.claim_verifications : [],
               stats: snap.stats || {},
               durationSec: Number(snap.duration_sec || 0),
             };
@@ -7468,31 +8103,47 @@
           const roundLabel = ph.roundIndex > 0 ? ` • Vòng ${ph.roundIndex + 1} (Phản hồi)` : "";
 
           schedule(myDelay, async () => {
-            const roleKey = ph.role === "supervisor" ? (ph.activeRoles[0] || "retrieval") : ph.role;
+            const roleKey = ph.role === "supervisor" ? (ph.activeRoles[0] || "supervisor") : ph.role;
             const stageIdx = roleToTheatreStageIdx(roleKey);
-            const phTargets = ph.targets.length > 0 ? ph.targets : (primaryT ? [primaryT] : []);
+            const phTargets = ph.targets;
 
-            if (ph.dispatchedTasks.length > 1 || ph.activeRoles.length > 1) {
+            if ((ph.dispatchedTasks.length > 1 || ph.activeRoles.length > 1) && phTargets.length > 0) {
               const rolesList = ph.dispatchedTasks.length > 1
                 ? ph.dispatchedTasks.map(d => d.role || "retrieval")
                 : ph.activeRoles;
               setStageRibbon(stageIdx, `Đang chạy song song ${rolesList.length} nhánh${roundLabel}...`);
-              phTargets.slice(0, 3).forEach((t, bIdx) => {
-                const bRole = rolesList[bIdx] || (bIdx === 0 ? "retrieval" : (bIdx === 1 ? "reader" : "summarizer"));
-                if (!THEATRE_CURSORS[bRole]) return;
-                extractAndSweepTarget({
+              const batchTargets = phTargets.slice(0, 3);
+              const navToken = beginNavigationToken();
+              const primaryDoc = selectPrimaryEventDoc(batchTargets, null);
+              if (primaryDoc) {
+                const switched = await ensureTheatreDocMounted(primaryDoc.canonicalId, {
+                  gen: navToken.choreoGen,
+                  navToken,
+                  docName: primaryDoc.displayName,
+                });
+                if (!switched || !isNavigationTokenValid(navToken)) return;
+              }
+              const sameDocBranches = batchTargets
+                .map((t, bIdx) => ({ t, bIdx }))
+                .filter(({ t }) => targetBelongsToResolvedDoc(t, primaryDoc));
+              await Promise.all(sameDocBranches.map(({ t, bIdx }, sweepPos) => {
+                const bRole = rolesList[bIdx] || rolesList[rolesList.length - 1] || roleKey || "retrieval";
+                if (!THEATRE_CURSORS[bRole]) return Promise.resolve(null);
+                return extractAndSweepTarget({
                   agentKey: bRole,
                   target: t,
                   tone: roleToTone(bRole),
                   actionText: `Nhánh #${bIdx + 1} • Trang ${t.page}${roundLabel}`,
                   tagText: `${THEATRE_CURSORS[bRole].short} • Trang ${t.page}`,
                   keepPrevious: true,
-                  autoScroll: bIdx === 0 && shouldCameraFollow(bRole, true),
+                  autoScroll: sweepPos === 0 && shouldCameraFollow(bRole, true),
                   waitForScroll: false,
-                  arcSide: bIdx % 2 === 0 ? 1 : -1,
+                  arcSide: sweepPos % 2 === 0 ? 1 : -1,
                   clusterKey: `trace_${idxCopy}_${bIdx}_p${t.page}`,
+                  navToken,
+                  allowDocSwitch: false,
                 });
-              });
+              }));
               return;
             }
 
@@ -7501,73 +8152,113 @@
               const rej = Number(ph.stats?.reject_count ?? sb.rejectCount ?? 0);
               const gap = Number(ph.stats?.gap_count ?? 0);
               const gapNote = gap > 0 ? ` • ↺ Yêu cầu truy hồi bổ sung (${gap} khoảng trống)` : "";
-              setStageRibbon(3, `Agent 4 • Fact-Checker thẩm định NLI${roundLabel}: ✓ ${sup} / ✕ ${rej}${gapNote}`);
-              const verSet = new Set((ph.verifiedEvidenceIds || []).map(String));
-              const rejSet = new Set((ph.rejectedEvidenceIds || []).map(String));
-              const hasExplicitIds = verSet.size > 0 || rejSet.size > 0;
-              let markedAny = false;
-              state.renderedClusters.forEach((rec, ck) => {
-                if (hasExplicitIds) {
-                  const idHitRej = (rec.evidenceId && rejSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && rejSet.has(String(rec.sourceUnitId)));
-                  const idHitVer = (rec.evidenceId && verSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && verSet.has(String(rec.sourceUnitId)));
-                  if (idHitRej) {
-                    markClusterState(ck, "rejected", "fact_checker", `✕ NLI Bác bỏ${roundLabel}`);
-                    markedAny = true;
-                  } else if (idHitVer) {
-                    markClusterState(ck, "verified", "fact_checker", `✓ NLI Xác minh${roundLabel}`);
-                    markedAny = true;
-                  }
-                } else if (sup > 0 && rej === 0) {
-                  markClusterState(ck, "verified", "fact_checker", `✓ NLI (${sup}) / ✕ (${rej})${roundLabel}`);
-                  markedAny = true;
-                } else if (rej > 0 && sup === 0) {
-                  markClusterState(ck, "rejected", "fact_checker", `✕ NLI Bác bỏ (${rej})${roundLabel}`);
-                  markedAny = true;
-                }
+              setStageRibbon(roleToTheatreStageIdx("fact_checker"), `Agent 4 • Fact-Checker thẩm định NLI${roundLabel}: ✓ ${sup} / ✕ ${rej}${gapNote}`);
+              const targeted = resolveTargetedVerdictsFromEvent({
+                verified_evidence_ids: ph.verifiedEvidenceIds,
+                verified_unit_ids: ph.verifiedUnitIds,
+                rejected_evidence_ids: ph.rejectedEvidenceIds,
+                rejected_unit_ids: ph.rejectedUnitIds,
+                claim_verifications: ph.claimVerifications,
+                evidence_refs: phTargets,
               });
+              let markedAny = false;
+              if (targeted.hasExplicitIds) {
+                state.renderedClusters.forEach((rec, ck) => {
+                  const perClaimHit = (rec.evidenceId && targeted.perClaimMap.get(String(rec.evidenceId)))
+                    || (rec.sourceUnitId && targeted.perClaimMap.get(String(rec.sourceUnitId)))
+                    || null;
+                  if (perClaimHit && (perClaimHit.verificationState === "rejected" || perClaimHit.verificationState === "verified")) {
+                    const noteStr = perClaimHit.rationale
+                      ? `${perClaimHit.claimIds?.[0] ? `${perClaimHit.claimIds[0]}: ` : ""}${perClaimHit.rationale}`
+                      : (perClaimHit.verificationState === "rejected" ? `✕ NLI Bác bỏ${roundLabel}` : `✓ NLI Xác minh${roundLabel}`);
+                    markClusterState(ck, perClaimHit.verificationState, "fact_checker", noteStr);
+                    markedAny = true;
+                  } else {
+                    const idHitRej = (rec.evidenceId && targeted.rejSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && targeted.rejSet.has(String(rec.sourceUnitId)));
+                    const idHitVer = (rec.evidenceId && targeted.verSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && targeted.verSet.has(String(rec.sourceUnitId)));
+                    if (idHitRej) {
+                      markClusterState(ck, "rejected", "fact_checker", `✕ NLI Bác bỏ${roundLabel}`);
+                      markedAny = true;
+                    } else if (idHitVer) {
+                      markClusterState(ck, "verified", "fact_checker", `✓ NLI Xác minh${roundLabel}`);
+                      markedAny = true;
+                    }
+                  }
+                });
+              }
               if (!markedAny && phTargets[0]) {
-                const fcState = rej > 0 && sup === 0 ? "rejected" : (sup > 0 && rej === 0 ? "verified" : "retrieved");
+                const t0 = phTargets[0];
+                const t0EvId = t0.evidenceId ? String(t0.evidenceId) : "";
+                const t0UnitId = t0.sourceUnitId ? String(t0.sourceUnitId) : "";
+                const t0Claim = (t0EvId && targeted.perClaimMap.get(t0EvId)) || (t0UnitId && targeted.perClaimMap.get(t0UnitId)) || null;
+                const fcState = t0Claim?.verificationState
+                  || ((t0EvId && targeted.rejSet.has(t0EvId)) || (t0UnitId && targeted.rejSet.has(t0UnitId)) ? "rejected" : null)
+                  || ((t0EvId && targeted.verSet.has(t0EvId)) || (t0UnitId && targeted.verSet.has(t0UnitId)) ? "verified" : null)
+                  || (["verified", "rejected", "cited"].includes(t0.verificationState) ? t0.verificationState : "retrieved");
                 await extractAndSweepTarget({
                   agentKey: "fact_checker",
-                  target: { ...phTargets[0], verificationState: fcState },
-                  tone: fcState === "rejected" ? "amber" : "green",
-                  actionText: `Thẩm định NLI (Trang ${phTargets[0].page})${roundLabel}`,
-                  tagText: `A4 • Trang ${phTargets[0].page}`,
+                  target: { ...t0, verificationState: fcState },
+                  tone: fcState === "rejected" ? "amber" : (fcState === "verified" ? "green" : "teal"),
+                  actionText: `Thẩm định NLI (Trang ${t0.page})${roundLabel}`,
+                  tagText: `A4 • Trang ${t0.page}`,
                   keepPrevious: true,
                   autoScroll: shouldCameraFollow("fact_checker", true),
                   waitForScroll: false,
                   arcSide: -1,
                   clusterKey: `trace_fc_${idxCopy}`,
                 });
+              } else if (!markedAny && ph.locationRef && ph.locationRef.page) {
+                await openLocationWithoutHighlight({
+                  docId: ph.locationRef.document_id || null,
+                  docName: ph.locationRef.doc_name || null,
+                  page: ph.locationRef.page,
+                  roleKey: "fact_checker",
+                  actionText: `A4 • Trang ${ph.locationRef.page}${roundLabel}`,
+                  autoScroll: true,
+                });
               }
               return;
             }
 
             const t0 = phTargets[0];
+            const safeRole = THEATRE_CURSORS[roleKey] ? roleKey : (roleKey === "supervisor" ? "supervisor" : "retrieval");
             if (!t0) {
-              if (state.pdfDoc) {
+              if (ph.locationRef && ph.locationRef.page && safeRole !== "supervisor") {
+                setStageRibbon(stageIdx, `${resolveTheatreRoleMeta(safeRole).label} đang mở Trang ${ph.locationRef.page}${roundLabel}...`);
+                await openLocationWithoutHighlight({
+                  docId: ph.locationRef.document_id || null,
+                  docName: ph.locationRef.doc_name || null,
+                  page: ph.locationRef.page,
+                  roleKey: safeRole,
+                  actionText: `${resolveTheatreRoleMeta(safeRole).short} • Trang ${ph.locationRef.page}${roundLabel}`,
+                  autoScroll: true,
+                });
+              } else if (safeRole === "supervisor") {
+                setStageRibbon(roleToTheatreStageIdx("supervisor"), `Supervisor Hub • Đang điều phối${roundLabel}...`);
+              } else if (state.pdfDoc) {
+                setStageRibbon(stageIdx, `${resolveTheatreRoleMeta(safeRole).label} đang định vị tài liệu${roundLabel}...`);
                 const p1Slot = state.pageSlots.get(1);
                 const w1 = p1Slot?.viewport?.width || 480;
-                moveTheatreCursor(THEATRE_CURSORS[roleKey] ? roleKey : "scout", 1, w1 * 0.25, 96, {
+                moveTheatreCursor(THEATRE_CURSORS[safeRole] ? safeRole : "scout", 1, w1 * 0.25, 96, {
                   actionText: `Định vị cấu trúc tài liệu${roundLabel}`,
                   durationMs: 420,
                 });
               }
               return;
             }
-            const safeRole = THEATRE_CURSORS[roleKey] ? roleKey : "retrieval";
-            setStageRibbon(stageIdx, `${THEATRE_CURSORS[safeRole].label} đang xử lý Trang ${t0.page}${roundLabel}...`);
+            const sweepRole = THEATRE_CURSORS[safeRole] ? safeRole : "retrieval";
+            setStageRibbon(stageIdx, `${THEATRE_CURSORS[sweepRole].label} đang xử lý Trang ${t0.page}${roundLabel}...`);
             await extractAndSweepTarget({
-              agentKey: safeRole,
+              agentKey: sweepRole,
               target: t0,
-              tone: roleToTone(safeRole),
-              actionText: `${THEATRE_CURSORS[safeRole].short} • Trang ${t0.page}${roundLabel}`,
-              tagText: `${THEATRE_CURSORS[safeRole].short} • Trang ${t0.page}`,
+              tone: roleToTone(sweepRole),
+              actionText: `${THEATRE_CURSORS[sweepRole].short} • Trang ${t0.page}${roundLabel}`,
+              tagText: `${THEATRE_CURSORS[sweepRole].short} • Trang ${t0.page}`,
               keepPrevious: true,
-              autoScroll: shouldCameraFollow(safeRole, true),
+              autoScroll: shouldCameraFollow(sweepRole, true),
               waitForScroll: false,
               arcSide: idxCopy % 2 === 0 ? 1 : -1,
-              clusterKey: `trace_${idxCopy}_${safeRole}_p${t0.page}`,
+              clusterKey: `trace_${idxCopy}_${sweepRole}_p${t0.page}`,
             });
           });
           offsetMs += (ph.role === "scout" ? 560 : 880);
@@ -7580,10 +8271,25 @@
       }
 
       // ===== LEGACY FALLBACK REPLAY (FOR HISTORICAL RUNS WITHOUT live_pdf_snapshot) =====
-      const secondaryEvidenceTargets = targets.filter(t => t !== primaryT && t.page !== primaryT?.page);
-      const readerTarget = distinctSecondT || secondaryEvidenceTargets[0] || primaryT;
+      const legacyPrimaryDoc = primaryT ? selectPrimaryEventDoc([primaryT], null) : null;
+      const sameDocPool = activePool.filter(t => targetBelongsToResolvedDoc(t, legacyPrimaryDoc));
+      const secondaryEvidenceTargets = sameDocPool.filter(t => t !== primaryT && t.page !== primaryT?.page);
+      const readerTarget = secondaryEvidenceTargets[0] || (distinctSecondT && targetBelongsToResolvedDoc(distinctSecondT, legacyPrimaryDoc) ? distinctSecondT : primaryT);
       const thirdPageTarget = secondaryEvidenceTargets.find(t => t.page !== readerTarget?.page) || null;
       const readerRunsOnSeparatePage = Boolean(readerTarget && primaryT && readerTarget.page !== primaryT.page);
+      const legacyPhaseNav = beginNavigationToken();
+      let legacyDocPromise = null;
+      const ensureLegacyPrimaryDoc = () => {
+        if (!legacyPrimaryDoc) return Promise.resolve(true);
+        if (!legacyDocPromise) {
+          legacyDocPromise = ensureTheatreDocMounted(legacyPrimaryDoc.canonicalId, {
+            gen,
+            navToken: legacyPhaseNav,
+            docName: legacyPrimaryDoc.displayName,
+          });
+        }
+        return legacyDocPromise;
+      };
 
       if (state.pdfDoc) {
         const warmPages = new Set([1]);
@@ -7593,7 +8299,7 @@
         warmPages.forEach(p => ensureTheatrePageRendered(p, state.pdfJobId));
       }
 
-      setStageRibbon(0, `Các Agent đang hoạt động song song độc lập trên nhiều trang (bấm "Toàn cảnh" hoặc tên Agent để theo dõi)...`);
+      setStageRibbon(roleToTheatreStageIdx("scout"), `Agent 0 • Scout & các Agent đang hoạt động song song trên nhiều trang...`);
       if (state.pdfDoc) {
         const p1Slot = state.pageSlots.get(1);
         const w1 = p1Slot?.viewport?.width || 480;
@@ -7615,8 +8321,10 @@
 
       schedule(320, async () => {
         if (!primaryT) return;
+        const switched = await ensureLegacyPrimaryDoc();
+        if (!switched || !isNavigationTokenValid(legacyPhaseNav)) return;
         const kind = primaryT.isEquation ? "Equation OCR" : (primaryT.isFigure ? "Figure Vision" : "Bảng & Văn bản");
-        setStageRibbon(1, `Agent 1 • Retrieval (Tr.${primaryT.page})${readerRunsOnSeparatePage ? ` & Agent 2 • Reader (Tr.${readerTarget.page})` : ` & Agent 2 • Reader`} đang quét trích xuất song song...`);
+        setStageRibbon(roleToTheatreStageIdx("retrieval"), `Agent 1 • Retrieval (Tr.${primaryT.page})${readerRunsOnSeparatePage ? ` & Agent 2 • Reader (Tr.${readerTarget.page})` : ` & Agent 2 • Reader`} đang quét trích xuất song song...`);
         await extractAndSweepTarget({
           agentKey: "retrieval",
           coAgentKey: readerRunsOnSeparatePage ? null : "reader",
@@ -7632,11 +8340,15 @@
           waitForScroll: shouldCameraFollow("retrieval", true),
           arcSide: 1,
           clusterKey: "primary",
+          navToken: legacyPhaseNav,
+          allowDocSwitch: false,
         });
       });
 
       if (readerRunsOnSeparatePage) {
         schedule(460, async () => {
+          const switched = await ensureLegacyPrimaryDoc();
+          if (!switched || !isNavigationTokenValid(legacyPhaseNav)) return;
           const kind = readerTarget.isEquation ? "Equation OCR" : (readerTarget.isFigure ? "Figure Vision" : "Bảng & Bố cục");
           await extractAndSweepTarget({
             agentKey: "reader",
@@ -7649,6 +8361,8 @@
             waitForScroll: shouldCameraFollow("reader", false),
             arcSide: -1,
             clusterKey: "secondary",
+            navToken: legacyPhaseNav,
+            allowDocSwitch: false,
           });
         });
       }
@@ -7657,6 +8371,8 @@
         const sumTarget = thirdPageTarget || primaryT;
         if (!sumTarget) return;
         if (thirdPageTarget) {
+          const switched = await ensureLegacyPrimaryDoc();
+          if (!switched || !isNavigationTokenValid(legacyPhaseNav)) return;
           await extractAndSweepTarget({
             agentKey: "summarizer",
             target: thirdPageTarget,
@@ -7668,6 +8384,8 @@
             waitForScroll: false,
             arcSide: 1,
             clusterKey: "tertiary",
+            navToken: legacyPhaseNav,
+            allowDocSwitch: false,
           });
         } else {
           const rec = state.renderedClusters.get("primary");
@@ -7689,20 +8407,18 @@
         const handoffNote = sb.handoffCounts?.revise_rejected_claims > 0
           ? ` • ↺ Phản hồi chỉnh sửa ×${sb.handoffCounts.revise_rejected_claims}`
           : "";
-        setStageRibbon(3, `Agent 4 • Fact-Checker đang thẩm định NLI độc lập: ✓ SUPPORT (${sb.supportCount}) / ✕ REJECT (${sb.rejectCount})${handoffNote}`);
-        const positiveRun = isRunVerificationPositive(sb);
-        const negativeRun = sb.rejectCount > 0 && sb.supportCount === 0;
+        setStageRibbon(roleToTheatreStageIdx("fact_checker"), `Agent 4 • Fact-Checker đang thẩm định NLI độc lập: ✓ SUPPORT (${sb.supportCount}) / ✕ REJECT (${sb.rejectCount})${handoffNote}`);
         const applyTruthfulCluster = (ck, fallbackNote) => {
           const rec = state.renderedClusters.get(ck);
           if (!rec) return;
-          if (rec.verificationState === "rejected" || negativeRun) {
-            markClusterState(ck, "rejected", "fact_checker", `✕ NLI REJECT (${sb.rejectCount})`);
-          } else if (rec.verificationState === "verified" || positiveRun) {
+          if (rec.verificationState === "rejected") {
+            markClusterState(ck, "rejected", "fact_checker", `✕ NLI Bác bỏ`);
+          } else if (rec.verificationState === "verified") {
             markClusterState(ck, "verified", "fact_checker", fallbackNote);
           }
         };
         if (state.renderedClusters.has("primary")) {
-          applyTruthfulCluster("primary", `✓ NLI SUPPORT (${sb.supportCount}) • REJECT (${sb.rejectCount})`);
+          applyTruthfulCluster("primary", `✓ NLI Xác minh`);
         }
         if (state.renderedClusters.has("secondary")) {
           schedule(680, () => {
@@ -7717,11 +8433,13 @@
     }
 
     function roleToTheatreStageIdx(roleKey) {
-      if (roleKey === "scout" || roleKey === "retrieval" || roleKey === "supervisor") return 0;
-      if (roleKey === "reader") return 1;
-      if (roleKey === "summarizer") return 2;
-      if (roleKey === "fact_checker") return 3;
-      if (roleKey === "writer") return 4;
+      if (roleKey === "supervisor") return 0;
+      if (roleKey === "scout") return 1;
+      if (roleKey === "retrieval") return 2;
+      if (roleKey === "reader") return 3;
+      if (roleKey === "summarizer") return 4;
+      if (roleKey === "fact_checker") return 5;
+      if (roleKey === "writer") return 6;
       return 0;
     }
 
@@ -7758,11 +8476,13 @@
       if (gen !== state.choreoGen) return;
       if (els.waitingBanner) els.waitingBanner.style.display = "none";
       if (els.typewriterBody) els.typewriterBody.style.display = "block";
-      setStageRibbon(4, "Agent 5 • Writer đang biên soạn báo cáo chuẩn LaTeX đồng bộ với PDF...");
+      setStageRibbon(roleToTheatreStageIdx("writer"), "Agent 5 • Writer đang biên soạn báo cáo chuẩn LaTeX đồng bộ với PDF...");
 
       if (els.reportScroll) els.reportScroll.scrollTop = 0;
 
       let lastCiteKey = "";
+      let writerNavToken = null;
+      let writerNavDoc = null;
       state.typewriter = createDomTypewriter(els.typewriterBody, {
         charsPerSecond,
         getSpeed: () => state.speed,
@@ -7802,6 +8522,24 @@
             figureBox: figureBox || fallbackT?.figureBox || null,
           };
 
+          const citeResolved = resolveTheatreDocRef(exactTarget.docId, exactTarget.docName);
+          const sameAsWriterNav = Boolean(
+            writerNavToken &&
+            isNavigationTokenValid(writerNavToken) &&
+            (!citeResolved.hasRef || targetDocMatchesMounted(
+              citeResolved.canonicalId,
+              writerNavDoc?.canonicalId || state.mountedDocId,
+              writerNavDoc?.displayName || state.mountedDocName,
+              citeResolved.displayName
+            ))
+          );
+          if (!sameAsWriterNav) {
+            writerNavToken = beginNavigationToken();
+            writerNavDoc = citeResolved.hasRef
+              ? citeResolved
+              : resolveTheatreDocRef(state.mountedDocId, state.mountedDocName);
+          }
+
           extractAndSweepTarget({
             agentKey: "writer",
             target: exactTarget,
@@ -7813,6 +8551,7 @@
             waitForScroll: shouldCameraFollow("writer", true),
             arcSide: 1,
             clusterKey: `cite_${cKey}`,
+            navToken: writerNavToken,
           }).then((rec) => {
             if (!rec || gen !== state.choreoGen) return;
             if (truthfulState === "verified") {
@@ -7832,7 +8571,7 @@
         },
         onComplete: () => {
           hideAllTheatreCursors();
-          setStageRibbon(4, "Hoàn tất diễn hoạt đa tác tử độc lập & biên soạn báo cáo học thuật", true);
+          setStageRibbon(roleToTheatreStageIdx("writer"), "Hoàn tất diễn hoạt đa tác tử độc lập & biên soạn báo cáo học thuật", true);
         },
       });
       state.typewriter.start();
@@ -7846,7 +8585,7 @@
         ? ((performance.now() - state.liveRunStartedAt) / 1000).toFixed(1)
         : "0.0";
       const itemsHtml = state.liveFeedItems.slice(-10).reverse().map((it) => {
-        const meta = THEATRE_CURSORS[it.role] || { label: it.role, short: "HUB", color: "#0f766e" };
+        const meta = THEATRE_CURSORS[it.role] || (it.role === "supervisor" ? SUPERVISOR_HUB_META : { label: it.role, short: "HUB", color: "#0f766e" });
         const roundTag = it.roundIndex > 0 ? `<span class="theatre-live-round">Vòng ${it.roundIndex + 1}</span>` : "";
         const attTag = it.attemptLabel ? `<span class="theatre-live-attempt">${escapeHtml(it.attemptLabel)}</span>` : "";
         const pageTag = it.pages && it.pages.length
@@ -7935,7 +8674,7 @@
     async function ensureLivePdfMounted(runData, sessionMeta) {
       if (!runData) return false;
       const runId = runData.id || "__live__";
-      if (state.livePdfDocForRunId === runId && state.pdfDoc) return true;
+      if (state.livePdfDocForRunId === runId && isMountedPdfReady()) return true;
       if (state.livePdfPromise) return state.livePdfPromise;
 
       const gen = state.choreoGen;
@@ -7944,8 +8683,8 @@
           const pdfInfo = await loadPdfForRun(runData, sessionMeta || state.sessionMeta);
           if (gen !== state.choreoGen) return false;
           if (pdfInfo && pdfInfo.pdfDoc) {
-            await mountTheatrePdf(pdfInfo.pdfDoc, pdfInfo.docName || "Tài liệu PDF gốc", { docId: pdfInfo.docId || null });
-            if (gen !== state.choreoGen) return false;
+            const mountedOk = await mountTheatrePdf(pdfInfo.pdfDoc, pdfInfo.docName || "Tài liệu PDF gốc", { docId: pdfInfo.docId || null });
+            if (gen !== state.choreoGen || (!mountedOk && !isMountedPdfReady())) return false;
             state.livePdfDocForRunId = runId;
             return true;
           }
@@ -7966,6 +8705,7 @@
       state.pendingLiveRun = runStub;
       state.liveLastStep = -1;
       state.liveAppliedSteps.clear();
+      state.liveVisualAppliedSteps.clear();
       state.liveTaskStates.clear();
       state.ingestedEventsById.clear();
       state.ingestedClaimVerifications = [];
@@ -8013,8 +8753,8 @@
 
       clearExtractionFrames();
       hideAllTheatreCursors();
-      setStageRibbon(0, "Supervisor: Đang phân tích câu hỏi & lập kế hoạch điều phối...");
-      renderLiveFeedBanner("Supervisor: Đang phân tích câu hỏi & lập kế hoạch điều phối...", null);
+      setStageRibbon(roleToTheatreStageIdx("supervisor"), "Supervisor Hub • Đang điều phối & lập kế hoạch...");
+      renderLiveFeedBanner("Supervisor Hub • Đang điều phối & lập kế hoạch...", null);
 
       // Lazy-load Theatre PDF ONLY when Theatre tab is actually visible!
       if (!state.isVisible) {
@@ -8032,7 +8772,8 @@
     function resolveReducedTheatreHeadline(ms, lp, options = {}) {
       const acceptedEv = ms?.latestAcceptedEvent || null;
       const nextR = ms?.activeRoles?.[0] || acceptedEv?.role || "supervisor";
-      const safeNext = THEATRE_CURSORS[nextR] ? nextR : "supervisor";
+      const safeNext = (THEATRE_CURSORS[nextR] || nextR === "supervisor") ? nextR : "supervisor";
+      const roleMeta = resolveTheatreRoleMeta(safeNext);
       const roundIdx = Number(lp?.round_index ?? acceptedEv?.round_index ?? 0);
       const roundLabel = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
       const curPages = Array.isArray(lp?.pages) && lp.pages.length
@@ -8045,15 +8786,18 @@
         return resolveWaitingRetryHeadline(ms) || "Đang chờ thử lại tác vụ...";
       }
       if (ms?.activeSource === "predicted" && ms.activeRoles.length > 0) {
-        return `Dự kiến bước tiếp theo: ${THEATRE_CURSORS[safeNext].label}${roundLabel}...`;
+        return `Dự kiến bước tiếp theo: ${roleMeta.label}${roundLabel}...`;
       }
       if (ms?.runningTasks?.length > 1) {
-        return `Đang chạy song song ${ms.activeRoles.map(r => THEATRE_CURSORS[r]?.short || r).join(" + ")}${roundLabel}...`;
+        return `Đang chạy song song ${ms.activeRoles.map(r => resolveTheatreRoleMeta(r).short).join(" + ")}${roundLabel}...`;
       }
       if (ms?.activeRoles?.length > 0) {
-        return `${THEATRE_CURSORS[safeNext].label} đang xử lý trực tiếp${curPages[0] ? ` trên Trang ${curPages[0]}` : ""}${roundLabel}...`;
+        if (safeNext === "supervisor") {
+          return `Supervisor Hub • Đang điều phối${roundLabel}...`;
+        }
+        return `${roleMeta.label} đang xử lý trực tiếp${curPages[0] ? ` trên Trang ${curPages[0]}` : ""}${roundLabel}...`;
       }
-      return resolveAcceptedEventHeadline(ms, "Đang điều phối tác vụ...");
+      return resolveAcceptedEventHeadline(ms, "Supervisor Hub • Đang điều phối...");
     }
 
     function selectPrimaryEventDoc(targets = [], ev = null) {
@@ -8065,7 +8809,7 @@
         const resolved = resolveTheatreDocRef(tId, tName);
         if (resolved.hasRef) return resolved;
       }
-      const evResolved = resolveTheatreDocRef(ev?.document_id || null, ev?.document_name || null);
+      const evResolved = resolveTheatreDocRef(ev?.document_id || null, ev?.document_name || ev?.doc_name || null);
       return evResolved.hasRef ? evResolved : null;
     }
 
@@ -8075,16 +8819,14 @@
       const tName = target?.docName || target?.doc_name || target?.document_name || null;
       const tRes = resolveTheatreDocRef(tId, tName);
       if (!tRes.hasRef) return true;
-      return targetDocMatchesMounted(tRes.queryRef, primaryDoc.canonicalId, primaryDoc.displayName, tRes.displayName);
+      return targetDocMatchesMounted(tRes.canonicalId, primaryDoc.canonicalId, primaryDoc.displayName, tRes.displayName);
     }
 
     async function applyLiveStepEvent(ev, lp) {
       const stepKey = String(ev.event_id);
-      if (state.liveAppliedSteps.has(stepKey)) return;
-      state.liveAppliedSteps.add(stepKey);
-      if (Number.isInteger(ev.step)) {
-        state.liveLastStep = Math.max(state.liveLastStep, Number(ev.step));
-      }
+      const feedAlreadyApplied = state.liveAppliedSteps.has(stepKey);
+      const visualAlreadyApplied = state.liveVisualAppliedSteps.has(stepKey);
+      if (feedAlreadyApplied && visualAlreadyApplied) return;
 
       const pres = deriveMotionEventPresentation(ev);
       const safeRole = THEATRE_CURSORS[ev.role] ? ev.role : (ev.role === "supervisor" ? "supervisor" : "retrieval");
@@ -8099,84 +8841,92 @@
       const rawTargets = nonHeaderTargets.length > 0 ? nonHeaderTargets : rawTargetsAll;
       const pages = Array.isArray(ev.pages) && ev.pages.length ? ev.pages : rawTargets.map(t => t.page);
       const stats = ev.stats || lp?.stats || null;
-
-      let transitionAccepted = true;
-      if (ev.task_id && pres.isTaskLifecycle) {
-        const tKey = taskStateKey(ev);
-        const transitionTarget = resolveTaskTransitionTarget(ev);
-        const prevTaskState = transitionTarget ? state.liveTaskStates.get(tKey) : null;
-        transitionAccepted = transitionTarget
-          ? canTransitionTaskState(prevTaskState, transitionTarget.attempt, transitionTarget.status)
-          : true;
-        if (transitionTarget && transitionAccepted) {
-          state.liveTaskStates.set(tKey, { attempt: transitionTarget.attempt, status: transitionTarget.status });
-        }
-      } else if (RUN_LIFECYCLE_TYPES.has(ev.event_type) && ev.event_type !== "run_started") {
-        state.liveTaskStates.clear();
-      }
-
-      if ((ev.event_type === "task_started" || ev.event_type === "task_retried") && ev.task_id && transitionAccepted) {
-        const queuedKey = taskRowKey(ev, 0);
-        state.liveFeedItems = state.liveFeedItems.filter(it => !(it.rowKey === queuedKey && it.phase === "queued"));
-      }
-
-      const feedEntry = {
-        rowKey: pres.rowKey,
-        eventId: ev.event_id,
-        sequence: ev.sequence,
-        taskId: ev.task_id || null,
-        attempt: pres.attempt,
-        attemptLabel: pres.attemptLabel,
-        statusLabel: pres.statusLabel,
-        phase: pres.phase,
-        eventType: ev.event_type,
-        step: ev.step ?? null,
-        role: safeRole,
-        roundIndex: roundIdx,
-        pages,
-        durationSec: ev.duration_sec || 0,
-        detail: pres.detailText,
-        willRetry: Boolean(ev.will_retry),
-      };
-      let feedUpdated = false;
-      const existingIdx = state.liveFeedItems.findIndex(it => it.rowKey === pres.rowKey);
-      if (existingIdx >= 0) {
-        if (!pres.isTaskLifecycle || canAdvanceTaskRowPhase(state.liveFeedItems[existingIdx].phase, pres.phase)) {
-          state.liveFeedItems[existingIdx] = feedEntry;
-          feedUpdated = true;
-        }
-      } else if (
-        !pres.isTaskLifecycle ||
-        !ev.task_id ||
-        transitionAccepted ||
-        (TERMINAL_TASK_PHASES.has(pres.phase) && pres.attempt >= 1)
-      ) {
-        state.liveFeedItems.push(feedEntry);
-        feedUpdated = true;
-      }
-
       const ms = state.liveMotionState;
-      if (pres.isTaskLifecycle && ev.task_id && !transitionAccepted) {
-        if (feedUpdated) {
-          const reducedHeadline = ms ? resolveReducedTheatreHeadline(ms, lp) : state.lastBannerHeadline;
-          renderLiveFeedBanner(reducedHeadline, lp?.stats || null);
-        }
-        return;
-      }
-
       const activeRoles = ms?.activeRoles || [];
       const activeSrc = ms?.activeSource || "idle";
       const primaryRole = activeRoles[0] || ms?.latestAcceptedEvent?.role || safeRole;
-      const safePrimary = THEATRE_CURSORS[primaryRole] ? primaryRole : safeRole;
-      const liveHeadline = ms ? resolveReducedTheatreHeadline(ms, lp) : pres.detailText;
+      const safePrimary = (THEATRE_CURSORS[primaryRole] || primaryRole === "supervisor") ? primaryRole : safeRole;
 
-      setStageRibbon(roleToTheatreStageIdx(safePrimary), liveHeadline, pres.isRunLifecycle && pres.phase !== "running");
-      renderLiveFeedBanner(liveHeadline, stats);
-      if (rawTargets.length > 0) {
-        populatePdfDocSelect(state.selectedRun, state.sessionMeta, rawTargets);
+      if (!feedAlreadyApplied) {
+        state.liveAppliedSteps.add(stepKey);
+        if (Number.isInteger(ev.step)) {
+          state.liveLastStep = Math.max(state.liveLastStep, Number(ev.step));
+        }
+
+        let transitionAccepted = true;
+        if (ev.task_id && pres.isTaskLifecycle) {
+          const tKey = taskStateKey(ev);
+          const transitionTarget = resolveTaskTransitionTarget(ev);
+          const prevTaskState = transitionTarget ? state.liveTaskStates.get(tKey) : null;
+          transitionAccepted = transitionTarget
+            ? canTransitionTaskState(prevTaskState, transitionTarget.attempt, transitionTarget.status)
+            : true;
+          if (transitionTarget && transitionAccepted) {
+            state.liveTaskStates.set(tKey, { attempt: transitionTarget.attempt, status: transitionTarget.status });
+          }
+        } else if (RUN_LIFECYCLE_TYPES.has(ev.event_type) && ev.event_type !== "run_started") {
+          state.liveTaskStates.clear();
+        }
+
+        if ((ev.event_type === "task_started" || ev.event_type === "task_retried") && ev.task_id && transitionAccepted) {
+          const queuedKey = taskRowKey(ev, 0);
+          state.liveFeedItems = state.liveFeedItems.filter(it => !(it.rowKey === queuedKey && it.phase === "queued"));
+        }
+
+        const feedEntry = {
+          rowKey: pres.rowKey,
+          eventId: ev.event_id,
+          sequence: ev.sequence,
+          taskId: ev.task_id || null,
+          attempt: pres.attempt,
+          attemptLabel: pres.attemptLabel,
+          statusLabel: pres.statusLabel,
+          phase: pres.phase,
+          eventType: ev.event_type,
+          step: ev.step ?? null,
+          role: safeRole,
+          roundIndex: roundIdx,
+          pages,
+          durationSec: ev.duration_sec || 0,
+          detail: pres.detailText,
+          willRetry: Boolean(ev.will_retry),
+        };
+        let feedUpdated = false;
+        const existingIdx = state.liveFeedItems.findIndex(it => it.rowKey === pres.rowKey);
+        if (existingIdx >= 0) {
+          if (!pres.isTaskLifecycle || canAdvanceTaskRowPhase(state.liveFeedItems[existingIdx].phase, pres.phase)) {
+            state.liveFeedItems[existingIdx] = feedEntry;
+            feedUpdated = true;
+          }
+        } else if (
+          !pres.isTaskLifecycle ||
+          !ev.task_id ||
+          transitionAccepted ||
+          (TERMINAL_TASK_PHASES.has(pres.phase) && pres.attempt >= 1)
+        ) {
+          state.liveFeedItems.push(feedEntry);
+          feedUpdated = true;
+        }
+
+        if (pres.isTaskLifecycle && ev.task_id && !transitionAccepted) {
+          state.liveVisualAppliedSteps.add(stepKey);
+          if (feedUpdated) {
+            const reducedHeadline = ms ? resolveReducedTheatreHeadline(ms, lp) : state.lastBannerHeadline;
+            renderLiveFeedBanner(reducedHeadline, lp?.stats || null);
+          }
+          return;
+        }
+
+        const liveHeadline = ms ? resolveReducedTheatreHeadline(ms, lp) : pres.detailText;
+        setStageRibbon(roleToTheatreStageIdx(safePrimary), liveHeadline, pres.isRunLifecycle && pres.phase !== "running");
+        renderLiveFeedBanner(liveHeadline, stats);
+        if (rawTargets.length > 0) {
+          populatePdfDocSelect(state.selectedRun, state.sessionMeta, rawTargets);
+        }
       }
 
-      if (!state.pdfDoc || !state.isVisible) return;
+      if (visualAlreadyApplied || (!state.pdfDoc && !state.pendingPdfMount) || !state.isVisible) return;
+      state.liveVisualAppliedSteps.add(stepKey);
 
       const fcHasOwnVerdict = hasOwnFactCheckerVerdictPayload(ev);
       const fcShouldUpdate = ev.role === "fact_checker" && !pres.isRunLifecycle && (
@@ -8193,85 +8943,96 @@
         const ownStats = ev.stats && typeof ev.stats === "object" ? ev.stats : null;
         const sup = Number(ownStats?.support_count || 0);
         const rej = Number(ownStats?.reject_count || 0);
+        const targeted = resolveTargetedVerdictsFromEvent(ev);
         if (fcHasOwnVerdict) {
-          const claimVers = Array.isArray(ev.claim_verifications) ? ev.claim_verifications : [];
-          const perClaimMap = resolveEvidenceVerdictMapFromClaims(claimVers);
-          const verSet = new Set((Array.isArray(ev.verified_evidence_ids) ? ev.verified_evidence_ids : []).map(String));
-          const rejSet = new Set((Array.isArray(ev.rejected_evidence_ids) ? ev.rejected_evidence_ids : []).map(String));
-          const hasExplicitIds = perClaimMap.size > 0 || verSet.size > 0 || rejSet.size > 0;
-          state.renderedClusters.forEach((rec, ck) => {
-            const perClaimHit = (rec.evidenceId && perClaimMap.get(String(rec.evidenceId)))
-              || (rec.sourceUnitId && perClaimMap.get(String(rec.sourceUnitId)))
-              || null;
-            if (perClaimHit) {
-              const noteStr = perClaimHit.rationale
-                ? `${perClaimHit.claimIds?.[0] ? `${perClaimHit.claimIds[0]}: ` : ""}${perClaimHit.rationale}`
-                : (perClaimHit.verificationState === "rejected" ? `✕ NLI Bác bỏ${roundTag}` : `✓ NLI Xác minh${roundTag}`);
-              if (perClaimHit.verificationState === "rejected" || perClaimHit.verificationState === "verified") {
-                markClusterState(ck, perClaimHit.verificationState, "fact_checker", noteStr);
-                marked = true;
+          if (sup > 0 || rej > 0) {
+            setStageRibbon(
+              roleToTheatreStageIdx("fact_checker"),
+              `Agent 4 • Fact-Checker thẩm định NLI${roundTag}: ✓ ${sup}${rej > 0 ? ` / ✕ ${rej}` : ""}`,
+              false
+            );
+          }
+          if (targeted.hasExplicitIds) {
+            state.renderedClusters.forEach((rec, ck) => {
+              const perClaimHit = (rec.evidenceId && targeted.perClaimMap.get(String(rec.evidenceId)))
+                || (rec.sourceUnitId && targeted.perClaimMap.get(String(rec.sourceUnitId)))
+                || null;
+              if (perClaimHit) {
+                const noteStr = perClaimHit.rationale
+                  ? `${perClaimHit.claimIds?.[0] ? `${perClaimHit.claimIds[0]}: ` : ""}${perClaimHit.rationale}`
+                  : (perClaimHit.verificationState === "rejected" ? `✕ NLI Bác bỏ${roundTag}` : `✓ NLI Xác minh${roundTag}`);
+                if (perClaimHit.verificationState === "rejected" || perClaimHit.verificationState === "verified") {
+                  markClusterState(ck, perClaimHit.verificationState, "fact_checker", noteStr);
+                  marked = true;
+                }
+              } else {
+                const hitRej = (rec.evidenceId && targeted.rejSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && targeted.rejSet.has(String(rec.sourceUnitId)));
+                const hitVer = (rec.evidenceId && targeted.verSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && targeted.verSet.has(String(rec.sourceUnitId)));
+                if (hitRej) {
+                  markClusterState(ck, "rejected", "fact_checker", `✕ NLI Bác bỏ${roundTag}`);
+                  marked = true;
+                } else if (hitVer) {
+                  markClusterState(ck, "verified", "fact_checker", `✓ NLI Xác minh${roundTag}`);
+                  marked = true;
+                }
               }
-            } else if (hasExplicitIds) {
-              const hitRej = (rec.evidenceId && rejSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && rejSet.has(String(rec.sourceUnitId)));
-              const hitVer = (rec.evidenceId && verSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && verSet.has(String(rec.sourceUnitId)));
-              if (hitRej) {
-                markClusterState(ck, "rejected", "fact_checker", `✕ NLI Bác bỏ${roundTag}`);
-                marked = true;
-              } else if (hitVer) {
-                markClusterState(ck, "verified", "fact_checker", `✓ NLI Xác minh${roundTag}`);
-                marked = true;
-              }
-            } else if (sup > 0 && rej === 0) {
-              markClusterState(ck, "verified", "fact_checker", `✓ ${sup} / ✕ ${rej}${roundTag}`);
-              marked = true;
-            } else if (rej > 0 && sup === 0) {
-              markClusterState(ck, "rejected", "fact_checker", `✕ ${rej} bị bác bỏ${roundTag}`);
-              marked = true;
-            }
-          });
+            });
+          }
           if (marked) {
             didVisualNavigation = true;
           }
         }
         if (!marked && rawTargets[0]) {
           navToken = beginNavigationToken();
-          const fcState = rej > 0 && sup === 0 ? "rejected" : (sup > 0 && rej === 0 ? "verified" : "retrieved");
+          const t0 = rawTargets[0];
+          const t0EvId = t0.evidenceId ? String(t0.evidenceId) : "";
+          const t0UnitId = t0.sourceUnitId ? String(t0.sourceUnitId) : "";
+          const t0Claim = (t0EvId && targeted.perClaimMap.get(t0EvId)) || (t0UnitId && targeted.perClaimMap.get(t0UnitId)) || null;
+          const explicitT0State = t0Claim?.verificationState
+            || ((t0EvId && targeted.rejSet.has(t0EvId)) || (t0UnitId && targeted.rejSet.has(t0UnitId)) ? "rejected" : null)
+            || ((t0EvId && targeted.verSet.has(t0EvId)) || (t0UnitId && targeted.verSet.has(t0UnitId)) ? "verified" : null)
+            || (["verified", "rejected", "cited"].includes(t0.verificationState) ? t0.verificationState : null);
+          const fcState = explicitT0State || "retrieved";
           const fcRec = await extractAndSweepTarget({
             agentKey: "fact_checker",
-            target: { ...rawTargets[0], verificationState: fcState },
-            tone: fcState === "rejected" ? "amber" : "green",
-            actionText: `Thẩm định NLI (Tr.${rawTargets[0].page})${roundTag}`,
-            tagText: `A4 • Tr.${rawTargets[0].page}`,
+            target: { ...t0, verificationState: fcState },
+            tone: fcState === "rejected" ? "amber" : (fcState === "verified" ? "green" : "teal"),
+            actionText: `Thẩm định NLI (Tr.${t0.page})${roundTag}`,
+            tagText: `A4 • Tr.${t0.page}`,
             keepPrevious: true,
             autoScroll: shouldCameraFollow("fact_checker", true),
             waitForScroll: false,
             arcSide: -1,
-            clusterKey: `live_fc_${ev.step || ev.sequence}_p${rawTargets[0].page}`,
+            clusterKey: `live_fc_${ev.step || ev.sequence}_p${t0.page}`,
             navToken,
           });
           if (!isNavigationTokenValid(navToken)) return;
           if (fcRec) {
             didVisualNavigation = true;
-            navigatedPage = rawTargets[0].page;
+            navigatedPage = t0.page;
           }
         }
       } else if (!pres.isRunLifecycle && Array.isArray(ev.dispatched_tasks) && ev.dispatched_tasks.length > 1 && rawTargets.length > 0) {
         navToken = beginNavigationToken();
         const primaryDoc = selectPrimaryEventDoc(rawTargets, ev);
         if (primaryDoc) {
-          const switched = await ensureTheatreDocMounted(primaryDoc.queryRef, {
+          const switched = await ensureTheatreDocMounted(primaryDoc.canonicalId, {
             gen: navToken.choreoGen,
             navToken,
             docName: primaryDoc.displayName,
           });
-          if (!switched || !isNavigationTokenValid(navToken)) return;
+          if (!switched) {
+            if (isNavigationTokenValid(navToken)) state.liveVisualAppliedSteps.delete(stepKey);
+            return;
+          }
+          if (!isNavigationTokenValid(navToken)) return;
         }
         const paired = rawTargets
           .slice(0, 3)
           .map((t, idx) => ({ t, idx }))
           .filter(({ t }) => targetBelongsToResolvedDoc(t, primaryDoc));
         await Promise.all(paired.map(({ t, idx }, sweepPos) => {
-          const rKey = ev.dispatched_tasks[idx]?.role || (idx === 0 ? "retrieval" : "reader");
+          const rKey = ev.dispatched_tasks[idx]?.role || safeRole;
           if (!THEATRE_CURSORS[rKey]) return Promise.resolve(null);
           return extractAndSweepTarget({
             agentKey: rKey,
@@ -8296,19 +9057,23 @@
         navToken = beginNavigationToken();
         const primaryDoc = selectPrimaryEventDoc(rawTargets, ev);
         if (primaryDoc) {
-          const switched = await ensureTheatreDocMounted(primaryDoc.queryRef, {
+          const switched = await ensureTheatreDocMounted(primaryDoc.canonicalId, {
             gen: navToken.choreoGen,
             navToken,
             docName: primaryDoc.displayName,
           });
-          if (!switched || !isNavigationTokenValid(navToken)) return;
+          if (!switched) {
+            if (isNavigationTokenValid(navToken)) state.liveVisualAppliedSteps.delete(stepKey);
+            return;
+          }
+          if (!isNavigationTokenValid(navToken)) return;
         }
         const sameDocTargets = rawTargets.filter(t => targetBelongsToResolvedDoc(t, primaryDoc));
         const picked = sameDocTargets.length > 0 ? [sameDocTargets[0]] : [];
         const secondPageT = sameDocTargets.find(t => t.page !== sameDocTargets[0].page);
         if (secondPageT) picked.push(secondPageT);
         await Promise.all(picked.map((t, idx) => {
-          const ag = idx === 0 ? safeRole : (safeRole === "retrieval" ? "reader" : safeRole);
+          const ag = safeRole;
           if (!THEATRE_CURSORS[ag]) return Promise.resolve(null);
           return extractAndSweepTarget({
             agentKey: ag,
@@ -8343,7 +9108,11 @@
           autoScroll: true,
           navToken,
         });
-        if (!opened || !isNavigationTokenValid(navToken)) return;
+        if (!opened) {
+          if (isNavigationTokenValid(navToken)) state.liveVisualAppliedSteps.delete(stepKey);
+          return;
+        }
+        if (!isNavigationTokenValid(navToken)) return;
         navigatedPage = ev.location_ref.page;
       }
 
@@ -8355,6 +9124,7 @@
         !ms.isTerminal &&
         ms.waitingRetryTasks.length === 0 &&
         activeRoles.length > 0 &&
+        Boolean(THEATRE_CURSORS[safePrimary]) &&
         activeSrc !== "predicted" &&
         activeSrc !== "idle" &&
         Boolean(nextPage);
@@ -8426,7 +9196,7 @@
         renderLiveFeedBanner(waitText, lp?.stats || null);
       } else {
         const liveStage = resolveLiveStageIndex(runData);
-        setStageRibbon(Math.min(4, liveStage.index), liveStage.text);
+        setStageRibbon(roleToTheatreStageIdx(liveStage.role || "supervisor"), liveStage.text);
         renderLiveFeedBanner(liveStage.text, null);
       }
       if (renderSeq !== state.renderTheatreSeq) return false;
@@ -8469,6 +9239,7 @@
         if (state.liveRunId !== runData.id) {
           state.ingestedEventsById.clear();
           state.liveAppliedSteps.clear();
+          state.liveVisualAppliedSteps.clear();
           state.liveTaskStates.clear();
           state.liveFeedItems = [];
           state.liveRunId = runData.id;
@@ -8501,11 +9272,16 @@
           }
           if (els.manuscriptMeta) {
             const docLabel = sb.documents?.[0] || "Tài liệu gốc";
+            const pubLabel = sb.publicationStatusLabel || formatPublicationStatus(sb.answerStatus);
+            const pubUp = String(sb.answerStatus || "").toUpperCase();
+            const pubTone = (pubUp.includes("INSUFFICIENT") || pubUp.includes("NOT_FOUND") || pubUp.includes("BLOCKED") || pubUp.includes("REFUSED")) ? "reject" : "support";
+            const citeLabel = sb.hasCitationAudit ? `Kiểm toán: ${sb.citationCount} nguồn` : `${sb.citationCount} nguồn trích dẫn`;
             els.manuscriptMeta.innerHTML = `
               <span class="ams-mini-pill">Tài liệu: ${escapeHtml(truncate(docLabel, 38))}</span>
               <span class="ams-mini-pill support">✓ SUPPORT (${sb.supportCount})</span>
               ${sb.rejectCount > 0 ? `<span class="ams-mini-pill reject">✕ REJECT (${sb.rejectCount})</span>` : ""}
-              <span class="ams-mini-pill highlight">${sb.citationCount} nguồn trích dẫn</span>
+              <span class="ams-mini-pill highlight">${escapeHtml(citeLabel)}</span>
+              ${pubLabel ? `<span class="ams-mini-pill ${pubTone}">Xuất bản: ${escapeHtml(pubLabel)}</span>` : ""}
               ${timelineIncomplete ? `<span class="ams-mini-pill">Timeline chưa nhận đủ sự kiện cuối</span>` : ""}
             `;
           }
@@ -8529,6 +9305,7 @@
         if (state.liveRunId !== runData.id) {
           state.ingestedEventsById.clear();
           state.liveAppliedSteps.clear();
+          state.liveVisualAppliedSteps.clear();
           state.liveTaskStates.clear();
           state.liveFeedItems = [];
           state.liveRunId = runData.id;
@@ -8684,9 +9461,12 @@
       state.livePdfDocForRunId = null;
       state.livePdfPromise = null;
       state.liveAppliedSteps.clear();
+      state.liveVisualAppliedSteps.clear();
       state.liveTaskStates.clear();
       state.ingestedEventsById.clear();
       state.ingestedClaimVerifications = [];
+      state.pdfMountSeq += 1;
+      state.pendingPdfMount = null;
       state.renderGenerationId += 1;
       state.liveFeedItems = [];
       state.liveMotionState = null;
@@ -8857,7 +9637,10 @@
           const switched = await loadPdfForRun(state.selectedRun, state.sessionMeta, chosenId);
           if (!isNavigationTokenValid(navToken)) return;
           if (switched && switched.pdfDoc) {
-            await mountTheatrePdf(switched.pdfDoc, switched.docName || chosenId, { docId: switched.docId || chosenId });
+            await mountTheatrePdf(switched.pdfDoc, switched.docName || chosenId, {
+              docId: switched.docId || chosenId,
+              navToken,
+            });
           }
         } catch (_) {}
       });
@@ -8884,7 +9667,11 @@
         isLiveStreaming: state.isLiveStreaming,
         mountedDocId: state.mountedDocId,
         mountedDocName: state.mountedDocName,
+        stageIdx: state.stageIdx,
+        stageText: state.stageText,
         bannerHeadline: state.lastBannerHeadline,
+        liveWaitingRole: state.liveWaitingRole,
+        agentPresence: Object.fromEntries(state.agentPresence.entries()),
         currentPage: state.currentPage,
         renderedPages: Array.from(state.pageSlots.values()).filter(s => s.rendered).map(s => s.pageNo),
         renderGenerationId: state.renderGenerationId,
@@ -9400,7 +10187,7 @@
       if (scrubberEl) scrubberEl.disabled = isLiveMode || !state.storyboard?.steps?.length;
     }
 
-    function renderEvidenceChips(targets, activePage = null, activeDocId = null) {
+    function renderEvidenceChips(targets, activePage = null, activeDocId = null, { alwaysIncludeDocName = false } = {}) {
       if (!chipsEl) return;
       const list = Array.isArray(targets) ? targets : [];
       const docNameById = new Map();
@@ -9443,7 +10230,8 @@
         return;
       }
       chipsEl.innerHTML = `<span class="ils-chips-label">Nguồn PDF:</span>` + uniquePages.map(item => {
-        const chipLabel = formatDocPageLabel(item.docName, item.docId, item.page, { includeDocName: isMultiDoc });
+        const includeName = isMultiDoc || (alwaysIncludeDocName && Boolean(item.docName || item.docId));
+        const chipLabel = formatDocPageLabel(item.docName, item.docId, item.page, { includeDocName: includeName });
         const isActiveChip = activePage === item.page && (!isMultiDoc || !normActiveDoc || item.docKey === normActiveDoc);
         const stCls = item.verificationState === "verified"
           ? " is-verified"
@@ -9564,8 +10352,17 @@
         } else if (sb.verificationStatus) {
           metrics.push({ text: sb.verificationStatus, tone: "amber" });
         }
-        if (sb.citationCount > 0) {
-          metrics.push({ text: `${sb.citationCount} trích dẫn`, tone: "blue" });
+        if (sb.hasCitationAudit || sb.citationCount > 0) {
+          metrics.push({
+            text: sb.hasCitationAudit ? `Kiểm toán: ${sb.citationCount} nguồn` : `${sb.citationCount} trích dẫn`,
+            tone: "blue",
+          });
+        }
+        if (sb.answerStatus) {
+          const pubLbl = sb.publicationStatusLabel || formatPublicationStatus(sb.answerStatus) || sb.answerStatus;
+          const pubUp = String(sb.answerStatus).toUpperCase();
+          const pubTone = (pubUp.includes("INSUFFICIENT") || pubUp.includes("NOT_FOUND") || pubUp.includes("BLOCKED") || pubUp.includes("REFUSED")) ? "amber" : "green";
+          metrics.push({ text: `Xuất bản: ${pubLbl}`, tone: pubTone });
         }
         if (timelineIncomplete) {
           metrics.push({ text: "Timeline chưa đủ sự kiện cuối", tone: "amber" });
@@ -9690,7 +10487,7 @@
 
       const liveStage = resolveLiveStageIndex(runData);
       const roleByIdx = ["supervisor", "retrieval", "reader", "summarizer", "fact_checker", "writer"];
-      const activeR = roleByIdx[Math.min(roleByIdx.length - 1, Math.max(0, liveStage.index))] || "supervisor";
+      const activeR = liveStage.role || roleByIdx[Math.min(roleByIdx.length - 1, Math.max(0, liveStage.index))] || "supervisor";
       for (let i = 0; i < STATION_ORDER.indexOf(activeR); i++) {
         state.completedRoles.add(STATION_ORDER[i]);
       }
@@ -9747,14 +10544,33 @@
 
       const metrics = [];
       if (step.pdfPage) {
-        const stepPageLbl = formatDocPageLabel(step.pdfDocName, step.pdfDocId, step.pdfPage, { includeDocName: (state.storyboard.documents || []).length > 1 });
+        const includeStepDoc = (state.storyboard.documents || []).length > 1
+          || (roleKey === "summarizer" && Boolean(step.pdfDocName || step.pdfDocId));
+        const stepPageLbl = formatDocPageLabel(step.pdfDocName, step.pdfDocId, step.pdfPage, { includeDocName: includeStepDoc });
         metrics.push({ text: stepPageLbl, tone: "blue" });
+      }
+      if (roleKey === "summarizer" && step.stepClaimsCount !== null && step.stepClaimsCount !== undefined) {
+        metrics.push({
+          text: `${step.stepClaimsCount} luận điểm • Vòng ${Number(step.roundIndex || 1)}`,
+          tone: "teal",
+        });
       }
       if (step.supportCount !== null && step.supportCount !== undefined) {
         metrics.push({
           text: `✓ ${step.supportCount}${step.rejectCount ? ` / ✕ ${step.rejectCount}` : ""}`,
           tone: step.rejectCount && !step.supportCount ? "amber" : "green",
         });
+      }
+      if (roleKey === "writer") {
+        if (step.hasCitationAudit || String(step.action || "").toLowerCase() === "citation_audit") {
+          metrics.push({ text: `Kiểm toán: ${Number(step.citationCount || 0)} nguồn`, tone: "blue" });
+        }
+        if (step.answerStatus) {
+          const pubLbl = step.publicationStatusLabel || formatPublicationStatus(step.answerStatus) || step.answerStatus;
+          const pubUp = String(step.answerStatus).toUpperCase();
+          const pubTone = (pubUp.includes("INSUFFICIENT") || pubUp.includes("NOT_FOUND") || pubUp.includes("BLOCKED") || pubUp.includes("REFUSED")) ? "amber" : "green";
+          metrics.push({ text: `Xuất bản: ${pubLbl}`, tone: pubTone });
+        }
       }
       if (step.parallelBranches > 1) {
         metrics.push({ text: `${step.parallelBranches} nhánh`, tone: "teal" });
@@ -9767,7 +10583,17 @@
         title: step.title || STATION_MAP.get(roleKey)?.idleDesc || "",
         metrics,
       });
-      renderEvidenceChips(state.storyboard.evidencePool || [], step.pdfPage || null, step.pdfDocId || null);
+      if (roleKey === "summarizer") {
+        const sumSources = Array.isArray(step.sourceChips) ? step.sourceChips : [];
+        renderEvidenceChips(
+          sumSources,
+          step.pdfPage || sumSources[0]?.page || null,
+          step.pdfDocId || sumSources[0]?.docId || null,
+          { alwaysIncludeDocName: true }
+        );
+      } else {
+        renderEvidenceChips(state.storyboard.evidencePool || [], step.pdfPage || null, step.pdfDocId || null);
+      }
       renderActivityTimeline(state.storyboard);
       syncActiveNodes([roleKey], { activitySource: step.activitySource || "actual" });
 

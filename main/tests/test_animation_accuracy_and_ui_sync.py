@@ -1780,6 +1780,12 @@ function makeEl(tag) {
     _text: '',
     _attrs: {},
     _classes: new Set(),
+    set className(v) {
+      el._classes = new Set(String(v || '').trim().split(/\s+/).filter(Boolean));
+    },
+    get className() {
+      return Array.from(el._classes).join(' ');
+    },
     classList: {
       add(...c) { c.forEach(x => el._classes.add(x)); },
       remove(...c) { c.forEach(x => el._classes.delete(x)); },
@@ -3136,4 +3142,1518 @@ const overlay = mod.createPdfAgentOverlay({
         assert c["clusterCount"] == 0
         assert c["hlDelta"] == 0 and c["ovDelta"] == 0
         assert c["sidecar"] is None
+
+
+# ---------------------------------------------------------------------------
+# 24. Duplicate-named PDFs match strictly by ID when both IDs are valid, and
+#     only fall back to document name when an ID is missing
+# ---------------------------------------------------------------------------
+def test_24_duplicate_doc_names_match_by_id_and_fallback_to_name():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const dupMeta = {
+  documents: [
+    { id: 'doc_a', title: 'Results' },
+    { id: 'doc_b', title: 'Results' },
+  ],
+};
+const partialMeta = {
+  documents: [
+    { id: 'doc_a', title: 'Results' },
+  ],
+};
+const distinctMeta = {
+  documents: [
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+  ],
+};
+
+function makeTheatre(nameMap) {
+  const loadCalls = [];
+  let hlCount = 0;
+  const theatre = mod.createAgentTheatre({
+    loadPdfForRun: async (_run, _meta, preferredDocId) => {
+      const raw = String(preferredDocId || 'doc_a');
+      loadCalls.push(raw);
+      const low = raw.toLowerCase();
+      const id = (low === 'doc_b' || low === 'paper b') ? 'doc_b' : 'doc_a';
+      return { pdfDoc: makeFakePdf(id, 10), docId: id, docName: nameMap[id] || 'Results' };
+    },
+    computeExactHighlightRects: () => {
+      hlCount += 1;
+      return {
+        ribbons: [{ left: 20, top: 40, width: 130, height: 14 }],
+        figureRect: null,
+        clusterBounds: { left: 20, top: 40, width: 130, height: 14 },
+      };
+    },
+  });
+  return { theatre, loadCalls, getHlCount: () => hlCount };
+}
+
+(async () => {
+  // 24a: Location-only event for doc_b page 5 when both doc_a and doc_b are named "Results"
+  const caseA = makeTheatre({ doc_a: 'Results', doc_b: 'Results' });
+  caseA.theatre.setVisible(true);
+  caseA.theatre.onLiveRunStart({ id: 'run_24a', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, dupMeta);
+  await new Promise(r => setTimeout(r, 25));
+  const initDocA = caseA.theatre.getDebugState().mountedDocId;
+  await caseA.theatre.onLiveRunUpdate({
+    id: 'run_24a',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      pages: [5],
+      motion_events: [
+        {
+          event_id: 'ev_24a_b5',
+          sequence: 2,
+          role: 'reader',
+          event_type: 'node_completed',
+          status: 'completed',
+          document_id: 'doc_b',
+          doc_name: 'Results',
+          page: 5,
+        },
+      ],
+    },
+  }, dupMeta);
+  const dbgA = caseA.theatre.getDebugState();
+
+  // 24b: Direct-evidence sweep for doc_b page 5 when both PDFs are named "Results"
+  const caseB = makeTheatre({ doc_a: 'Results', doc_b: 'Results' });
+  caseB.theatre.setVisible(true);
+  caseB.theatre.onLiveRunStart({ id: 'run_24b', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, dupMeta);
+  await new Promise(r => setTimeout(r, 25));
+  await caseB.theatre.onLiveRunUpdate({
+    id: 'run_24b',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      motion_events: [
+        {
+          event_id: 'ev_24b_b5',
+          sequence: 2,
+          role: 'retrieval',
+          event_type: 'node_completed',
+          status: 'completed',
+          evidence_refs: [
+            { evidence_id: 'eb5', document_id: 'doc_b', doc_name: 'Results', page: 5, quote: 'Doc B Results page 5.' },
+          ],
+        },
+      ],
+    },
+  }, dupMeta);
+  const dbgB = caseB.theatre.getDebugState();
+
+  // 24c: Single multi-doc event with both doc_a and doc_b named "Results" -> only primary doc_a is highlighted
+  const caseC = makeTheatre({ doc_a: 'Results', doc_b: 'Results' });
+  caseC.theatre.setVisible(true);
+  caseC.theatre.onLiveRunStart({ id: 'run_24c', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, dupMeta);
+  await new Promise(r => setTimeout(r, 25));
+  await caseC.theatre.onLiveRunUpdate({
+    id: 'run_24c',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      motion_events: [
+        {
+          event_id: 'ev_24c_multi',
+          sequence: 2,
+          role: 'retrieval',
+          event_type: 'node_completed',
+          status: 'completed',
+          dispatched_tasks: [
+            { role: 'retrieval', target_doc: 'doc_a' },
+            { role: 'reader', target_doc: 'doc_b' },
+          ],
+          evidence_refs: [
+            { evidence_id: 'ea2', document_id: 'doc_a', doc_name: 'Results', page: 2, quote: 'Doc A Results page 2.' },
+            { evidence_id: 'eb5', document_id: 'doc_b', doc_name: 'Results', page: 5, quote: 'Doc B Results page 5.' },
+          ],
+        },
+      ],
+    },
+  }, dupMeta);
+  const dbgC = caseC.theatre.getDebugState();
+
+  // 24d: Explicit doc_b ID missing from sessionMeta must NOT resolve to doc_a via shared name "Results"
+  const caseD = makeTheatre({ doc_a: 'Results', doc_b: 'Results' });
+  caseD.theatre.setVisible(true);
+  caseD.theatre.onLiveRunStart({ id: 'run_24d', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, partialMeta);
+  await new Promise(r => setTimeout(r, 25));
+  await caseD.theatre.onLiveRunUpdate({
+    id: 'run_24d',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      pages: [5],
+      motion_events: [
+        {
+          event_id: 'ev_24d_b5',
+          sequence: 2,
+          role: 'reader',
+          event_type: 'node_completed',
+          status: 'completed',
+          document_id: 'doc_b',
+          doc_name: 'Results',
+          page: 5,
+        },
+      ],
+    },
+  }, partialMeta);
+  const dbgD = caseD.theatre.getDebugState();
+
+  // 24e: Control — missing ID still falls back to doc_name
+  const caseE = makeTheatre({ doc_a: 'Paper A', doc_b: 'Paper B' });
+  caseE.theatre.setVisible(true);
+  caseE.theatre.onLiveRunStart({ id: 'run_24e', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, distinctMeta);
+  await new Promise(r => setTimeout(r, 25));
+  await caseE.theatre.onLiveRunUpdate({
+    id: 'run_24e',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      pages: [4],
+      motion_events: [
+        {
+          event_id: 'ev_24e_name',
+          sequence: 2,
+          role: 'reader',
+          event_type: 'node_completed',
+          status: 'completed',
+          doc_name: 'Paper B',
+          page: 4,
+        },
+      ],
+    },
+  }, distinctMeta);
+  const dbgE = caseE.theatre.getDebugState();
+
+  console.log(JSON.stringify({
+    res24a: {
+      initDoc: initDocA,
+      doc: dbgA.mountedDocId,
+      page: dbgA.currentPage,
+      renderedPages: dbgA.renderedPages,
+      loadCalls: caseA.loadCalls,
+      hlCount: caseA.getHlCount(),
+    },
+    res24b: {
+      doc: dbgB.mountedDocId,
+      page: dbgB.currentPage,
+      clusterDocs: Array.from(dbgB.renderedClusters.values()).map(c => c.docId),
+      clusterPages: Array.from(dbgB.renderedClusters.values()).map(c => c.pageNo),
+    },
+    res24c: {
+      doc: dbgC.mountedDocId,
+      page: dbgC.currentPage,
+      clusterDocs: Array.from(dbgC.renderedClusters.values()).map(c => c.docId),
+      clusterPages: Array.from(dbgC.renderedClusters.values()).map(c => c.pageNo),
+    },
+    res24d: {
+      doc: dbgD.mountedDocId,
+      page: dbgD.currentPage,
+      loadCalls: caseD.loadCalls,
+    },
+    res24e: {
+      doc: dbgE.mountedDocId,
+      page: dbgE.currentPage,
+    },
+  }));
+  process.exit(0);
+})();
+"""
+    )
+    a = data["res24a"]
+    assert a["initDoc"] == "doc_a"
+    assert a["doc"] == "doc_b" and a["page"] == 5
+    assert 5 in a["renderedPages"]
+    assert "doc_b" in a["loadCalls"]
+    assert a["hlCount"] == 0
+
+    b = data["res24b"]
+    assert b["doc"] == "doc_b" and b["page"] == 5
+    assert b["clusterDocs"] == ["doc_b"]
+    assert b["clusterPages"] == [5]
+
+    c = data["res24c"]
+    assert c["doc"] == "doc_a" and c["page"] == 2
+    assert c["clusterDocs"] == ["doc_a"]
+    assert c["clusterPages"] == [2]
+
+    d = data["res24d"]
+    assert d["doc"] == "doc_b" and d["page"] == 5
+    assert "doc_b" in d["loadCalls"]
+
+    e = data["res24e"]
+    assert e["doc"] == "doc_b" and e["page"] == 4
+
+
+# ---------------------------------------------------------------------------
+# 25. Page switch arriving while PDF B is still awaiting getPage(1) is never
+#     dropped, and switching back to already-mounted PDF A cancels B cleanly
+# ---------------------------------------------------------------------------
+def test_25_page_navigation_preserved_while_pdf_building_first_page():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = {
+  documents: [
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+  ],
+};
+
+function makeDeferred() {
+  let resolve;
+  const promise = new Promise(r => { resolve = r; });
+  return { promise, resolve };
+}
+
+function makeGatedPdf(docId, numPages, page1Gate) {
+  let page1Calls = 0;
+  return {
+    _docId: docId,
+    numPages,
+    getPage1Calls: () => page1Calls,
+    async getPage(pageNo) {
+      if (pageNo === 1) {
+        page1Calls += 1;
+        await page1Gate.promise;
+      }
+      return {
+        getViewport: ({ scale }) => ({ width: 480 * scale, height: 640 * scale, scale }),
+        render: () => ({ promise: Promise.resolve() }),
+        getTextContent: async () => ({ items: [] }),
+      };
+    },
+  };
+}
+
+function makeHighlightStub(counterObj) {
+  return () => {
+    counterObj.count += 1;
+    return {
+      ribbons: [{ left: 16, top: 32, width: 120, height: 14 }],
+      figureRect: null,
+      clusterBounds: { left: 16, top: 32, width: 120, height: 14 },
+    };
+  };
+}
+
+(async () => {
+  // --- 25a: Location-only event requesting B page 7 while B awaits getPage(1) ---
+  const gate25a = makeDeferred();
+  const pdfB25a = makeGatedPdf('doc_b', 10, gate25a);
+  const hl25a = { count: 0 };
+  const thA = mod.createAgentTheatre({
+    loadPdfForRun: async (_run, _meta, preferredDocId) => {
+      const id = preferredDocId || 'doc_a';
+      if (id === 'doc_b') return { pdfDoc: pdfB25a, docId: 'doc_b', docName: 'Paper B' };
+      return { pdfDoc: makeFakePdf('doc_a', 10), docId: 'doc_a', docName: 'Paper A' };
+    },
+    computeExactHighlightRects: makeHighlightStub(hl25a),
+  });
+  thA.setVisible(true);
+  thA.onLiveRunStart({ id: 'run_25a', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, meta);
+  await new Promise(r => setTimeout(r, 20));
+
+  const ev25a1 = {
+    event_id: 'ev_25a_b5',
+    sequence: 2,
+    role: 'reader',
+    event_type: 'node_completed',
+    status: 'completed',
+    document_id: 'doc_b',
+    page: 5,
+  };
+  const ev25a2 = {
+    event_id: 'ev_25a_b7',
+    sequence: 3,
+    role: 'reader',
+    event_type: 'node_completed',
+    status: 'completed',
+    document_id: 'doc_b',
+    page: 7,
+  };
+  const p25a1 = thA.onLiveRunUpdate({
+    id: 'run_25a',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [ev25a1] },
+  }, meta);
+  await new Promise(r => setTimeout(r, 15));
+  const mid25a = {
+    doc: thA.getDebugState().mountedDocId,
+    page: thA.getDebugState().currentPage,
+    page1Calls: pdfB25a.getPage1Calls(),
+  };
+
+  const p25a2 = thA.onLiveRunUpdate({
+    id: 'run_25a',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [ev25a1, ev25a2] },
+  }, meta);
+  await new Promise(r => setTimeout(r, 15));
+  gate25a.resolve();
+  await Promise.all([p25a1, p25a2]);
+  // Re-polling the same batch afterwards must remain cleanly on B page 7
+  await thA.onLiveRunUpdate({
+    id: 'run_25a',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [ev25a1, ev25a2] },
+  }, meta);
+  const dbg25a = thA.getDebugState();
+
+  // --- 25b: Direct-evidence event requesting B page 7 while B awaits getPage(1) ---
+  const gate25b = makeDeferred();
+  const pdfB25b = makeGatedPdf('doc_b', 10, gate25b);
+  const hl25b = { count: 0 };
+  const thB = mod.createAgentTheatre({
+    loadPdfForRun: async (_run, _meta, preferredDocId) => {
+      const id = preferredDocId || 'doc_a';
+      if (id === 'doc_b') return { pdfDoc: pdfB25b, docId: 'doc_b', docName: 'Paper B' };
+      return { pdfDoc: makeFakePdf('doc_a', 10), docId: 'doc_a', docName: 'Paper A' };
+    },
+    computeExactHighlightRects: makeHighlightStub(hl25b),
+  });
+  thB.setVisible(true);
+  thB.onLiveRunStart({ id: 'run_25b', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, meta);
+  await new Promise(r => setTimeout(r, 20));
+
+  const ev25b1 = {
+    event_id: 'ev_25b_b5',
+    sequence: 2,
+    role: 'retrieval',
+    event_type: 'node_completed',
+    status: 'completed',
+    evidence_refs: [{ evidence_id: 'eb5', document_id: 'doc_b', page: 5, quote: 'Page 5 quote' }],
+  };
+  const ev25b2 = {
+    event_id: 'ev_25b_b7',
+    sequence: 3,
+    role: 'retrieval',
+    event_type: 'node_completed',
+    status: 'completed',
+    evidence_refs: [{ evidence_id: 'eb7', document_id: 'doc_b', page: 7, quote: 'Page 7 quote' }],
+  };
+  const p25b1 = thB.onLiveRunUpdate({
+    id: 'run_25b',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [ev25b1] },
+  }, meta);
+  await new Promise(r => setTimeout(r, 15));
+  const p25b2 = thB.onLiveRunUpdate({
+    id: 'run_25b',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [ev25b1, ev25b2] },
+  }, meta);
+  await new Promise(r => setTimeout(r, 15));
+  gate25b.resolve();
+  await Promise.all([p25b1, p25b2]);
+  const dbg25b = thB.getDebugState();
+
+  // --- 25c: Switching back to already-mounted doc_a page 4 while doc_b awaits getPage(1) ---
+  const gate25c = makeDeferred();
+  const pdfB25c = makeGatedPdf('doc_b', 10, gate25c);
+  const thC = mod.createAgentTheatre({
+    loadPdfForRun: async (_run, _meta, preferredDocId) => {
+      const id = preferredDocId || 'doc_a';
+      if (id === 'doc_b') return { pdfDoc: pdfB25c, docId: 'doc_b', docName: 'Paper B' };
+      return { pdfDoc: makeFakePdf('doc_a', 10), docId: 'doc_a', docName: 'Paper A' };
+    },
+  });
+  thC.setVisible(true);
+  thC.onLiveRunStart({ id: 'run_25c', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, meta);
+  await new Promise(r => setTimeout(r, 20));
+
+  const ev25c1 = {
+    event_id: 'ev_25c_b5',
+    sequence: 2,
+    role: 'reader',
+    event_type: 'node_completed',
+    status: 'completed',
+    document_id: 'doc_b',
+    page: 5,
+  };
+  const ev25c2 = {
+    event_id: 'ev_25c_a4',
+    sequence: 3,
+    role: 'reader',
+    event_type: 'node_completed',
+    status: 'completed',
+    document_id: 'doc_a',
+    page: 4,
+  };
+  const p25c1 = thC.onLiveRunUpdate({
+    id: 'run_25c',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [ev25c1] },
+  }, meta);
+  await new Promise(r => setTimeout(r, 15));
+  await thC.onLiveRunUpdate({
+    id: 'run_25c',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [ev25c1, ev25c2] },
+  }, meta);
+  const beforeResolve25c = {
+    doc: thC.getDebugState().mountedDocId,
+    page: thC.getDebugState().currentPage,
+  };
+  gate25c.resolve();
+  await p25c1;
+  const afterResolve25c = {
+    doc: thC.getDebugState().mountedDocId,
+    page: thC.getDebugState().currentPage,
+  };
+
+  // --- 25d: Initial run PDF mount of doc_b awaiting getPage(1) + event asking for doc_b page 7 ---
+  const gate25d = makeDeferred();
+  const pdfB25d = makeGatedPdf('doc_b', 10, gate25d);
+  const thD = mod.createAgentTheatre({
+    loadPdfForRun: async () => ({ pdfDoc: pdfB25d, docId: 'doc_b', docName: 'Paper B' }),
+  });
+  thD.setVisible(true);
+  thD.onLiveRunStart({ id: 'run_25d', status: 'processing', document_ids: ['doc_b'] }, meta);
+  await new Promise(r => setTimeout(r, 15));
+  const p25d = thD.onLiveRunUpdate({
+    id: 'run_25d',
+    status: 'processing',
+    document_ids: ['doc_b'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      motion_events: [
+        {
+          event_id: 'ev_25d_b7',
+          sequence: 2,
+          role: 'reader',
+          event_type: 'node_completed',
+          status: 'completed',
+          document_id: 'doc_b',
+          page: 7,
+        },
+      ],
+    },
+  }, meta);
+  await new Promise(r => setTimeout(r, 15));
+  gate25d.resolve();
+  await p25d;
+  const dbg25d = thD.getDebugState();
+
+  console.log(JSON.stringify({
+    mid25a,
+    res25a: {
+      doc: dbg25a.mountedDocId,
+      page: dbg25a.currentPage,
+      renderedPages: dbg25a.renderedPages,
+      hlCount: hl25a.count,
+      page1Calls: pdfB25a.getPage1Calls(),
+    },
+    res25b: {
+      doc: dbg25b.mountedDocId,
+      page: dbg25b.currentPage,
+      clusterDocs: Array.from(dbg25b.renderedClusters.values()).map(c => c.docId),
+      clusterPages: Array.from(dbg25b.renderedClusters.values()).map(c => c.pageNo),
+    },
+    beforeResolve25c,
+    afterResolve25c,
+    res25d: {
+      doc: dbg25d.mountedDocId,
+      page: dbg25d.currentPage,
+      renderedPages: dbg25d.renderedPages,
+    },
+  }));
+  process.exit(0);
+})();
+"""
+    )
+    assert data["mid25a"]["doc"] == "doc_a"
+    assert data["mid25a"]["page1Calls"] == 1
+
+    a = data["res25a"]
+    assert a["doc"] == "doc_b" and a["page"] == 7
+    assert 7 in a["renderedPages"]
+    assert a["hlCount"] == 0
+    assert a["page1Calls"] == 1
+
+    b = data["res25b"]
+    assert b["doc"] == "doc_b" and b["page"] == 7
+    assert b["clusterDocs"] == ["doc_b"]
+    assert b["clusterPages"] == [7]
+
+    assert data["beforeResolve25c"] == {"doc": "doc_a", "page": 4}
+    assert data["afterResolve25c"] == {"doc": "doc_a", "page": 4}
+
+    d = data["res25d"]
+    assert d["doc"] == "doc_b" and d["page"] == 7
+    assert 7 in d["renderedPages"]
+
+
+# ---------------------------------------------------------------------------
+# 26. Parallel replay shares a single navigation token across same-PDF branches
+#     so ALL parallel highlights survive (both trace-driven & legacy replay)
+# ---------------------------------------------------------------------------
+def test_26_parallel_replay_preserves_all_same_pdf_highlights():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = {
+  documents: [
+    { id: 'doc_a', title: 'Results' },
+    { id: 'doc_b', title: 'Results' },
+  ],
+};
+
+function makeReplayTheatre() {
+  let hlCount = 0;
+  const theatre = mod.createAgentTheatre({
+    loadPdfForRun: async (_run, _meta, preferredDocId) => {
+      const id = preferredDocId || 'doc_a';
+      return { pdfDoc: makeFakePdf(id, 10), docId: id, docName: 'Results' };
+    },
+    computeExactHighlightRects: ({ pageNo }) => {
+      hlCount += 1;
+      return {
+        ribbons: [{ left: 20, top: 30 + pageNo * 10, width: 120, height: 14 }],
+        figureRect: null,
+        clusterBounds: { left: 20, top: 30 + pageNo * 10, width: 120, height: 14 },
+      };
+    },
+  });
+  return { theatre, getHlCount: () => hlCount };
+}
+
+(async () => {
+  // --- 26a: Trace-driven parallel phase with 2 branches on pages 2 and 3 of the SAME PDF ---
+  const caseA = makeReplayTheatre();
+  caseA.theatre.setVisible(true);
+  caseA.theatre.openRun({
+    id: 'run_26a_parallel',
+    status: 'completed',
+    document_ids: ['doc_a'],
+    reasoning_trace: [
+      {
+        agent: 'supervisor',
+        action: 'parallel_dispatch',
+        live_pdf_snapshot: {
+          role: 'supervisor',
+          active_roles: ['retrieval', 'reader'],
+          dispatched_tasks: [
+            { role: 'retrieval', target_doc: 'doc_a' },
+            { role: 'reader', target_doc: 'doc_a' },
+          ],
+          pages: [2, 3],
+          targets: [
+            { evidence_id: 'ea2', document_id: 'doc_a', doc_name: 'Results', page: 2, quote: 'Branch 1 finding on page 2.' },
+            { evidence_id: 'ea3', document_id: 'doc_a', doc_name: 'Results', page: 3, quote: 'Branch 2 finding on page 3.' },
+          ],
+        },
+      },
+    ],
+  }, meta);
+  await new Promise(r => setTimeout(r, 120));
+  const dbgA = caseA.theatre.getDebugState();
+
+  // --- 26b: Trace-driven parallel phase with 2 branches on DIFFERENT PDFs sharing title "Results" ---
+  const caseB = makeReplayTheatre();
+  caseB.theatre.setVisible(true);
+  caseB.theatre.openRun({
+    id: 'run_26b_multidoc',
+    status: 'completed',
+    document_ids: ['doc_a', 'doc_b'],
+    reasoning_trace: [
+      {
+        agent: 'supervisor',
+        action: 'parallel_dispatch',
+        live_pdf_snapshot: {
+          role: 'supervisor',
+          active_roles: ['retrieval', 'reader'],
+          dispatched_tasks: [
+            { role: 'retrieval', target_doc: 'doc_a' },
+            { role: 'reader', target_doc: 'doc_b' },
+          ],
+          pages: [2, 5],
+          targets: [
+            { evidence_id: 'ea2', document_id: 'doc_a', doc_name: 'Results', page: 2, quote: 'Doc A page 2.' },
+            { evidence_id: 'eb5', document_id: 'doc_b', doc_name: 'Results', page: 5, quote: 'Doc B page 5.' },
+          ],
+        },
+      },
+    ],
+  }, meta);
+  await new Promise(r => setTimeout(r, 120));
+  const dbgB = caseB.theatre.getDebugState();
+
+  // --- 26c: Legacy fallback replay (no live_pdf_snapshot) with overlapping page 2 & page 3 ---
+  const caseC = makeReplayTheatre();
+  caseC.theatre.setVisible(true);
+  caseC.theatre.openRun({
+    id: 'run_26c_legacy',
+    status: 'completed',
+    document_ids: ['doc_a'],
+    reasoning_trace: [],
+    evidence_spans: [
+      { id: 'ev_l2', document_id: 'doc_a', doc_name: 'Results', page_no: 2, quote: 'Legacy primary page 2.' },
+      { id: 'ev_l3', document_id: 'doc_a', doc_name: 'Results', page_no: 3, quote: 'Legacy secondary page 3.' },
+    ],
+  }, meta);
+  await new Promise(r => setTimeout(r, 1450));
+  const dbgC = caseC.theatre.getDebugState();
+
+  console.log(JSON.stringify({
+    res26a: {
+      doc: dbgA.mountedDocId,
+      clusterKeys: Array.from(dbgA.renderedClusters.keys()),
+      clusterDocs: Array.from(dbgA.renderedClusters.values()).map(c => c.docId),
+      clusterPages: Array.from(dbgA.renderedClusters.values()).map(c => c.pageNo).sort((a, b) => a - b),
+      hlCount: caseA.getHlCount(),
+    },
+    res26b: {
+      doc: dbgB.mountedDocId,
+      clusterDocs: Array.from(dbgB.renderedClusters.values()).map(c => c.docId),
+      clusterPages: Array.from(dbgB.renderedClusters.values()).map(c => c.pageNo).sort((a, b) => a - b),
+    },
+    res26c: {
+      doc: dbgC.mountedDocId,
+      clusterKeys: Array.from(dbgC.renderedClusters.keys()).sort(),
+      clusterPages: Array.from(dbgC.renderedClusters.values()).map(c => c.pageNo).sort((a, b) => a - b),
+    },
+  }));
+  process.exit(0);
+})();
+"""
+    )
+    a = data["res26a"]
+    assert a["doc"] == "doc_a"
+    assert a["clusterDocs"] == ["doc_a", "doc_a"]
+    assert a["clusterPages"] == [2, 3], f"Expected both page 2 and 3 highlighted in parallel replay: {a}"
+    assert a["hlCount"] == 2
+
+    b = data["res26b"]
+    assert b["doc"] == "doc_a"
+    assert b["clusterDocs"] == ["doc_a"]
+    assert b["clusterPages"] == [2]
+
+    c = data["res26c"]
+    assert c["doc"] == "doc_a"
+    assert "primary" in c["clusterKeys"] and "secondary" in c["clusterKeys"]
+    assert c["clusterPages"] == [2, 3]
+
+
+# ---------------------------------------------------------------------------
+# 27. Supervisor Hub banner on run_started-only (no TypeError) &
+#     Scout (A0) separated from Retrieval (A1) in Theatre stage pills
+# ---------------------------------------------------------------------------
+def test_27_supervisor_run_started_and_scout_stage_separation():
+    index_html = INDEX_HTML.read_text(encoding="utf-8")
+    pills_start = index_html.index('id="theatreStagePills"')
+    pills_block = index_html[pills_start:index_html.index("</div>", pills_start) + 6]
+    assert "Agent 0–1" not in pills_block and "Agent 0-1" not in pills_block
+    assert 'data-stage-role="supervisor"' in pills_block
+    assert 'data-stage-role="scout"' in pills_block and "Tìm nguồn" in pills_block
+    assert 'data-stage-role="retrieval"' in pills_block and "Truy hồi" in pills_block
+
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const pillSpecs = [
+  ['0', 'supervisor', 'Hub • Điều phối'],
+  ['1', 'scout', 'A0 • Tìm nguồn'],
+  ['2', 'retrieval', 'A1 • Truy hồi'],
+  ['3', 'reader', 'A2 • Đọc PDF'],
+  ['4', 'summarizer', 'A3 • Tổng hợp'],
+  ['5', 'fact_checker', 'A4 • Kiểm chứng'],
+  ['6', 'writer', 'A5 • Biên soạn'],
+];
+const pillsWrap = makeEl('div');
+const pillEls = pillSpecs.map(([idx, role, txt]) => {
+  const p = makeEl('span');
+  p.dataset.stageIdx = idx;
+  p.dataset.stageRole = role;
+  p.textContent = txt;
+  return p;
+});
+pillsWrap.querySelectorAll = (sel) => (sel === '.theatre-stage-pill' ? pillEls : []);
+domById.theatreStagePills = pillsWrap;
+
+const meta = { documents: [{ id: 'doc_a', title: 'Paper A' }] };
+const theatre = mod.createAgentTheatre({
+  loadPdfForRun: async () => ({ pdfDoc: makeFakePdf('doc_a', 6), docId: 'doc_a', docName: 'Paper A' }),
+});
+
+(async () => {
+  theatre.setVisible(true);
+  theatre.onLiveRunStart({ id: 'run_sup', status: 'processing', document_ids: ['doc_a'] }, meta);
+  await new Promise(r => setTimeout(r, 20));
+
+  // Poll with ONLY run_started (role: supervisor) — previously threw TypeError on THEATRE_CURSORS["supervisor"].label
+  await theatre.onLiveRunUpdate({
+    id: 'run_sup',
+    status: 'processing',
+    document_ids: ['doc_a'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      motion_events: [
+        {
+          event_id: 'ev_run_start',
+          sequence: 1,
+          role: 'supervisor',
+          event_type: 'run_started',
+          status: 'running',
+        },
+      ],
+    },
+  }, meta);
+  const afterRunStart = {
+    headline: theatre.getDebugState().bannerHeadline,
+    bannerHtml: domById.theatreWaitingBanner.innerHTML,
+    stageIdx: theatre.getDebugState().stageIdx,
+    activePillRoles: pillEls.filter(p => p.classList.contains('is-active')).map(p => p.dataset.stageRole),
+    waitingRole: theatre.getDebugState().liveWaitingRole,
+  };
+
+  // Next: Scout (A0) task_started -> activates stageIdx 1 (scout), distinct from retrieval (2)
+  await theatre.onLiveRunUpdate({
+    id: 'run_sup',
+    status: 'processing',
+    document_ids: ['doc_a'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [{ task_id: 't_scout', role: 'scout', status: 'running', attempt: 1 }],
+      motion_events: [
+        { event_id: 'ev_run_start', sequence: 1, role: 'supervisor', event_type: 'run_started', status: 'running' },
+        { event_id: 'ev_scout_start', sequence: 2, role: 'scout', task_id: 't_scout', attempt: 1, event_type: 'task_started', status: 'running' },
+      ],
+    },
+  }, meta);
+  const afterScout = {
+    headline: theatre.getDebugState().bannerHeadline,
+    stageIdx: theatre.getDebugState().stageIdx,
+    activePillRoles: pillEls.filter(p => p.classList.contains('is-active')).map(p => p.dataset.stageRole),
+  };
+
+  // Next: Retrieval (A1) task_started -> activates stageIdx 2 (retrieval)
+  await theatre.onLiveRunUpdate({
+    id: 'run_sup',
+    status: 'processing',
+    document_ids: ['doc_a'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [{ task_id: 't_ret', role: 'retrieval', status: 'running', attempt: 1 }],
+      motion_events: [
+        { event_id: 'ev_run_start', sequence: 1, role: 'supervisor', event_type: 'run_started', status: 'running' },
+        { event_id: 'ev_scout_start', sequence: 2, role: 'scout', task_id: 't_scout', attempt: 1, event_type: 'task_started', status: 'running' },
+        { event_id: 'ev_scout_done', sequence: 3, role: 'scout', task_id: 't_scout', attempt: 1, event_type: 'task_completed', status: 'completed' },
+        { event_id: 'ev_ret_start', sequence: 4, role: 'retrieval', task_id: 't_ret', attempt: 1, event_type: 'task_started', status: 'running' },
+      ],
+    },
+  }, meta);
+  const afterRetrieval = {
+    stageIdx: theatre.getDebugState().stageIdx,
+    activePillRoles: pillEls.filter(p => p.classList.contains('is-active')).map(p => p.dataset.stageRole),
+  };
+
+  const stageScoutFallback = mod.resolveLiveStageIndex({
+    status: 'processing',
+    reasoning_trace: [{ agent: 'scout', action: 'search_sources' }],
+  });
+  const stageRetFallback = mod.resolveLiveStageIndex({
+    status: 'processing',
+    reasoning_trace: [{ agent: 'retrieval', action: 'hybrid_retrieval' }],
+  });
+
+  console.log(JSON.stringify({
+    afterRunStart,
+    afterScout,
+    afterRetrieval,
+    stageScoutFallback,
+    stageRetFallback,
+  }));
+  process.exit(0);
+})();
+"""
+    )
+    rs = data["afterRunStart"]
+    assert "Đang điều phối" in rs["headline"]
+    assert "Supervisor Hub" in rs["headline"]
+    assert "Đang điều phối" in rs["bannerHtml"]
+    assert rs["stageIdx"] == 0
+    assert rs["activePillRoles"] == ["supervisor"]
+    assert rs["waitingRole"] is None
+
+    assert data["afterScout"]["stageIdx"] == 1
+    assert data["afterScout"]["activePillRoles"] == ["scout"]
+    assert data["afterRetrieval"]["stageIdx"] == 2
+    assert data["afterRetrieval"]["activePillRoles"] == ["retrieval"]
+
+    assert data["stageScoutFallback"]["role"] == "scout"
+    assert "Scout" in data["stageScoutFallback"]["text"] and "nguồn" in data["stageScoutFallback"]["text"]
+    assert data["stageRetFallback"]["role"] == "retrieval"
+    assert "Retrieval" in data["stageRetFallback"]["text"] or "truy hồi" in data["stageRetFallback"]["text"].lower()
+
+
+# ---------------------------------------------------------------------------
+# 28. Single Retrieval event with multi-page evidence keeps ALL passages on A1
+#     (never mislabels page 7 as A2 Reader), while explicit parallel dispatch
+#     assigns A1 + A2 accurately
+# ---------------------------------------------------------------------------
+def test_28_retrieval_multipage_cursor_ownership_and_explicit_parallel_reader():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = { documents: [{ id: 'doc_a', title: 'Paper A' }] };
+const makeTheatre = () => mod.createAgentTheatre({
+  loadPdfForRun: async () => ({ pdfDoc: makeFakePdf('doc_a', 10), docId: 'doc_a', docName: 'Paper A' }),
+  computeExactHighlightRects: ({ pageNo }) => ({
+    ribbons: [{ left: 20, top: 30 + pageNo * 8, width: 120, height: 14 }],
+    figureRect: null,
+    clusterBounds: { left: 20, top: 30 + pageNo * 8, width: 120, height: 14 },
+  }),
+});
+
+(async () => {
+  // --- 28a: Single retrieval event with evidence on page 2 and page 7 (Reader never ran) ---
+  const thA = makeTheatre();
+  thA.setVisible(true);
+  thA.onLiveRunStart({ id: 'run_28a', status: 'processing', document_ids: ['doc_a'] }, meta);
+  await new Promise(r => setTimeout(r, 20));
+  await thA.onLiveRunUpdate({
+    id: 'run_28a',
+    status: 'processing',
+    document_ids: ['doc_a'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      motion_events: [
+        {
+          event_id: 'ev_ret_2_7',
+          sequence: 2,
+          role: 'retrieval',
+          event_type: 'node_completed',
+          status: 'completed',
+          pages: [2, 7],
+          targets: [
+            { evidence_id: 'ev_p2', document_id: 'doc_a', doc_name: 'Paper A', page: 2, quote: 'Passage on page 2.' },
+            { evidence_id: 'ev_p7', document_id: 'doc_a', doc_name: 'Paper A', page: 7, quote: 'Passage on page 7.' },
+          ],
+        },
+      ],
+    },
+  }, meta);
+  await new Promise(r => setTimeout(r, 600));
+  const dbgA = thA.getDebugState();
+  const clustersA = Array.from(dbgA.renderedClusters.values()).map(c => ({
+    page: c.pageNo,
+    agentKey: c.agentKey,
+    tagText: c.tagText,
+    ribbonCount: (c.els || []).filter(el => el.classList.contains('theatre-hl-ribbon')).length,
+    pillTags: (c.els || []).filter(el => el.classList.contains('theatre-line-pill')).map(el => el.textContent),
+  })).sort((x, y) => x.page - y.page);
+
+  // --- 28b: Explicit parallel dispatch with retrieval + reader ---
+  const thB = makeTheatre();
+  thB.setVisible(true);
+  thB.onLiveRunStart({ id: 'run_28b', status: 'processing', document_ids: ['doc_a'] }, meta);
+  await new Promise(r => setTimeout(r, 20));
+  await thB.onLiveRunUpdate({
+    id: 'run_28b',
+    status: 'processing',
+    document_ids: ['doc_a'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      motion_events: [
+        {
+          event_id: 'ev_par_2_7',
+          sequence: 2,
+          role: 'supervisor',
+          event_type: 'parallel_dispatch',
+          status: 'running',
+          active_roles: ['retrieval', 'reader'],
+          dispatched_tasks: [
+            { role: 'retrieval', target_doc: 'doc_a' },
+            { role: 'reader', target_doc: 'doc_a' },
+          ],
+          pages: [2, 7],
+          targets: [
+            { evidence_id: 'ev_p2', document_id: 'doc_a', doc_name: 'Paper A', page: 2, quote: 'Retrieval p2.' },
+            { evidence_id: 'ev_p7', document_id: 'doc_a', doc_name: 'Paper A', page: 7, quote: 'Reader p7.' },
+          ],
+        },
+      ],
+    },
+  }, meta);
+  await new Promise(r => setTimeout(r, 40));
+  const dbgB = thB.getDebugState();
+  const clustersB = Array.from(dbgB.renderedClusters.values()).map(c => ({
+    page: c.pageNo,
+    agentKey: c.agentKey,
+    tagText: c.tagText,
+  })).sort((x, y) => x.page - y.page);
+
+  console.log(JSON.stringify({
+    clustersA,
+    presenceA: dbgA.agentPresence,
+    clustersB,
+  }));
+  process.exit(0);
+})();
+"""
+    )
+    ca = data["clustersA"]
+    assert len(ca) == 2
+    assert [c["page"] for c in ca] == [2, 7]
+    assert all(c["agentKey"] == "retrieval" for c in ca), f"Expected all passages owned by A1 retrieval, got: {ca}"
+    assert all(c["tagText"].startswith("A1") for c in ca), f"Expected A1 tags only, got: {ca}"
+    assert all(c["ribbonCount"] >= 1 for c in ca), f"Expected both p.2 and p.7 ribbons flushed on A1 sweep: {ca}"
+    assert not any("A2" in (t or "") for c in ca for t in c["pillTags"])
+    assert "reader" not in data["presenceA"]
+
+    cb = data["clustersB"]
+    assert len(cb) == 2
+    assert cb[0]["page"] == 2 and cb[0]["agentKey"] == "retrieval"
+    assert cb[1]["page"] == 7 and cb[1]["agentKey"] == "reader"
+
+
+# ---------------------------------------------------------------------------
+# 29. A2 Reader location-only replay opens page without highlights/frames
+#     (while direct evidence highlights), and A3 Summarizer replay uses
+#     per-step/per-round claim counts + per-step "Tên PDF · Tr.X" chips
+# ---------------------------------------------------------------------------
+def test_29_reader_location_only_vs_direct_and_summarizer_per_round_sources():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = {
+  documents: [
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+  ],
+};
+const run = {
+  id: 'run_29',
+  status: 'completed',
+  document_ids: ['doc_a', 'doc_b'],
+  evidence_spans: [
+    { id: 'ev_a2', document_id: 'doc_a', doc_name: 'Paper A', page_no: 2, quote: 'Alpha mechanism finding on page 2.' },
+    { id: 'ev_a4', document_id: 'doc_a', doc_name: 'Paper A', page_no: 4, quote: 'Unrelated passage on page 4.', bbox: [0.1, 0.2, 0.5, 0.3] },
+    { id: 'ev_b6', document_id: 'doc_b', doc_name: 'Paper B', page_no: 6, quote: 'Beta benchmark result on page 6.' },
+  ],
+  figures: [
+    { id: 'fig_a4', document_id: 'doc_a', page: 4, bbox: [0.1, 0.4, 0.8, 0.7], caption: 'Figure 2' },
+  ],
+  verified_claims: [
+    { claim_id: 'c_final', claim: 'Only one final verified claim.', evidence_ids: ['ev_b6'] },
+  ],
+  rejected_claims: [],
+  reasoning_trace: [
+    // Location-only Reader step on page 4 (NO figures/bbox/quote/evidence_ids on this event)
+    {
+      agent: 'reader',
+      action: 'extract_figures',
+      document_id: 'doc_a',
+      page: 4,
+      details: 'Kiểm tra bố cục trang 4.',
+    },
+    // Direct-evidence Reader step with explicit bbox + quote
+    {
+      agent: 'reader',
+      action: 'read_text',
+      document_id: 'doc_a',
+      page: 4,
+      targets: [{ evidence_id: 'ev_a4', document_id: 'doc_a', page: 4, quote: 'Explicit reader evidence.', bbox: [0.1, 0.2, 0.5, 0.3] }],
+    },
+    // Round 1 Summarizer: 4 approved claims (6 extracted) from Paper A p.2
+    {
+      agent: 'summarizer',
+      action: 'synthesize_claims',
+      round_index: 0,
+      approved_claims_count: 4,
+      extracted_claims_count: 6,
+      evidence_ids: ['ev_a2'],
+    },
+    // Round 2 Summarizer: 2 approved claims from Paper B p.6
+    {
+      agent: 'summarizer',
+      action: 'synthesize_claims',
+      round_index: 1,
+      approved_claims_count: 2,
+      evidence_ids: ['ev_b6'],
+    },
+  ],
+};
+
+const sb = mod.compileRunToStoryboard(run, meta);
+const readerSteps = sb.steps.filter(s => s.agentKey === 'reader');
+const sumSteps = sb.steps.filter(s => s.agentKey === 'summarizer');
+
+// Test Overlay playStep on location-only Reader vs direct-evidence Reader
+let overlayHighlightCalls = 0;
+const renderedPages = [];
+const overlay = mod.createPdfAgentOverlay({
+  getPageSlot: (p) => ({
+    pageDiv: makeEl('div'),
+    wrapper: fakePageWrap,
+    textLayer: makeEl('div'),
+    viewport: { width: 480, height: 640 },
+    rendered: true,
+    page: p,
+  }),
+  computeExactHighlightRects: () => {
+    overlayHighlightCalls += 1;
+    return { ribbons: [{ left: 12, top: 20, width: 100, height: 14 }], figureRect: null, clusterBounds: null };
+  },
+});
+
+// Test Theatre trace-driven replay on location-only Reader phase
+let theatreHlCalls = 0;
+const theatre = mod.createAgentTheatre({
+  loadPdfForRun: async (_run, _meta, preferredDocId) => {
+    const id = preferredDocId || 'doc_a';
+    return { pdfDoc: makeFakePdf(id, 10), docId: id, docName: id === 'doc_b' ? 'Paper B' : 'Paper A' };
+  },
+  computeExactHighlightRects: () => {
+    theatreHlCalls += 1;
+    return { ribbons: [{ left: 12, top: 20, width: 100, height: 14 }], figureRect: null, clusterBounds: null };
+  },
+});
+
+// Test InlineLiveMotionStage replay step rendering for Round 1 & Round 2 Summarizer (and single-doc Summarizer)
+const stageHost = makeEl('div');
+stageHost.isConnected = true;
+const stage = mod.createInlineLiveMotionStage(stageHost, {});
+stage.loadCompletedRun(run, meta);
+const sumIdx1 = sb.steps.findIndex(s => s.agentKey === 'summarizer' && s.roundIndex === 1);
+const sumIdx2 = sb.steps.findIndex(s => s.agentKey === 'summarizer' && s.roundIndex === 2);
+
+const singleDocRun = {
+  id: 'run_29_single',
+  status: 'completed',
+  document_ids: ['doc_a'],
+  evidence_spans: [
+    { id: 'ev_s2', document_id: 'doc_a', doc_name: 'Paper A', page_no: 2, quote: 'Single doc finding.' },
+  ],
+  reasoning_trace: [
+    { agent: 'summarizer', action: 'synthesize_claims', round_index: 0, approved_claims_count: 3, evidence_ids: ['ev_s2'] },
+  ],
+};
+const stageSingleHost = makeEl('div');
+stageSingleHost.isConnected = true;
+const stageSingle = mod.createInlineLiveMotionStage(stageSingleHost, {});
+stageSingle.loadCompletedRun(singleDocRun, { documents: [{ id: 'doc_a', title: 'Paper A' }] });
+const sbSingle = mod.compileRunToStoryboard(singleDocRun, { documents: [{ id: 'doc_a', title: 'Paper A' }] });
+
+(async () => {
+  await overlay.playStep(readerSteps[0], {
+    resetBefore: true,
+    ensurePageRendered: async (p) => { renderedPages.push(p); },
+  });
+  const afterLocOnlyOverlay = {
+    hlCalls: overlayHighlightCalls,
+    renderedPages: renderedPages.slice(),
+  };
+
+  await overlay.playStep(readerSteps[1], {
+    resetBefore: true,
+    ensurePageRendered: async (p) => { renderedPages.push(p); },
+  });
+  const afterDirectOverlay = {
+    hlCalls: overlayHighlightCalls,
+  };
+
+  theatre.setVisible(true);
+  theatre.openRun({
+    id: 'run_29_th_loc',
+    status: 'completed',
+    document_ids: ['doc_a', 'doc_b'],
+    evidence_spans: run.evidence_spans,
+    figures: run.figures,
+    reasoning_trace: [
+      {
+        agent: 'reader',
+        action: 'extract_figures',
+        live_pdf_snapshot: {
+          role: 'reader',
+          document_id: 'doc_b',
+          pages: [6],
+          targets: [],
+        },
+      },
+    ],
+  }, meta);
+  await new Promise(r => setTimeout(r, 120));
+  const dbgThLoc = theatre.getDebugState();
+
+  const stageRoot = stageHost.querySelector('.inline-live-stage');
+  stageRoot.isConnected = true;
+  stage.startReplay(sumIdx1);
+  stage.stopReplay();
+  const stageRound1 = {
+    metricsHtml: stageRoot.querySelector('.ils-spotlight-metrics').innerHTML,
+    chipsHtml: stageRoot.querySelector('.ils-evidence-chips').innerHTML,
+  };
+  stage.startReplay(sumIdx2);
+  stage.stopReplay();
+  const stageRound2 = {
+    metricsHtml: stageRoot.querySelector('.ils-spotlight-metrics').innerHTML,
+    chipsHtml: stageRoot.querySelector('.ils-evidence-chips').innerHTML,
+  };
+  const singleSumIdx = sbSingle.steps.findIndex(s => s.agentKey === 'summarizer');
+  const stageSingleRoot = stageSingleHost.querySelector('.inline-live-stage');
+  stageSingleRoot.isConnected = true;
+  stageSingle.startReplay(singleSumIdx);
+  stageSingle.stopReplay();
+  const stageSingleSum = {
+    chipsHtml: stageSingleRoot.querySelector('.ils-evidence-chips').innerHTML,
+  };
+
+  console.log(JSON.stringify({
+    reader0: {
+      locationOnly: readerSteps[0].locationOnly,
+      hasDirectEvidence: readerSteps[0].hasDirectEvidence,
+      pdfPage: readerSteps[0].pdfPage,
+      quote: readerSteps[0].quote,
+      bbox: readerSteps[0].evidenceBbox,
+      figureBox: readerSteps[0].figureBox,
+    },
+    reader1: {
+      locationOnly: readerSteps[1].locationOnly,
+      hasDirectEvidence: readerSteps[1].hasDirectEvidence,
+      quote: readerSteps[1].quote,
+    },
+    afterLocOnlyOverlay,
+    afterDirectOverlay,
+    theatreLocOnly: {
+      doc: dbgThLoc.mountedDocId,
+      page: dbgThLoc.currentPage,
+      hlCalls: theatreHlCalls,
+      clusters: dbgThLoc.renderedClusters.size,
+    },
+    sumSteps: sumSteps.map(s => ({
+      roundIndex: s.roundIndex,
+      stepClaimsCount: s.stepClaimsCount,
+      extractedClaimsCount: s.extractedClaimsCount,
+      excerpt: s.excerpt,
+      sourceLabels: (s.sourceChips || []).map(c => c.label),
+    })),
+    stageRound1,
+    stageRound2,
+    stageSingleSum,
+  }));
+  process.exit(0);
+})();
+"""
+    )
+    # A2 Reader location-only vs direct evidence
+    r0 = data["reader0"]
+    assert r0["locationOnly"] is True
+    assert r0["hasDirectEvidence"] is False
+    assert r0["pdfPage"] == 4
+    assert r0["quote"] is None and r0["bbox"] is None and r0["figureBox"] is None
+    assert data["afterLocOnlyOverlay"]["hlCalls"] == 0
+    assert 4 in data["afterLocOnlyOverlay"]["renderedPages"]
+
+    r1 = data["reader1"]
+    assert r1["locationOnly"] is False
+    assert r1["hasDirectEvidence"] is True
+    assert data["afterDirectOverlay"]["hlCalls"] == 1
+
+    th = data["theatreLocOnly"]
+    assert th["doc"] == "doc_b" and th["page"] == 6
+    assert th["hlCalls"] == 0 and th["clusters"] == 0
+
+    # A3 Summarizer per-step / per-round counts + Tên PDF · Tr.X chips
+    sums = data["sumSteps"]
+    assert len(sums) == 2
+    assert sums[0]["roundIndex"] == 1 and sums[0]["stepClaimsCount"] == 4
+    assert "Vòng 1" in sums[0]["excerpt"] and "4 luận điểm" in sums[0]["excerpt"]
+    assert sums[0]["sourceLabels"] == ["Paper A.pdf · Tr.2"]
+
+    assert sums[1]["roundIndex"] == 2 and sums[1]["stepClaimsCount"] == 2
+    assert "Vòng 2" in sums[1]["excerpt"] and "2 luận điểm" in sums[1]["excerpt"]
+    assert sums[1]["sourceLabels"] == ["Paper B.pdf · Tr.6"]
+
+    assert "4 luận điểm • Vòng 1" in data["stageRound1"]["metricsHtml"]
+    assert "Paper A.pdf · Tr.2" in data["stageRound1"]["chipsHtml"]
+    assert "Paper B" not in data["stageRound1"]["chipsHtml"]
+
+    assert "2 luận điểm • Vòng 2" in data["stageRound2"]["metricsHtml"]
+    assert "Paper B.pdf · Tr.6" in data["stageRound2"]["chipsHtml"]
+    assert "Paper A" not in data["stageRound2"]["chipsHtml"]
+
+    assert "Paper A.pdf · Tr.2" in data["stageSingleSum"]["chipsHtml"]
+
+
+# ---------------------------------------------------------------------------
+# 30. A4 Fact-Checker aggregate counts never over-color unmatched passages,
+#     and A5 Writer uses citation_audit.references count (even when empty [])
+#     with publication status rendered separately
+# ---------------------------------------------------------------------------
+def test_30_fact_checker_scoped_verdicts_and_writer_citation_audit_count():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = { documents: [{ id: 'doc_a', title: 'Paper A' }] };
+const th = mod.createAgentTheatre({
+  loadPdfForRun: async () => ({ pdfDoc: makeFakePdf('doc_a', 10), docId: 'doc_a', docName: 'Paper A' }),
+  computeExactHighlightRects: ({ pageNo }) => ({
+    ribbons: [{ left: 20, top: 30 + pageNo * 8, width: 120, height: 14 }],
+    figureRect: null,
+    clusterBounds: { left: 20, top: 30 + pageNo * 8, width: 120, height: 14 },
+  }),
+});
+
+const overlayBoxSlots = {};
+const overlay = mod.createPdfAgentOverlay({
+  getPageSlot: (p) => {
+    if (!overlayBoxSlots[p]) {
+      const wrap = makeEl('div');
+      wrap.dataset.page = String(p);
+      wrap.isConnected = true;
+      overlayBoxSlots[p] = {
+        pageDiv: makeEl('div'),
+        wrapper: wrap,
+        textLayer: makeEl('div'),
+        viewport: { width: 480, height: 640 },
+        rendered: true,
+      };
+    }
+    return overlayBoxSlots[p];
+  },
+  computeExactHighlightRects: () => ({
+    ribbons: [{ left: 10, top: 20, width: 90, height: 12 }],
+    figureRect: null,
+    clusterBounds: null,
+  }),
+});
+
+const evRet = {
+  event_id: 'ev_fc_ret',
+  sequence: 1,
+  role: 'retrieval',
+  event_type: 'node_completed',
+  status: 'completed',
+  pages: [2, 5],
+  targets: [
+    { evidence_id: 'ev_1', document_id: 'doc_a', doc_name: 'Paper A', page: 2, quote: 'First evidence span on page 2.' },
+    { evidence_id: 'ev_2', document_id: 'doc_a', doc_name: 'Paper A', page: 5, quote: 'Second evidence span on page 5.' },
+  ],
+};
+const evFcAggregateOnly = {
+  event_id: 'ev_fc_agg',
+  sequence: 2,
+  role: 'fact_checker',
+  event_type: 'node_completed',
+  status: 'completed',
+  stats: { support_count: 1, reject_count: 0 },
+};
+const evFcScopedEv1 = {
+  event_id: 'ev_fc_scoped',
+  sequence: 3,
+  role: 'fact_checker',
+  event_type: 'node_completed',
+  status: 'completed',
+  stats: { support_count: 1, reject_count: 0 },
+  verified_evidence_ids: ['ev_1'],
+};
+
+function readClusters(theatreInst) {
+  return Array.from(theatreInst.getDebugState().renderedClusters.values()).map(c => ({
+    evidenceId: c.evidenceId,
+    page: c.pageNo,
+    vState: c.verificationState,
+    hasVerifiedClass: (c.els || []).some(el => el.classList.contains('state-verified')),
+  })).sort((a, b) => a.page - b.page);
+}
+
+(async () => {
+  th.setVisible(true);
+  th.onLiveRunStart({ id: 'run_30', status: 'processing', document_ids: ['doc_a'] }, meta);
+  overlay.onLiveRunStart({ id: 'run_30', status: 'processing' });
+  await new Promise(r => setTimeout(r, 20));
+
+  // Step 1: Retrieval paints ev_1 (p.2) and ev_2 (p.5)
+  const run1 = {
+    id: 'run_30',
+    status: 'processing',
+    document_ids: ['doc_a'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [evRet] },
+  };
+  await th.onLiveRunUpdate(run1, meta);
+  overlay.onLiveRunUpdate(run1, {});
+  await new Promise(r => setTimeout(r, 600));
+
+  // Step 2: Fact-Checker sends ONLY aggregate support_count=1 (NO evidence/unit IDs)
+  const run2 = {
+    id: 'run_30',
+    status: 'processing',
+    document_ids: ['doc_a'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      stats: { support_count: 1, reject_count: 0 },
+      motion_events: [evRet, evFcAggregateOnly],
+    },
+  };
+  await th.onLiveRunUpdate(run2, meta);
+  overlay.onLiveRunUpdate(run2, {});
+  await new Promise(r => setTimeout(r, 30));
+  const afterAgg = {
+    clusters: readClusters(th),
+    stageText: th.getDebugState().stageText,
+    overlayNliBadge: domById.pltbNliBadge.textContent,
+    overlayVerifiedCount: Object.values(overlayBoxSlots).flatMap(s => s.wrapper.children || []).filter(c => c.classList.contains('is-verified')).length,
+  };
+
+  // Step 3: Fact-Checker sends explicit verified_evidence_ids: ['ev_1']
+  const run3 = {
+    id: 'run_30',
+    status: 'processing',
+    document_ids: ['doc_a'],
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      stats: { support_count: 1, reject_count: 0 },
+      motion_events: [evRet, evFcAggregateOnly, evFcScopedEv1],
+    },
+  };
+  await th.onLiveRunUpdate(run3, meta);
+  overlay.onLiveRunUpdate(run3, {});
+  await new Promise(r => setTimeout(r, 30));
+  const afterScoped = {
+    clusters: readClusters(th),
+  };
+
+  // --- A5 Writer: citation_audit with references: [] + 2 evidence_spans + INSUFFICIENT_EVIDENCE ---
+  const writerEmptyAuditRun = {
+    id: 'run_30_writer_empty',
+    status: 'completed',
+    document_ids: ['doc_a'],
+    answer_status: 'INSUFFICIENT_EVIDENCE',
+    evidence_spans: [
+      { id: 'ev_1', document_id: 'doc_a', doc_name: 'Paper A', page_no: 2, quote: 'Span 1.' },
+      { id: 'ev_2', document_id: 'doc_a', doc_name: 'Paper A', page_no: 5, quote: 'Span 2.' },
+    ],
+    citation_audit: { references: [] },
+    reasoning_trace: [
+      { agent: 'writer', action: 'citation_audit', references: [] },
+      { agent: 'writer', action: 'publication_gate_applied', policy: 'strict', answer_status: 'INSUFFICIENT_EVIDENCE', allowed_claim_ids: [], blocked_claim_ids: ['c1'] },
+    ],
+  };
+  const sbEmpty = mod.compileRunToStoryboard(writerEmptyAuditRun, meta);
+  const auditStepEmpty = sbEmpty.steps.find(s => s.action === 'citation_audit');
+  const gateStepEmpty = sbEmpty.steps.find(s => s.action === 'publication_gate_applied');
+
+  const stageHost = makeEl('div');
+  const stage = mod.createInlineLiveMotionStage(stageHost, {});
+  stage.loadCompletedRun(writerEmptyAuditRun, meta);
+  const terminalMetricsHtml = stageHost.querySelector('.inline-live-stage').querySelector('.ils-spotlight-metrics').innerHTML;
+
+  // Control: citation_audit with 1 reference while evidence_spans has 2 spans -> citationCount === 1
+  const writerOneRefRun = {
+    id: 'run_30_writer_one',
+    status: 'completed',
+    document_ids: ['doc_a'],
+    answer_status: 'SUPPORTED',
+    evidence_spans: writerEmptyAuditRun.evidence_spans,
+    citation_audit: { references: [{ page: 2, document_id: 'doc_a', quote: 'Span 1.' }] },
+    reasoning_trace: [
+      { agent: 'writer', action: 'citation_audit', references: [{ page: 2, document_id: 'doc_a', quote: 'Span 1.' }] },
+    ],
+  };
+  const sbOne = mod.compileRunToStoryboard(writerOneRefRun, meta);
+  const auditStepOne = sbOne.steps.find(s => s.action === 'citation_audit');
+
+  // Theatre manuscriptMeta on empty audit run
+  th.openRun(writerEmptyAuditRun, meta);
+  await new Promise(r => setTimeout(r, 30));
+  const theatreMetaHtml = domById.theatreManuscriptMeta.innerHTML;
+
+  console.log(JSON.stringify({
+    afterAgg,
+    afterScoped,
+    writerEmpty: {
+      sbCitationCount: sbEmpty.citationCount,
+      sbHasCitationAudit: sbEmpty.hasCitationAudit,
+      sbPubStatus: sbEmpty.publicationStatus,
+      sbPubLabel: sbEmpty.publicationStatusLabel,
+      auditStepCount: auditStepEmpty?.citationCount,
+      auditStepExcerpt: auditStepEmpty?.excerpt,
+      gateStepExcerpt: gateStepEmpty?.excerpt,
+      terminalMetricsHtml,
+      theatreMetaHtml,
+    },
+    writerOne: {
+      sbCitationCount: sbOne.citationCount,
+      auditStepCount: auditStepOne?.citationCount,
+      auditStepExcerpt: auditStepOne?.excerpt,
+    },
+  }));
+  process.exit(0);
+})();
+"""
+    )
+    # A4 Fact-Checker: aggregate SUPPORT=1 without IDs leaves BOTH passages un-verified
+    agg = data["afterAgg"]
+    assert len(agg["clusters"]) == 2
+    assert all(c["vState"] == "retrieved" and not c["hasVerifiedClass"] for c in agg["clusters"]), (
+        f"Aggregate SUPPORT=1 without IDs must NOT mark passages verified: {agg['clusters']}"
+    )
+    assert "✓ 1" in agg["stageText"]
+    assert "✓1" in agg["overlayNliBadge"]
+    assert agg["overlayVerifiedCount"] == 0
+
+    # Scoped verified_evidence_ids: ['ev_1'] marks ONLY ev_1 as verified, ev_2 stays retrieved
+    sc = data["afterScoped"]["clusters"]
+    assert sc[0]["evidenceId"] == "ev_1" and sc[0]["vState"] == "verified" and sc[0]["hasVerifiedClass"] is True
+    assert sc[1]["evidenceId"] == "ev_2" and sc[1]["vState"] == "retrieved" and sc[1]["hasVerifiedClass"] is False
+
+    # A5 Writer: empty citation_audit.references -> 0 sources, never inflated by evidence_spans.length (2)
+    we = data["writerEmpty"]
+    assert we["sbHasCitationAudit"] is True
+    assert we["sbCitationCount"] == 0
+    assert we["auditStepCount"] == 0
+    assert "Đã kiểm toán 0 nguồn trích dẫn PDF hợp lệ." in we["auditStepExcerpt"]
+    assert "2 nguồn" not in we["auditStepExcerpt"]
+    assert we["sbPubStatus"] == "INSUFFICIENT_EVIDENCE"
+    assert we["sbPubLabel"] == "Chưa đủ chứng cứ"
+    assert "Kiểm toán: 0 nguồn" in we["terminalMetricsHtml"]
+    assert "Xuất bản: Chưa đủ chứng cứ" in we["terminalMetricsHtml"]
+    assert "Kiểm toán: 0 nguồn" in we["theatreMetaHtml"]
+    assert "Xuất bản: Chưa đủ chứng cứ" in we["theatreMetaHtml"]
+
+    wo = data["writerOne"]
+    assert wo["sbCitationCount"] == 1
+    assert wo["auditStepCount"] == 1
+    assert "Đã kiểm toán 1 nguồn trích dẫn PDF hợp lệ." in wo["auditStepExcerpt"]
+
+
 

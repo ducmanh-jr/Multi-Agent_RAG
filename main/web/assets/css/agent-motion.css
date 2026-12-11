@@ -2414,19 +2414,22 @@ body.view-theatre #agentTheatreView {
 
 .theatre-stage-pills {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: 5px;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
 }
 
 .theatre-stage-pill {
-  padding: 4px 6px;
+  padding: 4px 4px;
   border-radius: 5px;
   text-align: center;
   font-family: var(--ams-serif);
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 600;
   color: var(--ams-faint);
   background: var(--ams-surface-low);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
   border: 1px solid transparent;
   white-space: nowrap;
   overflow: hidden;
