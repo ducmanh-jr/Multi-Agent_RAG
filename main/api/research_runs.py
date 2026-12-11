@@ -776,7 +776,9 @@ def _compact_snapshot_for_trace(snap: dict[str, Any]) -> dict[str, Any]:
         "evidence_ids": (snap.get("evidence_ids") or [])[:8],
         "source_unit_ids": (snap.get("source_unit_ids") or [])[:8],
         "verified_evidence_ids": (snap.get("verified_evidence_ids") or [])[:12],
+        "verified_unit_ids": (snap.get("verified_unit_ids") or [])[:12],
         "rejected_evidence_ids": (snap.get("rejected_evidence_ids") or [])[:12],
+        "rejected_unit_ids": (snap.get("rejected_unit_ids") or [])[:12],
         "claim_verifications": (snap.get("claim_verifications") or [])[:20],
         "handoff": snap.get("handoff"),
         "stats": snap["stats"],
@@ -808,6 +810,7 @@ def _build_initial_live_progress(
         duration_ms=None,
         detail="Supervisor: Đang phân tích câu hỏi & lập kế hoạch điều phối...",
     )
+    init_motion_ev["accepted"] = True
     return {
         "run_id": run_id,
         "status": "processing",
@@ -821,6 +824,8 @@ def _build_initial_live_progress(
         "running_tasks": [],
         "queued_tasks": [],
         "retrying_tasks": [],
+        "task_states": [],
+        "latest_accepted_evidence_event": None,
         "activity_source": "actual",
         "next_active_roles": [],
         "next_activity_source": "predicted",
@@ -859,6 +864,7 @@ def _build_initial_live_progress(
                 "activity_source": "actual",
                 "attempt": 0,
                 "will_retry": False,
+                "accepted": True,
                 "active_roles": ["supervisor"],
                 "next_active_roles": [],
                 "next_activity_source": "predicted",
@@ -954,6 +960,46 @@ def _can_transition_task_state(
     return True
 
 
+def _has_direct_evidence_refs(motion_ev: Mapping[str, Any]) -> bool:
+    """Returns True when an event carries at least one usable direct evidence reference."""
+    raw_refs = motion_ev.get("evidence_refs")
+    if not isinstance(raw_refs, list) or not raw_refs:
+        raw_refs = motion_ev.get("targets")
+    if not isinstance(raw_refs, list) or not raw_refs:
+        return False
+    for ref in raw_refs:
+        if not isinstance(ref, Mapping):
+            continue
+        raw_page = ref.get("page") if ref.get("page") is not None else ref.get("page_no")
+        try:
+            page_no = int(raw_page)
+        except (TypeError, ValueError):
+            continue
+        if page_no < 1:
+            continue
+        has_ev_id = bool(str(ref.get("evidence_id") or ref.get("id") or "").strip())
+        has_unit_id = bool(str(ref.get("source_unit_id") or ref.get("unit_id") or "").strip())
+        has_quote = bool(str(ref.get("quote") or ref.get("text") or "").strip())
+        bbox = ref.get("bbox")
+        has_bbox = isinstance(bbox, (list, tuple)) and len(bbox) >= 4
+        if has_ev_id or has_unit_id or has_quote or has_bbox:
+            return True
+    return False
+
+
+def _serialize_task_states(task_states: Mapping[tuple[int, str], Mapping[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        {
+            "task_id": str(tid),
+            "round_index": int(round_idx),
+            "attempt": int(st.get("attempt") or 0),
+            "status": str(st.get("status") or ""),
+        }
+        for (round_idx, tid), st in task_states.items()
+        if tid and isinstance(st, Mapping)
+    ]
+
+
 class ResearchRunService:
     def __init__(self):
         self.tasks: dict[str, asyncio.Task[ResearchResult]] = {}
@@ -997,11 +1043,13 @@ class ResearchRunService:
         base: dict[str, Any],
         motion_ev: Mapping[str, Any],
         *,
+        accepted: bool | None = None,
         mirror_legacy_event: Mapping[str, Any] | None = None,
     ) -> tuple[dict[str, Any], bool]:
         """
         Single atomic append helper executed strictly under `_live_lock`.
-        Deduplicates by `event_id` and assigns the sole monotonic `sequence` for the live stream.
+        Deduplicates by `event_id`, assigns the sole monotonic `sequence`, and records
+        authoritative backend acceptance so frontend UI never misclassifies evicted history.
         """
         eid = str(motion_ev.get("event_id") or "").strip() or new_motion_event_id()
         seen = self._seen_event_ids_by_run.setdefault(run_id, set())
@@ -1017,16 +1065,23 @@ class ResearchRunService:
         committed["sequence"] = seq
         committed["run_id"] = run_id
         committed["will_retry"] = bool(committed.get("will_retry"))
+        if accepted is not None:
+            committed["accepted"] = bool(accepted)
 
         m_events = list(base.get("motion_events") or [])
         m_events.append(committed)
         base["motion_events"] = m_events[-80:]
+
+        if committed.get("accepted") is not False and _has_direct_evidence_refs(committed):
+            base["latest_accepted_evidence_event"] = deepcopy(committed)
 
         if mirror_legacy_event is not None:
             legacy = deepcopy(dict(mirror_legacy_event))
             legacy["event_id"] = eid
             legacy["sequence"] = seq
             legacy["run_id"] = run_id
+            if accepted is not None:
+                legacy["accepted"] = bool(accepted)
             events = list(base.get("events") or [])
             events.append(legacy)
             base["events"] = events[-36:]
@@ -1065,6 +1120,13 @@ class ResearchRunService:
             snap.setdefault("last_sequence", max_seq)
             snap.setdefault("queued_tasks", list((self._queued_tasks_by_run.get(run_id) or {}).values()))
             snap.setdefault("retrying_tasks", list((self._retrying_tasks_by_run.get(run_id) or {}).values()))
+            snap.setdefault("task_states", _serialize_task_states(self._task_states_by_run.get(run_id) or {}))
+            if "latest_accepted_evidence_event" not in snap:
+                snap["latest_accepted_evidence_event"] = (
+                    deepcopy(prev.get("latest_accepted_evidence_event"))
+                    if isinstance(prev, dict)
+                    else None
+                )
 
             self._live_progress[run_id] = snap
             self._evict_old_live_progress_locked(run_id)
@@ -1097,9 +1159,18 @@ class ResearchRunService:
                 return None
 
             node_eid = new_motion_event_id()
+            node_task_id = str(live_snap.get("task_id") or "").strip() or None
+            node_round_idx = int(live_snap["round_index"])
+            known_task_states = self._task_states_by_run.get(run_id) or {}
+            known_task_state = known_task_states.get((node_round_idx, node_task_id)) if node_task_id else None
+            resolved_node_attempt = (
+                int(live_snap["attempt"])
+                if isinstance(live_snap.get("attempt"), int) and not isinstance(live_snap.get("attempt"), bool)
+                else (int(known_task_state["attempt"]) if known_task_state else 1)
+            )
             node_motion_ev = build_motion_event(
                 run_id=run_id,
-                task_id=live_snap.get("task_id"),
+                task_id=node_task_id,
                 parent_task_id=live_snap.get("parent_task_id"),
                 role=live_snap["role"],
                 event_type=live_snap["event_type"],
@@ -1114,8 +1185,8 @@ class ResearchRunService:
                 handoff=live_snap.get("handoff"),
                 event_id=node_eid,
                 sequence=None,
-                attempt=1,
-                round_index=live_snap["round_index"],
+                attempt=resolved_node_attempt,
+                round_index=node_round_idx,
                 detail=f"{live_snap['role']}: {live_snap['node']}",
                 will_retry=False,
                 extra={
@@ -1127,7 +1198,9 @@ class ResearchRunService:
                     "next_activity_source": live_snap["next_activity_source"],
                     "dispatched_tasks": list(live_snap["dispatched_tasks"]),
                     "verified_evidence_ids": list(live_snap["verified_evidence_ids"]),
+                    "verified_unit_ids": list(live_snap.get("verified_unit_ids") or []),
                     "rejected_evidence_ids": list(live_snap["rejected_evidence_ids"]),
+                    "rejected_unit_ids": list(live_snap.get("rejected_unit_ids") or []),
                     "stats": dict(live_snap["stats"]),
                 },
             )
@@ -1135,7 +1208,7 @@ class ResearchRunService:
                 "event_id": node_eid,
                 "sequence": None,
                 "run_id": run_id,
-                "task_id": live_snap.get("task_id"),
+                "task_id": node_task_id,
                 "parent_task_id": live_snap.get("parent_task_id"),
                 "step": live_snap["step"],
                 "node": live_snap["node"],
@@ -1143,14 +1216,14 @@ class ResearchRunService:
                 "event_type": live_snap["event_type"],
                 "status": live_snap["status"],
                 "activity_source": live_snap["activity_source"],
-                "attempt": 1,
+                "attempt": resolved_node_attempt,
                 "will_retry": False,
                 "document_id": live_snap.get("document_id"),
                 "active_roles": list(live_snap["active_roles"]),
                 "next_active_roles": list(live_snap["next_active_roles"]),
                 "next_activity_source": live_snap["next_activity_source"],
                 "dispatched_tasks": list(live_snap["dispatched_tasks"]),
-                "round_index": live_snap["round_index"],
+                "round_index": node_round_idx,
                 "started_at": live_snap.get("started_at"),
                 "finished_at": live_snap.get("finished_at"),
                 "duration_ms": live_snap.get("duration_ms"),
@@ -1161,13 +1234,15 @@ class ResearchRunService:
                 "evidence_ids": list(live_snap["evidence_ids"]),
                 "source_unit_ids": list(live_snap["source_unit_ids"]),
                 "verified_evidence_ids": list(live_snap["verified_evidence_ids"]),
+                "verified_unit_ids": list(live_snap.get("verified_unit_ids") or []),
                 "rejected_evidence_ids": list(live_snap["rejected_evidence_ids"]),
+                "rejected_unit_ids": list(live_snap.get("rejected_unit_ids") or []),
                 "claim_verifications": list(live_snap["claim_verifications"][:20]),
                 "handoff": live_snap["handoff"],
                 "stats": dict(live_snap["stats"]),
             }
             committed, _ = self._append_motion_event_locked(
-                run_id, base, node_motion_ev, mirror_legacy_event=legacy_ev
+                run_id, base, node_motion_ev, accepted=True, mirror_legacy_event=legacy_ev
             )
 
             running_map = self._running_tasks_by_run.get(run_id) or {}
@@ -1195,6 +1270,7 @@ class ResearchRunService:
             base["running_tasks"] = list(running_map.values())
             base["queued_tasks"] = list(queued_map.values())
             base["retrying_tasks"] = list(retrying_map.values())
+            base["task_states"] = _serialize_task_states(self._task_states_by_run.get(run_id) or {})
 
             if running_map:
                 active_roles_now: list[str] = []
@@ -1240,54 +1316,60 @@ class ResearchRunService:
             if base.get("is_finalized") or str(base.get("status") or "").lower() in {"completed", "failed", "cancelled"}:
                 return
 
-            committed, appended = self._append_motion_event_locked(run_id, base, motion_ev)
-            if not appended:
-                return
-
             running_map = self._running_tasks_by_run.setdefault(run_id, {})
             queued_map = self._queued_tasks_by_run.setdefault(run_id, {})
             retrying_map = self._retrying_tasks_by_run.setdefault(run_id, {})
             task_states = self._task_states_by_run.setdefault(run_id, {})
 
-            ev_type = str(committed.get("event_type") or "").lower()
-            tid = str(committed.get("task_id") or "")
-            role = str(committed.get("role") or "supervisor").lower()
-            round_idx = int(committed.get("round_index") or 0)
-            will_retry = bool(committed.get("will_retry"))
-
-            if tid:
-                target = _resolve_task_transition_target(ev_type, committed.get("attempt"), will_retry)
-                task_key = (round_idx, tid)
-                if target is not None and _can_transition_task_state(
+            ev_type = str(motion_ev.get("event_type") or "").lower()
+            tid = str(motion_ev.get("task_id") or "")
+            role = str(motion_ev.get("role") or "supervisor").lower()
+            round_idx = int(motion_ev.get("round_index") or 0)
+            will_retry = bool(motion_ev.get("will_retry"))
+            target = _resolve_task_transition_target(ev_type, motion_ev.get("attempt"), will_retry) if tid else None
+            task_key = (round_idx, tid)
+            if tid and target is not None:
+                event_accepted = _can_transition_task_state(
                     task_states.get(task_key), target[0], target[1]
-                ):
-                    target_att, target_status = target
-                    task_states[task_key] = {"attempt": target_att, "status": target_status}
-                    queued_map.pop(task_key, None)
-                    running_map.pop(task_key, None)
-                    retrying_map.pop(task_key, None)
-                    entry: dict[str, Any] = {
-                        "task_id": tid,
-                        "round_index": round_idx,
-                        "parent_task_id": committed.get("parent_task_id"),
-                        "role": role,
-                        "status": target_status,
-                        "attempt": target_att,
-                        "document_id": committed.get("document_id"),
-                    }
-                    if target_status == "queued":
-                        queued_map[task_key] = entry
-                    elif target_status == "running":
-                        entry["event_type"] = ev_type
-                        entry["started_at"] = committed.get("started_at")
-                        running_map[task_key] = entry
-                    elif target_status == "waiting_retry":
-                        entry["error"] = committed.get("error")
-                        retrying_map[task_key] = entry
+                )
+            else:
+                event_accepted = True
+
+            committed, appended = self._append_motion_event_locked(
+                run_id, base, motion_ev, accepted=event_accepted
+            )
+            if not appended:
+                return
+
+            if tid and target is not None and event_accepted:
+                target_att, target_status = target
+                task_states[task_key] = {"attempt": target_att, "status": target_status}
+                queued_map.pop(task_key, None)
+                running_map.pop(task_key, None)
+                retrying_map.pop(task_key, None)
+                entry: dict[str, Any] = {
+                    "task_id": tid,
+                    "round_index": round_idx,
+                    "parent_task_id": committed.get("parent_task_id"),
+                    "role": role,
+                    "status": target_status,
+                    "attempt": target_att,
+                    "document_id": committed.get("document_id"),
+                }
+                if target_status == "queued":
+                    queued_map[task_key] = entry
+                elif target_status == "running":
+                    entry["event_type"] = ev_type
+                    entry["started_at"] = committed.get("started_at")
+                    running_map[task_key] = entry
+                elif target_status == "waiting_retry":
+                    entry["error"] = committed.get("error")
+                    retrying_map[task_key] = entry
 
             base["running_tasks"] = list(running_map.values())
             base["queued_tasks"] = list(queued_map.values())
             base["retrying_tasks"] = list(retrying_map.values())
+            base["task_states"] = _serialize_task_states(task_states)
 
             if running_map:
                 active_roles_now: list[str] = []
@@ -1321,7 +1403,7 @@ class ResearchRunService:
                     base["next_active_roles"] = []
                     base["next_activity_source"] = "idle"
 
-            if committed.get("claim_verifications"):
+            if event_accepted and committed.get("claim_verifications"):
                 base["claim_verifications"] = list(committed["claim_verifications"])[:30]
             base["updated_at"] = round(time.time(), 3)
             self._live_progress[run_id] = base
@@ -1405,7 +1487,7 @@ class ResearchRunService:
                 "error": error,
             }
             committed_term, _ = self._append_motion_event_locked(
-                run_id, base, term_motion, mirror_legacy_event=legacy_term_ev
+                run_id, base, term_motion, accepted=True, mirror_legacy_event=legacy_term_ev
             )
             base["status"] = term_status
             base["is_finalized"] = True

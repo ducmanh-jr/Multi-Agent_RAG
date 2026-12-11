@@ -5118,5 +5118,482 @@ const theatre = mod.createAgentTheatre({
     assert th["clusterDocs"] == ["doc_a"] and th["clusterPages"] == [3]
 
 
+# ---------------------------------------------------------------------------
+# 34. P1: After >80 events evict attempt-2 completion (PDF A) from the backend
+#     ring buffer, backend-authoritative `accepted=False` + preserved
+#     `latest_accepted_evidence_event` prevent late attempt-1 (PDF B) from
+#     hijacking sidecar PDF, reducer, Inline chips, Overlay, or Theatre
+# ---------------------------------------------------------------------------
+def test_34_over_80_events_evicts_attempt2_backend_acceptance_blocks_stale_attempt1_pdf():
+    svc = ResearchRunService()
+    run_id = "run_34_over80_retry"
+    svc._record_live_progress(
+        run_id,
+        _build_initial_live_progress(
+            run_id,
+            "Multi-PDF over-80 retry test",
+            [{"id": "doc_a", "name": "Paper A"}, {"id": "doc_b", "name": "Paper B"}],
+        ),
+    )
+
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(
+            run_id=run_id,
+            event_id="ev_34_s1",
+            task_id="t_ret",
+            role="retrieval",
+            event_type="task_started",
+            status="running",
+            attempt=1,
+        ),
+    )
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(
+            run_id=run_id,
+            event_id="ev_34_t1",
+            task_id="t_ret",
+            role="retrieval",
+            event_type="task_timed_out",
+            status="timed_out",
+            attempt=1,
+            will_retry=True,
+        ),
+    )
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(
+            run_id=run_id,
+            event_id="ev_34_r2",
+            task_id="t_ret",
+            role="retrieval",
+            event_type="task_retried",
+            status="running",
+            attempt=2,
+        ),
+    )
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(
+            run_id=run_id,
+            event_id="ev_34_a2_pdfA",
+            task_id="t_ret",
+            role="retrieval",
+            event_type="task_completed",
+            status="completed",
+            attempt=2,
+            document_id="doc_a",
+            evidence_refs=[
+                {
+                    "evidence_id": "ev_a3",
+                    "document_id": "doc_a",
+                    "doc_name": "Paper A",
+                    "page": 3,
+                    "quote": "Attempt 2 winning finding in Paper A.",
+                }
+            ],
+        ),
+    )
+    lp_before_evict = svc.get_live_progress(run_id)
+    assert lp_before_evict is not None
+    ev_a2_seq = next(e["sequence"] for e in lp_before_evict["motion_events"] if e["event_id"] == "ev_34_a2_pdfA")
+
+    # Push 85 unrelated filler events so `ev_34_a2_pdfA` rolls out of the 80-event ring buffer
+    for i in range(85):
+        svc._on_live_motion_event(
+            run_id,
+            build_motion_event(
+                run_id=run_id,
+                event_id=f"ev_34_filler_{i:03d}",
+                task_id=f"t_fill_{i}",
+                role="reader",
+                event_type="task_started",
+                status="running",
+                attempt=1,
+            ),
+        )
+
+    # Now late attempt-1 completion arrives with stale PDF B page 9!
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(
+            run_id=run_id,
+            event_id="ev_34_late_a1_pdfB",
+            task_id="t_ret",
+            role="retrieval",
+            event_type="task_completed",
+            status="completed",
+            attempt=1,
+            document_id="doc_b",
+            evidence_refs=[
+                {
+                    "evidence_id": "ev_b9",
+                    "document_id": "doc_b",
+                    "doc_name": "Paper B",
+                    "page": 9,
+                    "quote": "Stale attempt 1 finding in Paper B.",
+                }
+            ],
+        ),
+    )
+
+    lp_after = svc.get_live_progress(run_id)
+    assert lp_after is not None
+    ids_in_buf = [e["event_id"] for e in lp_after["motion_events"]]
+    assert "ev_34_a2_pdfA" not in ids_in_buf, "Expected attempt-2 event to be evicted past 80-event buffer"
+    late_ev = next(e for e in lp_after["motion_events"] if e["event_id"] == "ev_34_late_a1_pdfB")
+    assert late_ev["accepted"] is False
+    assert lp_after["latest_accepted_evidence_event"]["event_id"] == "ev_34_a2_pdfA"
+
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + f"\nconst lpBefore = {json.dumps(lp_before_evict)};\n"
+        + f"const lpAfter = {json.dumps(lp_after)};\n"
+        + f"const evA2Seq = {int(ev_a2_seq)};\n"
+        + """
+const meta = {
+  documents: [
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+  ],
+};
+const runBefore = { id: 'run_34_over80_retry', status: 'processing', document_ids: ['doc_a', 'doc_b'], live_progress: lpBefore };
+const runAfter = { id: 'run_34_over80_retry', status: 'processing', document_ids: ['doc_a', 'doc_b'], live_progress: lpAfter };
+
+const normAfter = mod.normalizeMotionEvents(runAfter, meta);
+const msAfter = mod.reduceLiveMotionState(normAfter, lpAfter, 'processing');
+
+const sidecarFresh = mod.pickLiveSidecarTarget(runAfter, null);
+const sidecarIncremental = mod.pickLiveSidecarTarget(runAfter, { eventId: 'ev_34_a2_pdfA', sequence: evA2Seq });
+
+// Inline Stage receives post-eviction payload
+const stageHost = makeEl('div');
+const stage = mod.createInlineLiveMotionStage(stageHost, {});
+stage.onLiveRunStart({ id: 'run_34_over80_retry', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, meta);
+stage.onLiveRunUpdate(runAfter, meta);
+const chipsAfter = stageHost.querySelector('.inline-live-stage').querySelector('.ils-evidence-chips').innerHTML;
+
+// Overlay receives poll before eviction (paints PDF A p.3), then poll after eviction with late PDF B
+const overlayPainted = [];
+const overlay = mod.createPdfAgentOverlay({
+  getPageSlot: (p) => {
+    const w = makeEl('div');
+    w.dataset.page = String(p);
+    w.isConnected = true;
+    return { pageDiv: makeEl('div'), wrapper: w, textLayer: makeEl('div'), viewport: { width: 480, height: 640 }, rendered: true };
+  },
+  computeExactHighlightRects: ({ pageNo, quote }) => {
+    overlayPainted.push({ pageNo, quote });
+    return { ribbons: [{ left: 10, top: 20, width: 90, height: 12 }], figureRect: null, clusterBounds: null };
+  },
+});
+overlay.onLiveRunStart({ id: 'run_34_over80_retry', status: 'processing' });
+overlay.onLiveRunUpdate(runBefore, {});
+overlay.onLiveRunUpdate(runAfter, {});
+
+// Theatre receives poll before eviction (mounts doc_a p.3), then poll after eviction with late PDF B
+const theatre = mod.createAgentTheatre({
+  loadPdfForRun: async (_run, _meta, preferredDocId) => {
+    const id = preferredDocId || 'doc_a';
+    return { pdfDoc: makeFakePdf(id, 10), docId: id, docName: id === 'doc_b' ? 'Paper B' : 'Paper A' };
+  },
+  computeExactHighlightRects: ({ pageNo }) => ({
+    ribbons: [{ left: 16, top: 30 + pageNo * 5, width: 110, height: 14 }],
+    figureRect: null,
+    clusterBounds: { left: 16, top: 30 + pageNo * 5, width: 110, height: 14 },
+  }),
+});
+
+(async () => {
+  theatre.setVisible(true);
+  theatre.onLiveRunStart({ id: 'run_34_over80_retry', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, meta);
+  await new Promise(r => setTimeout(r, 20));
+  await theatre.onLiveRunUpdate(runBefore, meta);
+  await new Promise(r => setTimeout(r, 25));
+  await theatre.onLiveRunUpdate(runAfter, meta);
+  await new Promise(r => setTimeout(r, 25));
+  const dbg = theatre.getDebugState();
+
+  console.log(JSON.stringify({
+    reducer: {
+      acceptedHasLate: msAfter.acceptedEventIds.has('ev_34_late_a1_pdfB'),
+      latestEvidenceId: msAfter.latestEvidenceEvent?.event_id,
+      latestEvidenceDoc: msAfter.latestEvidenceEvent?.document_id,
+    },
+    sidecarFresh: sidecarFresh ? { eventId: sidecarFresh.eventId, docRef: sidecarFresh.docRef, page: sidecarFresh.page } : null,
+    sidecarIncremental,
+    chipsAfter,
+    overlayPainted,
+    theatre: {
+      mountedDocId: dbg.mountedDocId,
+      currentPage: dbg.currentPage,
+      clusterDocs: Array.from(dbg.renderedClusters.values()).map(c => c.docId),
+    },
+  }));
+  process.exit(0);
+})();
+"""
+    )
+    red = data["reducer"]
+    assert red["acceptedHasLate"] is False
+    assert red["latestEvidenceId"] == "ev_34_a2_pdfA"
+    assert red["latestEvidenceDoc"] == "doc_a"
+
+    assert data["sidecarFresh"] == {"eventId": "ev_34_a2_pdfA", "docRef": "doc_a", "page": 3}
+    assert data["sidecarIncremental"] is None
+
+    assert "Tr.3" in data["chipsAfter"]
+    assert "Tr.9" not in data["chipsAfter"] and "Paper B" not in data["chipsAfter"]
+
+    assert len(data["overlayPainted"]) == 1 and data["overlayPainted"][0]["pageNo"] == 3
+    assert data["theatre"]["mountedDocId"] == "doc_a"
+    assert data["theatre"]["currentPage"] == 3
+    assert data["theatre"]["clusterDocs"] == ["doc_a"]
+
+
+# ---------------------------------------------------------------------------
+# 35. P2: Valid node-level `agent_handoff` / `node_completed` after retry
+#     succeeds on attempt 2 is NEVER rejected by default attempt=1 filtering
+# ---------------------------------------------------------------------------
+def test_35_node_level_handoff_after_retry_accepted_by_backend_and_frontend():
+    # Part A: Real backend `_record_node_step_progress` after attempt-2 completion
+    svc = ResearchRunService()
+    run_id = "run_35_handoff_retry"
+    svc._record_live_progress(
+        run_id,
+        _build_initial_live_progress(run_id, "Retry then handoff", [{"id": "doc_a", "name": "Paper A"}]),
+    )
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(run_id=run_id, event_id="e35_s1", task_id="t_fc", role="fact_checker", event_type="task_started", status="running", attempt=1),
+    )
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(run_id=run_id, event_id="e35_to1", task_id="t_fc", role="fact_checker", event_type="task_timed_out", status="timed_out", attempt=1, will_retry=True),
+    )
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(run_id=run_id, event_id="e35_r2", task_id="t_fc", role="fact_checker", event_type="task_retried", status="running", attempt=2),
+    )
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(run_id=run_id, event_id="e35_c2", task_id="t_fc", role="fact_checker", event_type="task_completed", status="completed", attempt=2),
+    )
+    handoff_snap = _build_live_step_snapshot(
+        "fact_checker_node",
+        {
+            "reasoning_trace": [
+                {
+                    "agent": "fact_checker",
+                    "action": "peer_handoff_executed",
+                    "sender": "fact_checker",
+                    "recipient": "retrieval",
+                    "reason": "missing_attribute",
+                    "task_id": "t_fc",
+                    "executed_task_ids": ["t_fc"],
+                }
+            ],
+        },
+        {"retry_count": 0},
+        [{"id": "doc_a", "name": "Paper A"}],
+        step=2,
+        elapsed=0.4,
+        run_id=run_id,
+    )
+    committed_handoff = svc._record_node_step_progress(
+        run_id,
+        handoff_snap,
+        "Retry then handoff",
+        [{"id": "doc_a", "name": "Paper A"}],
+    )
+    assert committed_handoff is not None
+    assert committed_handoff["accepted"] is True
+    assert committed_handoff["attempt"] == 2
+    lp_backend = svc.get_live_progress(run_id)
+    assert lp_backend is not None
+
+    # Part B: Frontend accepts BOTH backend payload AND synthetic default `attempt: 1` node-level
+    # `agent_handoff` without `accepted` flag, while STILL rejecting stale `task_completed(attempt=1)`!
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + f"\nconst lpBackend = {json.dumps(lp_backend)};\n"
+        + f"const handoffEid = {json.dumps(committed_handoff['event_id'])};\n"
+        + """
+const normBackend = mod.normalizeMotionEvents({ id: 'run_35_handoff_retry', status: 'processing', live_progress: lpBackend });
+const msBackend = mod.reduceLiveMotionState(normBackend, lpBackend, 'processing');
+
+const syntheticRun = {
+  id: 'run_35_synth',
+  status: 'processing',
+  live_progress: {
+    status: 'processing',
+    running_tasks: [],
+    motion_events: [
+      { event_id: 's1', sequence: 1, task_id: 't_fc', role: 'fact_checker', event_type: 'task_started', status: 'running', attempt: 1 },
+      { event_id: 'to1', sequence: 2, task_id: 't_fc', role: 'fact_checker', event_type: 'task_timed_out', status: 'timed_out', attempt: 1, will_retry: true },
+      { event_id: 'r2', sequence: 3, task_id: 't_fc', role: 'fact_checker', event_type: 'task_retried', status: 'running', attempt: 2 },
+      { event_id: 'c2', sequence: 4, task_id: 't_fc', role: 'fact_checker', event_type: 'task_completed', status: 'completed', attempt: 2 },
+      // Valid node-level agent_handoff carrying same task_id and default attempt=1 (NO backend `accepted` flag)
+      {
+        event_id: 'ho_valid',
+        sequence: 5,
+        task_id: 't_fc',
+        role: 'fact_checker',
+        event_type: 'agent_handoff',
+        status: 'completed',
+        attempt: 1,
+        handoff: { from: 'fact_checker', to: 'retrieval', is_p2p: true, executed: true, should_draw_arc: true },
+      },
+      // Stale task_completed from attempt 1 must STILL be rejected!
+      {
+        event_id: 'stale_c1',
+        sequence: 6,
+        task_id: 't_fc',
+        role: 'fact_checker',
+        event_type: 'task_completed',
+        status: 'completed',
+        attempt: 1,
+        targets: [{ evidence_id: 'ev_stale', document_id: 'doc_b', page: 9, quote: 'Stale.' }],
+      },
+    ],
+  },
+};
+const normSynth = mod.normalizeMotionEvents(syntheticRun);
+const msSynth = mod.reduceLiveMotionState(normSynth, syntheticRun.live_progress, 'processing');
+
+const stageHost = makeEl('div');
+const stage = mod.createInlineLiveMotionStage(stageHost, {});
+stage.onLiveRunStart({ id: 'run_35_synth', status: 'processing' }, {});
+stage.onLiveRunUpdate(syntheticRun, {});
+const handoffPillText = stageHost.querySelector('.inline-live-stage').querySelector('.ils-handoff-arc').textContent;
+
+console.log(JSON.stringify({
+  backendAcceptedHandoff: msBackend.acceptedEventIds.has(handoffEid),
+  backendLatestId: msBackend.latestAcceptedEvent?.event_id,
+  synthAcceptedHandoff: msSynth.acceptedEventIds.has('ho_valid'),
+  synthAcceptedStaleTask: msSynth.acceptedEventIds.has('stale_c1'),
+  synthLatestId: msSynth.latestAcceptedEvent?.event_id,
+  synthLatestEvidence: msSynth.latestEvidenceEvent,
+  handoffPillText,
+}));
+process.exit(0);
+"""
+    )
+    assert data["backendAcceptedHandoff"] is True
+    assert data["backendLatestId"] == committed_handoff["event_id"]
+
+    assert data["synthAcceptedHandoff"] is True
+    assert data["synthAcceptedStaleTask"] is False
+    assert data["synthLatestId"] == "ho_valid"
+    assert data["synthLatestEvidence"] is None
+    assert "P2P" in data["handoffPillText"]
+
+
+# ---------------------------------------------------------------------------
+# 36. P2: Theatre trace-driven replay banner for A4 Fact-Checker uses strictly
+#     per-phase counts (Round 1 without stats must NOT show end-of-run ✓ 1 / ✕ 0)
+# ---------------------------------------------------------------------------
+def test_36_theatre_replay_a4_banner_uses_per_round_counts_not_end_of_run():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = {
+  documents: [
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+  ],
+};
+const stageRibbonHistory = [];
+const origSetText = Object.getOwnPropertyDescriptor(domById.theatreStageStatusText, 'textContent');
+Object.defineProperty(domById.theatreStageStatusText, 'textContent', {
+  get() { return origSetText.get.call(this); },
+  set(v) {
+    origSetText.set.call(this, v);
+    stageRibbonHistory.push(String(v));
+  },
+});
+
+const theatre = mod.createAgentTheatre({
+  loadPdfForRun: async (_run, _meta, preferredDocId) => {
+    const id = preferredDocId || 'doc_a';
+    return { pdfDoc: makeFakePdf(id, 10), docId: id, docName: id === 'doc_b' ? 'Paper B' : 'Paper A' };
+  },
+  computeExactHighlightRects: ({ pageNo }) => ({
+    ribbons: [{ left: 16, top: 30 + pageNo * 5, width: 110, height: 14 }],
+    figureRect: null,
+    clusterBounds: { left: 16, top: 30 + pageNo * 5, width: 110, height: 14 },
+  }),
+});
+
+const run = {
+  id: 'run_36_theatre_a4',
+  status: 'completed',
+  document_ids: ['doc_a', 'doc_b'],
+  evidence_spans: [
+    { id: 'ev_b7', document_id: 'doc_b', doc_name: 'Paper B', page_no: 7, quote: 'Verified metric in Paper B p.7.' },
+  ],
+  verified_claims: [
+    { claim_id: 'c1', claim: 'Paper B verified claim.', evidence_ids: ['ev_b7'] },
+  ],
+  rejected_claims: [],
+  reasoning_trace: [
+    // Round 1 Fact-Checker: missing verdict stats
+    {
+      agent: 'fact_checker',
+      action: 'verify_claims',
+      round_index: 0,
+      live_pdf_snapshot: {
+        role: 'fact_checker',
+        round_index: 0,
+        pages: [],
+        targets: [],
+        stats: {},
+      },
+    },
+    // Round 2 Fact-Checker: SUPPORT=1, REJECT=0
+    {
+      agent: 'fact_checker',
+      action: 'verify_claims',
+      round_index: 1,
+      live_pdf_snapshot: {
+        role: 'fact_checker',
+        round_index: 1,
+        document_id: 'doc_b',
+        pages: [7],
+        targets: [
+          { evidence_id: 'ev_b7', document_id: 'doc_b', doc_name: 'Paper B', page: 7, quote: 'Verified metric in Paper B p.7.' },
+        ],
+        verified_evidence_ids: ['ev_b7'],
+        stats: { support_count: 1, reject_count: 0, gap_count: 0 },
+      },
+    },
+  ],
+};
+
+(async () => {
+  theatre.setVisible(true);
+  theatre.openRun(run, meta);
+  // Phase 0 fires at 0ms; Phase 1 fires at 880ms
+  await new Promise(r => setTimeout(r, 1150));
+  const fcBanners = stageRibbonHistory.filter(t => t.includes('Fact-Checker'));
+  console.log(JSON.stringify({ fcBanners }));
+  process.exit(0);
+})();
+"""
+    )
+    banners = data["fcBanners"]
+    assert len(banners) >= 2, f"Expected both Round 1 and Round 2 Fact-Checker banners, got: {banners}"
+    r1_banner = banners[0]
+    r2_banner = banners[1]
+    assert "chưa có verdict" in r1_banner, f"Round 1 banner should show no verdict yet: {r1_banner}"
+    assert "✓ 1" not in r1_banner, f"Round 1 banner must NOT leak end-of-run SUPPORT=1: {r1_banner}"
+    assert "Vòng 2" in r2_banner and "✓ 1 / ✕ 0" in r2_banner, f"Round 2 banner missing step counts: {r2_banner}"
+
+
+
 
 

@@ -975,6 +975,7 @@
         detail: mergedEv.detail ? String(mergedEv.detail) : "",
         status: inferredStatus,
         will_retry: Boolean(mergedEv.will_retry),
+        accepted: typeof mergedEv.accepted === "boolean" ? mergedEv.accepted : null,
         activity_source: String(mergedEv.activity_source || (inferredStatus === "queued" ? "queued" : "actual")),
         next_activity_source: mergedEv.next_activity_source ? String(mergedEv.next_activity_source) : null,
         next_active_roles: Array.isArray(mergedEv.next_active_roles) ? mergedEv.next_active_roles.slice() : [],
@@ -1368,11 +1369,16 @@
 
       const roundIdx = taskRoundOf(ev);
       const tKey = tid ? taskStateKey(ev) : "";
+      const backendRejected = ev.accepted === false;
+      const backendAccepted = ev.accepted === true;
       const transitionTarget = (tid && pres.isTaskLifecycle) ? resolveTaskTransitionTarget(ev) : null;
       const prevTaskState = transitionTarget ? taskStates.get(tKey) : null;
-      const transitionAccepted = transitionTarget
+      const localTransitionAccepted = transitionTarget
         ? canTransitionTaskState(prevTaskState, transitionTarget.attempt, transitionTarget.status)
         : true;
+      const transitionAccepted = backendRejected
+        ? false
+        : (backendAccepted ? true : localTransitionAccepted);
 
       if ((evType === "task_started" || evType === "task_retried") && tid && transitionAccepted && !terminalEvent) {
         const queuedKey = taskRowKey(ev, 0);
@@ -1496,20 +1502,16 @@
           }
         }
       } else if (!pres.isTaskLifecycle && !pres.isRunLifecycle) {
-        const prevForNonLc = tid ? taskStates.get(tKey) : null;
-        const nonLcStale = Boolean(
-          prevForNonLc &&
-          Number.isInteger(ev.attempt) &&
-          ev.attempt < prevForNonLc.attempt
-        );
-        if (!terminalEvent && !nonLcStale) {
+        // Node-level coordination events (`agent_handoff`, `node_completed`, `parallel_dispatch`) are NOT retry attempts;
+        // do NOT reject them on default `attempt=1` after a task retry succeeded on attempt >= 2!
+        if (!terminalEvent && !backendRejected) {
           latestAcceptedEvent = ev;
           eventAccepted = true;
           if (ev.status === "completed") {
             completedRolesSet.add(role);
           }
         }
-      } else if (!tid && !terminalEvent) {
+      } else if (!tid && !terminalEvent && !backendRejected) {
         latestAcceptedEvent = ev;
         eventAccepted = true;
       }
@@ -1520,6 +1522,33 @@
         if (ev.has_direct_evidence) {
           latestEvidenceEvent = ev;
         }
+      }
+    }
+
+    // If the ring buffer (>80 events) evicted the last accepted direct-evidence event,
+    // recover the backend-preserved `latest_accepted_evidence_event` instead of losing it or picking stale attempts.
+    if (
+      liveProgress &&
+      liveProgress.latest_accepted_evidence_event &&
+      typeof liveProgress.latest_accepted_evidence_event === "object" &&
+      liveProgress.latest_accepted_evidence_event.accepted !== false
+    ) {
+      const preservedList = normalizeMotionEvents({
+        id: liveProgress.run_id || null,
+        status: runStatus || liveProgress.status || "processing",
+        live_progress: { motion_events: [liveProgress.latest_accepted_evidence_event] },
+      });
+      const preservedEv = preservedList[0] || null;
+      if (
+        preservedEv &&
+        preservedEv.has_direct_evidence &&
+        (
+          !latestEvidenceEvent ||
+          Number(preservedEv.sequence || 0) > Number(latestEvidenceEvent.sequence || 0)
+        )
+      ) {
+        latestEvidenceEvent = preservedEv;
+        acceptedEventIds.add(String(preservedEv.event_id));
       }
     }
 
@@ -1655,6 +1684,37 @@
         docRef,
         page: target?.page || 1,
       };
+    }
+
+    // If >80 events evicted the accepted evidence event from `motion_events`, recover backend's preserved
+    // `latest_accepted_evidence_event` ONLY when it is strictly newer than `lastAppliedCursor`!
+    const preservedEv = motionState.latestEvidenceEvent;
+    if (
+      preservedEv &&
+      preservedEv.accepted !== false &&
+      preservedEv.has_direct_evidence &&
+      Array.isArray(preservedEv.evidence_refs) &&
+      preservedEv.evidence_refs.length > 0
+    ) {
+      const pId = String(preservedEv.event_id || "");
+      const pSeq = Number(preservedEv.sequence || 0);
+      const alreadyApplied = Boolean(
+        (lastId && pId === lastId) ||
+        (lastSeq !== null && pSeq <= lastSeq)
+      );
+      if (!alreadyApplied) {
+        const target = preservedEv.evidence_refs.find(r => r && (r.document_id || r.doc_name)) || preservedEv.evidence_refs[0];
+        const docRef = target?.document_id || target?.doc_name || preservedEv.document_id || null;
+        if (docRef) {
+          return {
+            eventId: preservedEv.event_id,
+            sequence: preservedEv.sequence,
+            target,
+            docRef,
+            page: target?.page || 1,
+          };
+        }
+      }
     }
     return null;
   }
@@ -8190,10 +8250,72 @@
       function buildTraceDrivenPhases(runObj, sbObj, allTargets) {
         const rawTraces = Array.isArray(runObj?.reasoning_trace) ? runObj.reasoning_trace : [];
         const snapshots = [];
+        const parseNonNegInt = (val) => {
+          if (val === null || val === undefined || val === "") return null;
+          const n = Number(val);
+          return Number.isFinite(n) && n >= 0 ? Math.round(n) : null;
+        };
         for (const ev of rawTraces) {
           if (ev && ev.live_pdf_snapshot && typeof ev.live_pdf_snapshot === "object") {
+            const snap = ev.live_pdf_snapshot;
+            const snapStats = (snap.stats && typeof snap.stats === "object") ? snap.stats : null;
+            const evStats = (ev.stats && typeof ev.stats === "object") ? ev.stats : null;
+            const evDetailsObj = (ev.details && typeof ev.details === "object" && !Array.isArray(ev.details)) ? ev.details : null;
+            const claimVerifs = Array.isArray(snap.claim_verifications)
+              ? snap.claim_verifications
+              : (Array.isArray(ev.claim_verifications) ? ev.claim_verifications : []);
+            let supCount =
+              parseNonNegInt(snapStats?.support_count) ??
+              parseNonNegInt(ev.support_count) ??
+              parseNonNegInt(evStats?.support_count) ??
+              parseNonNegInt(evDetailsObj?.support_count) ??
+              parseNonNegInt(evDetailsObj?.supported_count) ??
+              parseNonNegInt(evDetailsObj?.verified_claims_count) ??
+              (Array.isArray(ev.verified_claims) ? ev.verified_claims.length : null);
+            let rejCount =
+              parseNonNegInt(snapStats?.reject_count) ??
+              parseNonNegInt(ev.reject_count) ??
+              parseNonNegInt(evStats?.reject_count) ??
+              parseNonNegInt(evDetailsObj?.reject_count) ??
+              parseNonNegInt(evDetailsObj?.rejected_count) ??
+              parseNonNegInt(evDetailsObj?.rejected_claims_count) ??
+              (Array.isArray(ev.rejected_claims) ? ev.rejected_claims.length : null);
+            if (supCount === null && rejCount === null && claimVerifs.length > 0) {
+              let supC = 0;
+              let rejC = 0;
+              for (const cv of claimVerifs) {
+                const rawV = String(cv?.verdict || "").trim().toUpperCase();
+                if (rawV === "SUPPORT" || rawV === "SUPPORTED" || rawV === "VERIFIED") supC += 1;
+                else if (rawV === "CONTRADICT" || rawV === "REJECT" || rawV === "REJECTED") rejC += 1;
+              }
+              supCount = supC;
+              rejCount = rejC;
+            }
+            const gapCount =
+              parseNonNegInt(snapStats?.gap_count) ??
+              parseNonNegInt(ev.gap_count) ??
+              parseNonNegInt(evStats?.gap_count);
             snapshots.push({
-              ...ev.live_pdf_snapshot,
+              ...snap,
+              round_index: Number.isInteger(snap.round_index)
+                ? snap.round_index
+                : (Number.isInteger(ev.round_index) ? ev.round_index : 0),
+              verified_evidence_ids: Array.isArray(snap.verified_evidence_ids)
+                ? snap.verified_evidence_ids
+                : (Array.isArray(ev.verified_evidence_ids) ? ev.verified_evidence_ids : []),
+              verified_unit_ids: Array.isArray(snap.verified_unit_ids)
+                ? snap.verified_unit_ids
+                : (Array.isArray(ev.verified_unit_ids) ? ev.verified_unit_ids : []),
+              rejected_evidence_ids: Array.isArray(snap.rejected_evidence_ids)
+                ? snap.rejected_evidence_ids
+                : (Array.isArray(ev.rejected_evidence_ids) ? ev.rejected_evidence_ids : []),
+              rejected_unit_ids: Array.isArray(snap.rejected_unit_ids)
+                ? snap.rejected_unit_ids
+                : (Array.isArray(ev.rejected_unit_ids) ? ev.rejected_unit_ids : []),
+              claim_verifications: claimVerifs,
+              _stepSupportCount: supCount,
+              _stepRejectCount: rejCount,
+              _stepGapCount: gapCount,
               duration_sec: ev.duration_sec || 0,
               action: ev.action || "",
             });
@@ -8282,6 +8404,9 @@
               rejectedUnitIds: Array.isArray(snap.rejected_unit_ids) ? snap.rejected_unit_ids : [],
               claimVerifications: Array.isArray(snap.claim_verifications) ? snap.claim_verifications : [],
               stats: snap.stats || {},
+              supportCount: snap._stepSupportCount ?? null,
+              rejectCount: snap._stepRejectCount ?? null,
+              gapCount: snap._stepGapCount ?? null,
               durationSec: Number(snap.duration_sec || 0),
             };
           });
@@ -8354,11 +8479,17 @@
             }
 
             if (roleKey === "fact_checker") {
-              const sup = Number(ph.stats?.support_count ?? sb.supportCount ?? 0);
-              const rej = Number(ph.stats?.reject_count ?? sb.rejectCount ?? 0);
-              const gap = Number(ph.stats?.gap_count ?? 0);
+              // Strictly per-phase counts — NEVER fall back to end-of-run sb.supportCount / sb.rejectCount!
+              const hasPhaseCounts = ph.supportCount !== null || ph.rejectCount !== null;
+              const gap = Number(ph.gapCount || 0);
               const gapNote = gap > 0 ? ` • ↺ Yêu cầu truy hồi bổ sung (${gap} khoảng trống)` : "";
-              setStageRibbon(roleToTheatreStageIdx("fact_checker"), `Agent 4 • Fact-Checker thẩm định NLI${roundLabel}: ✓ ${sup} / ✕ ${rej}${gapNote}`);
+              const verdictSummary = hasPhaseCounts
+                ? `✓ ${ph.supportCount ?? 0} / ✕ ${ph.rejectCount ?? 0}`
+                : "chưa có verdict";
+              setStageRibbon(
+                roleToTheatreStageIdx("fact_checker"),
+                `Agent 4 • Fact-Checker thẩm định NLI${roundLabel}: ${verdictSummary}${gapNote}`
+              );
               const targeted = resolveTargetedVerdictsFromEvent({
                 verified_evidence_ids: ph.verifiedEvidenceIds,
                 verified_unit_ids: ph.verifiedUnitIds,
@@ -9059,14 +9190,20 @@
           state.liveLastStep = Math.max(state.liveLastStep, Number(ev.step));
         }
 
-        let transitionAccepted = true;
+        let transitionAccepted = ev.accepted !== false;
         if (ev.task_id && pres.isTaskLifecycle) {
           const tKey = taskStateKey(ev);
           const transitionTarget = resolveTaskTransitionTarget(ev);
           const prevTaskState = transitionTarget ? state.liveTaskStates.get(tKey) : null;
-          transitionAccepted = transitionTarget
-            ? canTransitionTaskState(prevTaskState, transitionTarget.attempt, transitionTarget.status)
-            : true;
+          if (ev.accepted === false) {
+            transitionAccepted = false;
+          } else if (ev.accepted === true) {
+            transitionAccepted = true;
+          } else {
+            transitionAccepted = transitionTarget
+              ? canTransitionTaskState(prevTaskState, transitionTarget.attempt, transitionTarget.status)
+              : true;
+          }
           if (transitionTarget && transitionAccepted) {
             state.liveTaskStates.set(tKey, { attempt: transitionTarget.attempt, status: transitionTarget.status });
           }
