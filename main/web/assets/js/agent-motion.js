@@ -1248,6 +1248,47 @@
     };
   }
 
+  function hasOwnFactCheckerVerdictPayload(ev) {
+    if (!ev || ev.role !== "fact_checker") return false;
+    if (Array.isArray(ev.claim_verifications) && ev.claim_verifications.length > 0) return true;
+    if (Array.isArray(ev.verified_evidence_ids) && ev.verified_evidence_ids.length > 0) return true;
+    if (Array.isArray(ev.rejected_evidence_ids) && ev.rejected_evidence_ids.length > 0) return true;
+    const ownStats = ev.stats && typeof ev.stats === "object" ? ev.stats : null;
+    if (ownStats && (Number(ownStats.support_count || 0) > 0 || Number(ownStats.reject_count || 0) > 0)) return true;
+    return false;
+  }
+
+  function resolveWaitingRetryHeadline(motionState) {
+    const wt = motionState?.waitingRetryTasks?.[0] || null;
+    if (!wt) return null;
+    const acc = motionState?.latestAcceptedEvent || null;
+    if (
+      acc &&
+      acc.task_id === wt.task_id &&
+      Number(acc.attempt) === Number(wt.attempt) &&
+      taskRoundOf(acc) === Number(wt.round_index || 0) &&
+      Boolean(acc.will_retry)
+    ) {
+      return deriveMotionEventPresentation(acc).detailText;
+    }
+    return deriveMotionEventPresentation({
+      event_type: "task_timed_out",
+      role: wt.role,
+      attempt: wt.attempt,
+      task_id: wt.task_id,
+      round_index: wt.round_index,
+      will_retry: true,
+    }).detailText;
+  }
+
+  function resolveAcceptedEventHeadline(motionState, fallbackText = "Đang điều phối tác vụ...") {
+    const acc = motionState?.latestAcceptedEvent || null;
+    if (acc) {
+      return deriveMotionEventPresentation(acc).detailText;
+    }
+    return fallbackText;
+  }
+
   function reduceLiveMotionState(normalizedEvents, liveProgress = null, runStatus = "processing") {
     const events = Array.isArray(normalizedEvents) ? normalizedEvents : [];
     const rowsByKey = new Map();
@@ -1257,6 +1298,7 @@
     const taskStates = new Map();
     const completedRolesSet = new Set();
     let latestEvidenceEvent = null;
+    let latestAcceptedEvent = null;
     let terminalEvent = null;
     let sawNonSupervisor = false;
 
@@ -1342,6 +1384,7 @@
       if (RUN_LIFECYCLE_TYPES.has(evType)) {
         if (evType === "run_completed" || evType === "run_failed" || evType === "run_cancelled") {
           terminalEvent = ev;
+          latestAcceptedEvent = ev;
           runningByTask.clear();
           queuedByTask.clear();
           waitingRetryByTask.clear();
@@ -1350,10 +1393,15 @@
             completedRolesSet.add("supervisor");
             if (role && role !== "supervisor") completedRolesSet.add(role);
           }
+        } else if (!terminalEvent) {
+          latestAcceptedEvent = ev;
         }
       } else if (tid && pres.isTaskLifecycle && transitionTarget) {
         if (transitionAccepted) {
           const { attempt: tAtt, status: tStatus } = transitionTarget;
+          if (!terminalEvent) {
+            latestAcceptedEvent = ev;
+          }
           taskStates.set(tKey, { attempt: tAtt, status: tStatus });
           queuedByTask.delete(tKey);
           runningByTask.delete(tKey);
@@ -1391,9 +1439,14 @@
           }
         }
       } else if (!pres.isTaskLifecycle && !pres.isRunLifecycle) {
+        if (!terminalEvent) {
+          latestAcceptedEvent = ev;
+        }
         if (ev.status === "completed") {
           completedRolesSet.add(role);
         }
+      } else if (!tid && !terminalEvent) {
+        latestAcceptedEvent = ev;
       }
     }
 
@@ -1476,6 +1529,7 @@
       activeSource,
       completedRoles: Array.from(completedRolesSet),
       latestEvidenceEvent,
+      latestAcceptedEvent,
       terminalEvent,
       isTerminal: isTerminalRun,
     };
@@ -4948,13 +5002,9 @@
           state.appliedSteps.add(stepKey);
           const isTaskLC = TASK_LIFECYCLE_TYPES.has(ev.event_type);
           const isRunLC = RUN_LIFECYCLE_TYPES.has(ev.event_type);
-          const fcHasVerdict = ev.role === "fact_checker" && (
-            (!isTaskLC && !isRunLC) ||
-            (ev.event_type === "task_completed" && (
-              ev.claim_verifications?.length > 0 ||
-              ev.verified_evidence_ids?.length > 0 ||
-              ev.rejected_evidence_ids?.length > 0
-            ))
+          const fcHasVerdict = ev.role === "fact_checker" && !isRunLC && (
+            (!isTaskLC || ev.event_type === "task_completed") &&
+            hasOwnFactCheckerVerdictPayload(ev)
           );
           if (ev.has_direct_evidence || fcHasVerdict) {
             latestPaintEv = ev;
@@ -4969,11 +5019,11 @@
           const rawTargets = Array.isArray(ev.evidence_refs) ? ev.evidence_refs : [];
           const cleanTargets = rawTargets.filter(t => t && !isRunningHeaderQuote(t.quote || t.text));
           const targets = cleanTargets.length > 0 ? cleanTargets : rawTargets;
-          const stats = ev.stats || lp?.stats || {};
+          const ownStats = ev.stats && typeof ev.stats === "object" ? ev.stats : {};
 
           if (roleKey === "fact_checker") {
-            const sup = Number(stats.support_count || 0);
-            const rej = Number(stats.reject_count || 0);
+            const sup = Number(ownStats.support_count || 0);
+            const rej = Number(ownStats.reject_count || 0);
             const ok = sup > 0 && rej === 0;
             const verIds = Array.isArray(ev.verified_evidence_ids) ? ev.verified_evidence_ids : [];
             const rejIds = Array.isArray(ev.rejected_evidence_ids) ? ev.rejected_evidence_ids : [];
@@ -5031,19 +5081,19 @@
         const nextPage = realPages[0] || null;
         const sup = Number(lp?.stats?.support_count || 0);
         const rej = Number(lp?.stats?.reject_count || 0);
-        const lastEv = normalized[normalized.length - 1];
-        const primaryRole = motionState.activeRoles[0] || normalizeRoleKey(lastEv?.role) || "supervisor";
+        const acceptedEv = motionState.latestAcceptedEvent || null;
+        const primaryRole = motionState.activeRoles[0] || normalizeRoleKey(acceptedEv?.role) || "supervisor";
         const profLabel = (AGENT_PROFILES[primaryRole] || AGENT_PROFILES.supervisor).label;
 
         let statusPhrase = `${profLabel} đang xử lý${roundTag}...`;
         if (awaitingFinalMotion) {
           statusPhrase = "Đang đồng bộ sự kiện kết thúc...";
-        } else if (motionState.waitingRetryTasks.length > 0 && lastEv) {
-          statusPhrase = deriveMotionEventPresentation(lastEv).detailText;
+        } else if (motionState.waitingRetryTasks.length > 0) {
+          statusPhrase = resolveWaitingRetryHeadline(motionState) || statusPhrase;
         } else if (motionState.activeSource === "predicted" && motionState.activeRoles.length > 0) {
           statusPhrase = `Dự kiến tiếp theo: ${profLabel}${roundTag}...`;
         } else if (motionState.activeSource === "idle" || motionState.activeRoles.length === 0) {
-          statusPhrase = lastEv ? deriveMotionEventPresentation(lastEv).detailText : "Đang điều phối tác vụ...";
+          statusPhrase = resolveAcceptedEventHeadline(motionState, "Đang điều phối tác vụ...");
         }
 
         updateLiveTheatreBar({
@@ -5620,6 +5670,8 @@
       mountedDocName: "",
       pdfSwitchGen: 0,
       renderGenerationId: 0,
+      renderTheatreSeq: 0,
+      lastBannerHeadline: "",
       availableDocs: [],
       citeFilter: "all",
       ingestedEventsById: new Map(), // Persistent buffer across hidden tab periods (deduped by event_id, sorted by sequence!)
@@ -6347,25 +6399,93 @@
       return createdEls;
     }
 
-    function targetDocMatchesMounted(ref, mId = state.mountedDocId, mName = state.mountedDocName) {
-      if (!ref || (!mId && !mName)) return true;
-      const normRef = String(ref).toLowerCase().replace(/\.pdf$/i, "");
-      const normMountedId = String(mId || "").toLowerCase().replace(/\.pdf$/i, "");
-      const normMountedName = String(mName || "").toLowerCase().replace(/\.pdf$/i, "");
-      return (
-        normRef === normMountedId ||
-        normRef === normMountedName ||
-        (normMountedId && normRef.includes(normMountedId)) ||
-        (normMountedName && (normRef.includes(normMountedName) || normMountedName.includes(normRef)))
+    function normDocToken(val) {
+      return String(val || "").trim().toLowerCase().replace(/\.pdf$/i, "");
+    }
+
+    function resolveTheatreDocRef(docRef = null, docName = null) {
+      const rawId = String(docRef || "").trim();
+      const rawName = String(docName || "").trim();
+      const normId = normDocToken(rawId);
+      const normName = normDocToken(rawName);
+      const knownDocs = [
+        ...(Array.isArray(state.sessionMeta?.documents) ? state.sessionMeta.documents : []),
+        ...(Array.isArray(state.availableDocs) ? state.availableDocs : []),
+      ].filter(Boolean);
+
+      let matched = null;
+      if (normId) {
+        matched = knownDocs.find(d => normDocToken(d.id) === normId)
+          || knownDocs.find(d => normDocToken(d.title || d.name) === normId)
+          || null;
+      }
+      if (!matched && normName) {
+        matched = knownDocs.find(d => normDocToken(d.id) === normName)
+          || knownDocs.find(d => normDocToken(d.title || d.name) === normName)
+          || null;
+      }
+
+      const canonicalId = matched?.id ? String(matched.id).trim() : (rawId || null);
+      const displayName = (matched?.title || matched?.name)
+        ? String(matched.title || matched.name).trim()
+        : (rawName || null);
+      const queryRef = (matched?.id ? String(matched.id).trim() : "") || rawId || rawName || null;
+      return {
+        canonicalId,
+        displayName,
+        queryRef,
+        hasRef: Boolean(canonicalId || displayName || queryRef),
+      };
+    }
+
+    function targetDocMatchesMounted(ref, mId = state.mountedDocId, mName = state.mountedDocName, refName = null) {
+      const resolved = resolveTheatreDocRef(ref, refName);
+      if (!resolved.hasRef) return true;
+      if (!mId && !mName) return true;
+      const normMountedId = normDocToken(mId);
+      const normMountedName = normDocToken(mName);
+      const candidates = Array.from(new Set([
+        normDocToken(resolved.canonicalId),
+        normDocToken(resolved.displayName),
+        normDocToken(resolved.queryRef),
+        normDocToken(ref),
+        normDocToken(refName),
+      ].filter(Boolean)));
+      return candidates.some(c =>
+        (normMountedId && c === normMountedId) ||
+        (normMountedName && c === normMountedName)
       );
     }
 
-    function createRenderContext(documentId = null) {
+    function beginNavigationToken() {
+      const switchGen = ++state.pdfSwitchGen;
+      const renderGen = ++state.renderGenerationId;
       return {
         runId: state.selectedRun?.id || state.liveRunId || null,
-        documentId: documentId || state.mountedDocId || null,
-        generationId: state.renderGenerationId,
+        switchGen,
+        renderGen,
         choreoGen: state.choreoGen,
+      };
+    }
+
+    function isNavigationTokenValid(navToken) {
+      if (!navToken) return true;
+      const curRunId = state.selectedRun?.id || state.liveRunId || null;
+      if (navToken.runId && curRunId && curRunId !== navToken.runId) return false;
+      if (navToken.choreoGen !== state.choreoGen) return false;
+      if (navToken.switchGen !== state.pdfSwitchGen) return false;
+      if (navToken.renderGen !== state.renderGenerationId) return false;
+      return true;
+    }
+
+    function createRenderContext(documentId = null, navToken = null, documentName = null) {
+      return {
+        runId: navToken?.runId || state.selectedRun?.id || state.liveRunId || null,
+        documentId: documentId || state.mountedDocId || null,
+        documentName: documentName || null,
+        generationId: navToken ? navToken.renderGen : state.renderGenerationId,
+        switchGen: navToken ? navToken.switchGen : state.pdfSwitchGen,
+        choreoGen: navToken ? navToken.choreoGen : state.choreoGen,
       };
     }
 
@@ -6375,40 +6495,53 @@
       if (ctx.runId && curRunId && curRunId !== ctx.runId) return false;
       if (ctx.choreoGen !== state.choreoGen) return false;
       if (ctx.generationId !== state.renderGenerationId) return false;
-      if (ctx.documentId && state.mountedDocId && !targetDocMatchesMounted(ctx.documentId, state.mountedDocId, state.mountedDocName)) {
-        return false;
+      if (ctx.switchGen !== undefined && ctx.switchGen !== state.pdfSwitchGen) return false;
+      if ((ctx.documentId || ctx.documentName) && (state.mountedDocId || state.mountedDocName)) {
+        if (!targetDocMatchesMounted(ctx.documentId, state.mountedDocId, state.mountedDocName, ctx.documentName)) {
+          return false;
+        }
       }
       return true;
     }
 
-    async function ensureTheatreDocMounted(targetDocRef, { gen = state.choreoGen } = {}) {
-      if (!targetDocRef) return true;
-      if (state.mountedDocId && targetDocMatchesMounted(targetDocRef, state.mountedDocId, state.mountedDocName)) {
-        return true;
+    async function ensureTheatreDocMounted(targetDocRef, { gen = state.choreoGen, navToken = null, docName = null } = {}) {
+      const resolved = resolveTheatreDocRef(targetDocRef, docName);
+      if (!resolved.hasRef) return true;
+      const activeNav = navToken || beginNavigationToken();
+      if (gen !== state.choreoGen || !isNavigationTokenValid(activeNav)) {
+        return false;
+      }
+      if (
+        state.pdfDoc &&
+        (state.mountedDocId || state.mountedDocName) &&
+        targetDocMatchesMounted(resolved.queryRef, state.mountedDocId, state.mountedDocName, resolved.displayName)
+      ) {
+        return isNavigationTokenValid(activeNav);
       }
       if (typeof loadPdfForRun !== "function" || !state.selectedRun) {
         return false;
       }
-      const targetRunId = state.selectedRun?.id || state.liveRunId || null;
-      const switchGen = ++state.pdfSwitchGen;
-      const nextRenderGen = ++state.renderGenerationId;
-      const switchCtx = { runId: targetRunId, documentId: targetDocRef, generationId: nextRenderGen, choreoGen: gen };
+      const switchCtx = createRenderContext(resolved.canonicalId || resolved.queryRef, activeNav, resolved.displayName);
       try {
-        const switched = await loadPdfForRun(state.selectedRun, state.sessionMeta, targetDocRef);
-        if (
-          gen !== state.choreoGen ||
-          switchGen !== state.pdfSwitchGen ||
-          nextRenderGen !== state.renderGenerationId ||
-          (targetRunId && (state.selectedRun?.id || state.liveRunId) !== targetRunId)
-        ) {
+        const switched = await loadPdfForRun(state.selectedRun, state.sessionMeta, resolved.queryRef);
+        if (gen !== state.choreoGen || !isNavigationTokenValid(activeNav)) {
           return false;
         }
         if (switched && switched.pdfDoc) {
-          const switchedMatches = targetDocMatchesMounted(targetDocRef, switched.docId, switched.docName);
+          const switchedMatches = targetDocMatchesMounted(
+            resolved.queryRef,
+            switched.docId,
+            switched.docName,
+            resolved.displayName
+          );
           if (!switchedMatches) return false;
           if (switched.docId !== state.mountedDocId || switched.pdfDoc !== state.pdfDoc) {
-            await mountTheatrePdf(switched.pdfDoc, switched.docName || targetDocRef, { docId: switched.docId || targetDocRef });
-            if (!isRenderContextValid(switchCtx)) return false;
+            await mountTheatrePdf(
+              switched.pdfDoc,
+              switched.docName || resolved.displayName || resolved.queryRef,
+              { docId: switched.docId || resolved.canonicalId || resolved.queryRef }
+            );
+            if (!isNavigationTokenValid(activeNav) || !isRenderContextValid(switchCtx)) return false;
           }
           return true;
         }
@@ -6418,21 +6551,34 @@
       }
     }
 
-    async function openLocationWithoutHighlight({ docId = null, page = null, roleKey = "reader", actionText = "", autoScroll = true } = {}) {
+    async function openLocationWithoutHighlight({
+      docId = null,
+      docName = null,
+      page = null,
+      roleKey = "reader",
+      actionText = "",
+      autoScroll = true,
+      navToken = null,
+    } = {}) {
       const parsedPage = parseInt(page, 10);
       if (!Number.isSafeInteger(parsedPage) || parsedPage < 1) return false;
-      const gen = state.choreoGen;
-      const targetDocRef = String(docId || "").trim();
-      if (targetDocRef) {
-        const switched = await ensureTheatreDocMounted(targetDocRef, { gen });
-        if (!switched) return false;
+      const activeNav = navToken || beginNavigationToken();
+      const gen = activeNav.choreoGen;
+      const resolved = resolveTheatreDocRef(docId, docName);
+      if (resolved.hasRef) {
+        const switched = await ensureTheatreDocMounted(resolved.queryRef, {
+          gen,
+          navToken: activeNav,
+          docName: resolved.displayName,
+        });
+        if (!switched || !isNavigationTokenValid(activeNav)) return false;
       }
-      if (!state.pdfDoc) return false;
-      const renderCtx = createRenderContext(targetDocRef || state.mountedDocId);
+      if (!state.pdfDoc || !isNavigationTokenValid(activeNav)) return false;
+      const renderCtx = createRenderContext(resolved.canonicalId || state.mountedDocId, activeNav, resolved.displayName);
       const p = Math.min(state.pdfDoc.numPages, Math.max(1, parsedPage));
-      updatePageIndicator(p);
       const slot = await ensureTheatrePageRendered(p, state.pdfJobId);
       if (!slot || !isRenderContextValid(renderCtx)) return false;
+      updatePageIndicator(p);
       const vpW = slot.viewport?.width || 480;
       const vpH = slot.viewport?.height || 660;
       if (autoScroll && shouldCameraFollow(roleKey, true)) {
@@ -6463,22 +6609,38 @@
       arcSide = 1,
       clusterKey = null,
       instant = false,
+      navToken = null,
+      allowDocSwitch = true,
     } = {}) {
       if (!state.pdfDoc || !target) return null;
-      const gen = state.choreoGen;
+      const activeNav = navToken || beginNavigationToken();
+      const gen = activeNav.choreoGen;
       const targetDocRef = String(target.docId || target.catalog_id || target.document_id || "").trim();
-      if (targetDocRef && state.mountedDocId && !targetDocMatchesMounted(targetDocRef, state.mountedDocId, state.mountedDocName)) {
-        // Multi-document Theatre accuracy guard (Điểm 3): ALWAYS bind a fresh renderContext
-        // (`runId + documentId + generationId`) before switching PDF so a late response from PDF A
-        // can NEVER overwrite or paint onto PDF B!
-        const switched = await ensureTheatreDocMounted(targetDocRef, { gen });
-        if (!switched) return null;
+      const targetDocName = String(target.docName || target.doc_name || target.document_name || "").trim();
+      const resolved = resolveTheatreDocRef(targetDocRef, targetDocName);
+      if (resolved.hasRef) {
+        if (!allowDocSwitch) {
+          if (!targetDocMatchesMounted(resolved.queryRef, state.mountedDocId, state.mountedDocName, resolved.displayName)) {
+            return null;
+          }
+        } else {
+          // Multi-document Theatre accuracy guard (Điểm 3): ALWAYS bind a fresh navToken
+          // (`runId + switchGen + renderGen + choreoGen`) so a late PDF load can NEVER
+          // overwrite or paint onto a newer target (even when the newer target is already mounted)!
+          const switched = await ensureTheatreDocMounted(resolved.queryRef, {
+            gen,
+            navToken: activeNav,
+            docName: resolved.displayName,
+          });
+          if (!switched || !isNavigationTokenValid(activeNav)) return null;
+        }
       }
-      const renderCtx = createRenderContext(targetDocRef || state.mountedDocId);
+      if (!state.pdfDoc || !isNavigationTokenValid(activeNav)) return null;
+      const renderCtx = createRenderContext(resolved.canonicalId || state.mountedDocId, activeNav, resolved.displayName);
       const p = Math.min(state.pdfDoc.numPages, Math.max(1, parseInt(target.page, 10) || 1));
-      updatePageIndicator(p);
       const slot = await ensureTheatrePageRendered(p, state.pdfJobId);
       if (!slot || !isRenderContextValid(renderCtx)) return null;
+      updatePageIndicator(p);
 
       // Exact Wave 21 line-level & bbox matcher from app.js!
       const match = computeExactHighlightRects({
@@ -7677,6 +7839,7 @@
     }
 
     function renderLiveFeedBanner(statusHeadline = "", stats = null) {
+      state.lastBannerHeadline = String(statusHeadline || "Đang diễn hoạt trực tiếp theo thời gian thực...");
       if (!els.waitingBanner) return;
       els.waitingBanner.style.display = "flex";
       const elapsedSec = state.liveRunStartedAt
@@ -7739,8 +7902,10 @@
       const tick = async () => {
         if (!state.isLiveStreaming || !state.pdfDoc || !state.liveWaitingRole) return;
         const p = Math.min(state.pdfDoc.numPages, Math.max(1, state.liveWaitingPage));
-        const slot = await ensureTheatrePageRendered(p, state.pdfJobId);
-        if (!slot || !state.isLiveStreaming) return;
+        const myJob = state.pdfJobId;
+        const myRenderGen = state.renderGenerationId;
+        const slot = await ensureTheatrePageRendered(p, myJob);
+        if (!slot || !state.isLiveStreaming || myJob !== state.pdfJobId || myRenderGen !== state.renderGenerationId) return;
         const vpW = slot.viewport?.width || 480;
         const vpH = slot.viewport?.height || 660;
         // Anchor gently near an active cluster on this page if one exists
@@ -7806,6 +7971,10 @@
       state.ingestedClaimVerifications = [];
       state.livePdfDocForRunId = null;
       state.livePdfPromise = null;
+      state.renderTheatreSeq += 1;
+      state.pdfSwitchGen += 1;
+      state.renderGenerationId += 1;
+      state.lastBannerHeadline = "";
       state.liveFeedItems = [];
       state.liveMotionState = null;
       state.liveRunStartedAt = performance.now();
@@ -7858,6 +8027,55 @@
           refreshSpatialAwareness();
         }
       });
+    }
+
+    function resolveReducedTheatreHeadline(ms, lp, options = {}) {
+      const acceptedEv = ms?.latestAcceptedEvent || null;
+      const nextR = ms?.activeRoles?.[0] || acceptedEv?.role || "supervisor";
+      const safeNext = THEATRE_CURSORS[nextR] ? nextR : "supervisor";
+      const roundIdx = Number(lp?.round_index ?? acceptedEv?.round_index ?? 0);
+      const roundLabel = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
+      const curPages = Array.isArray(lp?.pages) && lp.pages.length
+        ? lp.pages
+        : (Array.isArray(acceptedEv?.pages) ? acceptedEv.pages : []);
+      if (options?.awaitingFinalMotion) {
+        return "Đang đồng bộ sự kiện kết thúc từ hệ thống...";
+      }
+      if (ms?.waitingRetryTasks?.length > 0) {
+        return resolveWaitingRetryHeadline(ms) || "Đang chờ thử lại tác vụ...";
+      }
+      if (ms?.activeSource === "predicted" && ms.activeRoles.length > 0) {
+        return `Dự kiến bước tiếp theo: ${THEATRE_CURSORS[safeNext].label}${roundLabel}...`;
+      }
+      if (ms?.runningTasks?.length > 1) {
+        return `Đang chạy song song ${ms.activeRoles.map(r => THEATRE_CURSORS[r]?.short || r).join(" + ")}${roundLabel}...`;
+      }
+      if (ms?.activeRoles?.length > 0) {
+        return `${THEATRE_CURSORS[safeNext].label} đang xử lý trực tiếp${curPages[0] ? ` trên Trang ${curPages[0]}` : ""}${roundLabel}...`;
+      }
+      return resolveAcceptedEventHeadline(ms, "Đang điều phối tác vụ...");
+    }
+
+    function selectPrimaryEventDoc(targets = [], ev = null) {
+      const list = Array.isArray(targets) ? targets : [];
+      for (const t of list) {
+        if (!t || typeof t !== "object") continue;
+        const tId = t.docId || t.catalog_id || t.document_id || null;
+        const tName = t.docName || t.doc_name || t.document_name || null;
+        const resolved = resolveTheatreDocRef(tId, tName);
+        if (resolved.hasRef) return resolved;
+      }
+      const evResolved = resolveTheatreDocRef(ev?.document_id || null, ev?.document_name || null);
+      return evResolved.hasRef ? evResolved : null;
+    }
+
+    function targetBelongsToResolvedDoc(target, primaryDoc) {
+      if (!primaryDoc || !primaryDoc.hasRef) return true;
+      const tId = target?.docId || target?.catalog_id || target?.document_id || null;
+      const tName = target?.docName || target?.doc_name || target?.document_name || null;
+      const tRes = resolveTheatreDocRef(tId, tName);
+      if (!tRes.hasRef) return true;
+      return targetDocMatchesMounted(tRes.queryRef, primaryDoc.canonicalId, primaryDoc.displayName, tRes.displayName);
     }
 
     async function applyLiveStepEvent(ev, lp) {
@@ -7937,25 +8155,20 @@
         feedUpdated = true;
       }
 
-      if (pres.isTaskLifecycle && ev.task_id && !transitionAccepted && !feedUpdated) {
+      const ms = state.liveMotionState;
+      if (pres.isTaskLifecycle && ev.task_id && !transitionAccepted) {
+        if (feedUpdated) {
+          const reducedHeadline = ms ? resolveReducedTheatreHeadline(ms, lp) : state.lastBannerHeadline;
+          renderLiveFeedBanner(reducedHeadline, lp?.stats || null);
+        }
         return;
       }
 
-      const ms = state.liveMotionState;
       const activeRoles = ms?.activeRoles || [];
       const activeSrc = ms?.activeSource || "idle";
-      const primaryRole = activeRoles[0] || safeRole;
+      const primaryRole = activeRoles[0] || ms?.latestAcceptedEvent?.role || safeRole;
       const safePrimary = THEATRE_CURSORS[primaryRole] ? primaryRole : safeRole;
-      let liveHeadline = pres.detailText;
-      if (ms?.waitingRetryTasks?.length > 0) {
-        liveHeadline = pres.detailText;
-      } else if (activeSrc === "predicted" && activeRoles.length > 0) {
-        liveHeadline = `Dự kiến bước tiếp theo: ${THEATRE_CURSORS[safePrimary].label}${roundTag}...`;
-      } else if (activeRoles.length > 1) {
-        liveHeadline = `Đang chạy song song ${activeRoles.map(r => THEATRE_CURSORS[r]?.short || r).join(" + ")}${roundTag}...`;
-      } else if (activeRoles.length === 1 && !pres.isRunLifecycle) {
-        liveHeadline = `${THEATRE_CURSORS[safePrimary].label} đang xử lý trực tiếp${pages[0] ? ` (Trang ${pages[0]})` : ""}${roundTag}...`;
-      }
+      const liveHeadline = ms ? resolveReducedTheatreHeadline(ms, lp) : pres.detailText;
 
       setStageRibbon(roleToTheatreStageIdx(safePrimary), liveHeadline, pres.isRunLifecycle && pres.phase !== "running");
       renderLiveFeedBanner(liveHeadline, stats);
@@ -7964,62 +8177,66 @@
       }
 
       if (!state.pdfDoc || !state.isVisible) return;
-      if (pres.isTaskLifecycle && ev.task_id && !transitionAccepted) return;
 
-      const fcShouldUpdate = ev.role === "fact_checker" && (
-        (!pres.isTaskLifecycle && !pres.isRunLifecycle) ||
-        (ev.event_type === "task_completed" && (
-          rawTargets.length > 0 ||
-          (Array.isArray(ev.claim_verifications) && ev.claim_verifications.length > 0) ||
-          (Array.isArray(ev.verified_evidence_ids) && ev.verified_evidence_ids.length > 0) ||
-          (Array.isArray(ev.rejected_evidence_ids) && ev.rejected_evidence_ids.length > 0)
-        ))
+      const fcHasOwnVerdict = hasOwnFactCheckerVerdictPayload(ev);
+      const fcShouldUpdate = ev.role === "fact_checker" && !pres.isRunLifecycle && (
+        (!pres.isTaskLifecycle && (fcHasOwnVerdict || rawTargets.length > 0)) ||
+        (ev.event_type === "task_completed" && (fcHasOwnVerdict || rawTargets.length > 0))
       );
 
+      let didVisualNavigation = false;
+      let navToken = null;
+      let navigatedPage = null;
+
       if (fcShouldUpdate) {
-        const sup = Number(stats?.support_count || 0);
-        const rej = Number(stats?.reject_count || 0);
-        const claimVers = Array.isArray(ev.claim_verifications) && ev.claim_verifications.length
-          ? ev.claim_verifications
-          : (Array.isArray(lp?.claim_verifications) ? lp.claim_verifications : state.ingestedClaimVerifications);
-        const perClaimMap = resolveEvidenceVerdictMapFromClaims(claimVers);
-        const verSet = new Set((Array.isArray(ev.verified_evidence_ids) ? ev.verified_evidence_ids : []).map(String));
-        const rejSet = new Set((Array.isArray(ev.rejected_evidence_ids) ? ev.rejected_evidence_ids : []).map(String));
-        const hasExplicitIds = perClaimMap.size > 0 || verSet.size > 0 || rejSet.size > 0;
         let marked = false;
-        state.renderedClusters.forEach((rec, ck) => {
-          const perClaimHit = (rec.evidenceId && perClaimMap.get(String(rec.evidenceId)))
-            || (rec.sourceUnitId && perClaimMap.get(String(rec.sourceUnitId)))
-            || null;
-          if (perClaimHit) {
-            const noteStr = perClaimHit.rationale
-              ? `${perClaimHit.claimIds?.[0] ? `${perClaimHit.claimIds[0]}: ` : ""}${perClaimHit.rationale}`
-              : (perClaimHit.verificationState === "rejected" ? `✕ NLI Bác bỏ${roundTag}` : `✓ NLI Xác minh${roundTag}`);
-            if (perClaimHit.verificationState === "rejected" || perClaimHit.verificationState === "verified") {
-              markClusterState(ck, perClaimHit.verificationState, "fact_checker", noteStr);
+        const ownStats = ev.stats && typeof ev.stats === "object" ? ev.stats : null;
+        const sup = Number(ownStats?.support_count || 0);
+        const rej = Number(ownStats?.reject_count || 0);
+        if (fcHasOwnVerdict) {
+          const claimVers = Array.isArray(ev.claim_verifications) ? ev.claim_verifications : [];
+          const perClaimMap = resolveEvidenceVerdictMapFromClaims(claimVers);
+          const verSet = new Set((Array.isArray(ev.verified_evidence_ids) ? ev.verified_evidence_ids : []).map(String));
+          const rejSet = new Set((Array.isArray(ev.rejected_evidence_ids) ? ev.rejected_evidence_ids : []).map(String));
+          const hasExplicitIds = perClaimMap.size > 0 || verSet.size > 0 || rejSet.size > 0;
+          state.renderedClusters.forEach((rec, ck) => {
+            const perClaimHit = (rec.evidenceId && perClaimMap.get(String(rec.evidenceId)))
+              || (rec.sourceUnitId && perClaimMap.get(String(rec.sourceUnitId)))
+              || null;
+            if (perClaimHit) {
+              const noteStr = perClaimHit.rationale
+                ? `${perClaimHit.claimIds?.[0] ? `${perClaimHit.claimIds[0]}: ` : ""}${perClaimHit.rationale}`
+                : (perClaimHit.verificationState === "rejected" ? `✕ NLI Bác bỏ${roundTag}` : `✓ NLI Xác minh${roundTag}`);
+              if (perClaimHit.verificationState === "rejected" || perClaimHit.verificationState === "verified") {
+                markClusterState(ck, perClaimHit.verificationState, "fact_checker", noteStr);
+                marked = true;
+              }
+            } else if (hasExplicitIds) {
+              const hitRej = (rec.evidenceId && rejSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && rejSet.has(String(rec.sourceUnitId)));
+              const hitVer = (rec.evidenceId && verSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && verSet.has(String(rec.sourceUnitId)));
+              if (hitRej) {
+                markClusterState(ck, "rejected", "fact_checker", `✕ NLI Bác bỏ${roundTag}`);
+                marked = true;
+              } else if (hitVer) {
+                markClusterState(ck, "verified", "fact_checker", `✓ NLI Xác minh${roundTag}`);
+                marked = true;
+              }
+            } else if (sup > 0 && rej === 0) {
+              markClusterState(ck, "verified", "fact_checker", `✓ ${sup} / ✕ ${rej}${roundTag}`);
+              marked = true;
+            } else if (rej > 0 && sup === 0) {
+              markClusterState(ck, "rejected", "fact_checker", `✕ ${rej} bị bác bỏ${roundTag}`);
               marked = true;
             }
-          } else if (hasExplicitIds) {
-            const hitRej = (rec.evidenceId && rejSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && rejSet.has(String(rec.sourceUnitId)));
-            const hitVer = (rec.evidenceId && verSet.has(String(rec.evidenceId))) || (rec.sourceUnitId && verSet.has(String(rec.sourceUnitId)));
-            if (hitRej) {
-              markClusterState(ck, "rejected", "fact_checker", `✕ NLI Bác bỏ${roundTag}`);
-              marked = true;
-            } else if (hitVer) {
-              markClusterState(ck, "verified", "fact_checker", `✓ NLI Xác minh${roundTag}`);
-              marked = true;
-            }
-          } else if (sup > 0 && rej === 0) {
-            markClusterState(ck, "verified", "fact_checker", `✓ ${sup} / ✕ ${rej}${roundTag}`);
-            marked = true;
-          } else if (rej > 0 && sup === 0) {
-            markClusterState(ck, "rejected", "fact_checker", `✕ ${rej} bị bác bỏ${roundTag}`);
-            marked = true;
+          });
+          if (marked) {
+            didVisualNavigation = true;
           }
-        });
+        }
         if (!marked && rawTargets[0]) {
+          navToken = beginNavigationToken();
           const fcState = rej > 0 && sup === 0 ? "rejected" : (sup > 0 && rej === 0 ? "verified" : "retrieved");
-          await extractAndSweepTarget({
+          const fcRec = await extractAndSweepTarget({
             agentKey: "fact_checker",
             target: { ...rawTargets[0], verificationState: fcState },
             tone: fcState === "rejected" ? "amber" : "green",
@@ -8030,10 +8247,30 @@
             waitForScroll: false,
             arcSide: -1,
             clusterKey: `live_fc_${ev.step || ev.sequence}_p${rawTargets[0].page}`,
+            navToken,
           });
+          if (!isNavigationTokenValid(navToken)) return;
+          if (fcRec) {
+            didVisualNavigation = true;
+            navigatedPage = rawTargets[0].page;
+          }
         }
       } else if (!pres.isRunLifecycle && Array.isArray(ev.dispatched_tasks) && ev.dispatched_tasks.length > 1 && rawTargets.length > 0) {
-        await Promise.all(rawTargets.slice(0, 3).map((t, idx) => {
+        navToken = beginNavigationToken();
+        const primaryDoc = selectPrimaryEventDoc(rawTargets, ev);
+        if (primaryDoc) {
+          const switched = await ensureTheatreDocMounted(primaryDoc.queryRef, {
+            gen: navToken.choreoGen,
+            navToken,
+            docName: primaryDoc.displayName,
+          });
+          if (!switched || !isNavigationTokenValid(navToken)) return;
+        }
+        const paired = rawTargets
+          .slice(0, 3)
+          .map((t, idx) => ({ t, idx }))
+          .filter(({ t }) => targetBelongsToResolvedDoc(t, primaryDoc));
+        await Promise.all(paired.map(({ t, idx }, sweepPos) => {
           const rKey = ev.dispatched_tasks[idx]?.role || (idx === 0 ? "retrieval" : "reader");
           if (!THEATRE_CURSORS[rKey]) return Promise.resolve(null);
           return extractAndSweepTarget({
@@ -8043,16 +8280,32 @@
             actionText: `Song song #${idx + 1} • Tr.${t.page}${roundTag}`,
             tagText: `${THEATRE_CURSORS[rKey].short} • Tr.${t.page}`,
             keepPrevious: true,
-            autoScroll: idx === 0 && shouldCameraFollow(rKey, true),
+            autoScroll: sweepPos === 0 && shouldCameraFollow(rKey, true),
             waitForScroll: false,
-            arcSide: idx % 2 === 0 ? 1 : -1,
+            arcSide: sweepPos % 2 === 0 ? 1 : -1,
             clusterKey: `live_par_${ev.step || ev.sequence}_${idx}_p${t.page}`,
+            navToken,
+            allowDocSwitch: false,
           });
         }));
+        if (!isNavigationTokenValid(navToken)) return;
+        didVisualNavigation = paired.length > 0;
+        navigatedPage = paired[0]?.t?.page || null;
       } else if (!pres.isRunLifecycle && rawTargets.length > 0 && ev.role !== "supervisor") {
         // Sweep ONLY when THIS event itself carried direct evidence targets (never on retry/timeout/start!)
-        const picked = [rawTargets[0]];
-        const secondPageT = rawTargets.find(t => t.page !== rawTargets[0].page || (t.docId && t.docId !== rawTargets[0].docId));
+        navToken = beginNavigationToken();
+        const primaryDoc = selectPrimaryEventDoc(rawTargets, ev);
+        if (primaryDoc) {
+          const switched = await ensureTheatreDocMounted(primaryDoc.queryRef, {
+            gen: navToken.choreoGen,
+            navToken,
+            docName: primaryDoc.displayName,
+          });
+          if (!switched || !isNavigationTokenValid(navToken)) return;
+        }
+        const sameDocTargets = rawTargets.filter(t => targetBelongsToResolvedDoc(t, primaryDoc));
+        const picked = sameDocTargets.length > 0 ? [sameDocTargets[0]] : [];
+        const secondPageT = sameDocTargets.find(t => t.page !== sameDocTargets[0].page);
         if (secondPageT) picked.push(secondPageT);
         await Promise.all(picked.map((t, idx) => {
           const ag = idx === 0 ? safeRole : (safeRole === "retrieval" ? "reader" : safeRole);
@@ -8068,19 +8321,35 @@
             waitForScroll: false,
             arcSide: idx === 0 ? 1 : -1,
             clusterKey: `live_${ev.step || ev.sequence}_${ag}_${t.docId || "doc"}_p${t.page}`,
+            navToken,
+            allowDocSwitch: false,
           });
         }));
-      } else if (!pres.isRunLifecycle && !pres.hasDirectEvidence && ev.location_ref && ev.location_ref.page && ev.role !== "supervisor") {
-        await openLocationWithoutHighlight({
+        if (!isNavigationTokenValid(navToken)) return;
+        didVisualNavigation = picked.length > 0;
+        navigatedPage = picked[0]?.page || null;
+      }
+
+      // Decoupled location-only navigation: runs for ANY non-supervisor agent (including Fact-Checker)
+      // when the event has no direct evidence target and did not perform a verdict/sweep action.
+      if (!didVisualNavigation && !pres.isRunLifecycle && !pres.hasDirectEvidence && ev.location_ref && ev.location_ref.page && ev.role !== "supervisor") {
+        navToken = beginNavigationToken();
+        const opened = await openLocationWithoutHighlight({
           docId: ev.location_ref.document_id || ev.document_id || null,
+          docName: ev.location_ref.doc_name || ev.document_name || null,
           page: ev.location_ref.page,
           roleKey: safeRole,
           actionText: `${THEATRE_CURSORS[safeRole]?.short || safeRole} • Trang ${ev.location_ref.page}${roundTag}`,
           autoScroll: true,
+          navToken,
         });
+        if (!opened || !isNavigationTokenValid(navToken)) return;
+        navigatedPage = ev.location_ref.page;
       }
 
-      const nextPage = pages[0] || rawTargets[0]?.page || null;
+      if (navToken && !isNavigationTokenValid(navToken)) return;
+
+      const nextPage = navigatedPage || pages[0] || rawTargets[0]?.page || null;
       const canPatrol =
         ms &&
         !ms.isTerminal &&
@@ -8135,9 +8404,12 @@
       if (!state.isVisible) return false;
       const runData = snapshot || state.pendingLiveRun || state.selectedRun;
       if (!runData) return false;
+      const renderSeq = ++state.renderTheatreSeq;
       state.selectedRun = runData;
       const mounted = await ensureLivePdfMounted(runData, state.sessionMeta);
-      if (!mounted || !state.isVisible || !state.isLiveStreaming || state.liveRunId !== runData.id) return false;
+      if (!mounted || !state.isVisible || !state.isLiveStreaming || state.liveRunId !== runData.id || renderSeq !== state.renderTheatreSeq) {
+        return false;
+      }
 
       const lp = runData.live_progress || null;
       const orderedEvents = Array.from(state.ingestedEventsById.values()).sort(
@@ -8146,31 +8418,18 @@
       if (orderedEvents.length > 0) {
         for (const ev of orderedEvents) {
           await applyLiveStepEvent(ev, lp);
+          if (renderSeq !== state.renderTheatreSeq) return false;
         }
-        const lastEv = orderedEvents[orderedEvents.length - 1];
+        if (renderSeq !== state.renderTheatreSeq) return false;
         const ms = state.liveMotionState || reduceLiveMotionState(orderedEvents, lp, options?.awaitingFinalMotion ? "processing" : runData.status);
-        const nextR = ms.activeRoles[0] || lastEv?.role || "supervisor";
-        const safeNext = THEATRE_CURSORS[nextR] ? nextR : "supervisor";
-        const roundLabel = Number(lp?.round_index || 0) > 0 ? ` (Vòng ${Number(lp.round_index) + 1})` : "";
-        const curPages = Array.isArray(lp?.pages) ? lp.pages : [];
-        let waitText = deriveMotionEventPresentation(lastEv).detailText;
-        if (options?.awaitingFinalMotion) {
-          waitText = "Đang đồng bộ sự kiện kết thúc từ hệ thống...";
-        } else if (ms.waitingRetryTasks.length > 0) {
-          waitText = deriveMotionEventPresentation(lastEv).detailText;
-        } else if (ms.activeSource === "predicted" && ms.activeRoles.length > 0) {
-          waitText = `Dự kiến bước tiếp theo: ${THEATRE_CURSORS[safeNext].label}${roundLabel}...`;
-        } else if (ms.runningTasks.length > 1) {
-          waitText = `Đang chạy song song ${ms.activeRoles.map(r => THEATRE_CURSORS[r]?.short || r).join(" + ")}${roundLabel}...`;
-        } else if (ms.activeRoles.length > 0) {
-          waitText = `${THEATRE_CURSORS[safeNext].label} đang xử lý trực tiếp${curPages[0] ? ` trên Trang ${curPages[0]}` : ""}${roundLabel}...`;
-        }
+        const waitText = resolveReducedTheatreHeadline(ms, lp, options);
         renderLiveFeedBanner(waitText, lp?.stats || null);
       } else {
         const liveStage = resolveLiveStageIndex(runData);
         setStageRibbon(Math.min(4, liveStage.index), liveStage.text);
         renderLiveFeedBanner(liveStage.text, null);
       }
+      if (renderSeq !== state.renderTheatreSeq) return false;
       resyncAllTheatreCursors();
       refreshSpatialAwareness();
       return true;
@@ -8593,10 +8852,10 @@
       els.pdfDocSelect.addEventListener("change", async () => {
         const chosenId = els.pdfDocSelect.value;
         if (!chosenId || !state.selectedRun) return;
-        const switchGen = ++state.pdfSwitchGen;
+        const navToken = beginNavigationToken();
         try {
           const switched = await loadPdfForRun(state.selectedRun, state.sessionMeta, chosenId);
-          if (switchGen !== state.pdfSwitchGen) return;
+          if (!isNavigationTokenValid(navToken)) return;
           if (switched && switched.pdfDoc) {
             await mountTheatrePdf(switched.pdfDoc, switched.docName || chosenId, { docId: switched.docId || chosenId });
           }
@@ -8624,6 +8883,8 @@
         isVisible: state.isVisible,
         isLiveStreaming: state.isLiveStreaming,
         mountedDocId: state.mountedDocId,
+        mountedDocName: state.mountedDocName,
+        bannerHeadline: state.lastBannerHeadline,
         currentPage: state.currentPage,
         renderedPages: Array.from(state.pageSlots.values()).filter(s => s.rendered).map(s => s.pageNo),
         renderGenerationId: state.renderGenerationId,
@@ -9329,9 +9590,9 @@
       setBadgeMode("live");
 
       if (normalized.length > 0 || (lp && Array.isArray(lp.events) && lp.events.length > 0)) {
-        const lastEv = normalized.length ? normalized[normalized.length - 1] : null;
-        const stats = lastEv?.stats || lp?.stats || {};
-        const roundIdx = Number(lp?.round_index ?? lastEv?.round_index ?? 0);
+        const acceptedEv = motionState.latestAcceptedEvent || null;
+        const stats = acceptedEv?.stats || lp?.stats || {};
+        const roundIdx = Number(lp?.round_index ?? acceptedEv?.round_index ?? 0);
         if (roundPill) {
           roundPill.style.display = roundIdx > 0 ? "inline-flex" : "none";
           roundPill.textContent = `Vòng ${roundIdx + 1}`;
@@ -9341,13 +9602,13 @@
 
         const nextSource = motionState.activeSource;
         const activeRoles = motionState.activeRoles.map(canonicalRole);
-        const primaryNext = activeRoles[0] || (lastEv ? canonicalRole(lastEv.role || lastEv.node) : "supervisor");
-        const prevRole = lastEv ? canonicalRole(lastEv.role || lastEv.node) : primaryNext;
+        const primaryNext = activeRoles[0] || (acceptedEv ? canonicalRole(acceptedEv.role || acceptedEv.node) : "supervisor");
+        const prevRole = acceptedEv ? canonicalRole(acceptedEv.role || acceptedEv.node) : primaryNext;
         const prevIdx = STATION_ORDER.indexOf(prevRole);
         const nextIdx = STATION_ORDER.indexOf(primaryNext);
 
         // Accurate P2P arc (Lỗi 6): ONLY mark isP2P=true when THIS event actually executed a P2P handoff!
-        const evHandoff = lastEv?.handoff || null;
+        const evHandoff = acceptedEv?.handoff || null;
         if (evHandoff && evHandoff.from && evHandoff.to && evHandoff.should_draw_arc !== false && evHandoff.executed !== false) {
           state.activeHandoff = {
             from: canonicalRole(evHandoff.from),
@@ -9380,33 +9641,35 @@
         let nextTitle = `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} đang thực thi trực tiếp${pageHint}${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`;
         if (awaitingFinalMotion) {
           nextTitle = "Đang đồng bộ sự kiện kết thúc từ hệ thống...";
-        } else if (motionState.waitingRetryTasks.length > 0 && lastEv) {
-          nextTitle = deriveMotionEventPresentation(lastEv).detailText;
+        } else if (motionState.waitingRetryTasks.length > 0) {
+          nextTitle = resolveWaitingRetryHeadline(motionState) || nextTitle;
         } else if (motionState.runningTasks.length > 1) {
           nextTitle = `Đang chạy song song ${motionState.runningTasks.length} nhánh (${motionState.runningTasks.map(t => `${STATION_MAP.get(canonicalRole(t.role))?.shortLabel || t.role}${t.attempt >= 1 ? ` Lần ${t.attempt}` : ""}`).join(" + ")})`;
         } else if (motionState.runningTasks.length === 1) {
           const rt = motionState.runningTasks[0];
           const isMatchingRunningEv = Boolean(
-            lastEv &&
-            lastEv.task_id === rt.task_id &&
-            lastEv.attempt === rt.attempt &&
-            (lastEv.event_type === "task_started" || lastEv.event_type === "task_retried")
+            acceptedEv &&
+            acceptedEv.task_id === rt.task_id &&
+            Number(acceptedEv.attempt) === Number(rt.attempt) &&
+            taskRoundOf(acceptedEv) === Number(rt.round_index || 0) &&
+            (acceptedEv.event_type === "task_started" || acceptedEv.event_type === "task_retried")
           );
           const rPres = isMatchingRunningEv
-            ? deriveMotionEventPresentation(lastEv)
+            ? deriveMotionEventPresentation(acceptedEv)
             : deriveMotionEventPresentation({
                 event_type: rt.event_type || (rt.attempt > 1 ? "task_retried" : "task_started"),
                 role: rt.role,
                 attempt: rt.attempt,
                 task_id: rt.task_id,
+                round_index: rt.round_index,
               });
           nextTitle = rPres.detailText;
         } else if (nextSource === "predicted" && activeRoles.length > 0) {
           nextTitle = `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} (dự kiến bước tiếp theo)${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`;
         } else if (nextSource === "queued" && activeRoles.length > 0) {
           nextTitle = `${STATION_MAP.get(primaryNext)?.fullLabel || "Agent"} đã xếp hàng thực thi${roundIdx > 0 ? ` • Vòng ${roundIdx + 1}` : ""}...`;
-        } else if (lastEv) {
-          nextTitle = deriveMotionEventPresentation(lastEv).detailText;
+        } else if (acceptedEv) {
+          nextTitle = resolveAcceptedEventHeadline(motionState, nextTitle);
         }
 
         updateSpotlight({
@@ -9415,7 +9678,7 @@
           metrics,
         });
         const liveChips = motionState.latestEvidenceEvent?.evidence_refs
-          || (motionState.waitingRetryTasks.length === 0 && !TASK_LIFECYCLE_TYPES.has(lastEv?.event_type || "") ? (lp?.targets || []) : []);
+          || (motionState.waitingRetryTasks.length === 0 && !TASK_LIFECYCLE_TYPES.has(acceptedEv?.event_type || "") ? (lp?.targets || []) : []);
         if (liveChips && liveChips.length > 0) {
           renderEvidenceChips(liveChips, lp?.pages?.[0] || liveChips[0]?.page || null, liveChips[0]?.document_id || liveChips[0]?.catalog_id || liveChips[0]?.doc_id || null);
         } else if (state.evidenceItems.length === 0) {

@@ -2455,3 +2455,685 @@ const overlay = mod.createPdfAgentOverlay({
 
     assert data["ctrlEv"]["has_direct_evidence"] is True
     assert data["ctrlEv"]["evidence_refs"][0]["evidence_id"] == "ev_b5"
+
+
+# ---------------------------------------------------------------------------
+# 21. Slow PDF load never overwrites newer navigation (even when newer target
+#     is already mounted), and multi-doc single events pick a deterministic
+#     primary PDF regardless of load completion order
+# ---------------------------------------------------------------------------
+def test_21_slow_pdf_load_and_multidoc_event_priority():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = {
+  documents: [
+    { id: 'doc_init', title: 'Paper Init' },
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+  ],
+};
+
+function makeHighlightStub(counterObj) {
+  return () => {
+    counterObj.count += 1;
+    return {
+      ribbons: [{ left: 16, top: 32, width: 120, height: 14 }],
+      figureRect: null,
+      clusterBounds: { left: 16, top: 32, width: 120, height: 14 },
+    };
+  };
+}
+
+(async () => {
+  // --- 21a: Overlapping unawaited polls (slow doc_b p.5 vs fast already-mounted doc_a p.7) ---
+  let resolveSlowB = null;
+  const mounts21a = [];
+  const hl21a = { count: 0 };
+  const theatreA = mod.createAgentTheatre({
+    loadPdfForRun: async (_run, _meta, preferredDocId) => {
+      const id = preferredDocId || 'doc_a';
+      if (id === 'doc_b') {
+        return await new Promise((resolve) => {
+          resolveSlowB = () => {
+            mounts21a.push('doc_b_resolved');
+            resolve({ pdfDoc: makeFakePdf('doc_b', 10), docId: 'doc_b', docName: 'Paper B' });
+          };
+        });
+      }
+      mounts21a.push(id);
+      return { pdfDoc: makeFakePdf(id, 10), docId: id, docName: id === 'doc_a' ? 'Paper A' : id };
+    },
+    computeExactHighlightRects: makeHighlightStub(hl21a),
+  });
+  theatreA.setVisible(true);
+  theatreA.onLiveRunStart({ id: 'run_21a', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, meta);
+  await new Promise(r => setTimeout(r, 25));
+
+  const evSlowB5 = {
+    event_id: 'ev_21a_b5',
+    sequence: 2,
+    role: 'reader',
+    event_type: 'node_completed',
+    status: 'completed',
+    document_id: 'doc_b',
+    page: 5,
+  };
+  const evFastA7 = {
+    event_id: 'ev_21a_a7',
+    sequence: 3,
+    role: 'reader',
+    event_type: 'node_completed',
+    status: 'completed',
+    document_id: 'doc_a',
+    page: 7,
+  };
+  // Poll 1 without await (simulates app.js polling loop calling onLiveRunUpdate without await)
+  const pPoll1 = theatreA.onLiveRunUpdate({
+    id: 'run_21a',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [evSlowB5] },
+  }, meta);
+  await new Promise(r => setTimeout(r, 10));
+  // Poll 2 arrives before doc_b finishes loading; targets already-mounted doc_a page 7
+  const pPoll2 = theatreA.onLiveRunUpdate({
+    id: 'run_21a',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [evSlowB5, evFastA7] },
+  }, meta);
+  await pPoll2;
+  const beforeSlowResolve21a = {
+    doc: theatreA.getDebugState().mountedDocId,
+    page: theatreA.getDebugState().currentPage,
+  };
+  if (resolveSlowB) resolveSlowB();
+  await pPoll1;
+  await new Promise(r => setTimeout(r, 15));
+  const afterSlowResolve21a = {
+    doc: theatreA.getDebugState().mountedDocId,
+    page: theatreA.getDebugState().currentPage,
+    hlCount: hl21a.count,
+  };
+
+  // --- 21b: Slow direct-evidence sweep on doc_b p.5 vs fast already-mounted sweep on doc_a p.7 ---
+  let resolveSlowEvB = null;
+  const hl21b = { count: 0 };
+  const theatreB = mod.createAgentTheatre({
+    loadPdfForRun: async (_run, _meta, preferredDocId) => {
+      const id = preferredDocId || 'doc_a';
+      if (id === 'doc_b') {
+        return await new Promise((resolve) => {
+          resolveSlowEvB = () => resolve({ pdfDoc: makeFakePdf('doc_b', 10), docId: 'doc_b', docName: 'Paper B' });
+        });
+      }
+      return { pdfDoc: makeFakePdf(id, 10), docId: id, docName: 'Paper A' };
+    },
+    computeExactHighlightRects: makeHighlightStub(hl21b),
+  });
+  theatreB.setVisible(true);
+  theatreB.onLiveRunStart({ id: 'run_21b', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, meta);
+  await new Promise(r => setTimeout(r, 25));
+
+  const evSweepSlowB = {
+    event_id: 'ev_21b_b5',
+    sequence: 2,
+    role: 'retrieval',
+    event_type: 'node_completed',
+    status: 'completed',
+    evidence_refs: [{ evidence_id: 'eb5', document_id: 'doc_b', page: 5, quote: 'Slow Paper B quote.' }],
+  };
+  const evSweepFastA = {
+    event_id: 'ev_21b_a7',
+    sequence: 3,
+    role: 'retrieval',
+    event_type: 'node_completed',
+    status: 'completed',
+    evidence_refs: [{ evidence_id: 'ea7', document_id: 'doc_a', page: 7, quote: 'Fast Paper A quote.' }],
+  };
+  const pEv1 = theatreB.onLiveRunUpdate({
+    id: 'run_21b',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [evSweepSlowB] },
+  }, meta);
+  await new Promise(r => setTimeout(r, 10));
+  const pEv2 = theatreB.onLiveRunUpdate({
+    id: 'run_21b',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    live_progress: { status: 'processing', running_tasks: [], motion_events: [evSweepSlowB, evSweepFastA] },
+  }, meta);
+  await pEv2;
+  if (resolveSlowEvB) resolveSlowEvB();
+  await pEv1;
+  await new Promise(r => setTimeout(r, 15));
+  const after21b = {
+    doc: theatreB.getDebugState().mountedDocId,
+    page: theatreB.getDebugState().currentPage,
+    clusterDocs: Array.from(theatreB.getDebugState().renderedClusters.values()).map(c => c.docId),
+    clusterPages: Array.from(theatreB.getDebugState().renderedClusters.values()).map(c => c.pageNo),
+  };
+
+  // --- 21c: Single event with targets on BOTH doc_a & doc_b, inverting load order ---
+  async function runMultiDocCase({ initDoc, delayA, delayB, targets, parallel = true }) {
+    const hl = { count: 0 };
+    const loadOrder = [];
+    const th = mod.createAgentTheatre({
+      loadPdfForRun: async (_run, _meta, preferredDocId) => {
+        const id = preferredDocId || initDoc;
+        const delay = id === 'doc_a' ? delayA : (id === 'doc_b' ? delayB : 0);
+        if (delay > 0) await new Promise(r => setTimeout(r, delay));
+        loadOrder.push(id);
+        const name = id === 'doc_a' ? 'Paper A' : (id === 'doc_b' ? 'Paper B' : 'Paper Init');
+        return { pdfDoc: makeFakePdf(id, 10), docId: id, docName: name };
+      },
+      computeExactHighlightRects: makeHighlightStub(hl),
+    });
+    th.setVisible(true);
+    const runId = 'run_21c_' + initDoc + '_' + delayA + '_' + delayB + '_' + (parallel ? 'par' : 'seq');
+    th.onLiveRunStart({ id: runId, status: 'processing', document_ids: [initDoc, 'doc_a', 'doc_b'] }, meta);
+    await new Promise(r => setTimeout(r, 25));
+    const evMulti = {
+      event_id: runId + '_ev',
+      sequence: 2,
+      role: 'retrieval',
+      event_type: 'node_completed',
+      status: 'completed',
+      dispatched_tasks: parallel
+        ? [
+            { role: 'retrieval', target_doc: targets[0].document_id },
+            { role: 'reader', target_doc: targets[1].document_id },
+          ]
+        : [],
+      evidence_refs: targets,
+    };
+    await th.onLiveRunUpdate({
+      id: runId,
+      status: 'processing',
+      document_ids: [initDoc, 'doc_a', 'doc_b'],
+      live_progress: { status: 'processing', running_tasks: [], motion_events: [evMulti] },
+    }, meta);
+    await new Promise(r => setTimeout(r, 45));
+    const dbg = th.getDebugState();
+    return {
+      doc: dbg.mountedDocId,
+      page: dbg.currentPage,
+      clusterDocs: Array.from(dbg.renderedClusters.values()).map(c => c.docId),
+      clusterPages: Array.from(dbg.renderedClusters.values()).map(c => c.pageNo),
+      loadOrder,
+    };
+  }
+
+  const abTargets = [
+    { evidence_id: 'ev_a2', document_id: 'doc_a', doc_name: 'Paper A', page: 2, quote: 'Alpha evidence on page 2.' },
+    { evidence_id: 'ev_b5', document_id: 'doc_b', doc_name: 'Paper B', page: 5, quote: 'Beta evidence on page 5.' },
+  ];
+  const baTargets = [abTargets[1], abTargets[0]];
+
+  const multiSlowAFastB = await runMultiDocCase({ initDoc: 'doc_init', delayA: 35, delayB: 0, targets: abTargets, parallel: true });
+  const multiFastASlowB = await runMultiDocCase({ initDoc: 'doc_init', delayA: 0, delayB: 35, targets: abTargets, parallel: true });
+  const multiBMountedSlowA = await runMultiDocCase({ initDoc: 'doc_b', delayA: 35, delayB: 0, targets: abTargets, parallel: true });
+  const multiNonParallelSlowA = await runMultiDocCase({ initDoc: 'doc_init', delayA: 35, delayB: 0, targets: abTargets, parallel: false });
+  const multiNonParallelFastA = await runMultiDocCase({ initDoc: 'doc_init', delayA: 0, delayB: 35, targets: abTargets, parallel: false });
+  const multiAMountedSlowBFirst = await runMultiDocCase({ initDoc: 'doc_a', delayA: 0, delayB: 35, targets: baTargets, parallel: true });
+
+  console.log(JSON.stringify({
+    beforeSlowResolve21a,
+    afterSlowResolve21a,
+    after21b,
+    multiSlowAFastB,
+    multiFastASlowB,
+    multiBMountedSlowA,
+    multiNonParallelSlowA,
+    multiNonParallelFastA,
+    multiAMountedSlowBFirst,
+  }));
+  process.exit(0);
+})();
+"""
+    )
+    assert data["beforeSlowResolve21a"] == {"doc": "doc_a", "page": 7}
+    assert data["afterSlowResolve21a"] == {"doc": "doc_a", "page": 7, "hlCount": 0}
+
+    assert data["after21b"]["doc"] == "doc_a"
+    assert data["after21b"]["page"] == 7
+    assert data["after21b"]["clusterDocs"] == ["doc_a"]
+    assert data["after21b"]["clusterPages"] == [7]
+
+    # Deterministic primary doc rule: first target's document ALWAYS wins regardless of load order
+    for key in (
+        "multiSlowAFastB",
+        "multiFastASlowB",
+        "multiBMountedSlowA",
+        "multiNonParallelSlowA",
+        "multiNonParallelFastA",
+    ):
+        res = data[key]
+        assert res["doc"] == "doc_a", f"{key} should end on primary doc_a: {res}"
+        assert res["page"] == 2, f"{key} should end on page 2 of doc_a: {res}"
+        assert res["clusterDocs"] == ["doc_a"], f"{key} must only highlight doc_a: {res}"
+        assert res["clusterPages"] == [2]
+
+    res_ba = data["multiAMountedSlowBFirst"]
+    assert res_ba["doc"] == "doc_b"
+    assert res_ba["page"] == 5
+    assert res_ba["clusterDocs"] == ["doc_b"]
+    assert res_ba["clusterPages"] == [5]
+
+
+# ---------------------------------------------------------------------------
+# 22. Live banner & spotlight stay synced with reducer accepted state on both:
+#     (a) task_completed(1) -> late task_started(1)
+#     (b) task_completed(2) -> late task_timed_out(1) while preserving attempt-1 history
+# ---------------------------------------------------------------------------
+def test_22_live_banner_synced_with_reducer_accepted_state():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = { documents: [{ id: 'doc_a', title: 'Paper A' }] };
+const theatre = mod.createAgentTheatre({
+  loadPdfForRun: async () => ({ pdfDoc: makeFakePdf('doc_a', 5), docId: 'doc_a', docName: 'Paper A' }),
+});
+const overlay = mod.createPdfAgentOverlay({
+  getPageSlot: () => ({
+    pageDiv: makeEl('div'),
+    wrapper: fakePageWrap,
+    textLayer: makeEl('div'),
+    viewport: { width: 480, height: 640 },
+    rendered: true,
+  }),
+});
+
+(async () => {
+  theatre.setVisible(true);
+
+  // --- 22a: task_completed(1) followed by late task_started(1) ---
+  const evsA = [
+    { event_id: 'a0', sequence: 1, role: 'supervisor', event_type: 'run_started', status: 'running', attempt: 0 },
+    { event_id: 'a1', sequence: 2, task_id: 't_done', role: 'reader', event_type: 'task_started', status: 'running', attempt: 1, round_index: 0 },
+    { event_id: 'a2', sequence: 3, task_id: 't_done', role: 'reader', event_type: 'task_completed', status: 'completed', attempt: 1, round_index: 0 },
+    { event_id: 'a3', sequence: 4, task_id: 't_done', role: 'reader', event_type: 'task_started', status: 'running', attempt: 1, round_index: 0 },
+  ];
+  const runA = {
+    id: 'run_22a',
+    status: 'processing',
+    document_ids: ['doc_a'],
+    live_progress: { status: 'processing', running_tasks: [], queued_tasks: [], retrying_tasks: [], motion_events: evsA },
+  };
+  const hostA = makeEl('div');
+  const stageA = mod.createInlineLiveMotionStage(hostA, {});
+  theatre.onLiveRunStart({ id: 'run_22a', status: 'processing' }, meta);
+  overlay.onLiveRunStart({ id: 'run_22a', status: 'processing' });
+  stageA.onLiveRunStart({ id: 'run_22a', status: 'processing' }, meta);
+  await new Promise(r => setTimeout(r, 20));
+
+  await theatre.onLiveRunUpdate(runA, meta);
+  overlay.onLiveRunUpdate(runA, {});
+  stageA.onLiveRunUpdate(runA, meta);
+
+  const dbgA = theatre.getDebugState();
+  const res22a = {
+    acceptedType: dbgA.liveMotionState?.latestAcceptedEvent?.event_type || null,
+    acceptedAttempt: dbgA.liveMotionState?.latestAcceptedEvent?.attempt ?? null,
+    activeRoles: dbgA.activeRoles,
+    theatreBannerHeadline: dbgA.bannerHeadline,
+    theatreBannerHtml: domById.theatreWaitingBanner.innerHTML,
+    theatreRibbon: domById.theatreStageStatusText.textContent,
+    overlayBarText: domById.pltbActionText.textContent,
+    inlineSpotlight: hostA.querySelector('.inline-live-stage').querySelector('.ils-spotlight-title').textContent,
+    rowPhase: dbgA.timelineRows.find(r => r.rowKey === 'task:r0:t_done:a1')?.phase || null,
+    feedPhase: dbgA.liveFeedItems.find(r => r.rowKey === 'task:r0:t_done:a1')?.phase || null,
+  };
+
+  // --- 22b: attempt 2 completed -> late attempt 1 timeout (will_retry=false) ---
+  const evsB = [
+    { event_id: 'b0', sequence: 1, role: 'supervisor', event_type: 'run_started', status: 'running', attempt: 0 },
+    { event_id: 'b1', sequence: 2, task_id: 't_retry_done', role: 'reader', event_type: 'task_started', status: 'running', attempt: 1, round_index: 0 },
+    { event_id: 'b2', sequence: 3, task_id: 't_retry_done', role: 'reader', event_type: 'task_retried', status: 'retrying', attempt: 2, round_index: 0 },
+    { event_id: 'b3', sequence: 4, task_id: 't_retry_done', role: 'reader', event_type: 'task_completed', status: 'completed', attempt: 2, round_index: 0 },
+    { event_id: 'b4', sequence: 5, task_id: 't_retry_done', role: 'reader', event_type: 'task_timed_out', status: 'timed_out', attempt: 1, will_retry: false, round_index: 0 },
+  ];
+  const runB = {
+    id: 'run_22b',
+    status: 'processing',
+    document_ids: ['doc_a'],
+    live_progress: { status: 'processing', running_tasks: [], queued_tasks: [], retrying_tasks: [], motion_events: evsB },
+  };
+  const hostB = makeEl('div');
+  const stageB = mod.createInlineLiveMotionStage(hostB, {});
+  theatre.onLiveRunStart({ id: 'run_22b', status: 'processing' }, meta);
+  overlay.onLiveRunStart({ id: 'run_22b', status: 'processing' });
+  stageB.onLiveRunStart({ id: 'run_22b', status: 'processing' }, meta);
+  await new Promise(r => setTimeout(r, 20));
+
+  // Feed in 2 polls: first up to attempt 2 completed, then late attempt 1 timeout
+  await theatre.onLiveRunUpdate({
+    ...runB,
+    live_progress: { ...runB.live_progress, motion_events: evsB.slice(0, 4) },
+  }, meta);
+  await theatre.onLiveRunUpdate(runB, meta);
+  overlay.onLiveRunUpdate(runB, {});
+  stageB.onLiveRunUpdate(runB, meta);
+
+  const dbgB = theatre.getDebugState();
+  const res22b = {
+    acceptedType: dbgB.liveMotionState?.latestAcceptedEvent?.event_type || null,
+    acceptedAttempt: dbgB.liveMotionState?.latestAcceptedEvent?.attempt ?? null,
+    activeRoles: dbgB.activeRoles,
+    waitingRetryCount: dbgB.liveMotionState?.waitingRetryTasks?.length ?? -1,
+    theatreBannerHeadline: dbgB.bannerHeadline,
+    theatreRibbon: domById.theatreStageStatusText.textContent,
+    overlayBarText: domById.pltbActionText.textContent,
+    inlineSpotlight: hostB.querySelector('.inline-live-stage').querySelector('.ils-spotlight-title').textContent,
+    rowA1Phase: dbgB.timelineRows.find(r => r.rowKey === 'task:r0:t_retry_done:a1')?.phase || null,
+    rowA2Phase: dbgB.timelineRows.find(r => r.rowKey === 'task:r0:t_retry_done:a2')?.phase || null,
+    feedA1Phase: dbgB.liveFeedItems.find(r => r.rowKey === 'task:r0:t_retry_done:a1')?.phase || null,
+    feedA2Phase: dbgB.liveFeedItems.find(r => r.rowKey === 'task:r0:t_retry_done:a2')?.phase || null,
+  };
+
+  // --- 22c: attempt 2 completed -> late attempt 1 timeout with will_retry=true ---
+  const evsC = [
+    ...evsB.slice(0, 4),
+    { event_id: 'c4', sequence: 5, task_id: 't_retry_done', role: 'reader', event_type: 'task_timed_out', status: 'retrying', attempt: 1, will_retry: true, round_index: 0 },
+  ];
+  const runC = {
+    id: 'run_22c',
+    status: 'processing',
+    document_ids: ['doc_a'],
+    live_progress: { status: 'processing', running_tasks: [], queued_tasks: [], retrying_tasks: [], motion_events: evsC },
+  };
+  const msC = mod.reduceLiveMotionState(mod.normalizeMotionEvents(runC, meta), null, 'processing');
+  const res22c = {
+    acceptedType: msC.latestAcceptedEvent?.event_type || null,
+    acceptedAttempt: msC.latestAcceptedEvent?.attempt ?? null,
+    waitingRetryCount: msC.waitingRetryTasks.length,
+  };
+
+  console.log(JSON.stringify({ res22a, res22b, res22c }));
+  process.exit(0);
+})();
+"""
+    )
+    a = data["res22a"]
+    assert a["acceptedType"] == "task_completed" and a["acceptedAttempt"] == 1
+    assert a["activeRoles"] == []
+    assert a["rowPhase"] == "completed" and a["feedPhase"] == "completed"
+    for label in ("theatreBannerHeadline", "theatreRibbon", "overlayBarText", "inlineSpotlight"):
+        assert "Hoàn thành" in a[label], f"22a {label} missing Hoàn thành: {a[label]}"
+        assert "Đang chạy" not in a[label], f"22a {label} leaked Đang chạy: {a[label]}"
+    assert "Đang chạy" not in a["theatreBannerHtml"]
+
+    b = data["res22b"]
+    assert b["acceptedType"] == "task_completed" and b["acceptedAttempt"] == 2
+    assert b["activeRoles"] == [] and b["waitingRetryCount"] == 0
+    # History rows MUST preserve attempt-1 timeout AND attempt-2 completed
+    assert b["rowA1Phase"] == "timed_out" and b["rowA2Phase"] == "completed"
+    assert b["feedA1Phase"] == "timed_out" and b["feedA2Phase"] == "completed"
+    # Banners MUST stay on attempt-2 completed (NEVER attempt-1 timeout)
+    for label in ("theatreBannerHeadline", "theatreRibbon", "overlayBarText", "inlineSpotlight"):
+        assert "Lần 2" in b[label] and "Hoàn thành" in b[label], f"22b {label} wrong: {b[label]}"
+        assert "Hết thời gian" not in b[label], f"22b {label} leaked attempt-1 timeout: {b[label]}"
+
+    c = data["res22c"]
+    assert c["acceptedType"] == "task_completed" and c["acceptedAttempt"] == 2
+    assert c["waitingRetryCount"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 23. Fact-Checker location-only event opens target PDF/page without applying
+#     stale lp.stats verdict colors to existing highlights; Reader event with
+#     only doc_name + page switches to Paper B without highlighting
+# ---------------------------------------------------------------------------
+def test_23_location_only_fact_checker_and_doc_name_navigation():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+const meta = {
+  documents: [
+    { id: 'doc_a', title: 'Paper A' },
+    { id: 'doc_b', title: 'Paper B' },
+  ],
+};
+const corpusSpans = [
+  { id: 'ev_a1', document_id: 'doc_a', doc_name: 'Paper A', page_no: 1, quote: 'Paper A baseline metric is 82.4%.' },
+  { id: 'ev_b5', document_id: 'doc_b', doc_name: 'Paper B', page_no: 5, quote: 'Paper B page five finding is 95.1%.' },
+];
+
+let theatreHlCalls = 0;
+let overlayHlCalls = 0;
+const loadCalls = [];
+
+const theatre = mod.createAgentTheatre({
+  loadPdfForRun: async (_run, _meta, preferredDocId) => {
+    const raw = String(preferredDocId || 'doc_a');
+    loadCalls.push(raw);
+    const isB = raw.toLowerCase() === 'doc_b' || raw.toLowerCase() === 'paper b';
+    const id = isB ? 'doc_b' : 'doc_a';
+    return { pdfDoc: makeFakePdf(id, 10), docId: id, docName: isB ? 'Paper B' : 'Paper A' };
+  },
+  computeExactHighlightRects: () => {
+    theatreHlCalls += 1;
+    return {
+      ribbons: [{ left: 20, top: 40, width: 140, height: 14 }],
+      figureRect: null,
+      clusterBounds: { left: 20, top: 40, width: 140, height: 14 },
+    };
+  },
+});
+
+const overlay = mod.createPdfAgentOverlay({
+  getPageSlot: () => ({
+    pageDiv: makeEl('div'),
+    wrapper: fakePageWrap,
+    textLayer: makeEl('div'),
+    viewport: { width: 480, height: 640 },
+    rendered: true,
+  }),
+  computeExactHighlightRects: () => {
+    overlayHlCalls += 1;
+    return {
+      ribbons: [{ left: 12, top: 24, width: 110, height: 12 }],
+      figureRect: null,
+      clusterBounds: { left: 12, top: 24, width: 110, height: 12 },
+    };
+  },
+});
+
+(async () => {
+  theatre.setVisible(true);
+
+  // --- 23a & 23b: Seed an unverified highlight on Paper A p.1 + stale lp.stats ---
+  theatre.onLiveRunStart({ id: 'run_23fc', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, meta);
+  overlay.onLiveRunStart({ id: 'run_23fc', status: 'processing' });
+  await new Promise(r => setTimeout(r, 25));
+
+  const evSeedA1 = {
+    event_id: 'ev_seed_a1',
+    sequence: 1,
+    role: 'retrieval',
+    event_type: 'node_completed',
+    status: 'completed',
+    evidence_refs: [{ evidence_id: 'ev_a1', document_id: 'doc_a', doc_name: 'Paper A', page: 1, quote: 'Paper A baseline metric is 82.4%.' }],
+  };
+  const runSeed = {
+    id: 'run_23fc',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    evidence_spans: corpusSpans,
+    live_progress: {
+      status: 'processing',
+      running_tasks: [],
+      stats: { support_count: 2, reject_count: 0 },
+      claim_verifications: [{ claim_id: 'c1', verdict: 'SUPPORTED', evidence_ids: ['ev_a1'] }],
+      motion_events: [evSeedA1],
+    },
+  };
+  await theatre.onLiveRunUpdate(runSeed, meta);
+  overlay.onLiveRunUpdate(runSeed, {});
+  await new Promise(r => setTimeout(r, 25));
+
+  const hlAfterSeed = theatreHlCalls;
+  const ovAfterSeed = overlayHlCalls;
+  const seedCluster = Array.from(theatre.getDebugState().renderedClusters.values())[0] || null;
+  const seedRibbonClassesBefore = (seedCluster?.els || [])
+    .filter(el => el.classList.contains('theatre-hl-ribbon'))
+    .map(el => Array.from(el.classList));
+
+  // 23a: Fact-Checker location-only event on SAME doc (doc_a page 5) while lp.stats has support_count: 2
+  const evFcSameDoc = {
+    event_id: 'ev_fc_loc_a5',
+    sequence: 2,
+    role: 'fact_checker',
+    event_type: 'node_completed',
+    status: 'completed',
+    document_id: 'doc_a',
+    page: 5,
+  };
+  const runFcSame = {
+    ...runSeed,
+    live_progress: {
+      ...runSeed.live_progress,
+      pages: [5],
+      motion_events: [evSeedA1, evFcSameDoc],
+    },
+  };
+  await theatre.onLiveRunUpdate(runFcSame, meta);
+  overlay.onLiveRunUpdate(runFcSame, {});
+  await new Promise(r => setTimeout(r, 25));
+
+  const dbgSame = theatre.getDebugState();
+  const clusterAfterSame = Array.from(dbgSame.renderedClusters.values())[0] || null;
+  const ribbonClassesAfterSame = (clusterAfterSame?.els || [])
+    .filter(el => el.classList.contains('theatre-hl-ribbon'))
+    .map(el => Array.from(el.classList));
+  const overlayLayerHtmlAfterSame = (fakePageWrap.children || []).map(c => c.className + ':' + (c.children || []).map(x => x.className).join(',')).join('|');
+  const res23a = {
+    doc: dbgSame.mountedDocId,
+    page: dbgSame.currentPage,
+    hlDelta: theatreHlCalls - hlAfterSeed,
+    ovDelta: overlayHlCalls - ovAfterSeed,
+    clusterState: clusterAfterSame?.verificationState || null,
+    seedRibbonClassesBefore,
+    ribbonClassesAfterSame,
+    overlayLayerHtmlAfterSame,
+    sidecar: mod.pickLiveSidecarTarget(runFcSame, { eventId: 'ev_seed_a1', sequence: 1 }),
+  };
+
+  // 23b: Fact-Checker location-only event switching to doc_b page 5 while lp.stats still has support_count: 2
+  const evFcDocB = {
+    event_id: 'ev_fc_loc_b5',
+    sequence: 3,
+    role: 'fact_checker',
+    event_type: 'node_completed',
+    status: 'completed',
+    document_id: 'doc_b',
+    page: 5,
+  };
+  const runFcDocB = {
+    ...runSeed,
+    live_progress: {
+      ...runSeed.live_progress,
+      pages: [5],
+      motion_events: [evSeedA1, evFcSameDoc, evFcDocB],
+    },
+  };
+  const hlBefore23b = theatreHlCalls;
+  const ovBefore23b = overlayHlCalls;
+  await theatre.onLiveRunUpdate(runFcDocB, meta);
+  overlay.onLiveRunUpdate(runFcDocB, {});
+  await new Promise(r => setTimeout(r, 25));
+
+  const dbgB = theatre.getDebugState();
+  const priorExtStates = Array.from(dbgB.activeExtractions.values()).map(x => x.verificationState);
+  const res23b = {
+    doc: dbgB.mountedDocId,
+    page: dbgB.currentPage,
+    renderedPages: dbgB.renderedPages,
+    clusterCountOnB: dbgB.renderedClusters.size,
+    priorExtStates,
+    hlDelta: theatreHlCalls - hlBefore23b,
+    ovDelta: overlayHlCalls - ovBefore23b,
+    sidecar: mod.pickLiveSidecarTarget(runFcDocB, { eventId: 'ev_seed_a1', sequence: 1 }),
+  };
+
+  // --- 23c: Reader event with ONLY doc_name: 'Paper B' + page: 5 (missing document_id) ---
+  async function runDocNameOnlyCase(runId, sessionMeta) {
+    const hlBefore = theatreHlCalls;
+    const ovBefore = overlayHlCalls;
+    theatre.onLiveRunStart({ id: runId, status: 'processing', document_ids: ['doc_a', 'doc_b'] }, sessionMeta);
+    overlay.onLiveRunStart({ id: runId, status: 'processing' });
+    await new Promise(r => setTimeout(r, 25));
+    const initDoc = theatre.getDebugState().mountedDocId;
+    const evNameOnly = {
+      event_id: runId + '_ev_name_b5',
+      sequence: 2,
+      role: 'reader',
+      event_type: 'node_completed',
+      status: 'completed',
+      doc_name: 'Paper B',
+      page: 5,
+    };
+    const runObj = {
+      id: runId,
+      status: 'processing',
+      document_ids: ['doc_a', 'doc_b'],
+      evidence_spans: corpusSpans,
+      live_progress: { status: 'processing', running_tasks: [], pages: [5], motion_events: [evNameOnly] },
+    };
+    await theatre.onLiveRunUpdate(runObj, sessionMeta);
+    overlay.onLiveRunUpdate(runObj, {});
+    await new Promise(r => setTimeout(r, 25));
+    const dbg = theatre.getDebugState();
+    return {
+      initDoc,
+      doc: dbg.mountedDocId,
+      docName: dbg.mountedDocName,
+      page: dbg.currentPage,
+      clusterCount: dbg.renderedClusters.size,
+      hlDelta: theatreHlCalls - hlBefore,
+      ovDelta: overlayHlCalls - ovBefore,
+      sidecar: mod.pickLiveSidecarTarget(runObj, null),
+    };
+  }
+
+  const res23cWithMeta = await runDocNameOnlyCase('run_23c_meta', meta);
+  const res23cNoMeta = await runDocNameOnlyCase('run_23c_nometa', {});
+
+  console.log(JSON.stringify({ res23a, res23b, res23cWithMeta, res23cNoMeta, loadCalls }));
+  process.exit(0);
+})();
+"""
+    )
+    a = data["res23a"]
+    assert a["doc"] == "doc_a" and a["page"] == 5
+    assert a["hlDelta"] == 0 and a["ovDelta"] == 0
+    assert a["sidecar"] is None
+    assert a["clusterState"] == "retrieved"
+    for cls_list in a["ribbonClassesAfterSame"]:
+        assert "is-verified" not in cls_list and "state-verified" not in cls_list
+        assert "is-rejected" not in cls_list and "state-rejected" not in cls_list
+    assert "is-verified" not in a["overlayLayerHtmlAfterSame"]
+    assert "is-rejected" not in a["overlayLayerHtmlAfterSame"]
+
+    b = data["res23b"]
+    assert b["doc"] == "doc_b" and b["page"] == 5
+    assert 5 in b["renderedPages"]
+    assert b["clusterCountOnB"] == 0
+    assert b["hlDelta"] == 0 and b["ovDelta"] == 0
+    assert b["sidecar"] is None
+    assert b["priorExtStates"] == ["retrieved"]
+
+    for key in ("res23cWithMeta", "res23cNoMeta"):
+        c = data[key]
+        assert c["initDoc"] == "doc_a", f"{key} must start on doc_a: {c}"
+        assert c["doc"] == "doc_b" and c["docName"] == "Paper B", f"{key} must switch to Paper B: {c}"
+        assert c["page"] == 5
+        assert c["clusterCount"] == 0
+        assert c["hlDelta"] == 0 and c["ovDelta"] == 0
+        assert c["sidecar"] is None
+
