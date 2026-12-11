@@ -6347,7 +6347,7 @@ _REAL_APP_JS_HARNESS = r"""
 const fs = require('fs');
 const vm = require('vm');
 
-function bootRealAppHarness({ motionPath, appPath, documents = [], fetchHandler, pdfGetDocument }) {
+function bootRealAppHarness({ motionPath, appPath, documents = [], fetchHandler, pdfGetDocument, pdfRenderTextLayer }) {
   const domById = {};
   function makeStyle() {
     const props = {};
@@ -6368,6 +6368,7 @@ function bootRealAppHarness({ motionPath, appPath, documents = [], fetchHandler,
       id,
       _innerHTML: '',
       _textContent: '',
+      _canvasTag: '',
       children: [],
       parentNode: null,
       dataset: {},
@@ -6394,7 +6395,11 @@ function bootRealAppHarness({ motionPath, appPath, documents = [], fetchHandler,
         this._innerHTML = String(v ?? '');
         if (this._innerHTML === '') this.children = [];
       },
-      get textContent() { return this._textContent; },
+      get textContent() {
+        if (this._textContent) return this._textContent;
+        if (this.children.length > 0) return this.children.map(c => c.textContent || '').join('');
+        return '';
+      },
       set textContent(v) { this._textContent = String(v ?? ''); },
       get className() { return Array.from(classes).join(' '); },
       set className(v) {
@@ -6427,7 +6432,15 @@ function bootRealAppHarness({ motionPath, appPath, documents = [], fetchHandler,
         if (opts && typeof opts === 'object' && typeof opts.top === 'number') node.scrollTop = opts.top;
       },
       getBoundingClientRect: () => ({ left: 0, top: node.offsetTop, width: node.clientWidth, height: node.clientHeight, right: node.clientWidth, bottom: node.offsetTop + node.clientHeight }),
-      getContext: () => ({ clearRect: () => {}, setTransform: () => {}, fillRect: () => {}, drawImage: () => {} }),
+      getContext: () => ({
+        clearRect: () => { node._canvasTag = ''; },
+        setTransform: () => {},
+        fillRect: () => {},
+        drawImage: (src) => {
+          if (src && typeof src._canvasTag === 'string') node._canvasTag = src._canvasTag;
+        },
+        _canvasNode: node,
+      }),
       appendChild(child) {
         if (!child) return child;
         if (child._isFragment) {
@@ -6468,23 +6481,30 @@ function bootRealAppHarness({ motionPath, appPath, documents = [], fetchHandler,
         return all.length ? all[0] : null;
       },
       querySelectorAll(sel) {
-        const s = String(sel || '');
+        const parts = String(sel || '').split(',').map(p => p.trim()).filter(Boolean);
         const out = [];
+        const matchesOne = (c, s) => {
+          const pageMatch = s.match(/data-page="(\d+)"/);
+          if (pageMatch) {
+            return String(c.dataset?.page || '') === pageMatch[1] &&
+              (!s.includes('pdf-page-wrapper') || c.classList.contains('pdf-page-wrapper'));
+          }
+          if (s.startsWith('.')) {
+            const cls = s.slice(1).split(/[.\s\[:]/)[0];
+            return c.classList.contains(cls);
+          }
+          if (s.startsWith('#')) {
+            return c.id === s.slice(1);
+          }
+          if (/^[a-zA-Z]+$/.test(s)) {
+            return c.tagName === s.toUpperCase();
+          }
+          return false;
+        };
         const walk = (n) => {
           for (const c of (n.children || [])) {
             if (!c || typeof c !== 'object') continue;
-            let matched = false;
-            const pageMatch = s.match(/data-page="(\d+)"/);
-            if (pageMatch) {
-              matched = String(c.dataset?.page || '') === pageMatch[1] &&
-                (!s.includes('pdf-page-wrapper') || c.classList.contains('pdf-page-wrapper'));
-            } else if (s.startsWith('.')) {
-              const cls = s.slice(1).split(/[.\s\[:]/)[0];
-              matched = c.classList.contains(cls);
-            } else if (s.startsWith('#')) {
-              matched = c.id === s.slice(1);
-            }
-            if (matched) out.push(c);
+            if (parts.some(p => matchesOne(c, p))) out.push(c);
             walk(c);
           }
         };
@@ -6592,7 +6612,21 @@ function bootRealAppHarness({ motionPath, appPath, documents = [], fetchHandler,
     pdfjsLib: {
       GlobalWorkerOptions: {},
       getDocument: (url) => pdfGetDocument(String(url)),
-      renderTextLayer: () => ({ promise: Promise.resolve() }),
+      renderTextLayer: (params) => {
+        if (typeof pdfRenderTextLayer === 'function') {
+          return pdfRenderTextLayer(params);
+        }
+        const items = params?.textContentSource?.items || [];
+        if (params?.container && items.length > 0) {
+          for (const it of items) {
+            const span = docObj.createElement('span');
+            span.textContent = String(it?.str || '');
+            params.container.appendChild(span);
+            if (Array.isArray(params.textDivs)) params.textDivs.push(span);
+          }
+        }
+        return { promise: Promise.resolve(), cancel: () => {} };
+      },
     },
   };
   winObj.window = winObj;
@@ -6612,24 +6646,52 @@ function bootRealAppHarness({ motionPath, appPath, documents = [], fetchHandler,
     state,
     pollRunStatus,
     viewDocumentInSidecar,
+    jumpToPdfPage,
     clearActivePolling,
-    getViewerState: () => ({
-      currentPdfDocId,
-      currentPdfPage,
-      currentPdfUrl,
-      renderedPdfUrl,
-      pdfRenderJobCounter,
-      selectedDocId: state.selectedDocId,
-      hasActiveSidecarSync: Boolean(activeLiveSidecarSync),
-      sidecarSyncDebug: activeLiveSidecarSync ? activeLiveSidecarSync.getDebugState() : null,
-      renderedPages: Array.from(pdfPageSlots.entries()).filter(([, s]) => s && s.rendered).map(([p]) => p),
-      stackDocId: document.getElementById("pdfPagesStack")?.dataset?.docId || null,
-      pageIndicator: document.getElementById("pdfPageIndicator")?.textContent || "",
-      sidecarTitle: document.getElementById("sidecarDocTitle")?.textContent || "",
-      iframeSrc: document.getElementById("pdfFrame")?.src || "",
-      pdfjsDisplay: document.getElementById("pdfjsContainer")?.style?.display || "",
-      iframeWrapperDisplay: document.getElementById("pdfFrameWrapper")?.style?.display || "",
-    }),
+    getViewerState: () => {
+      const stack = document.getElementById("pdfPagesStack");
+      const activeSlot = pdfPageSlots.get(currentPdfPage) || null;
+      const liveGroups = stack
+        ? Array.from(stack.querySelectorAll(".pdf-live-extract-group")).map(g => ({
+            docId: g.dataset?.docId || null,
+            page: Number(g.dataset?.page || 0),
+            evidenceId: g.dataset?.evidenceId || null,
+            ribbonCount: g.querySelectorAll(".pdf-live-extract-ribbon").length,
+          }))
+        : [];
+      const citationMatchCount = stack ? stack.querySelectorAll(".pdf-highlight-match").length : 0;
+      const citationRegionCount = stack
+        ? stack.querySelectorAll(".pdf-text-highlight-ribbon, .pdf-highlight-ribbon, .pdf-region-yellow-box, .pdf-figure-frame").length
+        : 0;
+      return {
+        currentPdfDocId,
+        currentPdfPage,
+        currentPdfUrl,
+        renderedPdfUrl,
+        pdfRenderJobCounter,
+        selectedDocId: state.selectedDocId,
+        hasActiveSidecarSync: Boolean(activeLiveSidecarSync),
+        sidecarSyncDebug: activeLiveSidecarSync ? activeLiveSidecarSync.getDebugState() : null,
+        renderedPages: Array.from(pdfPageSlots.entries()).filter(([, s]) => s && s.rendered).map(([p]) => p),
+        stackDocId: stack?.dataset?.docId || null,
+        stackPageCount: stack ? stack.querySelectorAll(".pdf-page-wrapper").length : 0,
+        pageIndicator: document.getElementById("pdfPageIndicator")?.textContent || "",
+        sidecarTitle: document.getElementById("sidecarDocTitle")?.textContent || "",
+        downloadHref: document.getElementById("downloadDocBtn")?.href || "",
+        openExternalHref: document.getElementById("openExternalPdfBtn")?.href || "",
+        scrollTop: document.getElementById("pdfjsContainer")?.scrollTop ?? 0,
+        activeSlotDocId: activeSlot?.docId || null,
+        activeSlotRendered: Boolean(activeSlot?.rendered),
+        activeSlotCanvasTag: activeSlot?.canvas?._canvasTag || "",
+        activeSlotText: activeSlot?.textLayer?.textContent || "",
+        highlightedPdfPage,
+        citationHighlightCount: citationMatchCount + citationRegionCount,
+        liveHighlightGroups: liveGroups,
+        iframeSrc: document.getElementById("pdfFrame")?.src || "",
+        pdfjsDisplay: document.getElementById("pdfjsContainer")?.style?.display || "",
+        iframeWrapperDisplay: document.getElementById("pdfFrameWrapper")?.style?.display || "",
+      };
+    },
   };
 });`;
   let patchedAppSrc = rawAppSrc;
@@ -6649,15 +6711,38 @@ function bootRealAppHarness({ motionPath, appPath, documents = [], fetchHandler,
   return { hooks, domById, winObj, makeNode };
 }
 
-function makeFakePdfJsDoc(id, numPages = 8) {
+function makeFakePdfJsDoc(id, numPages = 8, { onRender = null, pageText = null } = {}) {
   return {
     _id: id,
     numPages,
     getPage: async (p) => ({
       pageNumber: p,
-      getViewport: ({ scale = 1 } = {}) => ({ width: 520 * scale, height: 680 * scale, scale }),
-      render: () => ({ promise: Promise.resolve(), cancel: () => {} }),
-      getTextContent: async () => ({ items: [] }),
+      getViewport: ({ scale = 1 } = {}) => ({
+        width: 520 * scale,
+        height: 680 * scale,
+        scale,
+        transform: [scale, 0, 0, -scale, 0, 680 * scale],
+      }),
+      render: (renderParams) => {
+        const markCanvas = () => {
+          if (renderParams?.canvasContext?._canvasNode) {
+            renderParams.canvasContext._canvasNode._canvasTag = `${id}:p${p}`;
+          }
+        };
+        if (typeof onRender === 'function') {
+          return onRender({ docId: id, pageNo: p, renderParams, markCanvas });
+        }
+        markCanvas();
+        return { promise: Promise.resolve(), cancel: () => {} };
+      },
+      getTextContent: async () => {
+        const text = typeof pageText === 'function'
+          ? pageText(id, p)
+          : `Content of ${id} page ${p}`;
+        return {
+          items: [{ str: text, width: 220, height: 12, transform: [12, 0, 0, 12, 48, 520] }],
+        };
+      },
     }),
   };
 }
@@ -7589,9 +7674,721 @@ const earlyRun = (id) => ({
     assert b42["viewer"]["iframeSrc"] == "about:blank"
 
 
+# ---------------------------------------------------------------------------
+# Repro P1 & Row 1 (must FAIL on 87e8c11, PASS after P1 fix):
+# Viewing doc_c page 2 (with highlight) -> hold doc_a page 3 inside:
+#   (1a) page.render() -> run ends (cancelled) -> resolve late
+#   (1b) page.render() -> run ends (completed) -> resolve late
+#   (1c) renderTextLayer() -> run ends (cancelled) -> resolve late
+#   (1d) page.render() & renderTextLayer() -> location-only event at doc_b -> resolve late
+# In every variant, doc_c page 2 MUST stay intact throughout (content, title,
+# page indicator, download href, scrollTop, highlight, cursor) and lazy loading
+# must only render target page 3 of doc_a while staging.
+# ---------------------------------------------------------------------------
+def test_40_p1_repro_cancel_during_page_render_keeps_previous_pdf():
+    data = _run_node(
+        _REAL_APP_JS_HARNESS
+        + f"\nconst MOTION_PATH = {json.dumps(MOTION_JS)};\n"
+        + f"const APP_PATH = {json.dumps(str(APP_JS))};\n"
+        + r"""
+const docs = [
+  { id: 'doc_a', name: 'Paper A.pdf', title: 'Paper A', has_pdf: true, doc_type: 'pdf' },
+  { id: 'doc_b', name: 'Paper B.pdf', title: 'Paper B', has_pdf: true, doc_type: 'pdf' },
+  { id: 'doc_c', name: 'Paper C.pdf', title: 'Paper C', has_pdf: true, doc_type: 'pdf' },
+];
+
+function makeDeferred() {
+  let resolve, reject;
+  let settled = false;
+  const promise = new Promise((res, rej) => {
+    resolve = (v) => { settled = true; res(v); };
+    reject = (e) => { settled = true; rej(e); };
+  });
+  return { promise, resolve, reject, isSettled: () => settled };
+}
+
+const evA3 = {
+  event_id: 'ev_repro_p1_a3',
+  sequence: 2,
+  role: 'retrieval',
+  event_type: 'task_completed',
+  status: 'completed',
+  document_id: 'doc_a',
+  accepted: true,
+  evidence_refs: [{
+    evidence_id: 'id_repro_p1_a3',
+    document_id: 'doc_a',
+    doc_name: 'Paper A',
+    page: 3,
+    quote: 'Content of doc_a page 3',
+    bbox: [0.10, 0.25, 0.80, 0.35],
+  }],
+};
+
+const evLocB6 = {
+  event_id: 'ev_repro_p1_loc_b6',
+  sequence: 3,
+  role: 'reader',
+  event_type: 'node_completed',
+  status: 'completed',
+  document_id: 'doc_b',
+  accepted: true,
+  location_ref: { document_id: 'doc_b', doc_name: 'Paper B', page: 6 },
+};
+
+async function runP1CancelScenario({ runId, pauseAt, cancelBy }) {
+  const gate = makeDeferred();
+  let paused = false;
+  let cancelCalled = false;
+  let switchPoll = false;
+  let pollNum = 0;
+  const docARenderedPages = [];
+
+  const pdfDocA = makeFakePdfJsDoc('doc_a', 8, {
+    onRender: ({ pageNo, markCanvas }) => {
+      docARenderedPages.push(pageNo);
+      if (pauseAt === 'render' && pageNo === 3) {
+        paused = true;
+        return {
+          promise: gate.promise.then(() => { markCanvas(); }),
+          cancel: () => { cancelCalled = true; },
+        };
+      }
+      markCanvas();
+      return { promise: Promise.resolve(), cancel: () => {} };
+    },
+  });
+  const pdfDocC = makeFakePdfJsDoc('doc_c', 8);
+
+  const h = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes(`/api/runs/${runId}`)) {
+        pollNum += 1;
+        if (!switchPoll) {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              id: runId,
+              status: 'processing',
+              document_ids: ['doc_a', 'doc_b', 'doc_c'],
+              live_progress: { status: 'processing', is_finalized: false, documents: docs, motion_events: [evA3] },
+            }),
+          };
+        }
+        if (cancelBy === 'location_b') {
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({
+              id: runId,
+              status: 'processing',
+              document_ids: ['doc_a', 'doc_b', 'doc_c'],
+              live_progress: {
+                status: 'processing',
+                is_finalized: false,
+                documents: docs,
+                latest_accepted_location_sequence: 3,
+                motion_events: [evA3, evLocB6],
+              },
+            }),
+          };
+        }
+        const termStatus = cancelBy === 'completed' ? 'completed' : 'cancelled';
+        const termType = cancelBy === 'completed' ? 'run_completed' : 'run_cancelled';
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: runId,
+            status: termStatus,
+            document_ids: ['doc_a', 'doc_b', 'doc_c'],
+            report: termStatus === 'completed' ? 'Final report text.' : '',
+            result: termStatus === 'completed' ? {
+              evidence: [{ document_id: 'doc_a', doc_name: 'Paper A', page: 3, quote: 'Content of doc_a page 3', bbox: [0.10, 0.25, 0.80, 0.35] }],
+            } : undefined,
+            live_progress: {
+              status: termStatus,
+              is_finalized: true,
+              terminal_event_id: `${runId}_term`,
+              documents: docs,
+              motion_events: [
+                evA3,
+                { event_id: `${runId}_term`, sequence: 3, role: 'supervisor', event_type: termType, status: termStatus, accepted: true },
+              ],
+            },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+    },
+    pdfGetDocument: (url) => {
+      if (url.includes('/doc_a/')) return { promise: Promise.resolve(pdfDocA) };
+      return { promise: Promise.resolve(pdfDocC) };
+    },
+    pdfRenderTextLayer: (params) => {
+      const items = params?.textContentSource?.items || [];
+      const firstText = String(items[0]?.str || '');
+      const appendSpans = () => {
+        if (params?.container && items.length > 0) {
+          for (const it of items) {
+            const span = h.winObj.document.createElement('span');
+            span.textContent = String(it?.str || '');
+            params.container.appendChild(span);
+            if (Array.isArray(params.textDivs)) params.textDivs.push(span);
+          }
+        }
+      };
+      if (pauseAt === 'textLayer' && firstText.includes('doc_a page 3')) {
+        paused = true;
+        return {
+          promise: gate.promise.then(() => { appendSpans(); }),
+          cancel: () => { cancelCalled = true; },
+        };
+      }
+      appendSpans();
+      return { promise: Promise.resolve(), cancel: () => {} };
+    },
+  });
+
+  await h.hooks.viewDocumentInSidecar('doc_c', { pageNo: 2, isLiveSync: false });
+  await h.hooks.jumpToPdfPage(2, 'doc_c', 'Content of doc_c page 2', { exactDocument: true });
+  const baseline = h.hooks.getViewerState();
+
+  h.hooks.pollRunStatus(runId, h.makeNode('div'), `p1 ${pauseAt} ${cancelBy}`, Date.now(), null);
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 10));
+    if (paused) break;
+  }
+  const whileWaiting = h.hooks.getViewerState();
+  const stagedPagesWhileWaiting = docARenderedPages.slice();
+
+  switchPoll = true;
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    const st = h.hooks.getViewerState();
+    if (cancelBy === 'location_b') {
+      if (pollNum >= 2 && !st.sidecarSyncDebug?.hasInFlight) break;
+    } else if (!st.hasActiveSidecarSync) {
+      break;
+    }
+  }
+  const afterTriggerBeforeLateResolve = h.hooks.getViewerState();
+  h.hooks.clearActivePolling();
+
+  // Resolve paused PDF.js task late even after cancel()
+  gate.resolve();
+  await new Promise(r => setTimeout(r, 50));
+  const afterLateResolve = h.hooks.getViewerState();
+
+  return {
+    paused,
+    cancelCalled,
+    stagedPagesWhileWaiting,
+    baseline,
+    whileWaiting,
+    afterTriggerBeforeLateResolve,
+    afterLateResolve,
+  };
+}
+
+(async () => {
+  const renderCancelled = await runP1CancelScenario({ runId: 'run_p1_render_cancel', pauseAt: 'render', cancelBy: 'cancelled' });
+  const renderCompleted = await runP1CancelScenario({ runId: 'run_p1_render_done', pauseAt: 'render', cancelBy: 'completed' });
+  const textLayerCancelled = await runP1CancelScenario({ runId: 'run_p1_text_cancel', pauseAt: 'textLayer', cancelBy: 'cancelled' });
+  const renderLocationB = await runP1CancelScenario({ runId: 'run_p1_render_locb', pauseAt: 'render', cancelBy: 'location_b' });
+  const textLayerLocationB = await runP1CancelScenario({ runId: 'run_p1_text_locb', pauseAt: 'textLayer', cancelBy: 'location_b' });
+
+  console.log(JSON.stringify({
+    renderCancelled,
+    renderCompleted,
+    textLayerCancelled,
+    renderLocationB,
+    textLayerLocationB,
+  }));
+  process.exit(0);
+})();
+"""
+    )
+
+    for label, sc in data.items():
+        assert sc["paused"] is True, f"{label}: failed to pause at target step"
+        assert sc["cancelCalled"] is True, f"{label}: cancel() should be called on active PDF.js task"
+        assert sc["stagedPagesWhileWaiting"] == [3], (
+            f"{label}: lazy loading must only stage target page 3 of doc_a, got {sc['stagedPagesWhileWaiting']}"
+        )
+        base = sc["baseline"]
+        assert base["currentPdfDocId"] == "doc_c"
+        assert base["currentPdfPage"] == 2
+        assert base["activeSlotCanvasTag"] == "doc_c:p2"
+        assert "Content of doc_c page 2" in base["activeSlotText"]
+        assert base["citationHighlightCount"] >= 1
+
+        for phase_name in ("whileWaiting", "afterTriggerBeforeLateResolve", "afterLateResolve"):
+            st = sc[phase_name]
+            assert st["currentPdfDocId"] == "doc_c", f"{label}.{phase_name}: must stay on doc_c: {st}"
+            assert st["stackDocId"] == "doc_c", f"{label}.{phase_name}: stack must stay doc_c: {st}"
+            assert st["currentPdfPage"] == 2, f"{label}.{phase_name}: page must stay 2: {st}"
+            assert st["pageIndicator"] == "Trang 2 / 8", f"{label}.{phase_name}: indicator mismatch: {st}"
+            assert "Paper C" in st["sidecarTitle"], f"{label}.{phase_name}: title mismatch: {st}"
+            assert "/doc_c/file" in st["downloadHref"], f"{label}.{phase_name}: downloadHref mismatch: {st}"
+            assert st["scrollTop"] == base["scrollTop"], f"{label}.{phase_name}: scrollTop shifted: {st}"
+            assert st["activeSlotCanvasTag"] == "doc_c:p2", f"{label}.{phase_name}: canvas content changed: {st}"
+            assert "Content of doc_c page 2" in st["activeSlotText"], f"{label}.{phase_name}: textLayer changed: {st}"
+            assert st["citationHighlightCount"] >= 1, f"{label}.{phase_name}: doc_c highlight lost: {st}"
+            assert all(g["docId"] != "doc_a" for g in st["liveHighlightGroups"]), (
+                f"{label}.{phase_name}: doc_a highlight leaked: {st}"
+            )
+            if st["sidecarSyncDebug"]:
+                assert st["sidecarSyncDebug"]["committedCursor"] is None, (
+                    f"{label}.{phase_name}: cursor must not advance to cancelled doc_a: {st}"
+                )
 
 
+# ---------------------------------------------------------------------------
+# P1 Rows 2 & 3 (REAL app.js):
+#   (2a) Hold A p.3 at page.render() -> send evidence B p.5 -> resolve A late -> B p.5 untouched.
+#   (2b) Hold A p.3 at renderTextLayer() -> send evidence B p.5 -> resolve A late -> B p.5 untouched.
+#   (2c) Hold A p.3 at page.render() & renderTextLayer() -> user opens B p.5 manually -> resolve A late -> B p.5 untouched.
+#   (3a) page.render() of A p.3 fails once -> keeps C p.2 + old cursor + C highlight -> next poll retries & succeeds
+#        with atomic swap to A p.3 and right evidence highlight.
+#   (3b) renderTextLayer() of A p.3 fails once -> keeps C p.2 + old cursor -> next poll retries & succeeds.
+# ---------------------------------------------------------------------------
+def test_40_p1_preempt_by_new_evidence_or_user_switch_and_render_error_retry():
+    data = _run_node(
+        _REAL_APP_JS_HARNESS
+        + f"\nconst MOTION_PATH = {json.dumps(MOTION_JS)};\n"
+        + f"const APP_PATH = {json.dumps(str(APP_JS))};\n"
+        + r"""
+const docs = [
+  { id: 'doc_a', name: 'Paper A.pdf', title: 'Paper A', has_pdf: true, doc_type: 'pdf' },
+  { id: 'doc_b', name: 'Paper B.pdf', title: 'Paper B', has_pdf: true, doc_type: 'pdf' },
+  { id: 'doc_c', name: 'Paper C.pdf', title: 'Paper C', has_pdf: true, doc_type: 'pdf' },
+];
 
+function makeDeferred() {
+  let resolve, reject;
+  let settled = false;
+  const promise = new Promise((res, rej) => {
+    resolve = (v) => { settled = true; res(v); };
+    reject = (e) => { settled = true; rej(e); };
+  });
+  return { promise, resolve, reject, isSettled: () => settled };
+}
 
+const evC2 = {
+  event_id: 'ev_p1_c2',
+  sequence: 1,
+  role: 'retrieval',
+  event_type: 'task_completed',
+  status: 'completed',
+  document_id: 'doc_c',
+  accepted: true,
+  evidence_refs: [{
+    evidence_id: 'id_p1_c2',
+    document_id: 'doc_c',
+    doc_name: 'Paper C',
+    page: 2,
+    quote: 'Content of doc_c page 2',
+    bbox: [0.10, 0.25, 0.80, 0.35],
+  }],
+};
+const evA3 = {
+  event_id: 'ev_p1_a3',
+  sequence: 2,
+  role: 'retrieval',
+  event_type: 'task_completed',
+  status: 'completed',
+  document_id: 'doc_a',
+  accepted: true,
+  evidence_refs: [{
+    evidence_id: 'id_p1_a3',
+    document_id: 'doc_a',
+    doc_name: 'Paper A',
+    page: 3,
+    quote: 'Content of doc_a page 3',
+    bbox: [0.10, 0.25, 0.80, 0.35],
+  }],
+};
+const evB5 = {
+  event_id: 'ev_p1_b5',
+  sequence: 3,
+  role: 'reader',
+  event_type: 'task_completed',
+  status: 'completed',
+  document_id: 'doc_b',
+  accepted: true,
+  evidence_refs: [{
+    evidence_id: 'id_p1_b5',
+    document_id: 'doc_b',
+    doc_name: 'Paper B',
+    page: 5,
+    quote: 'Content of doc_b page 5',
+    bbox: [0.12, 0.40, 0.84, 0.50],
+  }],
+};
 
+async function runPreemptByB({ runId, pauseAt, mode }) {
+  const gateA = makeDeferred();
+  let pausedA = false;
+  let sendEvB = false;
 
+  const pdfDocA = makeFakePdfJsDoc('doc_a', 8, {
+    onRender: ({ pageNo, markCanvas }) => {
+      if (pauseAt === 'render' && pageNo === 3) {
+        pausedA = true;
+        return { promise: gateA.promise.then(() => markCanvas()), cancel: () => {} };
+      }
+      markCanvas();
+      return { promise: Promise.resolve(), cancel: () => {} };
+    },
+  });
+  const pdfDocB = makeFakePdfJsDoc('doc_b', 8);
+  const pdfDocC = makeFakePdfJsDoc('doc_c', 8);
+
+  const h = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes(`/api/runs/${runId}`)) {
+        const evs = sendEvB ? [evA3, evB5] : [evA3];
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: runId,
+            status: 'processing',
+            document_ids: ['doc_a', 'doc_b', 'doc_c'],
+            live_progress: { status: 'processing', is_finalized: false, documents: docs, motion_events: evs },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+    },
+    pdfGetDocument: (url) => {
+      if (url.includes('/doc_a/')) return { promise: Promise.resolve(pdfDocA) };
+      if (url.includes('/doc_b/')) return { promise: Promise.resolve(pdfDocB) };
+      return { promise: Promise.resolve(pdfDocC) };
+    },
+    pdfRenderTextLayer: (params) => {
+      const items = params?.textContentSource?.items || [];
+      const firstText = String(items[0]?.str || '');
+      const appendSpans = () => {
+        if (params?.container && items.length > 0) {
+          for (const it of items) {
+            const span = h.winObj.document.createElement('span');
+            span.textContent = String(it?.str || '');
+            params.container.appendChild(span);
+            if (Array.isArray(params.textDivs)) params.textDivs.push(span);
+          }
+        }
+      };
+      if (pauseAt === 'textLayer' && firstText.includes('doc_a page 3')) {
+        pausedA = true;
+        return { promise: gateA.promise.then(() => appendSpans()), cancel: () => {} };
+      }
+      appendSpans();
+      return { promise: Promise.resolve(), cancel: () => {} };
+    },
+  });
+
+  await h.hooks.viewDocumentInSidecar('doc_c', { pageNo: 2, isLiveSync: false });
+  h.hooks.pollRunStatus(runId, h.makeNode('div'), `preempt ${mode} ${pauseAt}`, Date.now(), null);
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 10));
+    if (pausedA) break;
+  }
+  const whileWaitingA = h.hooks.getViewerState();
+
+  if (mode === 'evidence_b') {
+    sendEvB = true;
+    for (let i = 0; i < 80; i++) {
+      await new Promise(r => setTimeout(r, 15));
+      const st = h.hooks.getViewerState();
+      if (st.currentPdfDocId === 'doc_b' && st.liveHighlightGroups.some(g => g.docId === 'doc_b' && g.page === 5)) {
+        break;
+      }
+    }
+    // Let B's smooth overlay scroll settle before snapshotting beforeLateA
+    await new Promise(r => setTimeout(r, 60));
+  } else {
+    // User switches manually to doc_b page 5 with citation highlight
+    await h.hooks.viewDocumentInSidecar('doc_b', { pageNo: 5, isLiveSync: false });
+    await h.hooks.jumpToPdfPage(5, 'doc_b', 'Content of doc_b page 5', { exactDocument: true });
+    await new Promise(r => setTimeout(r, 40));
+  }
+  // Freeze any scroll animation on B right before late A resolves by checking exact scrollTop preservation
+  const settledScrollB = h.domById.pdfjsContainer.scrollTop;
+  h.domById.pdfjsContainer.scrollTop = settledScrollB;
+  const beforeLateA = h.hooks.getViewerState();
+  h.hooks.clearActivePolling();
+
+  // Resolve stale A late -> MUST NOT overwrite B!
+  gateA.resolve();
+  await new Promise(r => setTimeout(r, 50));
+  const afterLateA = h.hooks.getViewerState();
+
+  return { pausedA, whileWaitingA, beforeLateA, afterLateA };
+}
+
+async function runRenderErrorThenRetry({ runId, failAt }) {
+  let failAttempts = 0;
+  let phase = 'c2';
+  let allowRetryPoll = false;
+  let pollCount = 0;
+  const failDoneGate = makeDeferred();
+
+  const pdfDocA = makeFakePdfJsDoc('doc_a', 8, {
+    onRender: ({ pageNo, markCanvas }) => {
+      if (failAt === 'render' && pageNo === 3) {
+        failAttempts += 1;
+        if (failAttempts === 1) {
+          return {
+            promise: Promise.reject(new Error('simulated page.render failure')).finally(() => {
+              setTimeout(() => failDoneGate.resolve(), 15);
+            }),
+            cancel: () => {},
+          };
+        }
+      }
+      markCanvas();
+      return { promise: Promise.resolve(), cancel: () => {} };
+    },
+  });
+  const pdfDocC = makeFakePdfJsDoc('doc_c', 8);
+
+  const h = bootRealAppHarness({
+    motionPath: MOTION_PATH,
+    appPath: APP_PATH,
+    documents: docs,
+    fetchHandler: async (url) => {
+      if (url.includes(`/api/runs/${runId}`)) {
+        pollCount += 1;
+        let evs = [evC2];
+        if (phase === 'a3_fail_once') {
+          evs = [evC2, evA3];
+          // Hold further retries until we snapshot state right after attempt 1 fails
+          if (!allowRetryPoll && failAttempts >= 1) {
+            // Return same snapshot only after allowRetryPoll flips; meanwhile keep returning [evC2] so attempt 1 failure stays observable
+            evs = [evC2];
+          }
+        } else if (phase === 'a3_retry') {
+          evs = [evC2, evA3];
+        }
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            id: runId,
+            status: 'processing',
+            document_ids: ['doc_a', 'doc_b', 'doc_c'],
+            live_progress: { status: 'processing', is_finalized: false, documents: docs, motion_events: evs },
+          }),
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ sessions: [], documents: docs }) };
+    },
+    pdfGetDocument: (url) => {
+      if (url.includes('/doc_a/')) return { promise: Promise.resolve(pdfDocA) };
+      return { promise: Promise.resolve(pdfDocC) };
+    },
+    pdfRenderTextLayer: (params) => {
+      const items = params?.textContentSource?.items || [];
+      const firstText = String(items[0]?.str || '');
+      if (failAt === 'textLayer' && firstText.includes('doc_a page 3')) {
+        failAttempts += 1;
+        if (failAttempts === 1) {
+          return {
+            promise: Promise.reject(new Error('simulated renderTextLayer failure')).finally(() => {
+              setTimeout(() => failDoneGate.resolve(), 15);
+            }),
+            cancel: () => {},
+          };
+        }
+      }
+      if (params?.container && items.length > 0) {
+        for (const it of items) {
+          const span = h.winObj.document.createElement('span');
+          span.textContent = String(it?.str || '');
+          params.container.appendChild(span);
+          if (Array.isArray(params.textDivs)) params.textDivs.push(span);
+        }
+      }
+      return { promise: Promise.resolve(), cancel: () => {} };
+    },
+  });
+
+  // Step 1: Establish doc_c page 2 via live sync (so cursor = ev_p1_c2 AND live highlight on C p.2!)
+  h.hooks.pollRunStatus(runId, h.makeNode('div'), `retry ${failAt}`, Date.now(), null);
+  for (let i = 0; i < 60; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    const st = h.hooks.getViewerState();
+    if (st.currentPdfDocId === 'doc_c' && st.sidecarSyncDebug?.committedCursor?.eventId === 'ev_p1_c2' && st.liveHighlightGroups.length > 0) {
+      break;
+    }
+  }
+  const baselineC2 = h.hooks.getViewerState();
+
+  // Step 2: Send evA3 which fails once at page.render() or renderTextLayer()
+  phase = 'a3_fail_once';
+  await failDoneGate.promise;
+  await new Promise(r => setTimeout(r, 30));
+  const afterFailure = h.hooks.getViewerState();
+
+  // Step 3: Resend the same snapshot -> attempt 2 succeeds -> switches atomically to doc_a page 3 with highlight!
+  let atomicSnapshotAtTitleUpdate = null;
+  const titleEl = h.domById.sidecarDocTitle;
+  const origDesc = Object.getOwnPropertyDescriptor(titleEl, 'textContent');
+  Object.defineProperty(titleEl, 'textContent', {
+    configurable: true,
+    get() { return origDesc.get.call(this); },
+    set(v) {
+      origDesc.set.call(this, v);
+      if (String(v || '').includes('Paper A') && !atomicSnapshotAtTitleUpdate) {
+        const st = h.hooks.getViewerState();
+        atomicSnapshotAtTitleUpdate = {
+          currentPdfDocId: st.currentPdfDocId,
+          stackDocId: st.stackDocId,
+          currentPdfPage: st.currentPdfPage,
+          pageIndicator: st.pageIndicator,
+          activeSlotRendered: st.activeSlotRendered,
+          activeSlotCanvasTag: st.activeSlotCanvasTag,
+          activeSlotText: st.activeSlotText,
+          committedCursorBeforeReturn: st.sidecarSyncDebug?.committedCursor?.eventId || null,
+        };
+      }
+    },
+  });
+  allowRetryPoll = true;
+  phase = 'a3_retry';
+  for (let i = 0; i < 80; i++) {
+    await new Promise(r => setTimeout(r, 15));
+    const st = h.hooks.getViewerState();
+    if (st.currentPdfDocId === 'doc_a' && st.sidecarSyncDebug?.committedCursor?.eventId === 'ev_p1_a3' && st.liveHighlightGroups.some(g => g.docId === 'doc_a' && g.page === 3)) {
+      break;
+    }
+  }
+  const afterRetrySuccess = h.hooks.getViewerState();
+  h.hooks.clearActivePolling();
+
+  return { failAttempts, baselineC2, afterFailure, atomicSnapshotAtTitleUpdate, afterRetrySuccess };
+}
+
+(async () => {
+  const evBOnRender = await runPreemptByB({ runId: 'run_p1_evb_render', pauseAt: 'render', mode: 'evidence_b' });
+  const evBOnTextLayer = await runPreemptByB({ runId: 'run_p1_evb_text', pauseAt: 'textLayer', mode: 'evidence_b' });
+  const userBOnRender = await runPreemptByB({ runId: 'run_p1_userb_render', pauseAt: 'render', mode: 'user_b' });
+  const userBOnTextLayer = await runPreemptByB({ runId: 'run_p1_userb_text', pauseAt: 'textLayer', mode: 'user_b' });
+  const retryRender = await runRenderErrorThenRetry({ runId: 'run_p1_retry_render', failAt: 'render' });
+  const retryTextLayer = await runRenderErrorThenRetry({ runId: 'run_p1_retry_text', failAt: 'textLayer' });
+
+  console.log(JSON.stringify({
+    evBOnRender,
+    evBOnTextLayer,
+    userBOnRender,
+    userBOnTextLayer,
+    retryRender,
+    retryTextLayer,
+  }));
+  process.exit(0);
+})();
+"""
+    )
+
+    for label in ("evBOnRender", "evBOnTextLayer"):
+        sc = data[label]
+        assert sc["pausedA"] is True
+        assert sc["whileWaitingA"]["currentPdfDocId"] == "doc_c"
+        assert sc["whileWaitingA"]["currentPdfPage"] == 2
+        for phase in ("beforeLateA", "afterLateA"):
+            st = sc[phase]
+            assert st["currentPdfDocId"] == "doc_b", f"{label}.{phase}: expected doc_b: {st}"
+            assert st["stackDocId"] == "doc_b"
+            assert st["currentPdfPage"] == 5
+            assert st["pageIndicator"] == "Trang 5 / 8"
+            assert "Paper B" in st["sidecarTitle"]
+            assert "/doc_b/file" in st["downloadHref"]
+            assert st["pdfRenderJobCounter"] == sc["beforeLateA"]["pdfRenderJobCounter"]
+            assert st["scrollTop"] >= 2300, f"{label}.{phase}: scrollTop jumped away from page 5: {st}"
+            assert st["activeSlotCanvasTag"] == "doc_b:p5"
+            assert "Content of doc_b page 5" in st["activeSlotText"]
+            assert any(g["docId"] == "doc_b" and g["page"] == 5 for g in st["liveHighlightGroups"]), (
+                f"{label}.{phase}: missing doc_b p.5 live highlight: {st}"
+            )
+            assert all(g["docId"] != "doc_a" for g in st["liveHighlightGroups"])
+            if st["sidecarSyncDebug"]:
+                assert st["sidecarSyncDebug"]["committedCursor"]["eventId"] == "ev_p1_b5"
+
+    for label in ("userBOnRender", "userBOnTextLayer"):
+        sc = data[label]
+        assert sc["pausedA"] is True
+        assert sc["whileWaitingA"]["currentPdfDocId"] == "doc_c"
+        for phase in ("beforeLateA", "afterLateA"):
+            st = sc[phase]
+            assert st["currentPdfDocId"] == "doc_b", f"{label}.{phase}: user doc_b overwritten: {st}"
+            assert st["stackDocId"] == "doc_b"
+            assert st["currentPdfPage"] == 5
+            assert st["pageIndicator"] == "Trang 5 / 8"
+            assert "Paper B" in st["sidecarTitle"]
+            assert "/doc_b/file" in st["downloadHref"]
+            assert st["pdfRenderJobCounter"] == sc["beforeLateA"]["pdfRenderJobCounter"]
+            assert st["scrollTop"] >= 2300, f"{label}.{phase}: scrollTop jumped away from page 5: {st}"
+            assert st["activeSlotCanvasTag"] == "doc_b:p5"
+            assert "Content of doc_b page 5" in st["activeSlotText"]
+            assert st["citationHighlightCount"] >= 1
+            assert all(g["docId"] != "doc_a" for g in st["liveHighlightGroups"])
+
+    for label in ("retryRender", "retryTextLayer"):
+        sc = data[label]
+        assert sc["failAttempts"] >= 2, f"{label}: expected retry after 1st failure: {sc}"
+        base = sc["baselineC2"]
+        assert base["currentPdfDocId"] == "doc_c"
+        assert base["currentPdfPage"] == 2
+        assert base["sidecarSyncDebug"]["committedCursor"]["eventId"] == "ev_p1_c2"
+
+        fail_st = sc["afterFailure"]
+        assert fail_st["currentPdfDocId"] == "doc_c", f"{label}: failure must keep doc_c: {fail_st}"
+        assert fail_st["stackDocId"] == "doc_c"
+        assert fail_st["currentPdfPage"] == 2
+        assert fail_st["pageIndicator"] == "Trang 2 / 8"
+        assert "Paper C" in fail_st["sidecarTitle"]
+        assert "/doc_c/file" in fail_st["downloadHref"]
+        assert fail_st["pdfRenderJobCounter"] == base["pdfRenderJobCounter"]
+        assert 500 <= fail_st["scrollTop"] <= 800, f"{label}: failure shifted scrollTop away from C p.2: {fail_st}"
+        assert fail_st["activeSlotCanvasTag"] == "doc_c:p2"
+        assert "Content of doc_c page 2" in fail_st["activeSlotText"]
+        assert any(g["docId"] == "doc_c" and g["page"] == 2 for g in fail_st["liveHighlightGroups"])
+        assert fail_st["sidecarSyncDebug"]["committedCursor"]["eventId"] == "ev_p1_c2"
+        assert fail_st["sidecarSyncDebug"]["hasInFlight"] is False
+
+        atom = sc["atomicSnapshotAtTitleUpdate"]
+        assert atom is not None, f"{label}: expected synchronous swap callback when switching to Paper A"
+        assert atom["currentPdfDocId"] == "doc_a"
+        assert atom["stackDocId"] == "doc_a"
+        assert atom["currentPdfPage"] == 3
+        assert atom["pageIndicator"] == "Trang 3 / 8"
+        assert atom["activeSlotRendered"] is True
+        assert atom["activeSlotCanvasTag"] == "doc_a:p3"
+        assert "Content of doc_a page 3" in atom["activeSlotText"]
+        assert atom["committedCursorBeforeReturn"] == "ev_p1_c2", (
+            f"{label}: cursor must only advance AFTER viewDocumentInSidecar returns ok:true: {atom}"
+        )
+
+        ok_st = sc["afterRetrySuccess"]
+        assert ok_st["currentPdfDocId"] == "doc_a", f"{label}: retry success must switch to doc_a: {ok_st}"
+        assert ok_st["stackDocId"] == "doc_a"
+        assert ok_st["currentPdfPage"] == 3
+        assert ok_st["pageIndicator"] == "Trang 3 / 8"
+        assert "Paper A" in ok_st["sidecarTitle"]
+        assert "/doc_a/file" in ok_st["downloadHref"]
+        assert ok_st["scrollTop"] >= 1100, f"{label}: retry success did not scroll to A p.3: {ok_st}"
+        assert ok_st["activeSlotCanvasTag"] == "doc_a:p3"
+        assert "Content of doc_a page 3" in ok_st["activeSlotText"]
+        assert ok_st["sidecarSyncDebug"]["committedCursor"]["eventId"] == "ev_p1_a3"
+        assert any(g["docId"] == "doc_a" and g["page"] == 3 for g in ok_st["liveHighlightGroups"]), (
+            f"{label}: missing doc_a p.3 evidence highlight after retry: {ok_st}"
+        )

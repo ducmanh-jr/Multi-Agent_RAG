@@ -3755,6 +3755,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let pendingSidecarPdfTarget = null;
   const pdfPageSlots = new Map();
   const activePageRenderTasks = new Map();
+  const activeStagedRenderTasks = new Set();
   let pdfPageObserver = null;
   let pdfScrollListenerBound = false;
   let pdfScrollRafId = null;
@@ -3763,6 +3764,20 @@ document.addEventListener("DOMContentLoaded", () => {
   const pdfDocCache = new Map();
   const pdfPreloadTasks = new Map();
   const PDF_DOC_CACHE_MAX = 8;
+
+  function disposeStagedPdfPage(stagedCanvas, stagedTextLayer) {
+    if (stagedCanvas) {
+      try {
+        stagedCanvas.width = 0;
+        stagedCanvas.height = 0;
+      } catch (_) {}
+    }
+    if (stagedTextLayer) {
+      try {
+        stagedTextLayer.innerHTML = "";
+      } catch (_) {}
+    }
+  }
 
   function cancelAllPdfPageRenders() {
     if (pdfPageObserver) {
@@ -3779,6 +3794,12 @@ document.addEventListener("DOMContentLoaded", () => {
       }
     }
     activePageRenderTasks.clear();
+    for (const task of Array.from(activeStagedRenderTasks)) {
+      if (task && typeof task.cancel === "function") {
+        try { task.cancel(); } catch (_) {}
+      }
+    }
+    activeStagedRenderTasks.clear();
   }
 
   function cachePdfDocument(docFileUrl, pdfDoc) {
@@ -3964,6 +3985,142 @@ document.addEventListener("DOMContentLoaded", () => {
     return Boolean(cancelSignal.aborted || cancelSignal.cancelled);
   }
 
+  async function renderPdfPageToTargets(
+    page,
+    {
+      scale,
+      canvas,
+      textLayer,
+      wrapper = null,
+      highlightLayer = null,
+      cancelSignal = null,
+      expectedJobId = null,
+      trackPageNo = null,
+      offscreen = false,
+    } = {}
+  ) {
+    const isStaleOrCancelled = () =>
+      isCancelSignalAborted(cancelSignal) ||
+      (expectedJobId !== null && expectedJobId !== pdfRenderJobCounter);
+
+    if (!page || !canvas || !textLayer) {
+      return { status: "error", error: new Error("Missing PDF render target") };
+    }
+    if (isStaleOrCancelled()) return { status: "cancelled" };
+
+    let renderTask = null;
+    let textLayerTask = null;
+    const cancelActiveTasks = () => {
+      try { if (renderTask && typeof renderTask.cancel === "function") renderTask.cancel(); } catch (_) {}
+      try { if (textLayerTask && typeof textLayerTask.cancel === "function") textLayerTask.cancel(); } catch (_) {}
+    };
+
+    let unsubCancel = null;
+    if (cancelSignal && typeof cancelSignal.onCancel === "function") {
+      unsubCancel = cancelSignal.onCancel(cancelActiveTasks);
+    }
+
+    try {
+      const viewport = page.getViewport({ scale });
+      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      const ctx = canvas.getContext("2d");
+      canvas.width = Math.floor(viewport.width * dpr);
+      canvas.height = Math.floor(viewport.height * dpr);
+      canvas.style.width = `${viewport.width}px`;
+      canvas.style.height = `${viewport.height}px`;
+      if (ctx) {
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      }
+
+      if (wrapper) {
+        wrapper.style.width = `${viewport.width}px`;
+        wrapper.style.height = `${viewport.height}px`;
+        wrapper.style.setProperty("--scale-factor", String(scale));
+      }
+      if (highlightLayer) {
+        highlightLayer.style.width = `${viewport.width}px`;
+        highlightLayer.style.height = `${viewport.height}px`;
+      }
+      textLayer.style.width = `${viewport.width}px`;
+      textLayer.style.height = `${viewport.height}px`;
+      textLayer.style.setProperty("--scale-factor", String(scale));
+
+      if (isStaleOrCancelled()) return { status: "cancelled" };
+
+      renderTask = page.render({ canvasContext: ctx, viewport });
+      if (offscreen) {
+        if (renderTask) activeStagedRenderTasks.add(renderTask);
+      } else if (trackPageNo !== null) {
+        activePageRenderTasks.set(trackPageNo, renderTask);
+        activePdfCanvasTask = renderTask;
+      }
+      if (isStaleOrCancelled()) {
+        cancelActiveTasks();
+        return { status: "cancelled" };
+      }
+
+      await renderTask.promise;
+      if (offscreen) {
+        if (renderTask) activeStagedRenderTasks.delete(renderTask);
+      } else if (trackPageNo !== null) {
+        if (activePageRenderTasks.get(trackPageNo) === renderTask) {
+          activePageRenderTasks.delete(trackPageNo);
+        }
+        if (activePdfCanvasTask === renderTask) activePdfCanvasTask = null;
+      }
+      renderTask = null;
+      if (isStaleOrCancelled()) return { status: "cancelled" };
+
+      const textContent = await page.getTextContent();
+      if (isStaleOrCancelled()) return { status: "cancelled" };
+
+      const textDivs = [];
+      textLayer.innerHTML = "";
+      if (window.pdfjsLib && window.pdfjsLib.renderTextLayer) {
+        textLayerTask = window.pdfjsLib.renderTextLayer({
+          textContentSource: textContent,
+          container: textLayer,
+          viewport: viewport,
+          textDivs: textDivs,
+        });
+        if (offscreen && textLayerTask) {
+          activeStagedRenderTasks.add(textLayerTask);
+        }
+        if (isStaleOrCancelled()) {
+          cancelActiveTasks();
+          return { status: "cancelled" };
+        }
+        if (textLayerTask && textLayerTask.promise) {
+          await textLayerTask.promise;
+        }
+        if (offscreen && textLayerTask) {
+          activeStagedRenderTasks.delete(textLayerTask);
+        }
+        textLayerTask = null;
+      }
+      if (isStaleOrCancelled()) return { status: "cancelled" };
+
+      return { status: "ok", viewport, textContent, textDivs };
+    } catch (err) {
+      if (isStaleOrCancelled()) return { status: "cancelled" };
+      if (err && err.name === "RenderingCancelledException") return { status: "cancelled" };
+      return { status: "error", error: err };
+    } finally {
+      if (offscreen) {
+        if (renderTask) activeStagedRenderTasks.delete(renderTask);
+        if (textLayerTask) activeStagedRenderTasks.delete(textLayerTask);
+      } else if (trackPageNo !== null) {
+        if (renderTask && activePageRenderTasks.get(trackPageNo) === renderTask) {
+          activePageRenderTasks.delete(trackPageNo);
+        }
+        if (renderTask && activePdfCanvasTask === renderTask) {
+          activePdfCanvasTask = null;
+        }
+      }
+      if (typeof unsubCancel === "function") unsubCancel();
+    }
+  }
+
   async function ensurePdfPageRendered(pageNo, expectedJobId, cancelSignal = null) {
     if (isCancelSignalAborted(cancelSignal)) return null;
     const slot = pdfPageSlots.get(pageNo);
@@ -3976,66 +4133,35 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     const runRender = async () => {
-      let unsubCancel = null;
       try {
         const page = await currentPdfDoc.getPage(pageNo);
         if (isCancelSignalAborted(cancelSignal) || expectedJobId !== pdfRenderJobCounter || !pdfPageSlots.has(pageNo)) return null;
 
-        const viewport = page.getViewport({ scale: currentPdfScale });
-        const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
-        const canvas = slot.canvas;
-        const ctx = canvas.getContext("2d");
-        canvas.width = Math.floor(viewport.width * dpr);
-        canvas.height = Math.floor(viewport.height * dpr);
-        canvas.style.width = `${viewport.width}px`;
-        canvas.style.height = `${viewport.height}px`;
-        if (ctx) {
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        const renderRes = await renderPdfPageToTargets(page, {
+          scale: currentPdfScale,
+          canvas: slot.canvas,
+          textLayer: slot.textLayer,
+          wrapper: slot.wrapper,
+          highlightLayer: slot.highlightLayer,
+          cancelSignal,
+          expectedJobId,
+          trackPageNo: pageNo,
+          offscreen: false,
+        });
+        if (!renderRes || renderRes.status !== "ok") {
+          if (renderRes && renderRes.status === "error") {
+            console.warn(`[PDF.js] Page ${pageNo} render warning:`, renderRes.error);
+          }
+          return null;
         }
-
-        slot.wrapper.style.width = `${viewport.width}px`;
-        slot.wrapper.style.height = `${viewport.height}px`;
-        slot.wrapper.style.setProperty("--scale-factor", String(currentPdfScale));
-        slot.highlightLayer.style.width = `${viewport.width}px`;
-        slot.highlightLayer.style.height = `${viewport.height}px`;
-        slot.textLayer.style.width = `${viewport.width}px`;
-        slot.textLayer.style.height = `${viewport.height}px`;
-        slot.textLayer.style.setProperty("--scale-factor", String(currentPdfScale));
-
-        const renderTask = page.render({ canvasContext: ctx, viewport });
-        activePageRenderTasks.set(pageNo, renderTask);
-        activePdfCanvasTask = renderTask;
-        if (cancelSignal && typeof cancelSignal.onCancel === "function") {
-          unsubCancel = cancelSignal.onCancel(() => {
-            try { if (renderTask && typeof renderTask.cancel === "function") renderTask.cancel(); } catch (_) {}
-          });
-        }
-        await renderTask.promise;
-        activePageRenderTasks.delete(pageNo);
-        if (activePdfCanvasTask === renderTask) activePdfCanvasTask = null;
-        if (isCancelSignalAborted(cancelSignal) || expectedJobId !== pdfRenderJobCounter) return null;
-
-        const textContent = await page.getTextContent();
-        if (isCancelSignalAborted(cancelSignal) || expectedJobId !== pdfRenderJobCounter) return null;
-
-        const textDivs = [];
-        slot.textLayer.innerHTML = "";
-        if (window.pdfjsLib.renderTextLayer) {
-          await window.pdfjsLib.renderTextLayer({
-            textContentSource: textContent,
-            container: slot.textLayer,
-            viewport: viewport,
-            textDivs: textDivs,
-          }).promise;
-        }
-        if (isCancelSignalAborted(cancelSignal) || expectedJobId !== pdfRenderJobCounter) return null;
+        if (isCancelSignalAborted(cancelSignal) || expectedJobId !== pdfRenderJobCounter || !pdfPageSlots.has(pageNo)) return null;
 
         if (slot.placeholderEl) {
           slot.placeholderEl.style.display = "none";
         }
-        slot.viewport = viewport;
-        slot.textContent = textContent;
-        slot.textDivs = textDivs;
+        slot.viewport = renderRes.viewport;
+        slot.textContent = renderRes.textContent;
+        slot.textDivs = renderRes.textDivs;
         slot.rendered = true;
 
         // Re-apply active citation highlight automatically if this page is the highlighted target (e.g. after zoom)
@@ -4044,13 +4170,11 @@ document.addEventListener("DOMContentLoaded", () => {
         }
         return slot;
       } catch (err) {
-        activePageRenderTasks.delete(pageNo);
         if (isCancelSignalAborted(cancelSignal)) return null;
         if (err && err.name === "RenderingCancelledException") return null;
         console.warn(`[PDF.js] Page ${pageNo} render warning:`, err);
         return null;
       } finally {
-        if (typeof unsubCancel === "function") unsubCancel();
         slot.renderPromise = null;
       }
     };
@@ -4059,7 +4183,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return slot.renderPromise;
   }
 
-  function mountPdfPagesStack(pdfDoc, docFileUrl, baseViewport, scale, myJobId, docId = null) {
+  function mountPdfPagesStack(pdfDoc, docFileUrl, baseViewport, scale, myJobId, docId = null, { preparedPage = null } = {}) {
     const pdfjsContainer = document.getElementById("pdfjsContainer");
     const pagesStack = document.getElementById("pdfPagesStack");
     const page1Wrapper = document.getElementById("pdfPageWrapper");
@@ -4078,29 +4202,63 @@ document.addEventListener("DOMContentLoaded", () => {
     Array.from(pagesStack.children).forEach(child => {
       if (child !== page1Wrapper) child.remove();
     });
+    page1Wrapper.querySelectorAll(".pdf-live-theatre-layer, .pdf-live-scanbeam").forEach(el => el.remove());
 
     const initW = `${baseViewport.width}px`;
     const initH = `${baseViewport.height}px`;
     const scaleStr = String(scale);
+    const hasPreparedPage1 = Boolean(preparedPage && preparedPage.pageNo === 1 && preparedPage.viewport);
+    const p1W = hasPreparedPage1 ? `${preparedPage.viewport.width}px` : initW;
+    const p1H = hasPreparedPage1 ? `${preparedPage.viewport.height}px` : initH;
 
-    // Reset Page 1 slot
+    // Reset Page 1 slot (or populate synchronously from prepared off-DOM page 1)
     page1Wrapper.className = "pdf-page-wrapper";
     page1Wrapper.dataset.page = "1";
     page1Wrapper.dataset.docId = resolvedDocId;
-    page1Wrapper.style.width = initW;
-    page1Wrapper.style.height = initH;
+    page1Wrapper.style.width = p1W;
+    page1Wrapper.style.height = p1H;
     page1Wrapper.style.setProperty("--scale-factor", scaleStr);
-    const p1Ctx = page1Canvas.getContext("2d");
-    if (p1Ctx) p1Ctx.clearRect(0, 0, page1Canvas.width, page1Canvas.height);
-    page1Canvas.style.width = initW;
-    page1Canvas.style.height = initH;
     page1Highlight.innerHTML = "";
-    page1Highlight.style.width = initW;
-    page1Highlight.style.height = initH;
+    page1Highlight.style.width = p1W;
+    page1Highlight.style.height = p1H;
     page1Text.innerHTML = "";
-    page1Text.style.width = initW;
-    page1Text.style.height = initH;
+    page1Text.style.width = p1W;
+    page1Text.style.height = p1H;
     page1Text.style.setProperty("--scale-factor", scaleStr);
+
+    if (hasPreparedPage1) {
+      page1Canvas.width = preparedPage.canvas.width;
+      page1Canvas.height = preparedPage.canvas.height;
+      page1Canvas.style.width = preparedPage.canvas.style.width || p1W;
+      page1Canvas.style.height = preparedPage.canvas.style.height || p1H;
+      const p1Ctx = page1Canvas.getContext("2d");
+      if (p1Ctx) {
+        p1Ctx.setTransform(1, 0, 0, 1, 0, 0);
+        p1Ctx.clearRect(0, 0, page1Canvas.width, page1Canvas.height);
+        if (preparedPage.canvas.width > 0 && preparedPage.canvas.height > 0 && typeof p1Ctx.drawImage === "function") {
+          p1Ctx.drawImage(preparedPage.canvas, 0, 0);
+        }
+      }
+      if (preparedPage.textLayer) {
+        if (typeof preparedPage.textLayer.firstChild !== "undefined") {
+          while (preparedPage.textLayer.firstChild) {
+            page1Text.appendChild(preparedPage.textLayer.firstChild);
+          }
+        } else if (Array.isArray(preparedPage.textLayer.children) && preparedPage.textLayer.children.length > 0) {
+          for (const child of Array.from(preparedPage.textLayer.children)) {
+            page1Text.appendChild(child);
+          }
+        } else if (preparedPage.textLayer.innerHTML) {
+          page1Text.innerHTML = preparedPage.textLayer.innerHTML;
+        }
+      }
+      disposeStagedPdfPage(preparedPage.canvas, null);
+    } else {
+      const p1Ctx = page1Canvas.getContext("2d");
+      if (p1Ctx) p1Ctx.clearRect(0, 0, page1Canvas.width, page1Canvas.height);
+      page1Canvas.style.width = p1W;
+      page1Canvas.style.height = p1H;
+    }
 
     let p1Placeholder = page1Wrapper.querySelector(".pdf-page-placeholder-label");
     if (!p1Placeholder) {
@@ -4109,7 +4267,7 @@ document.addEventListener("DOMContentLoaded", () => {
       page1Wrapper.appendChild(p1Placeholder);
     }
     p1Placeholder.textContent = "Trang 1";
-    p1Placeholder.style.display = "flex";
+    p1Placeholder.style.display = hasPreparedPage1 ? "none" : "flex";
 
     pdfPageSlots.set(1, {
       pageNo: 1,
@@ -4120,43 +4278,53 @@ document.addEventListener("DOMContentLoaded", () => {
       highlightLayer: page1Highlight,
       textLayer: page1Text,
       placeholderEl: p1Placeholder,
-      rendered: false,
+      rendered: hasPreparedPage1,
       renderPromise: null,
-      viewport: null,
-      textContent: null,
-      textDivs: null,
+      viewport: hasPreparedPage1 ? preparedPage.viewport : null,
+      textContent: hasPreparedPage1 ? preparedPage.textContent : null,
+      textDivs: hasPreparedPage1 ? preparedPage.textDivs : null,
     });
 
     // Mount lightweight placeholders for Pages 2..numPages in one off-DOM fragment
+    // (attaching any pre-rendered off-DOM target page synchronously while keeping other pages lazy)
     const frag = document.createDocumentFragment();
     for (let p = 2; p <= pdfDoc.numPages; p++) {
+      const isPrepared = Boolean(preparedPage && preparedPage.pageNo === p && preparedPage.viewport);
+      const pageW = isPrepared ? `${preparedPage.viewport.width}px` : initW;
+      const pageH = isPrepared ? `${preparedPage.viewport.height}px` : initH;
+
       const wrapper = document.createElement("div");
       wrapper.className = "pdf-page-wrapper";
       wrapper.dataset.page = String(p);
       wrapper.dataset.docId = resolvedDocId;
-      wrapper.style.width = initW;
-      wrapper.style.height = initH;
+      wrapper.style.width = pageW;
+      wrapper.style.height = pageH;
       wrapper.style.setProperty("--scale-factor", scaleStr);
 
-      const canvas = document.createElement("canvas");
+      const canvas = isPrepared ? preparedPage.canvas : document.createElement("canvas");
       canvas.className = "pdf-page-canvas";
-      canvas.style.width = initW;
-      canvas.style.height = initH;
+      if (!isPrepared) {
+        canvas.style.width = pageW;
+        canvas.style.height = pageH;
+      }
 
       const highlightLayer = document.createElement("div");
       highlightLayer.className = "pdf-highlight-layer";
-      highlightLayer.style.width = initW;
-      highlightLayer.style.height = initH;
+      highlightLayer.style.width = pageW;
+      highlightLayer.style.height = pageH;
 
-      const textLayer = document.createElement("div");
+      const textLayer = isPrepared ? preparedPage.textLayer : document.createElement("div");
       textLayer.className = "textLayer pdf-text-layer";
-      textLayer.style.width = initW;
-      textLayer.style.height = initH;
+      textLayer.style.width = pageW;
+      textLayer.style.height = pageH;
       textLayer.style.setProperty("--scale-factor", scaleStr);
 
       const placeholderEl = document.createElement("div");
       placeholderEl.className = "pdf-page-placeholder-label";
       placeholderEl.textContent = `Trang ${p}`;
+      if (isPrepared) {
+        placeholderEl.style.display = "none";
+      }
 
       wrapper.append(canvas, highlightLayer, textLayer, placeholderEl);
       frag.appendChild(wrapper);
@@ -4170,11 +4338,11 @@ document.addEventListener("DOMContentLoaded", () => {
         highlightLayer,
         textLayer,
         placeholderEl,
-        rendered: false,
+        rendered: isPrepared,
         renderPromise: null,
-        viewport: null,
-        textContent: null,
-        textDivs: null,
+        viewport: isPrepared ? preparedPage.viewport : null,
+        textContent: isPrepared ? preparedPage.textContent : null,
+        textDivs: isPrepared ? preparedPage.textDivs : null,
       });
     }
     pagesStack.appendChild(frag);
@@ -4199,7 +4367,9 @@ document.addEventListener("DOMContentLoaded", () => {
         { root: pdfjsContainer, rootMargin: "650px 0px", threshold: 0.01 }
       );
       for (const slot of pdfPageSlots.values()) {
-        pdfPageObserver.observe(slot.wrapper);
+        if (!slot.rendered) {
+          pdfPageObserver.observe(slot.wrapper);
+        }
       }
     }
     return true;
@@ -4414,7 +4584,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return primaryOverlayEl;
   }
 
-  async function renderPdfWithHighlight(docFileUrl, pageNo, highlightText = null, { regions = [], figureBox = null, forceRebuild = false, isLiveSync = false, cancelSignal = null } = {}) {
+  async function renderPdfWithHighlight(docFileUrl, pageNo, highlightText = null, { regions = [], figureBox = null, forceRebuild = false, isLiveSync = false, cancelSignal = null, onSwapCommit = null } = {}) {
     const isAborted = () => isCancelSignalAborted(cancelSignal);
     if (isAborted()) return "cancelled";
 
@@ -4443,8 +4613,13 @@ document.addEventListener("DOMContentLoaded", () => {
       cancelAllPdfPageRenders();
     }
 
+    let stagedCanvasRef = null;
+    let stagedTextLayerRef = null;
+
     try {
-      isPdfjsRendering = true;
+      if (!deferLiveSwap) {
+        isPdfjsRendering = true;
+      }
       window.pdfjsLib.GlobalWorkerOptions.workerSrc = "assets/vendor/pdf.worker.min.js";
 
       if (!deferLiveSwap) {
@@ -4460,47 +4635,107 @@ document.addEventListener("DOMContentLoaded", () => {
 
       let pdfDocToUse = currentPdfDoc;
       let page1 = null;
-      if (isDocChange) {
-        if (deferLiveSwap) {
-          // Live sync: keep previously mounted PDF intact until the new PDF & target page load without abort!
-          const loadedDoc = await getOrLoadPdfDocument(docFileUrl);
-          if (isAborted() || startJobId !== pdfRenderJobCounter) {
-            if (startJobId === pdfRenderJobCounter) isPdfjsRendering = false;
-            return "cancelled";
+      let targetPage = Math.max(1, parseInt(pageNo, 10) || 1);
+      const hasCitationOverlay = Boolean(highlightText || figureBox || (Array.isArray(regions) && regions.length > 0));
+      let needMountStack = false;
+      let renderedSlot = null;
+
+      if (deferLiveSwap) {
+        // P1: Prepare the target page completely off-DOM (getDocument -> getPage -> render canvas + textLayer)
+        // while keeping the currently viewed PDF, title, page indicator, scroll position, and highlights intact.
+        const loadedDoc = await getOrLoadPdfDocument(docFileUrl);
+        if (isAborted() || startJobId !== pdfRenderJobCounter) {
+          return "cancelled";
+        }
+        page1 = await loadedDoc.getPage(1);
+        if (isAborted() || startJobId !== pdfRenderJobCounter) {
+          return "cancelled";
+        }
+        targetPage = Math.min(Math.max(1, parseInt(pageNo, 10) || 1), loadedDoc.numPages);
+        const targetPageObj = targetPage === 1 ? page1 : await loadedDoc.getPage(targetPage);
+        if (isAborted() || startJobId !== pdfRenderJobCounter) {
+          return "cancelled";
+        }
+
+        const targetScale = pdfAutoFitMode
+          ? computePdfFitWidthScale(page1, pdfjsContainer)
+          : currentPdfScale;
+
+        stagedCanvasRef = document.createElement("canvas");
+        stagedCanvasRef.className = "pdf-page-canvas";
+        stagedTextLayerRef = document.createElement("div");
+        stagedTextLayerRef.className = "textLayer pdf-text-layer";
+
+        const renderRes = await renderPdfPageToTargets(targetPageObj, {
+          scale: targetScale,
+          canvas: stagedCanvasRef,
+          textLayer: stagedTextLayerRef,
+          cancelSignal,
+          expectedJobId: startJobId,
+          offscreen: true,
+        });
+
+        // Re-check cancelSignal & pdfRenderJobCounter right before committing the swap!
+        if (!renderRes || renderRes.status === "cancelled" || isAborted() || startJobId !== pdfRenderJobCounter) {
+          disposeStagedPdfPage(stagedCanvasRef, stagedTextLayerRef);
+          stagedCanvasRef = null;
+          stagedTextLayerRef = null;
+          return "cancelled";
+        }
+        if (renderRes.status !== "ok") {
+          disposeStagedPdfPage(stagedCanvasRef, stagedTextLayerRef);
+          stagedCanvasRef = null;
+          stagedTextLayerRef = null;
+          console.warn(`[PDF.js] Off-DOM live render failed for page ${targetPage}:`, renderRes.error);
+          return false;
+        }
+
+        const preparedPage = {
+          pageNo: targetPage,
+          canvas: stagedCanvasRef,
+          textLayer: stagedTextLayerRef,
+          viewport: renderRes.viewport,
+          textContent: renderRes.textContent,
+          textDivs: renderRes.textDivs,
+        };
+        stagedCanvasRef = null;
+        stagedTextLayerRef = null;
+
+        // ---- SINGLE SYNCHRONOUS ATOMIC SWAP (NO awaits between DOM/state updates!) ----
+        isPdfjsRendering = true;
+        myJobId = ++pdfRenderJobCounter;
+        cancelAllPdfPageRenders();
+        clearActivePdfHighlights();
+        if (pdfAgentOverlay && typeof pdfAgentOverlay.clearLiveOverlays === "function") {
+          pdfAgentOverlay.clearLiveOverlays();
+        }
+        if (pdfWrapper) {
+          pdfWrapper.style.display = "none";
+          if (pdfFrame && pdfFrame.src !== "about:blank") {
+            pdfFrame.src = "about:blank";
           }
-          page1 = await loadedDoc.getPage(1);
-          if (isAborted() || startJobId !== pdfRenderJobCounter) {
-            if (startJobId === pdfRenderJobCounter) isPdfjsRendering = false;
-            return "cancelled";
-          }
-          const preTargetPage = Math.min(Math.max(1, parseInt(pageNo, 10) || 1), loadedDoc.numPages);
-          if (preTargetPage > 1) {
-            await loadedDoc.getPage(preTargetPage);
-            if (isAborted() || startJobId !== pdfRenderJobCounter) {
-              if (startJobId === pdfRenderJobCounter) isPdfjsRendering = false;
-              return "cancelled";
-            }
-          }
-          myJobId = ++pdfRenderJobCounter;
-          cancelAllPdfPageRenders();
-          if (pdfWrapper) {
-            pdfWrapper.style.display = "none";
-            if (pdfFrame && pdfFrame.src !== "about:blank") {
-              pdfFrame.src = "about:blank";
-            }
-          }
-          if (mdViewer) mdViewer.style.display = "none";
-          pdfPageSlots.clear();
-          renderedPdfUrl = null;
-          renderedPdfScale = null;
-          highlightedPdfPage = null;
-          currentPdfUrl = docFileUrl;
-          currentPdfDocId = extractDocIdFromPdfUrl(docFileUrl);
-          const matchedDocMeta = currentPdfDocId ? resolveTargetDocument(currentPdfDocId) : null;
-          currentPdfDocName = (matchedDocMeta && (matchedDocMeta.title || matchedDocMeta.name)) || currentPdfDocId || null;
-          currentPdfDoc = loadedDoc;
-          pdfDocToUse = loadedDoc;
-        } else {
+        }
+        if (mdViewer) mdViewer.style.display = "none";
+        if (pdfjsContainer) pdfjsContainer.style.display = "block";
+        if (pdfjsToolbar) pdfjsToolbar.style.display = "flex";
+
+        currentPdfUrl = docFileUrl;
+        currentPdfDocId = extractDocIdFromPdfUrl(docFileUrl);
+        const matchedDocMeta = currentPdfDocId ? resolveTargetDocument(currentPdfDocId) : null;
+        currentPdfDocName = (matchedDocMeta && (matchedDocMeta.title || matchedDocMeta.name)) || currentPdfDocId || null;
+        currentPdfDoc = loadedDoc;
+        pdfDocToUse = loadedDoc;
+        currentPdfScale = targetScale;
+        syncPdfFitWidthButton();
+
+        needMountStack = true;
+        const baseViewport = page1.getViewport({ scale: currentPdfScale });
+        mountPdfPagesStack(pdfDocToUse, docFileUrl, baseViewport, currentPdfScale, myJobId, currentPdfDocId, {
+          preparedPage,
+        });
+        renderedSlot = pdfPageSlots.get(targetPage) || null;
+      } else {
+        if (isDocChange) {
           const isCached = pdfDocCache.has(docFileUrl);
           if (!isCached) {
             const pagesStack = document.getElementById("pdfPagesStack");
@@ -4537,62 +4772,125 @@ document.addEventListener("DOMContentLoaded", () => {
           currentPdfDoc = loadedDoc;
           pdfDocToUse = loadedDoc;
         }
-      }
 
-      if (isAborted()) {
-        if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
-        return "cancelled";
-      }
-
-      const targetPage = Math.min(Math.max(1, parseInt(pageNo, 10) || 1), pdfDocToUse.numPages);
-      const hasCitationOverlay = Boolean(highlightText || figureBox || (Array.isArray(regions) && regions.length > 0));
-
-      // Make container visible before measuring fit-width scale
-      if (pdfjsContainer) pdfjsContainer.style.display = "block";
-      if (pdfjsToolbar) pdfjsToolbar.style.display = "flex";
-
-      if (!page1) {
-        page1 = await pdfDocToUse.getPage(1);
-      }
-      if (isAborted()) {
-        if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
-        return "cancelled";
-      }
-      if (myJobId !== pdfRenderJobCounter) return true;
-      if (pdfAutoFitMode) {
-        currentPdfScale = computePdfFitWidthScale(page1, pdfjsContainer);
-      }
-      syncPdfFitWidthButton();
-
-      const needMountStack =
-        forceRebuild ||
-        renderedPdfUrl !== docFileUrl ||
-        pdfPageSlots.size !== pdfDocToUse.numPages ||
-        Math.abs((renderedPdfScale || 0) - currentPdfScale) > 0.005;
-
-      if (needMountStack) {
-        if (!isDocChange && !forceRebuild) {
-          myJobId = ++pdfRenderJobCounter;
-        }
-        const baseViewport = page1.getViewport({ scale: currentPdfScale });
-        mountPdfPagesStack(pdfDocToUse, docFileUrl, baseViewport, currentPdfScale, myJobId, currentPdfDocId);
-      }
-
-      if (isAborted() || myJobId !== pdfRenderJobCounter) {
-        if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
-        return isAborted() ? "cancelled" : true;
-      }
-
-      let renderedSlot = null;
-      if (isLiveSync) {
-        // For live sync, ensure target page finishes rendering BEFORE switching page indicator / scrollTop
-        // so a mid-render cancel never leaves the sidecar jumped to the stale page.
-        renderedSlot = await ensurePdfPageRendered(targetPage, myJobId, cancelSignal);
         if (isAborted()) {
           if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
           return "cancelled";
         }
-        if (myJobId !== pdfRenderJobCounter) return true;
+
+        targetPage = Math.min(Math.max(1, parseInt(pageNo, 10) || 1), pdfDocToUse.numPages);
+
+        if (!isLiveSync) {
+          // Make container visible before measuring fit-width scale
+          if (pdfjsContainer) pdfjsContainer.style.display = "block";
+          if (pdfjsToolbar) pdfjsToolbar.style.display = "flex";
+        }
+
+        page1 = await pdfDocToUse.getPage(1);
+        if (isAborted()) {
+          if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
+          return "cancelled";
+        }
+        if (myJobId !== pdfRenderJobCounter) return isLiveSync ? "cancelled" : true;
+
+        const targetScale = pdfAutoFitMode
+          ? computePdfFitWidthScale(page1, pdfjsContainer)
+          : currentPdfScale;
+
+        needMountStack =
+          forceRebuild ||
+          renderedPdfUrl !== docFileUrl ||
+          pdfPageSlots.size !== pdfDocToUse.numPages ||
+          Math.abs((renderedPdfScale || 0) - targetScale) > 0.005;
+
+        if (isLiveSync && needMountStack) {
+          const targetPageObj = targetPage === 1 ? page1 : await pdfDocToUse.getPage(targetPage);
+          if (isAborted() || myJobId !== pdfRenderJobCounter) {
+            if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
+            return "cancelled";
+          }
+          stagedCanvasRef = document.createElement("canvas");
+          stagedCanvasRef.className = "pdf-page-canvas";
+          stagedTextLayerRef = document.createElement("div");
+          stagedTextLayerRef.className = "textLayer pdf-text-layer";
+          const renderRes = await renderPdfPageToTargets(targetPageObj, {
+            scale: targetScale,
+            canvas: stagedCanvasRef,
+            textLayer: stagedTextLayerRef,
+            cancelSignal,
+            expectedJobId: myJobId,
+            offscreen: true,
+          });
+          if (!renderRes || renderRes.status === "cancelled" || isAborted() || myJobId !== pdfRenderJobCounter) {
+            disposeStagedPdfPage(stagedCanvasRef, stagedTextLayerRef);
+            stagedCanvasRef = null;
+            stagedTextLayerRef = null;
+            if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
+            return "cancelled";
+          }
+          if (renderRes.status !== "ok") {
+            disposeStagedPdfPage(stagedCanvasRef, stagedTextLayerRef);
+            stagedCanvasRef = null;
+            stagedTextLayerRef = null;
+            console.warn(`[PDF.js] Off-DOM live rebuild failed for page ${targetPage}:`, renderRes.error);
+            if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
+            return false;
+          }
+          const preparedPage = {
+            pageNo: targetPage,
+            canvas: stagedCanvasRef,
+            textLayer: stagedTextLayerRef,
+            viewport: renderRes.viewport,
+            textContent: renderRes.textContent,
+            textDivs: renderRes.textDivs,
+          };
+          stagedCanvasRef = null;
+          stagedTextLayerRef = null;
+
+          if (!forceRebuild) {
+            myJobId = ++pdfRenderJobCounter;
+          }
+          if (pdfjsContainer) pdfjsContainer.style.display = "block";
+          if (pdfjsToolbar) pdfjsToolbar.style.display = "flex";
+          currentPdfScale = targetScale;
+          syncPdfFitWidthButton();
+          const baseViewport = page1.getViewport({ scale: currentPdfScale });
+          mountPdfPagesStack(pdfDocToUse, docFileUrl, baseViewport, currentPdfScale, myJobId, currentPdfDocId, {
+            preparedPage,
+          });
+          renderedSlot = pdfPageSlots.get(targetPage) || null;
+        } else {
+          if (pdfjsContainer) pdfjsContainer.style.display = "block";
+          if (pdfjsToolbar) pdfjsToolbar.style.display = "flex";
+          currentPdfScale = targetScale;
+          syncPdfFitWidthButton();
+
+          if (needMountStack) {
+            if (!isDocChange && !forceRebuild) {
+              myJobId = ++pdfRenderJobCounter;
+            }
+            const baseViewport = page1.getViewport({ scale: currentPdfScale });
+            mountPdfPagesStack(pdfDocToUse, docFileUrl, baseViewport, currentPdfScale, myJobId, currentPdfDocId);
+          }
+
+          if (isAborted() || myJobId !== pdfRenderJobCounter) {
+            if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
+            return isAborted() || isLiveSync ? "cancelled" : true;
+          }
+
+          if (isLiveSync) {
+            // Same-doc live sync: ensure target page finishes rendering BEFORE updating page/title/scroll/highlights
+            renderedSlot = await ensurePdfPageRendered(targetPage, myJobId, cancelSignal);
+            if (isAborted() || myJobId !== pdfRenderJobCounter) {
+              if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
+              return "cancelled";
+            }
+            if (!renderedSlot) {
+              if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
+              return false;
+            }
+          }
+        }
       }
 
       // Clear any previous page's citation highlights cleanly before updating highlight state
@@ -4608,6 +4906,11 @@ document.addEventListener("DOMContentLoaded", () => {
       if (pageInd) pageInd.textContent = `Trang ${currentPdfPage} / ${pdfDocToUse.numPages}`;
       const zoomInd = document.getElementById("pdfZoomIndicator");
       if (zoomInd) zoomInd.textContent = `${Math.round(currentPdfScale * 100)}%`;
+
+      // Synchronously update sidecar header (title, download link, external link, selectedDocId) in the same turn
+      if (typeof onSwapCommit === "function") {
+        onSwapCommit(currentPdfPage);
+      }
 
       // Scroll target page slot into view inside the full scrollable document
       const targetSlot = pdfPageSlots.get(targetPage);
@@ -4692,18 +4995,28 @@ document.addEventListener("DOMContentLoaded", () => {
       isPdfjsRendering = false;
       return true;
     } catch (err) {
-      if (isAborted()) {
-        if (myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
+      if (stagedCanvasRef || stagedTextLayerRef) {
+        disposeStagedPdfPage(stagedCanvasRef, stagedTextLayerRef);
+        stagedCanvasRef = null;
+        stagedTextLayerRef = null;
+      }
+      if (isAborted() || (deferLiveSwap && startJobId !== pdfRenderJobCounter)) {
+        if (!deferLiveSwap && myJobId === pdfRenderJobCounter) isPdfjsRendering = false;
+        return "cancelled";
+      }
+      if (isLiveSync && myJobId !== pdfRenderJobCounter) {
         return "cancelled";
       }
       if (err && err.name === "RenderingCancelledException") {
-        return true;
+        return isLiveSync ? false : true;
       }
       if (myJobId !== pdfRenderJobCounter) {
         return true;
       }
       console.warn("Failed to render page with PDF.js:", err);
-      isPdfjsRendering = false;
+      if (!deferLiveSwap) {
+        isPdfjsRendering = false;
+      }
       if (!currentPdfDoc) {
         currentPdfUrl = null;
         currentPdfDocId = null;
@@ -7028,12 +7341,15 @@ document.addEventListener("DOMContentLoaded", () => {
     const docPathLow = (doc.path || "").toLowerCase();
     const hasPdf = Boolean(doc.has_pdf || doc.doc_type === "pdf" || docNameLow.endsWith(".pdf") || docPathLow.endsWith(".pdf"));
 
-    const applySidecarDocHeader = () => {
+    let sidecarHeaderApplied = false;
+    const applySidecarDocHeader = (resolvedPageNo = requestedPage) => {
+      sidecarHeaderApplied = true;
+      const effectivePage = Math.max(1, parseInt(resolvedPageNo, 10) || requestedPage || 1);
       state.selectedDocId = doc.id;
       const sidecarDocTitle = document.getElementById("sidecarDocTitle");
       if (sidecarDocTitle) {
         const displayTitle = doc.title || doc.name || "Tài liệu học thuật";
-        const pageLabel = requestedPage > 1 ? ` • Trang ${requestedPage}` : "";
+        const pageLabel = effectivePage > 1 ? ` • Trang ${effectivePage}` : "";
         sidecarDocTitle.textContent = `${displayTitle}${pageLabel}`;
         sidecarDocTitle.title = `${displayTitle}${pageLabel}`;
       }
@@ -7051,7 +7367,7 @@ document.addEventListener("DOMContentLoaded", () => {
       // Open in new tab button
       const openExtBtn = document.getElementById("openExternalPdfBtn");
       if (openExtBtn) {
-        const extTarget = doc.source_url || `${docFileUrl}#page=${requestedPage}`;
+        const extTarget = doc.source_url || `${docFileUrl}#page=${effectivePage}`;
         openExtBtn.href = extTarget;
         openExtBtn.title = doc.source_url ? "Mở bài báo gốc tại trang xuất bản" : "Mở tệp trong tab mới";
         openExtBtn.style.display = "inline-flex";
@@ -7064,9 +7380,9 @@ document.addEventListener("DOMContentLoaded", () => {
     };
 
     // For manual clicks or non-PDF items, update header immediately; for live PDF sync,
-    // defer header/selection updates until the PDF load completes without cancellation.
+    // defer header/selection updates until the synchronous swap after target page render completes.
     if (!isLiveSync || !hasPdf) {
-      applySidecarDocHeader();
+      applySidecarDocHeader(requestedPage);
     }
 
     const pdfWrapper = document.getElementById("pdfFrameWrapper");
@@ -7131,8 +7447,8 @@ document.addEventListener("DOMContentLoaded", () => {
         currentPdfDocId === doc.id &&
         pdfPageSlots.get(requestedPage)?.rendered
       );
-      if (verifiedSame && isLiveSync) {
-        applySidecarDocHeader();
+      if (verifiedSame && isLiveSync && !sidecarHeaderApplied) {
+        applySidecarDocHeader(currentPdfPage);
       }
       return { ok: verifiedSame, docId: currentPdfDocId, pageNo: currentPdfPage, renderJobId: pdfRenderJobCounter };
     }
@@ -7144,6 +7460,7 @@ document.addEventListener("DOMContentLoaded", () => {
         figureBox: null,
         isLiveSync,
         cancelSignal,
+        onSwapCommit: isLiveSync ? applySidecarDocHeader : null,
       });
       if (renderedPdfjs === "cancelled" || isCancelSignalAborted(cancelSignal)) {
         return {
@@ -7165,8 +7482,8 @@ document.addEventListener("DOMContentLoaded", () => {
           currentPdfDoc &&
           pdfPageSlots.get(clampedPage)?.rendered
         );
-        if (verifiedMounted && isLiveSync) {
-          applySidecarDocHeader();
+        if (verifiedMounted && isLiveSync && !sidecarHeaderApplied) {
+          applySidecarDocHeader(clampedPage);
         }
         return {
           ok: verifiedMounted,

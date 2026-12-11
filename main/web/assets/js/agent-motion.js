@@ -6005,7 +6005,14 @@
               : (sb.verificationStatus || null),
             nliOk: ok,
           });
-          if (firstEv && firstEv.page && pagesStack.querySelector(`.pdf-page-wrapper[data-page="${firstEv.page}"]`)) {
+          const mountedDocIdNow = getMountedDocId ? getMountedDocId() : (pagesStack.dataset.docId || null);
+          const mountedDocNameNow = getMountedDocName ? getMountedDocName() : (pagesStack.dataset.docName || null);
+          if (
+            firstEv &&
+            firstEv.page &&
+            targetMatchesOverlayMountedDoc(firstEv, mountedDocIdNow, mountedDocNameNow) &&
+            pagesStack.querySelector(`.pdf-page-wrapper[data-page="${firstEv.page}"]`)
+          ) {
             if (state.renderedBoxes.length === 0) {
               paintEvidenceOnPdf(firstEv, {
                 roleKey: "writer",
