@@ -888,15 +888,82 @@ class _ComparisonExecution:
     cancelled: asyncio.Event = field(default_factory=asyncio.Event)
 
 
+_TASK_STATUS_RANK: dict[str, int] = {
+    "queued": 0,
+    "running": 1,
+    "waiting_retry": 2,
+    "completed": 3,
+    "timed_out": 3,
+    "failed": 3,
+    "cancelled": 3,
+    "skipped": 3,
+}
+_TERMINAL_TASK_STATUSES: frozenset[str] = frozenset(
+    {"completed", "timed_out", "failed", "cancelled", "skipped"}
+)
+
+
+def _resolve_task_transition_target(
+    ev_type: str,
+    raw_attempt: Any,
+    will_retry: bool,
+) -> tuple[int, str] | None:
+    if raw_attempt is not None:
+        ev_att = int(raw_attempt)
+    elif ev_type in {"task_created", "task_skipped"}:
+        ev_att = 0
+    elif ev_type == "task_retried":
+        ev_att = 2
+    else:
+        ev_att = 1
+
+    if ev_type == "task_created":
+        return 0, "queued"
+    if ev_type == "task_started":
+        return max(1, ev_att), "running"
+    if ev_type == "task_retried":
+        return max(2, ev_att), "running"
+    if ev_type == "task_timed_out":
+        return max(1, ev_att), ("waiting_retry" if will_retry else "timed_out")
+    if ev_type == "task_failed":
+        return max(1, ev_att), ("waiting_retry" if will_retry else "failed")
+    if ev_type == "task_completed":
+        return max(1, ev_att), "completed"
+    if ev_type == "task_skipped":
+        return 0, "skipped"
+    if ev_type == "task_cancelled":
+        return (0 if ev_att <= 0 else ev_att), "cancelled"
+    return None
+
+
+def _can_transition_task_state(
+    cur_state: Mapping[str, Any] | None,
+    target_attempt: int,
+    target_status: str,
+) -> bool:
+    if cur_state is None:
+        return True
+    cur_status = str(cur_state.get("status") or "").lower()
+    if cur_status in _TERMINAL_TASK_STATUSES:
+        return False
+    cur_att = int(cur_state.get("attempt") or 0)
+    if target_attempt < cur_att:
+        return False
+    if target_attempt == cur_att:
+        return _TASK_STATUS_RANK.get(target_status, -1) > _TASK_STATUS_RANK.get(cur_status, -1)
+    return True
+
+
 class ResearchRunService:
     def __init__(self):
         self.tasks: dict[str, asyncio.Task[ResearchResult]] = {}
         self._comparisons: dict[str, _ComparisonExecution] = {}
         self._token_ledgers: dict[str, RunTokenLedger] = {}
         self._live_progress: dict[str, dict[str, Any]] = {}
-        self._running_tasks_by_run: dict[str, dict[str, dict[str, Any]]] = {}
-        self._queued_tasks_by_run: dict[str, dict[str, dict[str, Any]]] = {}
-        self._retrying_tasks_by_run: dict[str, dict[str, dict[str, Any]]] = {}
+        self._running_tasks_by_run: dict[str, dict[tuple[int, str], dict[str, Any]]] = {}
+        self._queued_tasks_by_run: dict[str, dict[tuple[int, str], dict[str, Any]]] = {}
+        self._retrying_tasks_by_run: dict[str, dict[tuple[int, str], dict[str, Any]]] = {}
+        self._task_states_by_run: dict[str, dict[tuple[int, str], dict[str, Any]]] = {}
         self._seq_by_run: dict[str, int] = {}
         self._seen_event_ids_by_run: dict[str, set[str]] = {}
         self._live_lock = threading.Lock()
@@ -911,6 +978,7 @@ class ResearchRunService:
         self._running_tasks_by_run.pop(old_id, None)
         self._queued_tasks_by_run.pop(old_id, None)
         self._retrying_tasks_by_run.pop(old_id, None)
+        self._task_states_by_run.pop(old_id, None)
         self._seq_by_run.pop(old_id, None)
         self._seen_event_ids_by_run.pop(old_id, None)
 
@@ -1179,78 +1247,43 @@ class ResearchRunService:
             running_map = self._running_tasks_by_run.setdefault(run_id, {})
             queued_map = self._queued_tasks_by_run.setdefault(run_id, {})
             retrying_map = self._retrying_tasks_by_run.setdefault(run_id, {})
+            task_states = self._task_states_by_run.setdefault(run_id, {})
 
             ev_type = str(committed.get("event_type") or "").lower()
             tid = str(committed.get("task_id") or "")
             role = str(committed.get("role") or "supervisor").lower()
-            raw_att = committed.get("attempt")
-            ev_attempt = int(raw_att) if raw_att is not None else 1
+            round_idx = int(committed.get("round_index") or 0)
             will_retry = bool(committed.get("will_retry"))
 
             if tid:
-                if ev_type == "task_created":
-                    if tid not in running_map:
-                        queued_map[tid] = {
-                            "task_id": tid,
-                            "parent_task_id": committed.get("parent_task_id"),
-                            "role": role,
-                            "status": "queued",
-                            "attempt": 0,
-                            "document_id": committed.get("document_id"),
-                        }
-                elif ev_type in {"task_started", "task_retried"}:
-                    queued_map.pop(tid, None)
-                    retrying_map.pop(tid, None)
-                    cur = running_map.get(tid)
-                    cur_att = int(cur.get("attempt") or 0) if cur is not None else 0
-                    if cur is None or ev_attempt >= cur_att:
-                        running_map[tid] = {
-                            "task_id": tid,
-                            "parent_task_id": committed.get("parent_task_id"),
-                            "role": role,
-                            "status": "running",
-                            "event_type": ev_type,
-                            "attempt": ev_attempt,
-                            "document_id": committed.get("document_id"),
-                            "started_at": committed.get("started_at"),
-                        }
-                elif ev_type in {"task_timed_out", "task_failed"}:
-                    queued_map.pop(tid, None)
-                    cur = running_map.get(tid)
-                    cur_att = int(cur.get("attempt") or 0) if cur is not None else 0
-                    if cur is not None and ev_attempt >= cur_att:
-                        running_map.pop(tid, None)
-                    if cur is None or ev_attempt >= cur_att:
-                        if will_retry:
-                            retrying_map[tid] = {
-                                "task_id": tid,
-                                "parent_task_id": committed.get("parent_task_id"),
-                                "role": role,
-                                "status": "waiting_retry",
-                                "attempt": ev_attempt,
-                                "document_id": committed.get("document_id"),
-                                "error": committed.get("error"),
-                            }
-                        else:
-                            retrying_map.pop(tid, None)
-                elif ev_type == "task_completed":
-                    queued_map.pop(tid, None)
-                    retrying_map.pop(tid, None)
-                    cur = running_map.get(tid)
-                    cur_att = int(cur.get("attempt") or 0) if cur is not None else 0
-                    if cur is not None and ev_attempt >= cur_att:
-                        running_map.pop(tid, None)
-                elif ev_type == "task_skipped":
-                    # Emitted only for pending tasks in queue; never clears an active running task.
-                    queued_map.pop(tid, None)
-                    retrying_map.pop(tid, None)
-                elif ev_type == "task_cancelled":
-                    queued_map.pop(tid, None)
-                    retrying_map.pop(tid, None)
-                    cur = running_map.get(tid)
-                    cur_att = int(cur.get("attempt") or 0) if cur is not None else 0
-                    if cur is not None and ev_attempt >= cur_att:
-                        running_map.pop(tid, None)
+                target = _resolve_task_transition_target(ev_type, committed.get("attempt"), will_retry)
+                task_key = (round_idx, tid)
+                if target is not None and _can_transition_task_state(
+                    task_states.get(task_key), target[0], target[1]
+                ):
+                    target_att, target_status = target
+                    task_states[task_key] = {"attempt": target_att, "status": target_status}
+                    queued_map.pop(task_key, None)
+                    running_map.pop(task_key, None)
+                    retrying_map.pop(task_key, None)
+                    entry: dict[str, Any] = {
+                        "task_id": tid,
+                        "round_index": round_idx,
+                        "parent_task_id": committed.get("parent_task_id"),
+                        "role": role,
+                        "status": target_status,
+                        "attempt": target_att,
+                        "document_id": committed.get("document_id"),
+                    }
+                    if target_status == "queued":
+                        queued_map[task_key] = entry
+                    elif target_status == "running":
+                        entry["event_type"] = ev_type
+                        entry["started_at"] = committed.get("started_at")
+                        running_map[task_key] = entry
+                    elif target_status == "waiting_retry":
+                        entry["error"] = committed.get("error")
+                        retrying_map[task_key] = entry
 
             base["running_tasks"] = list(running_map.values())
             base["queued_tasks"] = list(queued_map.values())
@@ -1317,6 +1350,7 @@ class ResearchRunService:
             self._running_tasks_by_run.pop(run_id, None)
             self._queued_tasks_by_run.pop(run_id, None)
             self._retrying_tasks_by_run.pop(run_id, None)
+            self._task_states_by_run.pop(run_id, None)
 
             now_epoch = time.time()
             now_ts = round(now_epoch, 3)

@@ -1707,13 +1707,13 @@ const overlay = mod.createPdfAgentOverlay({{
 
     # 2. Separate rows for attempt 1 vs attempt 2; attempt 1 updated in place on late timeout; attempt=0 shows no "Lần 0"
     rows = {r["rowKey"]: r for r in data["feedRowsBatch2"]}
-    assert "task:t_p1:a1" in rows and "task:t_p1:a2" in rows
-    assert rows["task:t_p1:a1"]["attemptLabel"] == "Lần 1"
-    assert rows["task:t_p1:a2"]["attemptLabel"] == "Lần 2"
-    assert rows["task:t_p1:a1"]["statusLabel"] == "Hết thời gian"
-    assert rows["task:t_p1:a2"]["statusLabel"] == "Đang chạy"
-    assert rows["task:t_skip:a0"]["statusLabel"] == "Đã bỏ qua"
-    assert rows["task:t_canc:a0"]["statusLabel"] == "Đã hủy trước khi chạy"
+    assert "task:r0:t_p1:a1" in rows and "task:r0:t_p1:a2" in rows
+    assert rows["task:r0:t_p1:a1"]["attemptLabel"] == "Lần 1"
+    assert rows["task:r0:t_p1:a2"]["attemptLabel"] == "Lần 2"
+    assert rows["task:r0:t_p1:a1"]["statusLabel"] == "Hết thời gian"
+    assert rows["task:r0:t_p1:a2"]["statusLabel"] == "Đang chạy"
+    assert rows["task:r0:t_skip:a0"]["statusLabel"] == "Đã bỏ qua"
+    assert rows["task:r0:t_canc:a0"]["statusLabel"] == "Đã hủy trước khi chạy"
     assert all("Lần 0" not in (r["attemptLabel"] + " " + r["detail"]) for r in data["feedRowsBatch2"])
 
     # 3. Lifecycle/retry events do NOT steal stale lp.targets or switch the open PDF
@@ -1761,3 +1761,697 @@ const overlay = mod.createPdfAgentOverlay({{
     assert data["cancelVisibleCursors"] == 0
     assert data["cancelTheatreIds"] == ["c_1", "c_2", "c_3", "c_4"]
     assert data["cancelStageFeedHtml"].count("Đã hủy phiên nghiên cứu") == 1
+
+
+_LIVE_DOM_SHIM = r"""
+function makeEl(tag) {
+  const el = {
+    tagName: tag.toUpperCase(),
+    dataset: {},
+    style: { setProperty() {} },
+    children: [],
+    parentNode: null,
+    clientWidth: 480,
+    clientHeight: 640,
+    offsetTop: 0,
+    offsetHeight: 600,
+    scrollTop: 0,
+    _html: '',
+    _text: '',
+    _attrs: {},
+    _classes: new Set(),
+    classList: {
+      add(...c) { c.forEach(x => el._classes.add(x)); },
+      remove(...c) { c.forEach(x => el._classes.delete(x)); },
+      toggle(c, f) { if (f === undefined) { if (el._classes.has(c)) el._classes.delete(c); else el._classes.add(c); } else if (f) el._classes.add(c); else el._classes.delete(c); },
+      contains(c) { return el._classes.has(c); },
+    },
+    setAttribute(k, v) { el._attrs[k] = String(v); },
+    getAttribute(k) { return el._attrs[k] || null; },
+    _listeners: {},
+    addEventListener(type, fn) {
+      if (!el._listeners[type]) el._listeners[type] = [];
+      el._listeners[type].push(fn);
+    },
+    click() {
+      (el._listeners.click || []).forEach(fn => fn({ stopPropagation() {} }));
+    },
+    closest() { return null; },
+    appendChild(child) { child.parentNode = el; el.children.push(child); return child; },
+    append(...kids) { kids.forEach(k => el.appendChild(k)); },
+    getContext() { return { save() {}, restore() {}, clearRect() {}, scale() {}, setTransform() {} }; },
+    remove() {},
+    querySelector(sel) {
+      if (sel === '.inline-live-stage') return el._stage || (el._stage = makeEl('div'));
+      if (sel === '.ils-evidence-chips') return el._chips || (el._chips = makeEl('div'));
+      if (sel === '.ils-status-badge') return el._sb || (el._sb = makeEl('span'));
+      if (sel === '.ils-status-label') return el._sl || (el._sl = makeEl('span'));
+      if (sel === '.ils-hub-mode') return el._hm || (el._hm = makeEl('span'));
+      if (sel === '.ils-round-pill') return el._rp || (el._rp = makeEl('span'));
+      if (sel === '.ils-handoff-arc') return el._ha || (el._ha = makeEl('span'));
+      if (sel === '.ils-step-counter') return el._sc || (el._sc = makeEl('span'));
+      if (sel === '.ils-spoke-flow') return el._sf || (el._sf = makeEl('line'));
+      if (sel === '.ils-handoff-svg-arc') return el._hsa || (el._hsa = makeEl('path'));
+      if (sel === '.ils-cursor') return el._cur || (el._cur = makeEl('div'));
+      if (sel === '.ils-spotlight') return el._sp || (el._sp = makeEl('div'));
+      if (sel === '.ils-spotlight-agent') return el._spa || (el._spa = makeEl('span'));
+      if (sel === '.ils-spotlight-dur') return el._spd || (el._spd = makeEl('span'));
+      if (sel === '.ils-spotlight-metrics') return el._spm || (el._spm = makeEl('div'));
+      if (sel === '.ils-spotlight-title') return el._spt || (el._spt = makeEl('div'));
+      if (sel === '.ils-activity-feed') return el._af || (el._af = makeEl('div'));
+      if (sel === '[data-ils-action="toggle-log"]') return el._lt || (el._lt = makeEl('button'));
+      return makeEl('div');
+    },
+    querySelectorAll(sel) {
+      if (sel === '.ils-node') {
+        if (!el._nodes) {
+          const roles = ['supervisor', 'scout', 'retrieval', 'reader', 'summarizer', 'fact_checker', 'writer'];
+          el._nodes = roles.map(r => { const n = makeEl('button'); n.dataset.role = r; return n; });
+        }
+        return el._nodes;
+      }
+      return [];
+    },
+    set innerHTML(v) { el._html = String(v); if (el === domById.theatrePdfStack) el.children = []; },
+    get innerHTML() { return el._html; },
+    set textContent(v) { el._text = String(v); },
+    get textContent() { return el._text; },
+  };
+  return el;
+}
+
+const domById = {
+  agentTheatreView: makeEl('section'),
+  theatrePdfStack: makeEl('div'),
+  theatrePdfScroll: makeEl('div'),
+  theatrePdfDocName: makeEl('span'),
+  theatrePdfPageInd: makeEl('span'),
+  theatreWaitingBanner: makeEl('div'),
+  theatreManuscriptKicker: makeEl('div'),
+  theatreManuscriptMeta: makeEl('div'),
+  theatreStageDot: makeEl('span'),
+  theatreStageStatusText: makeEl('span'),
+  theatreStagePageSync: makeEl('span'),
+  pdfjsContainer: makeEl('div'),
+  pdfPagesStack: makeEl('div'),
+  pdfLiveTheatreBar: makeEl('div'),
+  pltbAgentDot: makeEl('span'),
+  pltbAgentName: makeEl('span'),
+  pltbActionText: makeEl('span'),
+  pltbPages: makeEl('span'),
+  pltbNliBadge: makeEl('span'),
+};
+const fakePageWrap = makeEl('div');
+fakePageWrap.dataset.page = '5';
+fakePageWrap.isConnected = true;
+domById.pdfPagesStack.querySelector = (sel) => (sel && sel.includes('data-page')) ? fakePageWrap : null;
+domById.pdfPagesStack.querySelectorAll = (sel) => (sel && sel.includes('pdf-page-wrapper')) ? [fakePageWrap, fakePageWrap, fakePageWrap, fakePageWrap, fakePageWrap] : [];
+global.document = {
+  getElementById: (id) => domById[id] || null,
+  createElement: makeEl,
+  createDocumentFragment: () => makeEl('frag'),
+  querySelectorAll: () => [],
+};
+global.performance = { now: () => Date.now() };
+global.window = { devicePixelRatio: 1 };
+global.requestAnimationFrame = (fn) => setTimeout(() => fn(Date.now()), 1);
+global.cancelAnimationFrame = (id) => clearTimeout(id);
+
+function makeFakePdf(docId, numPages = 10) {
+  return {
+    _docId: docId,
+    numPages,
+    async getPage() {
+      return {
+        getViewport: ({ scale }) => ({ width: 480 * scale, height: 640 * scale, scale }),
+        render: () => ({ promise: Promise.resolve() }),
+        getTextContent: async () => ({ items: [] }),
+      };
+    },
+  };
+}
+"""
+
+
+# ---------------------------------------------------------------------------
+# 17. Over-80 events keeps all still-running agents lit via backend snapshot,
+#     and explicit empty snapshot arrays override stale buffered events
+# ---------------------------------------------------------------------------
+def test_17_over_80_events_keeps_all_running_agents():
+    svc = ResearchRunService()
+    run_id = "run_over_80_events"
+    svc._record_live_progress(run_id, _build_initial_live_progress(run_id, "Long run >80 events", []))
+
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(run_id=run_id, task_id="t_reader", role="reader", event_type="task_started", status="running", attempt=1),
+    )
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(run_id=run_id, task_id="t_sum", role="summarizer", event_type="task_started", status="running", attempt=1),
+    )
+    for idx in range(45):
+        tid = f"t_ret_{idx}"
+        svc._on_live_motion_event(
+            run_id,
+            build_motion_event(run_id=run_id, task_id=tid, role="retrieval", event_type="task_started", status="running", attempt=1),
+        )
+        svc._on_live_motion_event(
+            run_id,
+            build_motion_event(run_id=run_id, task_id=tid, role="retrieval", event_type="task_completed", status="completed", attempt=1),
+        )
+    svc._on_live_motion_event(
+        run_id,
+        build_motion_event(run_id=run_id, task_id="t_ret_live", role="retrieval", event_type="task_started", status="running", attempt=1),
+    )
+
+    lp = svc.get_live_progress(run_id)
+    assert lp is not None
+    assert len(lp["motion_events"]) == 80
+    evicted_check = {e.get("task_id") for e in lp["motion_events"]}
+    assert "t_reader" not in evicted_check and "t_sum" not in evicted_check
+    assert {rt["role"] for rt in lp["running_tasks"]} == {"reader", "summarizer", "retrieval"}
+    assert set(lp["active_roles"]) == {"reader", "summarizer", "retrieval"}
+
+    run_payload = {"id": run_id, "status": "processing", "live_progress": lp}
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + f"""
+const run = {json.dumps(run_payload)};
+const norm = mod.normalizeMotionEvents(run);
+const ms = mod.reduceLiveMotionState(norm, run.live_progress, 'processing');
+const host = makeEl('div');
+const stage = mod.createInlineLiveMotionStage(host, {{}});
+stage.onLiveRunUpdate(run, {{}});
+const stageDbg = stage.getDebugState();
+
+// Snapshot precedence test: explicit empty arrays MUST override stale start events in motion_events
+const staleReopenedRun = {{
+  id: 'run_snap_precedence',
+  status: 'processing',
+  live_progress: {{
+    status: 'processing',
+    running_tasks: [],
+    queued_tasks: [],
+    retrying_tasks: [],
+    next_active_roles: [],
+    next_activity_source: 'idle',
+    motion_events: [
+      {{ event_id: 'e_1', sequence: 1, task_id: 't_r', role: 'reader', event_type: 'task_completed', status: 'completed', attempt: 1 }},
+      {{ event_id: 'e_2', sequence: 2, task_id: 't_r', role: 'reader', event_type: 'task_started', status: 'running', attempt: 1 }},
+    ],
+  }},
+}};
+const msEmptySnap = mod.reduceLiveMotionState(
+  mod.normalizeMotionEvents(staleReopenedRun),
+  staleReopenedRun.live_progress,
+  'processing'
+);
+
+// Non-empty queued_tasks & retrying_tasks snapshots also win over events
+const retrySnapRun = {{
+  id: 'run_retry_snap',
+  status: 'processing',
+  live_progress: {{
+    status: 'processing',
+    running_tasks: [],
+    queued_tasks: [{{ task_id: 'q1', role: 'summarizer', attempt: 0 }}],
+    retrying_tasks: [{{ task_id: 'w1', role: 'fact_checker', attempt: 1 }}],
+    motion_events: [],
+  }},
+}};
+const msRetrySnap = mod.reduceLiveMotionState([], retrySnapRun.live_progress, 'processing');
+
+console.log(JSON.stringify({{
+  msActiveRoles: ms.activeRoles,
+  msActiveSource: ms.activeSource,
+  msRunningRoles: ms.runningTasks.map(t => t.role),
+  stageActiveRoles: stageDbg.activeRoles,
+  emptySnapRunning: msEmptySnap.runningTasks,
+  emptySnapQueued: msEmptySnap.queuedTasks,
+  emptySnapRetrying: msEmptySnap.waitingRetryTasks,
+  emptySnapActive: msEmptySnap.activeRoles,
+  retrySnapQueued: msRetrySnap.queuedTasks.map(t => t.role),
+  retrySnapWaiting: msRetrySnap.waitingRetryTasks.map(t => t.role),
+  retrySnapSource: msRetrySnap.activeSource,
+}}));
+"""
+    )
+    assert set(data["msActiveRoles"]) == {"reader", "summarizer", "retrieval"}
+    assert data["msActiveSource"] == "actual"
+    assert set(data["msRunningRoles"]) == {"reader", "summarizer", "retrieval"}
+    assert set(data["stageActiveRoles"]) == {"reader", "summarizer", "retrieval"}
+
+    assert data["emptySnapRunning"] == []
+    assert data["emptySnapQueued"] == []
+    assert data["emptySnapRetrying"] == []
+    assert data["emptySnapActive"] == []
+
+    assert data["retrySnapQueued"] == ["summarizer"]
+    assert data["retrySnapWaiting"] == ["fact_checker"]
+    assert data["retrySnapSource"] == "waiting_retry"
+
+
+# ---------------------------------------------------------------------------
+# 18. Late events after completion/retry vs valid same-attempt transitions
+#     on backend, reducer fallback, and Theatre liveFeedItems
+# ---------------------------------------------------------------------------
+def test_18_late_events_and_same_attempt_transitions():
+    # 18a. Attempt 2 completed -> late attempt-1 timeouts & late starts MUST NOT re-open task
+    svc = ResearchRunService()
+    run_a = "run_t18_a"
+    svc._record_live_progress(run_a, _build_initial_live_progress(run_a, "Late timeout after completion", []))
+    evs_a = [
+        build_motion_event(run_id=run_a, task_id="t_late", role="reader", event_type="task_created", status="queued", attempt=0),
+        build_motion_event(run_id=run_a, task_id="t_late", role="reader", event_type="task_started", status="running", attempt=1),
+        build_motion_event(run_id=run_a, task_id="t_late", role="reader", event_type="task_timed_out", status="retrying", attempt=1, will_retry=True),
+        build_motion_event(run_id=run_a, task_id="t_late", role="reader", event_type="task_retried", status="retrying", attempt=2),
+        build_motion_event(run_id=run_a, task_id="t_late", role="reader", event_type="task_completed", status="completed", attempt=2),
+        build_motion_event(run_id=run_a, task_id="t_late", role="reader", event_type="task_timed_out", status="retrying", attempt=1, will_retry=True),
+        build_motion_event(run_id=run_a, task_id="t_late", role="reader", event_type="task_timed_out", status="timed_out", attempt=1, will_retry=False),
+        build_motion_event(run_id=run_a, task_id="t_late", role="reader", event_type="task_started", status="running", attempt=1),
+        build_motion_event(run_id=run_a, task_id="t_late", role="reader", event_type="task_started", status="running", attempt=2),
+    ]
+    snaps_a = []
+    for ev in evs_a:
+        svc._on_live_motion_event(run_a, ev)
+        cur = svc.get_live_progress(run_a)
+        snaps_a.append({
+            "running": [(t["task_id"], t["attempt"]) for t in cur["running_tasks"]],
+            "retrying": [(t["task_id"], t["attempt"]) for t in cur["retrying_tasks"]],
+            "queued": [t["task_id"] for t in cur["queued_tasks"]],
+            "active_roles": cur["active_roles"],
+        })
+
+    assert snaps_a[0] == {"running": [], "retrying": [], "queued": ["t_late"], "active_roles": []}
+    assert snaps_a[1] == {"running": [("t_late", 1)], "retrying": [], "queued": [], "active_roles": ["reader"]}
+    assert snaps_a[2] == {"running": [], "retrying": [("t_late", 1)], "queued": [], "active_roles": []}
+    assert snaps_a[3] == {"running": [("t_late", 2)], "retrying": [], "queued": [], "active_roles": ["reader"]}
+    for idx in range(4, 9):
+        assert snaps_a[idx] == {"running": [], "retrying": [], "queued": [], "active_roles": []}, f"Step {idx} failed: {snaps_a[idx]}"
+    lp_a = svc.get_live_progress(run_a)
+
+    # 18b. Valid same-attempt transition: timeout(1, will_retry=True) -> timeout(1, will_retry=False) closes waiting_retry
+    run_b = "run_t18_b"
+    svc._record_live_progress(run_b, _build_initial_live_progress(run_b, "Cancel waiting_retry", []))
+    evs_b = [
+        build_motion_event(run_id=run_b, task_id="t_cancel_retry", role="reader", event_type="task_started", status="running", attempt=1),
+        build_motion_event(run_id=run_b, task_id="t_cancel_retry", role="reader", event_type="task_timed_out", status="retrying", attempt=1, will_retry=True),
+        build_motion_event(run_id=run_b, task_id="t_cancel_retry", role="reader", event_type="task_timed_out", status="timed_out", attempt=1, will_retry=False),
+        build_motion_event(run_id=run_b, task_id="t_cancel_retry", role="reader", event_type="task_started", status="running", attempt=1),
+        build_motion_event(run_id=run_b, task_id="t_cancel_retry", role="reader", event_type="task_timed_out", status="retrying", attempt=1, will_retry=True),
+    ]
+    snaps_b = []
+    for ev in evs_b:
+        svc._on_live_motion_event(run_b, ev)
+        cur = svc.get_live_progress(run_b)
+        snaps_b.append((cur["running_tasks"], cur["retrying_tasks"], cur["active_roles"]))
+    assert len(snaps_b[0][0]) == 1 and snaps_b[0][1] == [] and snaps_b[0][2] == ["reader"]
+    assert snaps_b[1][0] == [] and len(snaps_b[1][1]) == 1 and snaps_b[1][2] == []
+    assert snaps_b[2] == ([], [], [])
+    assert snaps_b[3] == ([], [], [])
+    assert snaps_b[4] == ([], [], [])
+    lp_b = svc.get_live_progress(run_b)
+
+    # 18c. Stale same-attempt started(1) after timeout(1, will_retry=True) ignored; retried(2) succeeds
+    run_c = "run_t18_c"
+    svc._record_live_progress(run_c, _build_initial_live_progress(run_c, "Stale started after timeout", []))
+    evs_c = [
+        build_motion_event(run_id=run_c, task_id="t_stale_s1", role="reader", event_type="task_started", status="running", attempt=1),
+        build_motion_event(run_id=run_c, task_id="t_stale_s1", role="reader", event_type="task_timed_out", status="retrying", attempt=1, will_retry=True),
+        build_motion_event(run_id=run_c, task_id="t_stale_s1", role="reader", event_type="task_started", status="running", attempt=1),
+        build_motion_event(run_id=run_c, task_id="t_stale_s1", role="reader", event_type="task_retried", status="retrying", attempt=2),
+    ]
+    snaps_c = []
+    for ev in evs_c:
+        svc._on_live_motion_event(run_c, ev)
+        cur = svc.get_live_progress(run_c)
+        snaps_c.append(([(t["task_id"], t["attempt"]) for t in cur["running_tasks"]], [(t["task_id"], t["attempt"]) for t in cur["retrying_tasks"]], cur["active_roles"]))
+    assert snaps_c[1] == ([], [("t_stale_s1", 1)], [])
+    assert snaps_c[2] == ([], [("t_stale_s1", 1)], [])
+    assert snaps_c[3] == ([("t_stale_s1", 2)], [], ["reader"])
+    lp_c = svc.get_live_progress(run_c)
+
+    # 18d. Late started(1) arriving after completed(1) MUST NOT re-open task or revert timeline row
+    run_d = "run_t18_d"
+    svc._record_live_progress(run_d, _build_initial_live_progress(run_d, "Late start after completion", []))
+    for ev in [
+        build_motion_event(run_id=run_d, task_id="t_done", role="reader", event_type="task_started", status="running", attempt=1),
+        build_motion_event(run_id=run_d, task_id="t_done", role="reader", event_type="task_completed", status="completed", attempt=1),
+        build_motion_event(run_id=run_d, task_id="t_done", role="reader", event_type="task_started", status="running", attempt=1),
+    ]:
+        svc._on_live_motion_event(run_d, ev)
+    lp_d = svc.get_live_progress(run_d)
+    assert lp_d["running_tasks"] == [] and lp_d["active_roles"] == []
+
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + f"""
+const mA = {json.dumps(lp_a["motion_events"])};
+const mB = {json.dumps(lp_b["motion_events"])};
+const mC = {json.dumps(lp_c["motion_events"])};
+const mD = {json.dumps(lp_d["motion_events"])};
+
+const theatre = mod.createAgentTheatre({{
+  loadPdfForRun: async () => ({{ pdfDoc: makeFakePdf('doc_a'), docId: 'doc_a', docName: 'Paper A' }}),
+}});
+theatre.setVisible(true);
+
+(async () => {{
+  // 18a frontend fallback (legacy payload without running_tasks/retrying_tasks) + Theatre feed
+  const normA = mod.normalizeMotionEvents({{ id: 'rA', status: 'processing', motion_events: mA }});
+  const msA = mod.reduceLiveMotionState(normA, {{ status: 'processing' }}, 'processing');
+  theatre.onLiveRunStart({{ id: 'rA', status: 'processing' }}, {{}});
+  await theatre.onLiveRunUpdate({{ id: 'rA', status: 'processing', live_progress: {{ status: 'processing', motion_events: mA }} }}, {{}});
+  const feedA = Object.fromEntries(theatre.getDebugState().liveFeedItems.map(i => [i.rowKey, i]));
+
+  // 18b step-by-step frontend fallback & Theatre feed (index 0 is run_started)
+  const msBWait = mod.reduceLiveMotionState(mod.normalizeMotionEvents({{ id: 'rB', status: 'processing', motion_events: mB.slice(0, 3) }}), null, 'processing');
+  const msBClosed = mod.reduceLiveMotionState(mod.normalizeMotionEvents({{ id: 'rB', status: 'processing', motion_events: mB.slice(0, 4) }}), null, 'processing');
+  const msBAfterLate = mod.reduceLiveMotionState(mod.normalizeMotionEvents({{ id: 'rB', status: 'processing', motion_events: mB }}), null, 'processing');
+  theatre.onLiveRunStart({{ id: 'rB', status: 'processing' }}, {{}});
+  await theatre.onLiveRunUpdate({{ id: 'rB', status: 'processing', live_progress: {{ status: 'processing', motion_events: mB.slice(0, 3) }} }}, {{}});
+  const feedBWait = theatre.getDebugState().liveFeedItems.find(i => i.rowKey === 'task:r0:t_cancel_retry:a1');
+  await theatre.onLiveRunUpdate({{ id: 'rB', status: 'processing', live_progress: {{ status: 'processing', motion_events: mB }} }}, {{}});
+  const feedBFinal = theatre.getDebugState().liveFeedItems.find(i => i.rowKey === 'task:r0:t_cancel_retry:a1');
+
+  // 18c step-by-step frontend fallback & Theatre feed (mC[0..3] includes stale started(1))
+  const msCAfterLate = mod.reduceLiveMotionState(mod.normalizeMotionEvents({{ id: 'rC', status: 'processing', motion_events: mC.slice(0, 4) }}), null, 'processing');
+  const msCRetry = mod.reduceLiveMotionState(mod.normalizeMotionEvents({{ id: 'rC', status: 'processing', motion_events: mC }}), null, 'processing');
+  theatre.onLiveRunStart({{ id: 'rC', status: 'processing' }}, {{}});
+  await theatre.onLiveRunUpdate({{ id: 'rC', status: 'processing', live_progress: {{ status: 'processing', motion_events: mC.slice(0, 4) }} }}, {{}});
+  const feedCAfterLate = theatre.getDebugState().liveFeedItems.find(i => i.rowKey === 'task:r0:t_stale_s1:a1');
+
+  // 18d both snapshot=[] and fallback + Theatre feed
+  const normD = mod.normalizeMotionEvents({{ id: 'rD', status: 'processing', motion_events: mD }});
+  const msDSnap = mod.reduceLiveMotionState(normD, {{ status: 'processing', running_tasks: [], queued_tasks: [], retrying_tasks: [] }}, 'processing');
+  const msDFallback = mod.reduceLiveMotionState(normD, null, 'processing');
+  theatre.onLiveRunStart({{ id: 'rD', status: 'processing' }}, {{}});
+  await theatre.onLiveRunUpdate({{ id: 'rD', status: 'processing', live_progress: {{ status: 'processing', running_tasks: [], motion_events: mD }} }}, {{}});
+  const feedD = theatre.getDebugState().liveFeedItems.find(i => i.rowKey === 'task:r0:t_done:a1');
+
+  console.log(JSON.stringify({{
+    msA: {{ run: msA.runningTasks, retry: msA.waitingRetryTasks, active: msA.activeRoles, rowA2: msA.timelineRows.find(r => r.rowKey === 'task:r0:t_late:a2')?.phase }},
+    feedAA2: feedA['task:r0:t_late:a2'] || null,
+    msBWait: {{ run: msBWait.runningTasks.length, retry: msBWait.waitingRetryTasks.length, row: msBWait.timelineRows.find(r => r.rowKey === 'task:r0:t_cancel_retry:a1')?.phase }},
+    msBClosed: {{ run: msBClosed.runningTasks.length, retry: msBClosed.waitingRetryTasks.length, row: msBClosed.timelineRows.find(r => r.rowKey === 'task:r0:t_cancel_retry:a1')?.phase }},
+    msBAfterLate: {{ run: msBAfterLate.runningTasks.length, retry: msBAfterLate.waitingRetryTasks.length, row: msBAfterLate.timelineRows.find(r => r.rowKey === 'task:r0:t_cancel_retry:a1')?.phase }},
+    feedBWait: feedBWait?.phase || null,
+    feedBFinal: feedBFinal || null,
+    msCAfterLate: {{ run: msCAfterLate.runningTasks.length, retry: msCAfterLate.waitingRetryTasks.length, row: msCAfterLate.timelineRows.find(r => r.rowKey === 'task:r0:t_stale_s1:a1')?.phase }},
+    msCRetry: {{ run: msCRetry.runningTasks, retry: msCRetry.waitingRetryTasks.length, rowA2: msCRetry.timelineRows.find(r => r.rowKey === 'task:r0:t_stale_s1:a2')?.phase }},
+    feedCAfterLate: feedCAfterLate?.phase || null,
+    msDSnap: {{ run: msDSnap.runningTasks, active: msDSnap.activeRoles, row: msDSnap.timelineRows.find(r => r.rowKey === 'task:r0:t_done:a1')?.phase }},
+    msDFallback: {{ run: msDFallback.runningTasks, active: msDFallback.activeRoles, row: msDFallback.timelineRows.find(r => r.rowKey === 'task:r0:t_done:a1')?.phase }},
+    feedD: feedD || null,
+  }}));
+  process.exit(0);
+}})();
+"""
+    )
+    assert data["msA"]["run"] == [] and data["msA"]["retry"] == [] and data["msA"]["active"] == []
+    assert data["msA"]["rowA2"] == "completed"
+    assert data["feedAA2"]["phase"] == "completed" and data["feedAA2"]["statusLabel"] == "Hoàn thành"
+
+    assert data["msBWait"] == {"run": 0, "retry": 1, "row": "waiting_retry"}
+    assert data["msBClosed"] == {"run": 0, "retry": 0, "row": "timed_out"}
+    assert data["msBAfterLate"] == {"run": 0, "retry": 0, "row": "timed_out"}
+    assert data["feedBWait"] == "waiting_retry"
+    assert data["feedBFinal"]["phase"] == "timed_out" and data["feedBFinal"]["statusLabel"] == "Hết thời gian"
+
+    assert data["msCAfterLate"] == {"run": 0, "retry": 1, "row": "waiting_retry"}
+    assert len(data["msCRetry"]["run"]) == 1 and data["msCRetry"]["run"][0]["attempt"] == 2
+    assert data["msCRetry"]["retry"] == 0 and data["msCRetry"]["rowA2"] == "running"
+    assert data["feedCAfterLate"] == "waiting_retry"
+
+    assert data["msDSnap"] == {"run": [], "active": [], "row": "completed"}
+    assert data["msDFallback"] == {"run": [], "active": [], "row": "completed"}
+    assert data["feedD"]["phase"] == "completed" and data["feedD"]["statusLabel"] == "Hoàn thành"
+
+
+# ---------------------------------------------------------------------------
+# 19. Same task_id reused across rounds stays independent in both state
+#     maps and timeline rows
+# ---------------------------------------------------------------------------
+def test_19_same_task_id_new_round_runs():
+    svc = ResearchRunService()
+    run_id = "run_reuse_tid_rounds"
+    svc._record_live_progress(run_id, _build_initial_live_progress(run_id, "Reuse task_id across rounds", []))
+
+    for ev in [
+        build_motion_event(run_id=run_id, task_id="doc_fanout_1", role="retrieval", event_type="task_created", status="queued", attempt=0, round_index=0),
+        build_motion_event(run_id=run_id, task_id="doc_fanout_1", role="retrieval", event_type="task_started", status="running", attempt=1, round_index=0),
+        build_motion_event(run_id=run_id, task_id="doc_fanout_1", role="retrieval", event_type="task_completed", status="completed", attempt=1, round_index=0),
+        build_motion_event(run_id=run_id, task_id="doc_fanout_1", role="retrieval", event_type="task_created", status="queued", attempt=0, round_index=1),
+        build_motion_event(run_id=run_id, task_id="doc_fanout_1", role="retrieval", event_type="task_started", status="running", attempt=1, round_index=1),
+        build_motion_event(run_id=run_id, task_id="doc_fanout_1", role="retrieval", event_type="task_timed_out", status="retrying", attempt=1, will_retry=True, round_index=0),
+        build_motion_event(run_id=run_id, task_id="doc_fanout_1", role="retrieval", event_type="task_timed_out", status="timed_out", attempt=1, will_retry=False, round_index=0),
+    ]:
+        svc._on_live_motion_event(run_id, ev)
+
+    lp = svc.get_live_progress(run_id)
+    assert lp is not None
+    assert len(lp["running_tasks"]) == 1
+    assert lp["running_tasks"][0]["task_id"] == "doc_fanout_1"
+    assert lp["running_tasks"][0]["round_index"] == 1
+    assert lp["running_tasks"][0]["attempt"] == 1
+    assert lp["queued_tasks"] == []
+    assert lp["retrying_tasks"] == []
+    assert lp["active_roles"] == ["retrieval"]
+
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + f"""
+const mEvs = {json.dumps(lp["motion_events"])};
+const norm = mod.normalizeMotionEvents({{ id: 'r_round', status: 'processing', motion_events: mEvs }});
+const msFallback = mod.reduceLiveMotionState(norm, null, 'processing');
+
+const theatre = mod.createAgentTheatre({{
+  loadPdfForRun: async () => ({{ pdfDoc: makeFakePdf('doc_a'), docId: 'doc_a', docName: 'Paper A' }}),
+}});
+theatre.setVisible(true);
+(async () => {{
+  theatre.onLiveRunStart({{ id: 'r_round', status: 'processing' }}, {{}});
+  await theatre.onLiveRunUpdate({{ id: 'r_round', status: 'processing', live_progress: {{ status: 'processing', motion_events: mEvs }} }}, {{}});
+  const feed = Object.fromEntries(theatre.getDebugState().liveFeedItems.map(i => [i.rowKey, i]));
+  console.log(JSON.stringify({{
+    running: msFallback.runningTasks,
+    retrying: msFallback.waitingRetryTasks,
+    active: msFallback.activeRoles,
+    rows: Object.fromEntries(msFallback.timelineRows.map(r => [r.rowKey, r.phase])),
+    feedKeys: Object.keys(feed),
+    feedR0: feed['task:r0:doc_fanout_1:a1']?.phase || null,
+    feedR1: feed['task:r1:doc_fanout_1:a1']?.phase || null,
+  }}));
+  process.exit(0);
+}})();
+"""
+    )
+    assert len(data["running"]) == 1
+    assert data["running"][0]["task_id"] == "doc_fanout_1"
+    assert data["running"][0]["round_index"] == 1
+    assert data["running"][0]["attempt"] == 1
+    assert data["retrying"] == []
+    assert data["active"] == ["retrieval"]
+    assert data["rows"]["task:r0:doc_fanout_1:a1"] == "completed"
+    assert data["rows"]["task:r1:doc_fanout_1:a1"] == "running"
+    assert "task:r1:doc_fanout_1:a0" not in data["rows"]
+    assert data["feedR0"] == "completed"
+    assert data["feedR1"] == "running"
+    assert "task:r1:doc_fanout_1:a0" not in data["feedKeys"]
+
+
+# ---------------------------------------------------------------------------
+# 20. Page-only event switches to Paper B page 5 WITHOUT highlighting any
+#     sentence even when evidence exists on Paper B page 5
+# ---------------------------------------------------------------------------
+def test_20_page_only_event_opens_doc_b_page_5_without_highlight():
+    data = _run_node(
+        f"const mod = require({json.dumps(MOTION_JS)});\n"
+        + _LIVE_DOM_SHIM
+        + """
+let theatreHighlightCount = 0;
+let overlayPaintCount = 0;
+const loadCalls = [];
+const meta = { documents: [{ id: 'doc_a', title: 'Paper A' }, { id: 'doc_b', title: 'Paper B' }] };
+const corpusSpans = [
+  { id: 'ev_a1', document_id: 'doc_a', doc_name: 'Paper A', page_no: 1, quote: 'Page one sentence in Paper A.' },
+  { id: 'ev_b5', document_id: 'doc_b', doc_name: 'Paper B', page_no: 5, quote: 'Page five sentence in Paper B.' },
+];
+
+const theatre = mod.createAgentTheatre({
+  loadPdfForRun: async (_run, _meta, preferredDocId) => {
+    const id = preferredDocId || 'doc_a';
+    loadCalls.push(id);
+    return { pdfDoc: makeFakePdf(id, 10), docId: id, docName: id === 'doc_b' ? 'Paper B' : 'Paper A' };
+  },
+  computeExactHighlightRects: () => {
+    theatreHighlightCount += 1;
+    return {
+      ribbons: [{ left: 20, top: 40, width: 140, height: 14 }],
+      figureRect: null,
+      clusterBounds: { left: 20, top: 40, width: 140, height: 14 },
+    };
+  },
+});
+
+const overlay = mod.createPdfAgentOverlay({
+  getPageSlot: () => ({
+    pageDiv: makeEl('div'),
+    wrapper: fakePageWrap,
+    textLayer: makeEl('div'),
+    viewport: { width: 480, height: 640 },
+    rendered: true,
+  }),
+  computeExactHighlightRects: () => {
+    overlayPaintCount += 1;
+    return { ribbons: [{ left: 10, top: 20, width: 100, height: 12 }], figureRect: null, clusterBounds: null };
+  },
+});
+
+(async () => {
+  theatre.setVisible(true);
+  theatre.onLiveRunStart({ id: 'run_loc', status: 'processing', document_ids: ['doc_a', 'doc_b'] }, meta);
+  overlay.onLiveRunStart({ id: 'run_loc', status: 'processing' });
+  await new Promise(r => setTimeout(r, 30));
+  const initialDoc = theatre.getDebugState().mountedDocId;
+
+  // Event A: top-level page: 5 + document_id: 'doc_b' (no evidence_refs, no evidence_ids, no targets)
+  const evTop = {
+    event_id: 'ev_loc_top',
+    sequence: 2,
+    role: 'reader',
+    event_type: 'node_completed',
+    status: 'completed',
+    document_id: 'doc_b',
+    page: 5,
+  };
+  const runA = {
+    id: 'run_loc',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    evidence_spans: corpusSpans,
+    live_progress: {
+      status: 'processing',
+      pages: [5],
+      running_tasks: [],
+      motion_events: [evTop],
+    },
+  };
+  const normA = mod.normalizeMotionEvents(runA, meta);
+  await theatre.onLiveRunUpdate(runA, meta);
+  overlay.onLiveRunUpdate(runA, {});
+  await new Promise(r => setTimeout(r, 25));
+
+  const dbgA = theatre.getDebugState();
+  const sidecarA = mod.pickLiveSidecarTarget(runA, null);
+  const hlAfterA = theatreHighlightCount;
+  const ovAfterA = overlayPaintCount;
+
+  // Event B: target with only document_id and page: 5 (no evidence_id/unit_id/quote/bbox)
+  const evTargetOnly = {
+    event_id: 'ev_loc_tgt',
+    sequence: 3,
+    role: 'reader',
+    event_type: 'task_completed',
+    status: 'completed',
+    task_id: 't_b5',
+    attempt: 1,
+    targets: [{ document_id: 'doc_b', page: 5 }],
+  };
+  const runB = {
+    id: 'run_loc',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    evidence_spans: corpusSpans,
+    live_progress: {
+      status: 'processing',
+      pages: [5],
+      running_tasks: [],
+      motion_events: [evTop, evTargetOnly],
+    },
+  };
+  const normB = mod.normalizeMotionEvents(runB, meta);
+  await theatre.onLiveRunUpdate(runB, meta);
+  overlay.onLiveRunUpdate(runB, {});
+  await new Promise(r => setTimeout(r, 25));
+
+  const dbgB = theatre.getDebugState();
+  const sidecarB = mod.pickLiveSidecarTarget(runB, null);
+  const presForcedFalse = mod.deriveMotionEventPresentation({
+    ...normA[0],
+    has_direct_evidence: false,
+    evidence_refs: [{ document_id: 'doc_b', page: 5 }],
+  });
+
+  // Control case: explicit evidence_id DOES resolve direct evidence
+  const runCtrl = {
+    id: 'run_ctrl',
+    status: 'processing',
+    document_ids: ['doc_a', 'doc_b'],
+    evidence_spans: corpusSpans,
+    live_progress: {
+      status: 'processing',
+      motion_events: [
+        { event_id: 'ev_ctrl', sequence: 1, role: 'reader', event_type: 'task_completed', status: 'completed', task_id: 't_c', attempt: 1, evidence_ids: ['ev_b5'] },
+      ],
+    },
+  };
+  const normCtrl = mod.normalizeMotionEvents(runCtrl, meta);
+
+  console.log(JSON.stringify({
+    initialDoc,
+    loadCalls,
+    normA: normA[0],
+    dbgA: { mountedDocId: dbgA.mountedDocId, currentPage: dbgA.currentPage, renderedPages: dbgA.renderedPages, clusterCount: dbgA.renderedClusters.size },
+    sidecarA,
+    hlAfterA,
+    ovAfterA,
+    normB1: normB[1],
+    dbgB: { mountedDocId: dbgB.mountedDocId, currentPage: dbgB.currentPage, renderedPages: dbgB.renderedPages, clusterCount: dbgB.renderedClusters.size },
+    sidecarB,
+    hlAfterB: theatreHighlightCount,
+    ovAfterB: overlayPaintCount,
+    presHasDirectFalse: presForcedFalse.hasDirectEvidence,
+    ctrlEv: normCtrl[0],
+  }));
+  process.exit(0);
+})();
+"""
+    )
+    assert data["initialDoc"] == "doc_a"
+    assert "doc_b" in data["loadCalls"]
+
+    ev_a = data["normA"]
+    assert ev_a["has_direct_evidence"] is False
+    assert ev_a["evidence_refs"] == []
+    assert ev_a["pages"] == [5]
+    assert ev_a["document_id"] == "doc_b"
+    assert ev_a["location_ref"] == {"document_id": "doc_b", "doc_name": None, "page": 5}
+    assert data["dbgA"]["mountedDocId"] == "doc_b"
+    assert data["dbgA"]["currentPage"] == 5
+    assert 5 in data["dbgA"]["renderedPages"]
+    assert data["dbgA"]["clusterCount"] == 0
+    assert data["hlAfterA"] == 0
+    assert data["ovAfterA"] == 0
+    assert data["sidecarA"] is None
+
+    ev_b = data["normB1"]
+    assert ev_b["has_direct_evidence"] is False
+    assert ev_b["evidence_refs"] == []
+    assert ev_b["pages"] == [5]
+    assert ev_b["document_id"] == "doc_b"
+    assert ev_b["location_ref"] == {"document_id": "doc_b", "doc_name": None, "page": 5}
+    assert data["dbgB"]["mountedDocId"] == "doc_b"
+    assert data["dbgB"]["currentPage"] == 5
+    assert data["dbgB"]["clusterCount"] == 0
+    assert data["hlAfterB"] == 0
+    assert data["ovAfterB"] == 0
+    assert data["sidecarB"] is None
+    assert data["presHasDirectFalse"] is False
+
+    assert data["ctrlEv"]["has_direct_evidence"] is True
+    assert data["ctrlEv"]["evidence_refs"][0]["evidence_id"] == "ev_b5"

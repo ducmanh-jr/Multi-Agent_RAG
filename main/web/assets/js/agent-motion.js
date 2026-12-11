@@ -635,6 +635,106 @@
     "run_cancelled",
   ]);
 
+  const TASK_PHASE_RANK = {
+    queued: 0,
+    running: 1,
+    waiting_retry: 2,
+    completed: 3,
+    timed_out: 3,
+    failed: 3,
+    cancelled: 3,
+    skipped: 3,
+  };
+
+  const TERMINAL_TASK_PHASES = new Set([
+    "completed",
+    "timed_out",
+    "failed",
+    "cancelled",
+    "skipped",
+  ]);
+
+  const NON_LOCATION_LIFECYCLE_TYPES = new Set([
+    "task_created",
+    "task_timed_out",
+    "task_failed",
+    "task_retried",
+    "task_skipped",
+    "task_cancelled",
+    "run_started",
+    "run_completed",
+    "run_failed",
+    "run_cancelled",
+  ]);
+
+  function taskRoundOf(ev) {
+    return Number.isInteger(ev?.round_index) ? ev.round_index : 0;
+  }
+
+  function taskStateKey(ev) {
+    return `${taskRoundOf(ev)}:${String(ev?.task_id || "")}`;
+  }
+
+  function taskRowKey(ev, att) {
+    return `task:r${taskRoundOf(ev)}:${String(ev?.task_id || "")}:a${att}`;
+  }
+
+  function canAdvanceTaskRowPhase(currentPhase, nextPhase) {
+    const curRank = TASK_PHASE_RANK[String(currentPhase || "").toLowerCase()];
+    const nextRank = TASK_PHASE_RANK[String(nextPhase || "").toLowerCase()];
+    if (curRank === undefined || nextRank === undefined) return true;
+    return nextRank > curRank;
+  }
+
+  function resolveTaskTransitionTarget(ev) {
+    if (!ev || typeof ev !== "object") return null;
+    const evType = String(ev.event_type || "").toLowerCase();
+    const rawAttempt = ev.attempt;
+    let evAtt;
+    if (Number.isInteger(rawAttempt)) {
+      evAtt = rawAttempt;
+    } else if (evType === "task_created" || evType === "task_skipped") {
+      evAtt = 0;
+    } else if (evType === "task_retried") {
+      evAtt = 2;
+    } else {
+      evAtt = 1;
+    }
+    const willRetry = Boolean(ev.will_retry);
+    if (evType === "task_created") return { attempt: 0, status: "queued" };
+    if (evType === "task_started") return { attempt: Math.max(1, evAtt), status: "running" };
+    if (evType === "task_retried") return { attempt: Math.max(2, evAtt), status: "running" };
+    if (evType === "task_timed_out") return { attempt: Math.max(1, evAtt), status: willRetry ? "waiting_retry" : "timed_out" };
+    if (evType === "task_failed") return { attempt: Math.max(1, evAtt), status: willRetry ? "waiting_retry" : "failed" };
+    if (evType === "task_completed") return { attempt: Math.max(1, evAtt), status: "completed" };
+    if (evType === "task_skipped") return { attempt: 0, status: "skipped" };
+    if (evType === "task_cancelled") return { attempt: evAtt <= 0 ? 0 : evAtt, status: "cancelled" };
+    return null;
+  }
+
+  function canTransitionTaskState(curState, targetAttempt, targetStatus) {
+    if (!curState) return true;
+    const curStatus = String(curState.status || "").toLowerCase();
+    if (TERMINAL_TASK_PHASES.has(curStatus)) return false;
+    const curAtt = Number.isInteger(curState.attempt) ? curState.attempt : 0;
+    if (targetAttempt < curAtt) return false;
+    if (targetAttempt === curAtt) {
+      return (TASK_PHASE_RANK[targetStatus] ?? -1) > (TASK_PHASE_RANK[curStatus] ?? -1);
+    }
+    return true;
+  }
+
+  function isUsableEvidenceRef(ref) {
+    if (!ref || typeof ref !== "object") return false;
+    const p = parseInt(ref.page ?? ref.page_no, 10);
+    if (!Number.isSafeInteger(p) || p < 1) return false;
+    const hasEvId = Boolean(String(ref.evidence_id || ref.id || "").trim());
+    const hasUnitId = Boolean(String(ref.source_unit_id || ref.unit_id || "").trim());
+    const hasQuote = Boolean(String(ref.quote || ref.text || "").trim());
+    const hasBbox = Array.isArray(ref.bbox) && ref.bbox.length >= 4;
+    return hasEvId || hasUnitId || hasQuote || hasBbox;
+  }
+
   function normalizeMotionEvents(runData, sessionMeta = {}) {
     if (!runData || typeof runData !== "object") return [];
     const runId = runData.id || runData.run_id || null;
@@ -644,14 +744,9 @@
     const evidencePool = extractRealEvidencePool(runData, rawTraces);
     const poolById = new Map();
     const poolByUnitId = new Map();
-    const poolByDocPage = new Map();
-    const distinctDocKeys = new Set();
     for (const item of evidencePool) {
       if (item.evidenceId && !poolById.has(item.evidenceId)) poolById.set(item.evidenceId, item);
       if (item.sourceUnitId && !poolByUnitId.has(item.sourceUnitId)) poolByUnitId.set(item.sourceUnitId, item);
-      if (item.docKey && item.docKey !== "unknown") distinctDocKeys.add(item.docKey);
-      const dpKey = `${item.docKey || "unknown"}:${item.page}`;
-      if (!poolByDocPage.has(dpKey)) poolByDocPage.set(dpKey, item);
     }
 
     const outById = new Map();
@@ -702,9 +797,9 @@
         mergedEv.event_type ||
         (p2p?.isP2P ? "peer_handoff" : (p2p ? "agent_handoff" : (role === "fact_checker" ? "claim_verified" : "node_completed")))
       ).toLowerCase();
-      const isLifecycleType = TASK_LIFECYCLE_TYPES.has(inferredEventType) || RUN_LIFECYCLE_TYPES.has(inferredEventType);
 
       const refs = [];
+      const locationCandidates = [];
       const snapTargets = Array.isArray(mergedEv.evidence_refs) && mergedEv.evidence_refs.length
         ? mergedEv.evidence_refs
         : (Array.isArray(mergedEv.targets) && mergedEv.targets.length
@@ -714,18 +809,29 @@
         if (!t || typeof t !== "object") continue;
         const p = parseInt(t.page ?? t.page_no, 10);
         if (!Number.isSafeInteger(p) || p < 1) continue;
-        refs.push({
-          evidence_id: t.evidence_id || t.id || null,
-          source_unit_id: t.source_unit_id || t.unit_id || null,
-          document_id: t.catalog_id || t.document_id || t.doc_id || null,
-          doc_name: t.doc_name || t.source_name || null,
-          page: p,
-          bbox: t.bbox || null,
-          quote: t.quote || t.text || "",
-          verification_state: t.verification_state || "retrieved",
-          verdict: t.verdict || null,
-          rationale: t.rationale || null,
-        });
+        if (isUsableEvidenceRef(t)) {
+          const eid = String(t.evidence_id || t.id || "").trim() || null;
+          const uid = String(t.source_unit_id || t.unit_id || "").trim() || null;
+          const fromPool = (eid && poolById.get(eid)) || (uid && poolByUnitId.get(uid)) || null;
+          refs.push({
+            evidence_id: eid || fromPool?.evidenceId || null,
+            source_unit_id: uid || fromPool?.sourceUnitId || null,
+            document_id: t.catalog_id || t.document_id || t.doc_id || fromPool?.docId || null,
+            doc_name: t.doc_name || t.source_name || fromPool?.docName || null,
+            page: p,
+            bbox: t.bbox || fromPool?.bbox || null,
+            quote: t.quote || t.text || fromPool?.quote || "",
+            verification_state: t.verification_state || fromPool?.verificationState || "retrieved",
+            verdict: t.verdict || fromPool?.verdict || null,
+            rationale: t.rationale || fromPool?.rationale || null,
+          });
+        } else {
+          locationCandidates.push({
+            document_id: t.catalog_id || t.document_id || t.doc_id || null,
+            doc_name: t.doc_name || t.source_name || null,
+            page: p,
+          });
+        }
       }
       if (refs.length === 0) {
         const idList = [
@@ -773,27 +879,6 @@
           }
         }
       }
-      if (!isLifecycleType && refs.length === 0 && (mergedEv.page_no || mergedEv.page)) {
-        const ep = parseInt(mergedEv.page_no ?? mergedEv.page, 10);
-        const edk = canonicalMotionDocKey(mergedEv);
-        const hit = (Number.isSafeInteger(ep) && ep >= 1)
-          ? (poolByDocPage.get(`${edk || "unknown"}:${ep}`) || (distinctDocKeys.size <= 1 ? poolByDocPage.get(`${Array.from(distinctDocKeys)[0] || "unknown"}:${ep}`) : null))
-          : null;
-        if (hit) {
-          refs.push({
-            evidence_id: hit.evidenceId,
-            source_unit_id: hit.sourceUnitId,
-            document_id: hit.docId,
-            doc_name: hit.docName,
-            page: hit.page,
-            bbox: hit.bbox,
-            quote: hit.quote,
-            verification_state: hit.verificationState,
-            verdict: hit.verdict || null,
-            rationale: hit.rationale || null,
-          });
-        }
-      }
 
       const rawDurMs = Number.isFinite(Number(mergedEv.duration_ms)) && mergedEv.duration_ms !== null
         ? Math.max(0, Math.round(Number(mergedEv.duration_ms)))
@@ -828,9 +913,40 @@
         resolvedAttempt = 0;
       }
 
-      const explicitPages = Array.isArray(mergedEv.pages) && mergedEv.pages.length
+      const topPage = parseInt(mergedEv.page_no ?? mergedEv.page, 10);
+      const rawPages = Array.isArray(mergedEv.pages)
         ? mergedEv.pages.map(p => parseInt(p, 10)).filter(p => Number.isSafeInteger(p) && p >= 1)
-        : refs.map(r => r.page);
+        : [];
+      let locationRef = null;
+      if (!NON_LOCATION_LIFECYCLE_TYPES.has(inferredEventType) && refs.length === 0) {
+        if (Number.isSafeInteger(topPage) && topPage >= 1) {
+          locationRef = {
+            document_id: mergedEv.catalog_id || mergedEv.document_id || mergedEv.doc_id || locationCandidates[0]?.document_id || null,
+            doc_name: mergedEv.doc_name || mergedEv.source_name || locationCandidates[0]?.doc_name || null,
+            page: topPage,
+          };
+        } else if (locationCandidates.length > 0) {
+          locationRef = {
+            document_id: locationCandidates[0].document_id || mergedEv.catalog_id || mergedEv.document_id || mergedEv.doc_id || null,
+            doc_name: locationCandidates[0].doc_name || mergedEv.doc_name || mergedEv.source_name || null,
+            page: locationCandidates[0].page,
+          };
+        } else if (rawPages.length > 0) {
+          locationRef = {
+            document_id: mergedEv.catalog_id || mergedEv.document_id || mergedEv.doc_id || null,
+            doc_name: mergedEv.doc_name || mergedEv.source_name || null,
+            page: rawPages[0],
+          };
+        }
+      }
+
+      const explicitPages = rawPages.length > 0
+        ? rawPages
+        : (refs.length > 0
+            ? refs.map(r => r.page)
+            : (Number.isSafeInteger(topPage) && topPage >= 1
+                ? [topPage]
+                : locationCandidates.map(c => c.page)));
 
       outById.set(eventId, {
         event_id: eventId,
@@ -852,10 +968,11 @@
         next_active_roles: Array.isArray(mergedEv.next_active_roles) ? mergedEv.next_active_roles.slice() : [],
         dispatched_tasks: Array.isArray(mergedEv.dispatched_tasks) ? mergedEv.dispatched_tasks.slice() : [],
         attempt: resolvedAttempt,
-        document_id: refs[0]?.document_id || mergedEv.catalog_id || mergedEv.document_id || mergedEv.doc_id || null,
-        document_name: refs[0]?.doc_name || mergedEv.doc_name || null,
+        document_id: refs[0]?.document_id || locationRef?.document_id || mergedEv.catalog_id || mergedEv.document_id || mergedEv.doc_id || null,
+        document_name: refs[0]?.doc_name || locationRef?.doc_name || mergedEv.doc_name || null,
         pages: explicitPages,
         evidence_refs: refs,
+        location_ref: locationRef,
         has_direct_evidence: refs.length > 0,
         verified_evidence_ids: Array.isArray(mergedEv.verified_evidence_ids) ? mergedEv.verified_evidence_ids.map(String) : [],
         rejected_evidence_ids: Array.isArray(mergedEv.rejected_evidence_ids) ? mergedEv.rejected_evidence_ids.map(String) : [],
@@ -890,11 +1007,11 @@
     const objNote = ev?.detail ? String(ev.detail).trim() : "";
     const isTaskLifecycle = TASK_LIFECYCLE_TYPES.has(evType);
     const isRunLifecycle = RUN_LIFECYCLE_TYPES.has(evType);
-    const hasDirectEvidence = Boolean(ev?.has_direct_evidence || (Array.isArray(ev?.evidence_refs) && ev.evidence_refs.length > 0));
+    const hasDirectEvidence = ev?.has_direct_evidence === true;
 
     if (evType === "task_created") {
       return {
-        rowKey: tid ? `task:${tid}:a0` : `ev:${ev?.event_id}`,
+        rowKey: tid ? taskRowKey(ev, 0) : `ev:${ev?.event_id}`,
         phase: "queued",
         attempt: 0,
         attemptLabel: "",
@@ -909,7 +1026,7 @@
       const safeAtt = Math.max(1, att);
       const attemptLabel = `Lần ${safeAtt}`;
       return {
-        rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+        rowKey: tid ? taskRowKey(ev, safeAtt) : `ev:${ev?.event_id}`,
         phase: "running",
         attempt: safeAtt,
         attemptLabel,
@@ -924,7 +1041,7 @@
       const safeAtt = Math.max(2, att);
       const attemptLabel = `Lần ${safeAtt}`;
       return {
-        rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+        rowKey: tid ? taskRowKey(ev, safeAtt) : `ev:${ev?.event_id}`,
         phase: "running",
         attempt: safeAtt,
         attemptLabel,
@@ -940,7 +1057,7 @@
       const attemptLabel = att >= 1 ? `Lần ${att}` : "";
       if (willRetry) {
         return {
-          rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+          rowKey: tid ? taskRowKey(ev, safeAtt) : `ev:${ev?.event_id}`,
           phase: "waiting_retry",
           attempt: att,
           attemptLabel,
@@ -952,7 +1069,7 @@
         };
       }
       return {
-        rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+        rowKey: tid ? taskRowKey(ev, safeAtt) : `ev:${ev?.event_id}`,
         phase: "timed_out",
         attempt: att,
         attemptLabel,
@@ -968,7 +1085,7 @@
       const attemptLabel = att >= 1 ? `Lần ${att}` : "";
       if (willRetry) {
         return {
-          rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+          rowKey: tid ? taskRowKey(ev, safeAtt) : `ev:${ev?.event_id}`,
           phase: "waiting_retry",
           attempt: att,
           attemptLabel,
@@ -980,7 +1097,7 @@
         };
       }
       return {
-        rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+        rowKey: tid ? taskRowKey(ev, safeAtt) : `ev:${ev?.event_id}`,
         phase: "failed",
         attempt: att,
         attemptLabel,
@@ -995,7 +1112,7 @@
       const safeAtt = Math.max(1, att);
       const attemptLabel = `Lần ${safeAtt}`;
       return {
-        rowKey: tid ? `task:${tid}:a${safeAtt}` : `ev:${ev?.event_id}`,
+        rowKey: tid ? taskRowKey(ev, safeAtt) : `ev:${ev?.event_id}`,
         phase: "completed",
         attempt: safeAtt,
         attemptLabel,
@@ -1008,7 +1125,7 @@
     }
     if (evType === "task_skipped") {
       return {
-        rowKey: tid ? `task:${tid}:a0` : `ev:${ev?.event_id}`,
+        rowKey: tid ? taskRowKey(ev, 0) : `ev:${ev?.event_id}`,
         phase: "skipped",
         attempt: 0,
         attemptLabel: "",
@@ -1022,7 +1139,7 @@
     if (evType === "task_cancelled") {
       if (att <= 0) {
         return {
-          rowKey: tid ? `task:${tid}:a0` : `ev:${ev?.event_id}`,
+          rowKey: tid ? taskRowKey(ev, 0) : `ev:${ev?.event_id}`,
           phase: "cancelled",
           attempt: 0,
           attemptLabel: "",
@@ -1035,7 +1152,7 @@
       }
       const attemptLabel = `Lần ${att}`;
       return {
-        rowKey: tid ? `task:${tid}:a${att}` : `ev:${ev?.event_id}`,
+        rowKey: tid ? taskRowKey(ev, att) : `ev:${ev?.event_id}`,
         phase: "cancelled",
         attempt: att,
         attemptLabel,
@@ -1137,7 +1254,7 @@
     const runningByTask = new Map();
     const queuedByTask = new Map();
     const waitingRetryByTask = new Map();
-    const closedTaskIds = new Set();
+    const taskStates = new Map();
     const completedRolesSet = new Set();
     let latestEvidenceEvent = null;
     let terminalEvent = null;
@@ -1148,33 +1265,51 @@
       const pres = deriveMotionEventPresentation(ev);
       const evType = String(ev.event_type || "").toLowerCase();
       const tid = ev.task_id ? String(ev.task_id) : "";
-      const att = Number.isInteger(ev.attempt) ? ev.attempt : 1;
       const role = normalizeRoleKey(ev.role || ev.node) || "supervisor";
       if (role !== "supervisor") sawNonSupervisor = true;
       if (ev.has_direct_evidence) latestEvidenceEvent = ev;
 
-      if (evType === "task_started" && tid && rowsByKey.has(`task:${tid}:a0`)) {
-        rowsByKey.delete(`task:${tid}:a0`);
+      const roundIdx = taskRoundOf(ev);
+      const tKey = tid ? taskStateKey(ev) : "";
+      const transitionTarget = (tid && pres.isTaskLifecycle) ? resolveTaskTransitionTarget(ev) : null;
+      const prevTaskState = transitionTarget ? taskStates.get(tKey) : null;
+      const transitionAccepted = transitionTarget
+        ? canTransitionTaskState(prevTaskState, transitionTarget.attempt, transitionTarget.status)
+        : true;
+
+      if ((evType === "task_started" || evType === "task_retried") && tid && transitionAccepted) {
+        const queuedKey = taskRowKey(ev, 0);
+        const queuedRow = rowsByKey.get(queuedKey);
+        if (queuedRow && queuedRow.phase === "queued") {
+          rowsByKey.delete(queuedKey);
+        }
       }
 
       const existing = rowsByKey.get(pres.rowKey);
       if (existing) {
-        existing.event_id = ev.event_id;
-        existing.last_sequence = ev.sequence;
-        existing.event_type = evType;
-        existing.status = ev.status;
-        existing.phase = pres.phase;
-        existing.attemptLabel = pres.attemptLabel;
-        existing.statusLabel = pres.statusLabel;
-        existing.detail = pres.detailText;
-        existing.will_retry = Boolean(ev.will_retry);
-        existing.finished_at = ev.finished_at || existing.finished_at;
-        existing.duration_ms = ev.duration_ms ?? existing.duration_ms;
-        existing.duration_sec = ev.duration_sec || existing.duration_sec;
-        existing.error = ev.error || existing.error;
-        if (Array.isArray(ev.pages) && ev.pages.length) existing.pages = ev.pages.slice();
-        if (Array.isArray(ev.evidence_refs) && ev.evidence_refs.length) existing.evidence_refs = ev.evidence_refs.slice();
-      } else {
+        if (!pres.isTaskLifecycle || canAdvanceTaskRowPhase(existing.phase, pres.phase)) {
+          existing.event_id = ev.event_id;
+          existing.last_sequence = ev.sequence;
+          existing.event_type = evType;
+          existing.status = ev.status;
+          existing.phase = pres.phase;
+          existing.attemptLabel = pres.attemptLabel;
+          existing.statusLabel = pres.statusLabel;
+          existing.detail = pres.detailText;
+          existing.will_retry = Boolean(ev.will_retry);
+          existing.finished_at = ev.finished_at || existing.finished_at;
+          existing.duration_ms = ev.duration_ms ?? existing.duration_ms;
+          existing.duration_sec = ev.duration_sec || existing.duration_sec;
+          existing.error = ev.error || existing.error;
+          if (Array.isArray(ev.pages) && ev.pages.length) existing.pages = ev.pages.slice();
+          if (Array.isArray(ev.evidence_refs) && ev.evidence_refs.length) existing.evidence_refs = ev.evidence_refs.slice();
+        }
+      } else if (
+        !pres.isTaskLifecycle ||
+        !tid ||
+        transitionAccepted ||
+        (TERMINAL_TASK_PHASES.has(pres.phase) && pres.attempt >= 1)
+      ) {
         rowsByKey.set(pres.rowKey, {
           rowKey: pres.rowKey,
           event_id: ev.event_id,
@@ -1191,7 +1326,7 @@
           statusLabel: pres.statusLabel,
           detail: pres.detailText,
           will_retry: Boolean(ev.will_retry),
-          round_index: ev.round_index || 0,
+          round_index: roundIdx,
           pages: Array.isArray(ev.pages) ? ev.pages.slice() : [],
           evidence_refs: Array.isArray(ev.evidence_refs) ? ev.evidence_refs.slice() : [],
           started_at: ev.started_at || null,
@@ -1210,68 +1345,49 @@
           runningByTask.clear();
           queuedByTask.clear();
           waitingRetryByTask.clear();
+          taskStates.clear();
           if (evType === "run_completed") {
             completedRolesSet.add("supervisor");
             if (role && role !== "supervisor") completedRolesSet.add(role);
           }
         }
-      } else if (tid && pres.isTaskLifecycle) {
-        if (evType === "task_created") {
-          if (!runningByTask.has(tid)) {
-            queuedByTask.set(tid, { task_id: tid, role, status: "queued", attempt: 0 });
-          }
-        } else if (evType === "task_started" || evType === "task_retried") {
-          queuedByTask.delete(tid);
-          waitingRetryByTask.delete(tid);
-          closedTaskIds.delete(tid);
-          const cur = runningByTask.get(tid);
-          if (!cur || att >= cur.attempt) {
-            runningByTask.set(tid, {
+      } else if (tid && pres.isTaskLifecycle && transitionTarget) {
+        if (transitionAccepted) {
+          const { attempt: tAtt, status: tStatus } = transitionTarget;
+          taskStates.set(tKey, { attempt: tAtt, status: tStatus });
+          queuedByTask.delete(tKey);
+          runningByTask.delete(tKey);
+          waitingRetryByTask.delete(tKey);
+          if (tStatus === "queued") {
+            queuedByTask.set(tKey, {
+              task_id: tid,
+              role,
+              status: "queued",
+              attempt: 0,
+              round_index: roundIdx,
+              document_id: ev.document_id || null,
+            });
+          } else if (tStatus === "running") {
+            runningByTask.set(tKey, {
               task_id: tid,
               role,
               status: "running",
-              attempt: att,
+              attempt: tAtt,
+              round_index: roundIdx,
               event_type: evType,
               document_id: ev.document_id || null,
             });
-          }
-        } else if (evType === "task_timed_out" || evType === "task_failed") {
-          queuedByTask.delete(tid);
-          const cur = runningByTask.get(tid);
-          if (cur && att >= cur.attempt) {
-            runningByTask.delete(tid);
-          }
-          if (!cur || att >= cur.attempt) {
-            if (ev.will_retry) {
-              waitingRetryByTask.set(tid, { task_id: tid, role, status: "waiting_retry", attempt: att });
-            } else {
-              waitingRetryByTask.delete(tid);
-              closedTaskIds.add(tid);
-            }
-          }
-        } else if (evType === "task_completed") {
-          queuedByTask.delete(tid);
-          waitingRetryByTask.delete(tid);
-          const cur = runningByTask.get(tid);
-          if (cur && att >= cur.attempt) {
-            runningByTask.delete(tid);
-            closedTaskIds.add(tid);
-          } else if (!cur) {
-            closedTaskIds.add(tid);
-          }
-          completedRolesSet.add(role);
-        } else if (evType === "task_skipped") {
-          queuedByTask.delete(tid);
-          waitingRetryByTask.delete(tid);
-        } else if (evType === "task_cancelled") {
-          queuedByTask.delete(tid);
-          waitingRetryByTask.delete(tid);
-          const cur = runningByTask.get(tid);
-          if (cur && att >= cur.attempt) {
-            runningByTask.delete(tid);
-            closedTaskIds.add(tid);
-          } else if (!cur) {
-            closedTaskIds.add(tid);
+          } else if (tStatus === "waiting_retry") {
+            waitingRetryByTask.set(tKey, {
+              task_id: tid,
+              role,
+              status: "waiting_retry",
+              attempt: tAtt,
+              round_index: roundIdx,
+              document_id: ev.document_id || null,
+            });
+          } else if (tStatus === "completed") {
+            completedRolesSet.add(role);
           }
         }
       } else if (!pres.isTaskLifecycle && !pres.isRunLifecycle) {
@@ -1297,20 +1413,25 @@
     let waitingRetryTasks = [];
 
     if (!isTerminalRun) {
-      runningTasks = Array.from(runningByTask.values());
-      if (runningTasks.length === 0 && Array.isArray(liveProgress?.running_tasks) && liveProgress.running_tasks.length > 0) {
-        runningTasks = liveProgress.running_tasks
-          .filter(rt => rt && !closedTaskIds.has(String(rt.task_id || "")))
-          .map(rt => ({
-            task_id: String(rt.task_id || ""),
-            role: normalizeRoleKey(rt.role) || "supervisor",
-            status: "running",
-            attempt: Number.isInteger(rt.attempt) ? rt.attempt : 1,
-            document_id: rt.document_id || null,
-          }));
-      }
-      queuedTasks = Array.from(queuedByTask.values());
-      waitingRetryTasks = Array.from(waitingRetryByTask.values());
+      const mapSnapshotTask = (t, status, defaultAttempt) => ({
+        task_id: String(t.task_id || ""),
+        role: normalizeRoleKey(t.role) || "supervisor",
+        status,
+        attempt: Number.isInteger(t.attempt) ? t.attempt : defaultAttempt,
+        round_index: Number.isInteger(t.round_index) ? t.round_index : 0,
+        event_type: t.event_type || null,
+        document_id: t.document_id || null,
+      });
+
+      runningTasks = (liveProgress && Array.isArray(liveProgress.running_tasks))
+        ? liveProgress.running_tasks.filter(Boolean).map(t => mapSnapshotTask(t, "running", 1))
+        : Array.from(runningByTask.values());
+      queuedTasks = (liveProgress && Array.isArray(liveProgress.queued_tasks))
+        ? liveProgress.queued_tasks.filter(Boolean).map(t => mapSnapshotTask(t, "queued", 0))
+        : Array.from(queuedByTask.values());
+      waitingRetryTasks = (liveProgress && Array.isArray(liveProgress.retrying_tasks))
+        ? liveProgress.retrying_tasks.filter(Boolean).map(t => mapSnapshotTask(t, "waiting_retry", 1))
+        : Array.from(waitingRetryByTask.values());
     }
 
     runningTasks.forEach(rt => {
@@ -5535,6 +5656,7 @@
       livePdfDocForRunId: null,
       livePdfPromise: null,
       liveAppliedSteps: new Set(),
+      liveTaskStates: new Map(),
       liveLastStep: -1,
       livePatrolTimer: null,
       livePatrolPhase: 0,
@@ -6259,6 +6381,72 @@
       return true;
     }
 
+    async function ensureTheatreDocMounted(targetDocRef, { gen = state.choreoGen } = {}) {
+      if (!targetDocRef) return true;
+      if (state.mountedDocId && targetDocMatchesMounted(targetDocRef, state.mountedDocId, state.mountedDocName)) {
+        return true;
+      }
+      if (typeof loadPdfForRun !== "function" || !state.selectedRun) {
+        return false;
+      }
+      const targetRunId = state.selectedRun?.id || state.liveRunId || null;
+      const switchGen = ++state.pdfSwitchGen;
+      const nextRenderGen = ++state.renderGenerationId;
+      const switchCtx = { runId: targetRunId, documentId: targetDocRef, generationId: nextRenderGen, choreoGen: gen };
+      try {
+        const switched = await loadPdfForRun(state.selectedRun, state.sessionMeta, targetDocRef);
+        if (
+          gen !== state.choreoGen ||
+          switchGen !== state.pdfSwitchGen ||
+          nextRenderGen !== state.renderGenerationId ||
+          (targetRunId && (state.selectedRun?.id || state.liveRunId) !== targetRunId)
+        ) {
+          return false;
+        }
+        if (switched && switched.pdfDoc) {
+          const switchedMatches = targetDocMatchesMounted(targetDocRef, switched.docId, switched.docName);
+          if (!switchedMatches) return false;
+          if (switched.docId !== state.mountedDocId || switched.pdfDoc !== state.pdfDoc) {
+            await mountTheatrePdf(switched.pdfDoc, switched.docName || targetDocRef, { docId: switched.docId || targetDocRef });
+            if (!isRenderContextValid(switchCtx)) return false;
+          }
+          return true;
+        }
+        return false;
+      } catch (_) {
+        return false;
+      }
+    }
+
+    async function openLocationWithoutHighlight({ docId = null, page = null, roleKey = "reader", actionText = "", autoScroll = true } = {}) {
+      const parsedPage = parseInt(page, 10);
+      if (!Number.isSafeInteger(parsedPage) || parsedPage < 1) return false;
+      const gen = state.choreoGen;
+      const targetDocRef = String(docId || "").trim();
+      if (targetDocRef) {
+        const switched = await ensureTheatreDocMounted(targetDocRef, { gen });
+        if (!switched) return false;
+      }
+      if (!state.pdfDoc) return false;
+      const renderCtx = createRenderContext(targetDocRef || state.mountedDocId);
+      const p = Math.min(state.pdfDoc.numPages, Math.max(1, parsedPage));
+      updatePageIndicator(p);
+      const slot = await ensureTheatrePageRendered(p, state.pdfJobId);
+      if (!slot || !isRenderContextValid(renderCtx)) return false;
+      const vpW = slot.viewport?.width || 480;
+      const vpH = slot.viewport?.height || 660;
+      if (autoScroll && shouldCameraFollow(roleKey, true)) {
+        scrollPdfToTarget(p, vpH * 0.18, 520);
+      }
+      const safeRole = THEATRE_CURSORS[roleKey] ? roleKey : "reader";
+      moveTheatreCursor(safeRole, p, vpW * 0.34, vpH * 0.24, {
+        actionText: actionText || `${THEATRE_CURSORS[safeRole]?.short || safeRole} • Trang ${p}`,
+        durationMs: 420,
+        roleMode: "sweeping",
+      });
+      return true;
+    }
+
     async function extractAndSweepTarget({
       agentKey = "retrieval",
       coAgentKey = null, // Optional concurrent 2nd agent sweeping lower half of same matched table/passage!
@@ -6279,41 +6467,12 @@
       if (!state.pdfDoc || !target) return null;
       const gen = state.choreoGen;
       const targetDocRef = String(target.docId || target.catalog_id || target.document_id || "").trim();
-      const targetRunId = state.selectedRun?.id || state.liveRunId || null;
       if (targetDocRef && state.mountedDocId && !targetDocMatchesMounted(targetDocRef, state.mountedDocId, state.mountedDocName)) {
         // Multi-document Theatre accuracy guard (Điểm 3): ALWAYS bind a fresh renderContext
         // (`runId + documentId + generationId`) before switching PDF so a late response from PDF A
         // can NEVER overwrite or paint onto PDF B!
-        if (typeof loadPdfForRun === "function" && state.selectedRun) {
-          const switchGen = ++state.pdfSwitchGen;
-          const nextRenderGen = ++state.renderGenerationId;
-          const switchCtx = { runId: targetRunId, documentId: targetDocRef, generationId: nextRenderGen, choreoGen: gen };
-          try {
-            const switched = await loadPdfForRun(state.selectedRun, state.sessionMeta, targetDocRef);
-            if (
-              gen !== state.choreoGen ||
-              switchGen !== state.pdfSwitchGen ||
-              nextRenderGen !== state.renderGenerationId ||
-              (targetRunId && (state.selectedRun?.id || state.liveRunId) !== targetRunId)
-            ) {
-              return null;
-            }
-            if (switched && switched.pdfDoc) {
-              const switchedMatches = targetDocMatchesMounted(targetDocRef, switched.docId, switched.docName);
-              if (!switchedMatches) return null;
-              if (switched.docId !== state.mountedDocId || switched.pdfDoc !== state.pdfDoc) {
-                await mountTheatrePdf(switched.pdfDoc, switched.docName || targetDocRef, { docId: switched.docId || targetDocRef });
-                if (!isRenderContextValid(switchCtx)) return null;
-              }
-            } else {
-              return null;
-            }
-          } catch (_) {
-            return null;
-          }
-        } else {
-          return null;
-        }
+        const switched = await ensureTheatreDocMounted(targetDocRef, { gen });
+        if (!switched) return null;
       }
       const renderCtx = createRenderContext(targetDocRef || state.mountedDocId);
       const p = Math.min(state.pdfDoc.numPages, Math.max(1, parseInt(target.page, 10) || 1));
@@ -7642,6 +7801,7 @@
       state.pendingLiveRun = runStub;
       state.liveLastStep = -1;
       state.liveAppliedSteps.clear();
+      state.liveTaskStates.clear();
       state.ingestedEventsById.clear();
       state.ingestedClaimVerifications = [];
       state.livePdfDocForRunId = null;
@@ -7722,9 +7882,24 @@
       const pages = Array.isArray(ev.pages) && ev.pages.length ? ev.pages : rawTargets.map(t => t.page);
       const stats = ev.stats || lp?.stats || null;
 
-      if (ev.event_type === "task_started" && ev.task_id) {
-        const queuedKey = `task:${ev.task_id}:a0`;
-        state.liveFeedItems = state.liveFeedItems.filter(it => it.rowKey !== queuedKey);
+      let transitionAccepted = true;
+      if (ev.task_id && pres.isTaskLifecycle) {
+        const tKey = taskStateKey(ev);
+        const transitionTarget = resolveTaskTransitionTarget(ev);
+        const prevTaskState = transitionTarget ? state.liveTaskStates.get(tKey) : null;
+        transitionAccepted = transitionTarget
+          ? canTransitionTaskState(prevTaskState, transitionTarget.attempt, transitionTarget.status)
+          : true;
+        if (transitionTarget && transitionAccepted) {
+          state.liveTaskStates.set(tKey, { attempt: transitionTarget.attempt, status: transitionTarget.status });
+        }
+      } else if (RUN_LIFECYCLE_TYPES.has(ev.event_type) && ev.event_type !== "run_started") {
+        state.liveTaskStates.clear();
+      }
+
+      if ((ev.event_type === "task_started" || ev.event_type === "task_retried") && ev.task_id && transitionAccepted) {
+        const queuedKey = taskRowKey(ev, 0);
+        state.liveFeedItems = state.liveFeedItems.filter(it => !(it.rowKey === queuedKey && it.phase === "queued"));
       }
 
       const feedEntry = {
@@ -7745,11 +7920,25 @@
         detail: pres.detailText,
         willRetry: Boolean(ev.will_retry),
       };
+      let feedUpdated = false;
       const existingIdx = state.liveFeedItems.findIndex(it => it.rowKey === pres.rowKey);
       if (existingIdx >= 0) {
-        state.liveFeedItems[existingIdx] = feedEntry;
-      } else {
+        if (!pres.isTaskLifecycle || canAdvanceTaskRowPhase(state.liveFeedItems[existingIdx].phase, pres.phase)) {
+          state.liveFeedItems[existingIdx] = feedEntry;
+          feedUpdated = true;
+        }
+      } else if (
+        !pres.isTaskLifecycle ||
+        !ev.task_id ||
+        transitionAccepted ||
+        (TERMINAL_TASK_PHASES.has(pres.phase) && pres.attempt >= 1)
+      ) {
         state.liveFeedItems.push(feedEntry);
+        feedUpdated = true;
+      }
+
+      if (pres.isTaskLifecycle && ev.task_id && !transitionAccepted && !feedUpdated) {
+        return;
       }
 
       const ms = state.liveMotionState;
@@ -7775,6 +7964,7 @@
       }
 
       if (!state.pdfDoc || !state.isVisible) return;
+      if (pres.isTaskLifecycle && ev.task_id && !transitionAccepted) return;
 
       const fcShouldUpdate = ev.role === "fact_checker" && (
         (!pres.isTaskLifecycle && !pres.isRunLifecycle) ||
@@ -7880,6 +8070,14 @@
             clusterKey: `live_${ev.step || ev.sequence}_${ag}_${t.docId || "doc"}_p${t.page}`,
           });
         }));
+      } else if (!pres.isRunLifecycle && !pres.hasDirectEvidence && ev.location_ref && ev.location_ref.page && ev.role !== "supervisor") {
+        await openLocationWithoutHighlight({
+          docId: ev.location_ref.document_id || ev.document_id || null,
+          page: ev.location_ref.page,
+          roleKey: safeRole,
+          actionText: `${THEATRE_CURSORS[safeRole]?.short || safeRole} • Trang ${ev.location_ref.page}${roundTag}`,
+          autoScroll: true,
+        });
       }
 
       const nextPage = pages[0] || rawTargets[0]?.page || null;
@@ -8012,6 +8210,7 @@
         if (state.liveRunId !== runData.id) {
           state.ingestedEventsById.clear();
           state.liveAppliedSteps.clear();
+          state.liveTaskStates.clear();
           state.liveFeedItems = [];
           state.liveRunId = runData.id;
         }
@@ -8071,6 +8270,7 @@
         if (state.liveRunId !== runData.id) {
           state.ingestedEventsById.clear();
           state.liveAppliedSteps.clear();
+          state.liveTaskStates.clear();
           state.liveFeedItems = [];
           state.liveRunId = runData.id;
         }
@@ -8225,6 +8425,7 @@
       state.livePdfDocForRunId = null;
       state.livePdfPromise = null;
       state.liveAppliedSteps.clear();
+      state.liveTaskStates.clear();
       state.ingestedEventsById.clear();
       state.ingestedClaimVerifications = [];
       state.renderGenerationId += 1;
@@ -8423,6 +8624,8 @@
         isVisible: state.isVisible,
         isLiveStreaming: state.isLiveStreaming,
         mountedDocId: state.mountedDocId,
+        currentPage: state.currentPage,
+        renderedPages: Array.from(state.pageSlots.values()).filter(s => s.rendered).map(s => s.pageNo),
         renderGenerationId: state.renderGenerationId,
         ingestedEventCount: state.ingestedEventsById.size,
         ingestedEvents: Array.from(state.ingestedEventsById.values()).sort(
