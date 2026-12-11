@@ -202,9 +202,13 @@ document.addEventListener("DOMContentLoaded", () => {
         computeExactHighlightRects: computeExactHighlightRectsForTheatre,
         getPageSlot: (p) => pdfPageSlots.get(p),
         getPdfScale: () => currentPdfScale,
+        getMountedDocId: () => currentPdfDocId,
+        getMountedDocName: () => currentPdfDocName,
+        getRenderJobId: () => pdfRenderJobCounter,
         ensurePageRendered: (p) => ensurePdfPageRendered(p, pdfRenderJobCounter),
       })
     : null;
+  let activeLiveSidecarSync = null;
 
   const agentMotionStudio = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.createAgentMotionStudio === "function")
     ? window.ResearchDeskMotion.createAgentMotionStudio({
@@ -828,6 +832,10 @@ document.addEventListener("DOMContentLoaded", () => {
     if (activePollInterval) {
       clearInterval(activePollInterval);
       activePollInterval = null;
+    }
+    if (activeLiveSidecarSync) {
+      activeLiveSidecarSync.reset(null);
+      activeLiveSidecarSync = null;
     }
   }
 
@@ -2291,10 +2299,46 @@ document.addEventListener("DOMContentLoaded", () => {
     let polls = 0;
     let consecutiveErrors = 0;
     let terminalGracePolls = 0;
-    let lastSidecarCursor = null;
     let isStopped = false;
-
+    const initMotionApi = window.ResearchDeskMotion || {};
+    const sidecarSync = (pdfAgentOverlay && typeof initMotionApi.createLiveSidecarSyncController === "function")
+      ? initMotionApi.createLiveSidecarSyncController({
+          resolveDocument: (ref) => resolveTargetDocument(ref),
+          getMountedDocId: () => currentPdfDocId,
+          getRenderJobId: () => pdfRenderJobCounter,
+          isPageReady: (docId, pageNo) => {
+            if (!docId || !currentPdfDocId || String(currentPdfDocId).toLowerCase() !== String(docId).toLowerCase()) {
+              return false;
+            }
+            const p = Math.max(1, parseInt(pageNo, 10) || 1);
+            const slot = pdfPageSlots.get(p);
+            return Boolean(slot && slot.rendered && slot.wrapper && slot.wrapper.isConnected);
+          },
+          openDocument: async (docId, pageNo) => {
+            const desiredUrl = `/api/documents/${encodeURIComponent(docId)}/file`;
+            window._rdLiveSwitchingUrl = desiredUrl;
+            try {
+              return await viewDocumentInSidecar(docId, {
+                preserveTab: false,
+                openIfCollapsed: true,
+                pageNo: pageNo || 1,
+                isLiveSync: true,
+              });
+            } finally {
+              if (window._rdLiveSwitchingUrl === desiredUrl) window._rdLiveSwitchingUrl = null;
+            }
+          },
+          onOverlayUpdate: (runObj, opts) => {
+            pdfAgentOverlay.onLiveRunUpdate(runObj, {
+              ensurePageRendered: (p) => ensurePdfPageRendered(p, pdfRenderJobCounter),
+              ...opts,
+            });
+          },
+        })
+      : null;
     clearActivePolling();
+    if (sidecarSync) sidecarSync.reset(runId);
+    activeLiveSidecarSync = sidecarSync;
     setButtonState("running");
 
     async function pollStep() {
@@ -2341,40 +2385,14 @@ document.addEventListener("DOMContentLoaded", () => {
           agentTheatre.onLiveRunUpdate(data, pollMeta, liveOpts);
         }
         if (pdfAgentOverlay) {
-          // Ensure Auto-Scout or Multi-Document live targets automatically open/switch the right sidecar PDF
-          // ONLY when a new event carries direct evidence targets (never yank PDF on retry/timeout events).
-          if (!pollDecision.shouldStopPolling) {
-            const lp = data.live_progress;
-            const picked = typeof motionApi.pickLiveSidecarTarget === "function"
-              ? motionApi.pickLiveSidecarTarget(data, lastSidecarCursor)
-              : null;
-            if (picked?.eventId) {
-              lastSidecarCursor = { eventId: picked.eventId, sequence: picked.sequence };
-            }
-            const desiredDocRef = picked?.docRef || (!currentPdfUrl ? (lp?.documents?.[0]?.id || null) : null);
-            if (desiredDocRef) {
-              const resolvedLiveDoc = resolveTargetDocument(desiredDocRef);
-              if (resolvedLiveDoc && resolvedLiveDoc.id) {
-                const desiredUrl = `/api/documents/${encodeURIComponent(resolvedLiveDoc.id)}/file`;
-                if (currentPdfUrl !== desiredUrl && !window._rdLiveSwitchingUrl) {
-                  window._rdLiveSwitchingUrl = desiredUrl;
-                  try {
-                    await viewDocumentInSidecar(resolvedLiveDoc.id, {
-                      preserveTab: false,
-                      openIfCollapsed: true,
-                      pageNo: picked?.page || 1,
-                    });
-                  } catch (_) {} finally {
-                    if (window._rdLiveSwitchingUrl === desiredUrl) window._rdLiveSwitchingUrl = null;
-                  }
-                }
-              }
-            }
+          if (sidecarSync) {
+            await sidecarSync.sync(data, liveOpts);
+          } else {
+            pdfAgentOverlay.onLiveRunUpdate(data, {
+              ensurePageRendered: (p) => ensurePdfPageRendered(p, pdfRenderJobCounter),
+              ...liveOpts,
+            });
           }
-          pdfAgentOverlay.onLiveRunUpdate(data, {
-            ensurePageRendered: (p) => ensurePdfPageRendered(p, pdfRenderJobCounter),
-            ...liveOpts,
-          });
         }
 
         if (pollDecision.awaitingFinalMotion) {
@@ -3703,7 +3721,19 @@ document.addEventListener("DOMContentLoaded", () => {
   // ==================== PDF.JS CONTINUOUS MULTI-PAGE VIEWER & EXACT CITATION HIGHLIGHT OVERLAY ====================
   let currentPdfDoc = null;
   let currentPdfUrl = null;
+  let currentPdfDocId = null;
+  let currentPdfDocName = null;
   let renderedPdfUrl = null;
+
+  function extractDocIdFromPdfUrl(docFileUrl) {
+    const m = String(docFileUrl || "").match(/\/api\/documents\/([^/?#]+)\/file/i);
+    if (!m) return null;
+    try {
+      return decodeURIComponent(m[1]);
+    } catch (_) {
+      return m[1];
+    }
+  }
   let renderedPdfScale = null;
   let currentPdfPage = 1;
   let highlightedPdfPage = null;
@@ -3815,6 +3845,8 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     pdfPageSlots.clear();
     currentPdfUrl = null;
+    currentPdfDocId = null;
+    currentPdfDocName = null;
     currentPdfDoc = null;
     renderedPdfUrl = null;
     renderedPdfScale = null;
@@ -4002,7 +4034,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return slot.renderPromise;
   }
 
-  function mountPdfPagesStack(pdfDoc, docFileUrl, baseViewport, scale, myJobId) {
+  function mountPdfPagesStack(pdfDoc, docFileUrl, baseViewport, scale, myJobId, docId = null) {
     const pdfjsContainer = document.getElementById("pdfjsContainer");
     const pagesStack = document.getElementById("pdfPagesStack");
     const page1Wrapper = document.getElementById("pdfPageWrapper");
@@ -4010,6 +4042,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const page1Highlight = document.getElementById("pdfHighlightLayer");
     const page1Text = document.getElementById("pdfTextLayer");
     if (!pdfjsContainer || !pagesStack || !page1Wrapper || !page1Canvas || !page1Highlight || !page1Text) return false;
+
+    const resolvedDocId = docId || extractDocIdFromPdfUrl(docFileUrl) || "";
+    pagesStack.dataset.docId = resolvedDocId;
 
     cancelAllPdfPageRenders();
     pdfPageSlots.clear();
@@ -4026,6 +4061,7 @@ document.addEventListener("DOMContentLoaded", () => {
     // Reset Page 1 slot
     page1Wrapper.className = "pdf-page-wrapper";
     page1Wrapper.dataset.page = "1";
+    page1Wrapper.dataset.docId = resolvedDocId;
     page1Wrapper.style.width = initW;
     page1Wrapper.style.height = initH;
     page1Wrapper.style.setProperty("--scale-factor", scaleStr);
@@ -4052,6 +4088,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
     pdfPageSlots.set(1, {
       pageNo: 1,
+      page: 1,
+      docId: resolvedDocId || null,
       wrapper: page1Wrapper,
       canvas: page1Canvas,
       highlightLayer: page1Highlight,
@@ -4070,6 +4108,7 @@ document.addEventListener("DOMContentLoaded", () => {
       const wrapper = document.createElement("div");
       wrapper.className = "pdf-page-wrapper";
       wrapper.dataset.page = String(p);
+      wrapper.dataset.docId = resolvedDocId;
       wrapper.style.width = initW;
       wrapper.style.height = initH;
       wrapper.style.setProperty("--scale-factor", scaleStr);
@@ -4099,6 +4138,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
       pdfPageSlots.set(p, {
         pageNo: p,
+        page: p,
+        docId: resolvedDocId || null,
         wrapper,
         canvas,
         highlightLayer,
@@ -4412,6 +4453,9 @@ document.addEventListener("DOMContentLoaded", () => {
         const loadedDoc = await getOrLoadPdfDocument(docFileUrl);
         if (myJobId !== pdfRenderJobCounter) return true;
         currentPdfUrl = docFileUrl;
+        currentPdfDocId = extractDocIdFromPdfUrl(docFileUrl);
+        const matchedDocMeta = currentPdfDocId ? resolveTargetDocument(currentPdfDocId) : null;
+        currentPdfDocName = (matchedDocMeta && (matchedDocMeta.title || matchedDocMeta.name)) || currentPdfDocId || null;
         currentPdfDoc = loadedDoc;
         pdfDocToUse = loadedDoc;
       }
@@ -4441,7 +4485,7 @@ document.addEventListener("DOMContentLoaded", () => {
           myJobId = ++pdfRenderJobCounter;
         }
         const baseViewport = page1.getViewport({ scale: currentPdfScale });
-        mountPdfPagesStack(pdfDocToUse, docFileUrl, baseViewport, currentPdfScale, myJobId);
+        mountPdfPagesStack(pdfDocToUse, docFileUrl, baseViewport, currentPdfScale, myJobId, currentPdfDocId);
       }
 
       // Clear any previous page's citation highlights cleanly before updating highlight state
@@ -4543,6 +4587,11 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       console.warn("Failed to render page with PDF.js:", err);
       isPdfjsRendering = false;
+      if (!currentPdfDoc) {
+        currentPdfUrl = null;
+        currentPdfDocId = null;
+        currentPdfDocName = null;
+      }
       if (pdfjsContainer) pdfjsContainer.style.display = "none";
       if (pdfjsToolbar) pdfjsToolbar.style.display = "none";
       if (pdfWrapper) pdfWrapper.style.display = "block";
@@ -6759,6 +6808,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (!targetDoc) return;
 
     pendingSidecarPdfTarget = null;
+    if (activeLiveSidecarSync) {
+      activeLiveSidecarSync.notifyUserDocSwitch(targetDoc.id);
+    }
     state.selectedDocId = targetDoc.id;
     openSidecar();
     switchSidecarTab("pdfViewerTab");
@@ -6829,11 +6881,15 @@ document.addEventListener("DOMContentLoaded", () => {
   async function viewDocumentInSidecar(docId, options = {}) {
     const preserveTab = Boolean(options && options.preserveTab);
     const openIfCollapsed = options?.openIfCollapsed !== false;
+    const isLiveSync = Boolean(options && options.isLiveSync);
     const requestedPage = Math.max(1, parseInt(options?.pageNo, 10) || 1);
 
     let doc = resolveTargetDocument(docId);
     if (!doc) {
       doc = { id: docId, name: docId };
+    }
+    if (!isLiveSync && activeLiveSidecarSync) {
+      activeLiveSidecarSync.notifyUserDocSwitch(doc.id);
     }
     state.selectedDocId = doc.id;
 
@@ -6901,7 +6957,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       pendingSidecarPdfTarget = { docId: doc.id, pageNo: requestedPage };
       preloadPdfDocument(docFileUrl);
-      return;
+      return { ok: false, deferred: true, docId: doc.id, pageNo: requestedPage };
     }
 
     pendingSidecarPdfTarget = null;
@@ -6921,7 +6977,16 @@ document.addEventListener("DOMContentLoaded", () => {
       if (pdfWrapper) pdfWrapper.style.display = "none";
       if (pdfjsContainer) pdfjsContainer.style.display = "block";
       if (pdfjsToolbar) pdfjsToolbar.style.display = "flex";
-      return;
+      const readySlot = pdfPageSlots.get(requestedPage);
+      if (readySlot && !readySlot.rendered) {
+        await ensurePdfPageRendered(requestedPage, pdfRenderJobCounter);
+      }
+      const verifiedSame = Boolean(
+        currentPdfUrl === docFileUrl &&
+        currentPdfDocId === doc.id &&
+        pdfPageSlots.get(requestedPage)?.rendered
+      );
+      return { ok: verifiedSame, docId: currentPdfDocId, pageNo: currentPdfPage, renderJobId: pdfRenderJobCounter };
     }
 
     if (hasPdf) {
@@ -6930,7 +6995,20 @@ document.addEventListener("DOMContentLoaded", () => {
       if (renderedPdfjs) {
         if (pdfWrapper) pdfWrapper.style.display = "none";
         if (pdfFrame && pdfFrame.src !== "about:blank") pdfFrame.src = "about:blank";
-        return;
+        const clampedPage = currentPdfDoc ? Math.min(Math.max(1, requestedPage), currentPdfDoc.numPages) : requestedPage;
+        const verifiedMounted = Boolean(
+          currentPdfUrl === docFileUrl &&
+          currentPdfDocId === doc.id &&
+          currentPdfDoc &&
+          pdfPageSlots.get(clampedPage)?.rendered
+        );
+        return {
+          ok: verifiedMounted,
+          preempted: !verifiedMounted && currentPdfUrl !== docFileUrl,
+          docId: currentPdfDocId,
+          pageNo: currentPdfPage,
+          renderJobId: pdfRenderJobCounter,
+        };
       }
 
       // Fallback to native Chromium iframe ONLY if PDF.js is unavailable
@@ -6940,6 +7018,7 @@ document.addEventListener("DOMContentLoaded", () => {
       if (pdfFrame) {
         pdfFrame.src = `${docFileUrl}#page=${requestedPage}`;
       }
+      return { ok: false, fallbackIframe: true, docId: doc.id, pageNo: requestedPage };
     } else {
       if (pdfjsContainer) pdfjsContainer.style.display = "none";
       if (pdfjsToolbar) pdfjsToolbar.style.display = "none";

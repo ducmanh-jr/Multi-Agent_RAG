@@ -1639,6 +1639,47 @@
     };
   }
 
+  function isRunningHeaderText(quote) {
+    const s = String(quote || "").trim();
+    if (!s) return false;
+    return /^(?:TẠ\s*P\s*CHÍ|TẠP\s+CHÍ|TCNCYH|JOURNAL\s+OF|ISSN|DOI:|Vol\.|Tập\s+\d|Published\s+as\s+a\s+conference\s+paper|Preprint\.?\s+Under\s+review|arXiv:\d|Proceedings\s+of\s+the\s+|IEEE\s+TRANSACTIONS\s+ON|©\s*\d{4}|Copyright\s+©)/i.test(s);
+  }
+
+  // Single canonical primary evidence target selector shared by Sidecar, Overlay, and Theatre!
+  // Filters running headers (e.g. arXiv/Journal lines) before choosing the primary (document_id, page, ref).
+  function selectPrimaryEvidenceTarget(ev) {
+    if (!ev || typeof ev !== "object") return null;
+    const rawRefs = Array.isArray(ev.evidence_refs)
+      ? ev.evidence_refs.filter(r => r && typeof r === "object")
+      : [];
+    if (rawRefs.length === 0) return null;
+    const nonHeader = rawRefs.filter(r => !isRunningHeaderText(r.quote || r.text));
+    const pool = nonHeader.length > 0 ? nonHeader : rawRefs;
+    const withDoc = pool.find(r => Boolean(
+      r.catalog_id || r.document_id || r.docId || r.doc_id || r.doc_name || r.docName || r.document_name
+    ));
+    const pickedRef = withDoc || pool[0];
+    if (!pickedRef) return null;
+    const page = parseInt(pickedRef.page ?? pickedRef.page_no ?? pickedRef.page_number, 10);
+    if (!Number.isSafeInteger(page) || page < 1) return null;
+    const refOwnDocId = pickedRef.catalog_id || pickedRef.document_id || pickedRef.docId || pickedRef.doc_id || null;
+    const refOwnDocName = pickedRef.doc_name || pickedRef.docName || pickedRef.document_name || null;
+    const rawDocId = refOwnDocId || (!refOwnDocName ? (ev.document_id || null) : null);
+    const rawDocName = refOwnDocName || (!refOwnDocId ? (ev.document_name || null) : null);
+    const documentId = rawDocId ? String(rawDocId).trim() : null;
+    const docName = rawDocName ? String(rawDocName).trim() : null;
+    const docRef = documentId || docName || null;
+    const orderedRefs = [pickedRef, ...pool.filter(r => r !== pickedRef)];
+    return {
+      target: pickedRef,
+      documentId,
+      docName,
+      docRef,
+      page,
+      orderedRefs,
+    };
+  }
+
   function pickLiveSidecarTarget(runData, lastAppliedCursor = null) {
     if (!runData || typeof runData !== "object") return null;
     const events = normalizeMotionEvents(runData);
@@ -1662,7 +1703,7 @@
         startIdx = hitIdx + 1;
       } else if (lastSeq !== null) {
         startIdx = events.findIndex(e => Number(e.sequence || 0) > lastSeq);
-        if (startIdx < 0) return null;
+        if (startIdx < 0) startIdx = events.length;
       }
     }
 
@@ -1674,15 +1715,17 @@
       if (!ev.has_direct_evidence || !Array.isArray(ev.evidence_refs) || ev.evidence_refs.length === 0) {
         continue;
       }
-      const target = ev.evidence_refs.find(r => r && (r.document_id || r.doc_name)) || ev.evidence_refs[0];
-      const docRef = target?.document_id || target?.doc_name || ev.document_id || null;
-      if (!docRef) continue;
+      const sel = selectPrimaryEvidenceTarget(ev);
+      if (!sel || !sel.docRef) continue;
       return {
         eventId: ev.event_id,
         sequence: ev.sequence,
-        target,
-        docRef,
-        page: target?.page || 1,
+        target: sel.target,
+        documentId: sel.documentId,
+        docName: sel.docName,
+        docRef: sel.docRef,
+        page: sel.page,
+        orderedRefs: sel.orderedRefs,
       };
     }
 
@@ -1702,21 +1745,237 @@
         (lastId && pId === lastId) ||
         (lastSeq !== null && pSeq <= lastSeq)
       );
-      if (!alreadyApplied) {
-        const target = preservedEv.evidence_refs.find(r => r && (r.document_id || r.doc_name)) || preservedEv.evidence_refs[0];
-        const docRef = target?.document_id || target?.doc_name || preservedEv.document_id || null;
-        if (docRef) {
+      const supersededByNewerLocation = events.some((e) => {
+        if (!e || Number(e.sequence || 0) <= pSeq) return false;
+        if (acceptedIds && !acceptedIds.has(String(e.event_id))) return false;
+        return Boolean(e.location_ref && e.location_ref.page && !RUN_LIFECYCLE_TYPES.has(e.event_type) && e.role !== "supervisor");
+      });
+      if (!alreadyApplied && !supersededByNewerLocation) {
+        const sel = selectPrimaryEvidenceTarget(preservedEv);
+        if (sel && sel.docRef) {
           return {
             eventId: preservedEv.event_id,
             sequence: preservedEv.sequence,
-            target,
-            docRef,
-            page: target?.page || 1,
+            target: sel.target,
+            documentId: sel.documentId,
+            docName: sel.docName,
+            docRef: sel.docRef,
+            page: sel.page,
+            orderedRefs: sel.orderedRefs,
           };
         }
       }
     }
     return null;
+  }
+
+  /* ==================== UNIFIED LIVE SIDECAR SYNC CONTROLLER (COMMIT-ON-READY, RETRY, PREEMPT) ==================== */
+  function createLiveSidecarSyncController(deps = {}) {
+    const resolveDocument = typeof deps.resolveDocument === "function" ? deps.resolveDocument : (ref => (ref ? { id: String(ref) } : null));
+    const getMountedDocId = typeof deps.getMountedDocId === "function" ? deps.getMountedDocId : (() => null);
+    const getRenderJobId = typeof deps.getRenderJobId === "function" ? deps.getRenderJobId : (() => null);
+    const isPageReady = typeof deps.isPageReady === "function" ? deps.isPageReady : (() => true);
+    const openDocument = typeof deps.openDocument === "function" ? deps.openDocument : (async () => ({ ok: false }));
+    const onOverlayUpdate = typeof deps.onOverlayUpdate === "function" ? deps.onOverlayUpdate : (() => {});
+
+    const normId = (v) => String(v || "").trim().toLowerCase().replace(/\.pdf$/i, "");
+
+    const ctrlState = {
+      runId: null,
+      navSeq: 0,
+      userSwitchSeq: 0,
+      committedCursor: null,
+      userSupersededCursor: null,
+      inFlight: null,
+    };
+
+    function reset(runId = null) {
+      ctrlState.runId = runId || null;
+      ctrlState.navSeq += 1;
+      ctrlState.committedCursor = null;
+      ctrlState.userSupersededCursor = null;
+      ctrlState.inFlight = null;
+    }
+
+    function notifyUserDocSwitch(_docId = null) {
+      ctrlState.userSwitchSeq += 1;
+      ctrlState.navSeq += 1;
+      if (ctrlState.inFlight && ctrlState.inFlight.eventId) {
+        const prevSeq = Number(ctrlState.userSupersededCursor?.sequence ?? -1);
+        const curSeq = Number(ctrlState.inFlight.sequence ?? 0);
+        if (curSeq >= prevSeq) {
+          ctrlState.userSupersededCursor = {
+            eventId: ctrlState.inFlight.eventId,
+            sequence: ctrlState.inFlight.sequence,
+          };
+        }
+      }
+      ctrlState.inFlight = null;
+    }
+
+    function effectiveCursor() {
+      const a = ctrlState.committedCursor;
+      const b = ctrlState.userSupersededCursor;
+      if (!a) return b;
+      if (!b) return a;
+      return Number(b.sequence ?? -1) > Number(a.sequence ?? -1) ? b : a;
+    }
+
+    async function sync(runData, liveOpts = {}) {
+      if (!runData || typeof runData !== "object") return { status: "noop" };
+      const rid = runData.id || runData.run_id || null;
+      if (rid && ctrlState.runId !== rid) {
+        reset(rid);
+      }
+
+      const status = String(runData.status || "").toLowerCase();
+      const awaitingFinalMotion = Boolean(liveOpts?.awaitingFinalMotion);
+      const isTerminal = !awaitingFinalMotion && (status === "completed" || status === "failed" || status === "cancelled");
+      if (isTerminal) {
+        ctrlState.navSeq += 1;
+        ctrlState.inFlight = null;
+        onOverlayUpdate(runData, {
+          ...liveOpts,
+          renderJobId: getRenderJobId(),
+        });
+        return { status: "terminal" };
+      }
+
+      const picked = pickLiveSidecarTarget(runData, effectiveCursor());
+      if (picked && picked.eventId) {
+        const resolved = resolveDocument(picked.documentId || picked.docRef || picked.docName);
+        const targetDocId = resolved?.id ? String(resolved.id) : (picked.documentId || picked.docRef || null);
+        const targetPage = Math.max(1, parseInt(picked.page, 10) || 1);
+        const enrichedPicked = {
+          ...picked,
+          documentId: targetDocId || picked.documentId || null,
+          docRef: targetDocId || picked.docRef || null,
+          page: targetPage,
+        };
+
+        // Deduplicate if the exact same target is already loading in-flight
+        if (
+          ctrlState.inFlight &&
+          ctrlState.inFlight.eventId === enrichedPicked.eventId &&
+          normId(ctrlState.inFlight.docId) === normId(targetDocId) &&
+          ctrlState.inFlight.page === targetPage
+        ) {
+          return await ctrlState.inFlight.promise;
+        }
+
+        // Preempt any older in-flight target immediately!
+        const myNavSeq = ++ctrlState.navSeq;
+        const myUserSeq = ctrlState.userSwitchSeq;
+        const isStillCurrent = () => myNavSeq === ctrlState.navSeq && myUserSeq === ctrlState.userSwitchSeq;
+
+        const flight = {
+          navSeq: myNavSeq,
+          userSwitchSeq: myUserSeq,
+          eventId: enrichedPicked.eventId,
+          sequence: enrichedPicked.sequence,
+          docId: targetDocId,
+          page: targetPage,
+          promise: null,
+        };
+
+        const runAttempt = (async () => {
+          try {
+            const curDoc = getMountedDocId();
+            const alreadyMounted = Boolean(targetDocId && curDoc && normId(curDoc) === normId(targetDocId));
+            const alreadyReady = alreadyMounted && Boolean(isPageReady(targetDocId, targetPage));
+
+            if (!alreadyReady && targetDocId) {
+              let openRes = null;
+              try {
+                openRes = await openDocument(targetDocId, targetPage, enrichedPicked);
+              } catch (_) {
+                openRes = { ok: false };
+              }
+              if (!isStillCurrent()) {
+                return { status: "preempted" };
+              }
+              const openOk = openRes === true || (openRes && typeof openRes === "object" && openRes.ok === true);
+              const mountedAfter = getMountedDocId();
+              const docMatched = !targetDocId || (Boolean(mountedAfter) && normId(mountedAfter) === normId(targetDocId));
+              const pageReadyAfter = Boolean(isPageReady(targetDocId, targetPage));
+              if (!openOk || !docMatched || !pageReadyAfter) {
+                // Load failed or wrong PDF mounted -> do NOT advance cursor and do NOT paint onto wrong PDF!
+                return { status: "failed", docId: targetDocId, page: targetPage };
+              }
+            }
+
+            if (!isStillCurrent()) {
+              return { status: "preempted" };
+            }
+
+            // Commit cursor ONLY after target PDF + page are verified ready & un-preempted!
+            ctrlState.committedCursor = {
+              eventId: enrichedPicked.eventId,
+              sequence: enrichedPicked.sequence,
+              docId: targetDocId,
+              page: targetPage,
+            };
+            if (
+              ctrlState.userSupersededCursor &&
+              Number(enrichedPicked.sequence ?? 0) > Number(ctrlState.userSupersededCursor.sequence ?? -1)
+            ) {
+              ctrlState.userSupersededCursor = null;
+            }
+            onOverlayUpdate(runData, {
+              ...liveOpts,
+              syncedTarget: enrichedPicked,
+              renderJobId: getRenderJobId(),
+            });
+            return { status: "committed", picked: enrichedPicked };
+          } finally {
+            if (ctrlState.inFlight === flight) {
+              ctrlState.inFlight = null;
+            }
+          }
+        })();
+
+        flight.promise = runAttempt;
+        ctrlState.inFlight = flight;
+        return await runAttempt;
+      }
+
+      // No new direct-evidence target to switch to: optionally open initial document if none mounted yet
+      const mountedNow = getMountedDocId();
+      if (!mountedNow && !ctrlState.inFlight && ctrlState.userSwitchSeq === 0) {
+        const initRef = runData.live_progress?.documents?.[0]?.id || runData.document_ids?.[0] || null;
+        if (initRef) {
+          const resolvedInit = resolveDocument(initRef);
+          const initDocId = resolvedInit?.id ? String(resolvedInit.id) : String(initRef);
+          const myNavSeq = ++ctrlState.navSeq;
+          const myUserSeq = ctrlState.userSwitchSeq;
+          try {
+            await openDocument(initDocId, 1, null);
+          } catch (_) {}
+          if (myNavSeq !== ctrlState.navSeq || myUserSeq !== ctrlState.userSwitchSeq) {
+            return { status: "preempted" };
+          }
+        }
+      }
+
+      onOverlayUpdate(runData, {
+        ...liveOpts,
+        renderJobId: getRenderJobId(),
+      });
+      return { status: "idle" };
+    }
+
+    return {
+      sync,
+      reset,
+      notifyUserDocSwitch,
+      getDebugState: () => ({
+        runId: ctrlState.runId,
+        navSeq: ctrlState.navSeq,
+        userSwitchSeq: ctrlState.userSwitchSeq,
+        committedCursor: ctrlState.committedCursor ? { ...ctrlState.committedCursor } : null,
+        hasInFlight: Boolean(ctrlState.inFlight),
+      }),
+    };
   }
 
   function evaluateLivePollCompletion(runData, { graceCount = 0, maxGracePolls = 6 } = {}) {
@@ -4829,6 +5088,9 @@
     const getPageSlot = typeof callbacks.getPageSlot === "function" ? callbacks.getPageSlot : null;
     const getPdfScale = typeof callbacks.getPdfScale === "function" ? callbacks.getPdfScale : () => 1.0;
     const defaultEnsurePageRendered = typeof callbacks.ensurePageRendered === "function" ? callbacks.ensurePageRendered : null;
+    const getMountedDocId = typeof callbacks.getMountedDocId === "function" ? callbacks.getMountedDocId : null;
+    const getMountedDocName = typeof callbacks.getMountedDocName === "function" ? callbacks.getMountedDocName : null;
+    const getRenderJobId = typeof callbacks.getRenderJobId === "function" ? callbacks.getRenderJobId : null;
 
     const ROLE_TONE = {
       supervisor: "blue",
@@ -4863,15 +5125,24 @@
       lastLiveSignature: "",
       liveRunId: null,
       appliedSteps: new Set(),
+      paintedSteps: new Set(),
       renderedBoxes: [],
       isLiveRunning: false,
     };
 
-    const isRunningHeaderQuote = (q) => {
-      const s = String(q || "").trim();
-      if (!s) return true;
-      return /^(?:TẠ\s*P\s*CHÍ|TẠP\s+CHÍ|TCNCYH|JOURNAL\s+OF|ISSN|DOI:|Vol\.|Tập\s+\d|Published\s+as\s+a\s+conference\s+paper|Preprint\.?\s+Under\s+review|arXiv:\d|Proceedings\s+of\s+the\s+|IEEE\s+TRANSACTIONS\s+ON|©\s*\d{4}|Copyright\s+©)/i.test(s);
-    };
+    const normOverlayDocToken = (v) => String(v || "").trim().toLowerCase().replace(/\.pdf$/i, "");
+    function targetMatchesOverlayMountedDoc(target, mountedDocId, mountedDocName) {
+      if (!target || typeof target !== "object") return true;
+      const tId = normOverlayDocToken(target.catalog_id || target.document_id || target.docId || target.doc_id);
+      const tName = normOverlayDocToken(target.doc_name || target.docName || target.document_name);
+      const mId = normOverlayDocToken(mountedDocId);
+      const mName = normOverlayDocToken(mountedDocName);
+      if (tId && mId) return tId === mId;
+      if (tName && mName) return tName === mName;
+      if (tId && mName && !mId) return tId === mName;
+      if (tName && mId && !mName) return tName === mId;
+      return true;
+    }
 
     function syncFollowButton() {
       if (!liveBarFollowBtn) return;
@@ -5216,7 +5487,7 @@
       state.patrolTimer = setInterval(tick, 1450);
     }
 
-    async function paintEvidenceOnPdf(target, { roleKey = "reader", actionText = "", tagText = "", ensurePageRendered = null, autoScroll = true } = {}) {
+    async function paintEvidenceOnPdf(target, { roleKey = "reader", actionText = "", tagText = "", ensurePageRendered = null, autoScroll = true, renderJobId = null, onSuccess = null } = {}) {
       if (!state.enabled || !pagesStack || !target) return false;
       if (pdfjsContainer && pdfjsContainer.style.display === "none") return false;
       const myToken = ++state.paintToken;
@@ -5226,18 +5497,46 @@
       const pageNo = Math.min(totalPages, Math.max(1, parseInt(target.page || target.page_no, 10) || 1));
       const wrapper = pagesStack.querySelector(`.pdf-page-wrapper[data-page="${pageNo}"]`);
       if (!wrapper) return false;
+      const initialWrapPage = wrapper.dataset.page || "";
+
+      // PRE-RENDER GUARD: verify mounted document ID + render generation BEFORE waiting for page render!
+      const initialJobId = getRenderJobId ? getRenderJobId() : (renderJobId ?? null);
+      const initialMountedDocId = (getMountedDocId ? getMountedDocId() : null) || wrapper.dataset.docId || pagesStack.dataset.docId || null;
+      const initialMountedDocName = (getMountedDocName ? getMountedDocName() : null) || wrapper.dataset.docName || pagesStack.dataset.docName || null;
+      if (!targetMatchesOverlayMountedDoc(target, initialMountedDocId, initialMountedDocName)) {
+        return false;
+      }
 
       const renderer = ensurePageRendered || defaultEnsurePageRendered;
       let slot = getPageSlot ? getPageSlot(pageNo) : null;
+      if (slot && slot.docId && !targetMatchesOverlayMountedDoc(target, slot.docId, slot.docName || initialMountedDocName)) {
+        return false;
+      }
       if ((!slot || !slot.rendered) && typeof renderer === "function") {
         try {
           const renderedSlot = await renderer(pageNo);
           if (renderedSlot) slot = renderedSlot;
-        } catch (_) {}
+        } catch (_) {
+          return false;
+        }
       }
-      // Abort stale async paint if a newer step / scrub / clearCursor already superseded us!
+      // POST-RENDER GUARD: abort if superseded, unmounted, renderJobId changed, or mounted PDF/page no longer matches!
       if (myToken !== state.paintToken || !state.enabled || !wrapper.isConnected) return false;
+      const afterJobId = getRenderJobId ? getRenderJobId() : (renderJobId ?? null);
+      if (initialJobId !== null && afterJobId !== null && afterJobId !== initialJobId) return false;
+      const afterMountedDocId = (getMountedDocId ? getMountedDocId() : null) || wrapper.dataset.docId || pagesStack.dataset.docId || null;
+      const afterMountedDocName = (getMountedDocName ? getMountedDocName() : null) || wrapper.dataset.docName || pagesStack.dataset.docName || null;
+      if (!targetMatchesOverlayMountedDoc(target, afterMountedDocId, afterMountedDocName)) return false;
+      if (initialMountedDocId && afterMountedDocId && normOverlayDocToken(initialMountedDocId) !== normOverlayDocToken(afterMountedDocId)) {
+        return false;
+      }
       if (!slot && getPageSlot) slot = getPageSlot(pageNo);
+      if (slot && slot.docId && !targetMatchesOverlayMountedDoc(target, slot.docId, slot.docName || afterMountedDocName)) {
+        return false;
+      }
+      const slotPageNo = parseInt(slot?.page ?? slot?.pageNo ?? "", 10);
+      if (Number.isSafeInteger(slotPageNo) && slotPageNo !== pageNo) return false;
+      if (initialWrapPage && wrapper.dataset.page && wrapper.dataset.page !== initialWrapPage) return false;
 
       const prof = AGENT_PROFILES[roleKey] || AGENT_PROFILES.reader;
       const tone = ROLE_TONE[roleKey] || "blue";
@@ -5286,6 +5585,7 @@
           autoHideMs: 0,
           autoScroll: false,
         });
+        if (typeof onSuccess === "function") onSuccess();
         return true;
       }
 
@@ -5418,6 +5718,7 @@
           autoScroll,
         });
       }
+      if (typeof onSuccess === "function") onSuccess();
       return true;
     }
 
@@ -5506,6 +5807,7 @@
       state.knownPages = [];
       state.lastLiveSignature = "";
       state.appliedSteps.clear();
+      state.paintedSteps.clear();
       state.liveRunId = runStub?.id || null;
       state.isLiveRunning = true;
       clearCursor({ keepOverlays: false });
@@ -5518,7 +5820,7 @@
       });
     }
 
-    function onLiveRunUpdate(runData, { ensurePageRendered, awaitingFinalMotion = false, timelineIncomplete = false } = {}) {
+    function onLiveRunUpdate(runData, { ensurePageRendered, awaitingFinalMotion = false, timelineIncomplete = false, syncedTarget = null, renderJobId = null } = {}) {
       if (!state.enabled || !runData || !pagesStack) return;
       const status = String(runData.status || "").toLowerCase();
       const isTerminal = !awaitingFinalMotion && (status === "completed" || status === "failed" || status === "cancelled");
@@ -5619,15 +5921,14 @@
       // Priority 1: Unified MotionEvent pipeline + reducer (NO stale lp.targets fallback!)
       const lp = runData.live_progress;
       const normalized = normalizeMotionEvents(runData);
-      if (normalized.length > 0) {
+      if (normalized.length > 0 || (lp && lp.latest_accepted_evidence_event)) {
         const renderer = ensurePageRendered || defaultEnsurePageRendered;
         const motionState = reduceLiveMotionState(normalized, lp, awaitingFinalMotion ? "processing" : status);
         const acceptedIds = motionState.acceptedEventIds;
         let latestPaintEv = null;
+        let latestNewerLocationSeq = -1;
         for (const ev of normalized) {
           const stepKey = String(ev.event_id);
-          if (state.appliedSteps.has(stepKey)) continue;
-          state.appliedSteps.add(stepKey);
           if (acceptedIds && !acceptedIds.has(stepKey)) continue;
           const isTaskLC = TASK_LIFECYCLE_TYPES.has(ev.event_type);
           const isRunLC = RUN_LIFECYCLE_TYPES.has(ev.event_type);
@@ -5635,74 +5936,123 @@
             (!isTaskLC || ev.event_type === "task_completed") &&
             hasOwnFactCheckerVerdictPayload(ev)
           );
+          if (!isRunLC && !ev.has_direct_evidence && ev.location_ref && ev.location_ref.page && ev.role !== "supervisor") {
+            latestNewerLocationSeq = Math.max(latestNewerLocationSeq, Number(ev.sequence || 0));
+          }
           if (ev.has_direct_evidence || fcHasVerdict) {
             latestPaintEv = ev;
           }
         }
 
+        // Priority 2 (Mid-run recovery): if viewer opened after valid evidence rolled out of the 80-event buffer,
+        // recover reducer's `latestEvidenceEvent` for display unless a strictly newer valid location supersedes it!
+        if (!latestPaintEv) {
+          const recoveredEv = motionState.latestEvidenceEvent;
+          if (
+            recoveredEv &&
+            recoveredEv.accepted !== false &&
+            recoveredEv.has_direct_evidence &&
+            Number(recoveredEv.sequence || 0) >= latestNewerLocationSeq
+          ) {
+            latestPaintEv = recoveredEv;
+          }
+        }
+
         if (latestPaintEv) {
           const ev = latestPaintEv;
+          const evKey = String(ev.event_id);
+          const alreadyPainted = state.paintedSteps.has(evKey);
           const roleKey = normalizeRoleKey(ev.role || ev.node) || "retrieval";
           const roundIdx = Number(ev.round_index ?? lp?.round_index ?? 0);
           const roundTag = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
-          const rawTargets = Array.isArray(ev.evidence_refs) ? ev.evidence_refs : [];
-          const cleanTargets = rawTargets.filter(t => t && !isRunningHeaderQuote(t.quote || t.text));
-          const targets = cleanTargets.length > 0 ? cleanTargets : rawTargets;
+          const sharedSel = selectPrimaryEvidenceTarget(ev);
+          const useSyncedRef = Boolean(
+            syncedTarget &&
+            String(syncedTarget.eventId || "") === evKey &&
+            syncedTarget.target
+          );
+          const primaryTargetRaw = useSyncedRef ? syncedTarget.target : (sharedSel?.target || null);
+          const primaryTarget = primaryTargetRaw
+            ? {
+                ...primaryTargetRaw,
+                document_id: primaryTargetRaw.document_id || primaryTargetRaw.catalog_id || primaryTargetRaw.docId || (useSyncedRef ? syncedTarget.documentId : sharedSel?.documentId) || ev.document_id || null,
+                doc_name: primaryTargetRaw.doc_name || primaryTargetRaw.docName || (useSyncedRef ? syncedTarget.docName : sharedSel?.docName) || ev.document_name || null,
+                page: parseInt(primaryTargetRaw.page ?? primaryTargetRaw.page_no ?? (useSyncedRef ? syncedTarget.page : sharedSel?.page), 10) || 1,
+              }
+            : null;
+          const orderedTargets = sharedSel?.orderedRefs || (primaryTarget ? [primaryTarget] : []);
           const ownStats = ev.stats && typeof ev.stats === "object" ? ev.stats : {};
 
-          if (roleKey === "fact_checker") {
-            const sup = Number(ownStats.support_count || 0);
-            const rej = Number(ownStats.reject_count || 0);
-            const ok = sup > 0 && rej === 0;
-            const targeted = resolveTargetedVerdictsFromEvent(ev);
-            if (targeted.hasExplicitIds) {
-              markLiveOverlaysVerified(ok, `NLI: ✓${sup}${rej > 0 ? ` / ✕${rej}` : ""}${roundTag}`, {
-                verifiedIds: Array.from(targeted.verSet),
-                rejectedIds: Array.from(targeted.rejSet),
-                perClaimMap: targeted.perClaimMap,
-              });
-            }
-            if (targets[0]) {
-              const t0 = targets[0];
-              const t0Id = String(t0.evidence_id || t0.evidenceId || t0.id || "").trim();
-              const t0Uid = String(t0.source_unit_id || t0.sourceUnitId || t0.unit_id || "").trim();
-              const t0Claim = (t0Id && targeted.perClaimMap.get(t0Id)) || (t0Uid && targeted.perClaimMap.get(t0Uid)) || null;
-              const t0State = t0Claim?.verificationState
-                || ((t0Id && targeted.rejSet.has(t0Id)) || (t0Uid && targeted.rejSet.has(t0Uid)) ? "rejected" : null)
-                || ((t0Id && targeted.verSet.has(t0Id)) || (t0Uid && targeted.verSet.has(t0Uid)) ? "verified" : null)
-                || (["verified", "rejected", "cited"].includes(String(t0.verification_state || "").toLowerCase()) ? String(t0.verification_state).toLowerCase() : "retrieved");
-              paintEvidenceOnPdf({ ...t0, verification_state: t0State }, {
-                roleKey: "fact_checker",
-                actionText: `Thẩm định NLI (✓${sup}/✕${rej})${roundTag}`,
-                tagText: `A4 • NLI Tr.${t0.page || 1}`,
+          if (!alreadyPainted) {
+            if (roleKey === "fact_checker") {
+              const sup = Number(ownStats.support_count || 0);
+              const rej = Number(ownStats.reject_count || 0);
+              const ok = sup > 0 && rej === 0;
+              const targeted = resolveTargetedVerdictsFromEvent(ev);
+              if (targeted.hasExplicitIds) {
+                markLiveOverlaysVerified(ok, `NLI: ✓${sup}${rej > 0 ? ` / ✕${rej}` : ""}${roundTag}`, {
+                  verifiedIds: Array.from(targeted.verSet),
+                  rejectedIds: Array.from(targeted.rejSet),
+                  perClaimMap: targeted.perClaimMap,
+                });
+              }
+              if (primaryTarget) {
+                const t0 = primaryTarget;
+                const t0Id = String(t0.evidence_id || t0.evidenceId || t0.id || "").trim();
+                const t0Uid = String(t0.source_unit_id || t0.sourceUnitId || t0.unit_id || "").trim();
+                const t0Claim = (t0Id && targeted.perClaimMap.get(t0Id)) || (t0Uid && targeted.perClaimMap.get(t0Uid)) || null;
+                const t0State = t0Claim?.verificationState
+                  || ((t0Id && targeted.rejSet.has(t0Id)) || (t0Uid && targeted.rejSet.has(t0Uid)) ? "rejected" : null)
+                  || ((t0Id && targeted.verSet.has(t0Id)) || (t0Uid && targeted.verSet.has(t0Uid)) ? "verified" : null)
+                  || (["verified", "rejected", "cited"].includes(String(t0.verification_state || "").toLowerCase()) ? String(t0.verification_state).toLowerCase() : "retrieved");
+                paintEvidenceOnPdf({ ...t0, verification_state: t0State }, {
+                  roleKey: "fact_checker",
+                  actionText: `Thẩm định NLI (✓${sup}/✕${rej})${roundTag}`,
+                  tagText: `A4 • NLI Tr.${t0.page || 1}`,
+                  ensurePageRendered: renderer,
+                  renderJobId,
+                  autoScroll: true,
+                  onSuccess: () => {
+                    state.appliedSteps.add(evKey);
+                    state.paintedSteps.add(evKey);
+                  },
+                });
+              } else {
+                state.appliedSteps.add(evKey);
+                state.paintedSteps.add(evKey);
+              }
+            } else if (primaryTarget && roleKey !== "supervisor") {
+              paintEvidenceOnPdf(primaryTarget, {
+                roleKey,
+                actionText: `${(AGENT_PROFILES[roleKey] || AGENT_PROFILES.retrieval).label} • Trang ${primaryTarget.page || 1}${roundTag}`,
+                tagText: `${(AGENT_PROFILES[roleKey] || AGENT_PROFILES.retrieval).label} • Tr.${primaryTarget.page || 1}`,
                 ensurePageRendered: renderer,
+                renderJobId,
                 autoScroll: true,
+                onSuccess: () => {
+                  state.appliedSteps.add(evKey);
+                  state.paintedSteps.add(evKey);
+                },
               });
-            }
-          } else if (targets.length > 0 && roleKey !== "supervisor") {
-            const primaryTarget = targets[0];
-            paintEvidenceOnPdf(primaryTarget, {
-              roleKey,
-              actionText: `${(AGENT_PROFILES[roleKey] || AGENT_PROFILES.retrieval).label} • Trang ${primaryTarget.page || 1}${roundTag}`,
-              tagText: `${(AGENT_PROFILES[roleKey] || AGENT_PROFILES.retrieval).label} • Tr.${primaryTarget.page || 1}`,
-              ensurePageRendered: renderer,
-              autoScroll: true,
-            });
-            if (motionState.runningTasks.length > 1) {
-              const secTask = motionState.runningTasks[1];
-              const secRole = normalizeRoleKey(secTask.role) || roleKey;
-              const secProf = AGENT_PROFILES[secRole] || AGENT_PROFILES.reader;
-              const secPage = targets[1]?.page || primaryTarget.page || 1;
-              renderCursorOnPage(secPage, {
-                xPercent: 64,
-                yPercent: 58,
-                agentLabel: `${secProf.label} • Song song`,
-                actionText: `Xử lý nhánh #2 (Tr.${secPage})`,
-                color: secProf.color,
-                autoHideMs: 0,
-                autoScroll: false,
-                secondary: true,
-              });
+              if (motionState.runningTasks.length > 1) {
+                const secTask = motionState.runningTasks[1];
+                const secRole = normalizeRoleKey(secTask.role) || roleKey;
+                const secProf = AGENT_PROFILES[secRole] || AGENT_PROFILES.reader;
+                const secRef = orderedTargets[1] || null;
+                const secPage = (secRef && targetMatchesOverlayMountedDoc(secRef, getMountedDocId ? getMountedDocId() : null, getMountedDocName ? getMountedDocName() : null))
+                  ? (secRef.page || primaryTarget.page || 1)
+                  : (primaryTarget.page || 1);
+                renderCursorOnPage(secPage, {
+                  xPercent: 64,
+                  yPercent: 58,
+                  agentLabel: `${secProf.label} • Song song`,
+                  actionText: `Xử lý nhánh #2 (Tr.${secPage})`,
+                  color: secProf.color,
+                  autoHideMs: 0,
+                  autoScroll: false,
+                  secondary: true,
+                });
+              }
             }
           }
         }
@@ -5932,6 +6282,7 @@
       isEnabled: () => state.enabled,
       onLiveRunStart,
       onLiveRunUpdate,
+      paintEvidenceOnPdf,
       playStep,
       onReplayComplete,
       markLiveOverlaysVerified,
@@ -9159,9 +9510,9 @@
       return targetDocMatchesMounted(tRes.canonicalId, primaryDoc.canonicalId, primaryDoc.displayName, tRes.displayName);
     }
 
-    async function applyLiveStepEvent(ev, lp) {
+    async function applyLiveStepEvent(ev, lp, { visualOnly = false } = {}) {
       const stepKey = String(ev.event_id);
-      const feedAlreadyApplied = state.liveAppliedSteps.has(stepKey);
+      const feedAlreadyApplied = visualOnly || state.liveAppliedSteps.has(stepKey);
       const visualAlreadyApplied = state.liveVisualAppliedSteps.has(stepKey);
       if (feedAlreadyApplied && visualAlreadyApplied) return;
 
@@ -9170,12 +9521,10 @@
       const roundIdx = Number(ev.round_index ?? lp?.round_index ?? 0);
       const roundTag = roundIdx > 0 ? ` (Vòng ${roundIdx + 1})` : "";
 
-      // Strict direct evidence only — NEVER steal stale lp.targets on lifecycle/retry events!
-      const directRefs = ev.has_direct_evidence && Array.isArray(ev.evidence_refs) ? ev.evidence_refs : [];
-      const rawTargetsAll = directRefs.map(normalizeLiveTarget);
-      const isLiveRunningHeader = (q) => /^(?:TẠ\s*P\s*CHÍ|TẠP\s+CHÍ|TCNCYH|JOURNAL\s+OF|ISSN|DOI:|Vol\.|Tập\s+\d|Published\s+as\s+a\s+conference\s+paper|Preprint\.?\s+Under\s+review|arXiv:\d|Proceedings\s+of\s+the\s+|IEEE\s+TRANSACTIONS\s+ON|©\s*\d{4}|Copyright\s+©)/i.test(String(q || "").trim());
-      const nonHeaderTargets = rawTargetsAll.filter(t => t && t.quote && !isLiveRunningHeader(t.quote));
-      const rawTargets = nonHeaderTargets.length > 0 ? nonHeaderTargets : rawTargetsAll;
+      // Strict direct evidence only using the SAME canonical target selector as Sidecar & Overlay!
+      const primarySel = ev.has_direct_evidence ? selectPrimaryEvidenceTarget(ev) : null;
+      const orderedRefs = primarySel ? primarySel.orderedRefs : [];
+      const rawTargets = orderedRefs.map(normalizeLiveTarget);
       const pages = Array.isArray(ev.pages) && ev.pages.length ? ev.pages : rawTargets.map(t => t.page);
       const stats = ev.stats || lp?.stats || null;
       const ms = state.liveMotionState;
@@ -9536,9 +9885,43 @@
         }
         if (renderSeq !== state.renderTheatreSeq) return false;
         const ms = state.liveMotionState || reduceLiveMotionState(orderedEvents, lp, options?.awaitingFinalMotion ? "processing" : runData.status);
+
+        // Priority 2 (Mid-run visual recovery): if Theatre opened after accepted evidence rolled out of the
+        // 80-event buffer, visually restore `ms.latestEvidenceEvent` WITHOUT altering timeline/task history,
+        // unless a strictly newer accepted event in `orderedEvents` already navigated to a valid location.
+        const recoveredEv = ms?.latestEvidenceEvent || null;
+        if (
+          recoveredEv &&
+          recoveredEv.accepted !== false &&
+          recoveredEv.has_direct_evidence &&
+          !state.liveVisualAppliedSteps.has(String(recoveredEv.event_id))
+        ) {
+          const recSeq = Number(recoveredEv.sequence || 0);
+          const hasNewerVisualEvent = orderedEvents.some((e) => {
+            if (!e || Number(e.sequence || 0) <= recSeq) return false;
+            if (ms?.acceptedEventIds && !ms.acceptedEventIds.has(String(e.event_id))) return false;
+            return Boolean(e.has_direct_evidence || (e.location_ref && e.location_ref.page));
+          });
+          if (!hasNewerVisualEvent) {
+            await applyLiveStepEvent(recoveredEv, lp, { visualOnly: true });
+            if (renderSeq !== state.renderTheatreSeq) return false;
+          }
+        }
+
         const waitText = resolveReducedTheatreHeadline(ms, lp, options);
         renderLiveFeedBanner(waitText, lp?.stats || null);
       } else {
+        const ms = state.liveMotionState || reduceLiveMotionState([], lp, options?.awaitingFinalMotion ? "processing" : runData.status);
+        const recoveredEv = ms?.latestEvidenceEvent || null;
+        if (
+          recoveredEv &&
+          recoveredEv.accepted !== false &&
+          recoveredEv.has_direct_evidence &&
+          !state.liveVisualAppliedSteps.has(String(recoveredEv.event_id))
+        ) {
+          await applyLiveStepEvent(recoveredEv, lp, { visualOnly: true });
+          if (renderSeq !== state.renderTheatreSeq) return false;
+        }
         const liveStage = resolveLiveStageIndex(runData);
         setStageRibbon(roleToTheatreStageIdx(liveStage.role || "supervisor"), liveStage.text);
         renderLiveFeedBanner(liveStage.text, null);
@@ -11098,7 +11481,9 @@
     normalizeMotionEvents,
     deriveMotionEventPresentation,
     reduceLiveMotionState,
+    selectPrimaryEvidenceTarget,
     pickLiveSidecarTarget,
+    createLiveSidecarSyncController,
     evaluateLivePollCompletion,
     normalizeP2PEvent,
     resolveEvidenceVerdictMapFromClaims,
