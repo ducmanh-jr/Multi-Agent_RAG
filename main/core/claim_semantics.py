@@ -797,6 +797,80 @@ def _find_matching_sentences(claim_text: str, source_text: str) -> list[str]:
     return best or [scored[0][1]]
 
 
+_SPLIT_CONTEXT = re.compile(
+    r"\b(?:tập|bộ|dữ liệu)\s+(?:dữ liệu\s+)?(?:huấn luyện|kiểm thử|kiểm tra|xác thực|thẩm định|train|dev|test|validation)"
+    r"|\b(?:test(?:ing)?|train(?:ing)?|validation|valid|dev(?:elopment)?|val|holdout)(?=[ -]+(?:set|split|data(?:set)?|samples?|accuracy|performance|results?|score|loss|f1|bleu|precision|recall)\b)"
+    r"|\b(?:on|for|in)\s+(?:the\s+)?(?:test|train|dev|validation|holdout)\b", re.I)
+_METRIC = {
+    "accuracy": r"accuracy|độ chính xác", "precision": r"precision|độ chính xác dương",
+    "recall": r"recall|độ bao phủ", "f1": r"f1(?:[ -]score)?", "bleu": r"bleu",
+}
+_CHANGE = {
+    "up": r"increas(?:e[ds]?|ing)|rose|grew|tăng",
+    "down": r"decreas(?:e[ds]?|ing)|reduc(?:e[ds]?|ing)|fell|dropped|giảm",
+}
+_CAUSE = re.compile(r"\b(?:causes?|caused|causal(?:ity)?|leads? to|led to|results? in|gây ra|dẫn đến|nhân quả|nguyên nhân)\b", re.I)
+
+
+def dataset_splits(text: str) -> set[str]:
+    """Use explicit dataset contexts so that 'training time' and 'statistical test' stay distinct."""
+    splits = {_normalize_split_name(m[0]) for m in _SPLIT_CONTEXT.finditer(" ".join(text.split()))}
+    splits.update(_normalize_split_name(row.strip()) for row in text.splitlines() if _SPLIT_TAG_RE.fullmatch(row.strip()))
+    return splits
+
+
+def _tags(text: str, patterns: Mapping[str, str]) -> set[str]:
+    return {key for key, pattern in patterns.items() if re.search(r"\b(?:" + pattern + r")\b", text, re.I)}
+
+
+def validate_support(claim: str, source: str) -> tuple[bool, str, str]:
+    """Necessary conditions for support. Word overlap alone cannot establish these relations."""
+    if not claim.strip() or not source.strip():
+        return False, "NOT_ENOUGH_INFO", "missing_source"
+    splits = dataset_splits(claim)
+    metrics = _tags(claim, _METRIC)
+    changes = _tags(claim, _CHANGE)
+    causal = _CAUSE.search(claim) and not has_clause_negation(claim)
+    if not (splits or metrics or changes or causal):
+        return True, "SUPPORT", "ok"
+    # Associate a standalone row label with its measurement line in PDF text tables.
+    source = re.sub(r"(?im)^(train|test|valid|validation|dev)[ \t]*\n(?=\S)", r"\1 set ", source)
+    clauses = re.split(r"(?<=[.!?;])\s+|\n+|,\s*(?:whereas|while|but|còn|nhưng|trong khi)\s+", source, flags=re.I)
+    if causal and not any(_CAUSE.search(s) and not has_clause_negation(s) for s in clauses):
+        return False, "NOT_ENOUGH_INFO", "causality_not_established"
+    if not re.search(r"\d", claim):
+        return True, "SUPPORT", "ok"
+    # Structured tables have their own row/header binder, including multi-line headers.
+    if "|" in source and source.count("|") >= 2:
+        return True, "SUPPORT", "structured_table"
+    candidates = [s for s in clauses if re.search(r"\d", s)]
+    if len(splits) == 1:
+        candidates = [s for s in candidates if splits <= dataset_splits(s)]
+        if not candidates:
+            return False, "NOT_ENOUGH_INFO", "missing_dataset_split"
+    if len(metrics) == 1 and _tags(source, _METRIC):
+        candidates = [s for s in candidates if metrics <= _tags(s, _METRIC)]
+        if not candidates:
+            return False, "NOT_ENOUGH_INFO", "metric_mismatch"
+    if len(changes) == 1:
+        dirs = set().union(*(_tags(s, _CHANGE) for s in candidates))
+        if dirs and not changes <= dirs:
+            return False, "CONTRADICT", "change_direction_reversed"
+    quantities = {(v, u) for v, u, _ in extract_structured_quantities(claim) if u}
+    if len(quantities) == 1 and len(splits) == 1 and not re.search(
+            r"\b(?:difference|delta|higher|lower|chênh lệch|percentage points?|điểm phần trăm)\b", claim, re.I):
+        value, unit = next(iter(quantities))
+        subject = re.search(r"\b(?:model|mô hình|method|phương pháp)\s+([A-Z][\w-]*)\b", claim, re.I)
+        if subject:
+            scoped = [s for s in candidates if re.search(r"\b" + re.escape(subject[1]) + r"\b", s, re.I)]
+            if scoped:
+                candidates = scoped
+        values = {v for s in candidates for v, u, _ in extract_structured_quantities(s) if u == unit}
+        if values and value not in values:
+            return False, "CONTRADICT", "different_value_for_split"
+    return True, "SUPPORT", "ok"
+
+
 def check_sentence_entailment_guards(
     claim_text: str,
     source_text: str,
@@ -840,6 +914,9 @@ def check_sentence_entailment_guards(
                 return True, "SUPPORT", "ok"
             effective_claim = rem
 
+    conditions = validate_support(effective_claim, source_text)
+    if not conditions[0]:
+        return conditions
     c_low = effective_claim.lower()
     matching_sents = _find_matching_sentences(effective_claim, source_text)
     claim_neg = has_clause_negation(effective_claim)
@@ -1104,7 +1181,7 @@ _LOCATOR_CLEAN_RE = re.compile(
     re.IGNORECASE,
 )
 
-_SPLIT_TAG_RE = re.compile(r"\b(validation|val|dev|development|test|testing|train|training|holdout)\b", re.IGNORECASE)
+_SPLIT_TAG_RE = re.compile(r"\b(validation|valid|val|dev|development|test|testing|train|training|holdout|huấn luyện|kiểm thử|kiểm tra|xác thực|thẩm định)\b", re.IGNORECASE)
 
 
 def canonicalize_unit_strict(raw_unit: Optional[str]) -> str:
@@ -1152,11 +1229,11 @@ def _normalize_split_name(text: str) -> str:
     if not m:
         return ""
     tok = m.group(1).lower()
-    if tok in {"val", "validation", "dev", "development"}:
+    if tok in {"val", "valid", "validation", "dev", "development", "xác thực", "thẩm định"}:
         return "validation"
-    if tok in {"test", "testing"}:
+    if tok in {"test", "testing", "kiểm thử", "kiểm tra"}:
         return "test"
-    if tok in {"train", "training"}:
+    if tok in {"train", "training", "huấn luyện"}:
         return "train"
     return tok
 
@@ -1641,7 +1718,10 @@ def verify_derived_claim(
     op = str(derivation.get("op") or "sub").strip().lower()
     operands = [o for o in (derivation.get("operands") or []) if isinstance(o, Mapping)]
     allow_cross_split = bool(derivation.get("allow_cross_split", False))
+    allow_cross_split = allow_cross_split and len(dataset_splits(claim_text)) >= 2
     tolerance = float(derivation.get("tolerance", 0.05))
+    if not math.isfinite(tolerance) or not 0 <= tolerance <= 0.05:
+        return {"passed": False, "reason": "invalid_tolerance"}
 
     if not sources:
         return {"passed": False, "reason": "no_sources_for_derivation"}
@@ -1750,6 +1830,8 @@ def verify_derived_claim(
     by_id: dict[str, Mapping[str, Any]] = {}
     for src in sources:
         if isinstance(src, Mapping):
+            for sid in src.get("_bound_evidence_ids", ()):
+                by_id[sid] = src
             for k in ("id", "source_unit_id", "unit_id", "source_id"):
                 val_id = src.get(k)
                 if isinstance(val_id, str) and val_id and val_id not in by_id:
@@ -1777,12 +1859,18 @@ def verify_derived_claim(
         ref_id = str(item.get("evidence_id") or item.get("source_id") or item.get("unit_id") or "").strip()
 
         target_src = by_id.get(ref_id) if ref_id else None
+        if ref_id and target_src is None:
+            return {"passed": False, "reason": "unresolved_operand_source"}
         target_text = (
             str(target_src.get("quote") or target_src.get("text") or target_src.get("content") or "")
             if target_src is not None
             else all_text
         )
 
+        requested = _normalize_split_name(str(item.get("split") or ""))
+        available = dataset_splits(target_text)
+        if requested and available and requested not in available:
+            return {"passed": False, "reason": "split_mismatch"}
         # Also check if source text mentions a conflicting split for this operand
         if not allow_cross_split and not item.get("split"):
             inferred_bindings = extract_entity_quantity_bindings(target_text)

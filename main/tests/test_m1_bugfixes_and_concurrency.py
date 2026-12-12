@@ -116,10 +116,12 @@ def test_bug01_parallel_retrieval_merges_seen_chunks_provenance_and_no_new_evide
     assert merged.get("no_new_evidence") is False
 
     # Check multi-source provenance merge on chunk_shared
-    shared_in_docs = next(d for d in merged["retrieved_docs"] if d["id"] == "chunk_shared")
-    prov_docs = {p.get("doc_id") for p in shared_in_docs.get("provenance") or []}
-    assert {"doc_01.pdf", "doc_02.pdf"}.issubset(prov_docs)
-    assert len(shared_in_docs.get("discovered_by_branches") or []) >= 2
+    shared = [d for d in merged["retrieved_docs"] if d["id"] == "chunk_shared"]
+    assert len(shared) == 2
+    assert {(d["doc_id"], d["page_no"]) for d in shared} == {("doc_01.pdf", 12), ("doc_02.pdf", 8)}
+    for d in shared:
+        assert {p["doc_id"] for p in d["provenance"]} == {d["doc_id"]}
+        assert len(d["discovered_by_branches"]) == 1
 
 
 def test_bug01_full_research_dag_also_merges_seen_chunks():

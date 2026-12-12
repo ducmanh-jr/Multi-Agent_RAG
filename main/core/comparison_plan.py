@@ -240,7 +240,14 @@ async def review_comparison(
         if budget:
             budget.remaining()
         view = {**state, **changes, "reasoning_trace": [*(state.get("reasoning_trace") or []), *trace]}
-        update = await asyncio.to_thread(runners[task.id], view)
+        from core.agent_executor import TaskExecutionValidationError
+
+        try:
+            update = await asyncio.to_thread(runners[task.id], view)
+        except TaskExecutionValidationError as exc:
+            if task.id == "fact_check":
+                raise _ReviewStopped("fact_check_incomplete") from exc
+            raise
         if budget:
             budget.remaining()
         events = list(update.get("reasoning_trace") or [])

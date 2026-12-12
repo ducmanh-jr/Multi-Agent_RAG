@@ -93,10 +93,11 @@
   border: none;
   background: transparent;
   color: #57534e;
-  font-family: var(--ams-serif);
+  font-family: var(--font-sans, 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
   font-size: 13px;
   font-weight: 500;
   line-height: 1.2;
+  letter-spacing: -0.01em;
   cursor: pointer;
   white-space: nowrap;
   transition: background-color 0.16s ease, color 0.16s ease, box-shadow 0.16s ease;
@@ -110,7 +111,7 @@
 .view-switch-btn.active {
   background: #ffffff;
   color: #1d3b8b;
-  font-weight: 700;
+  font-weight: 600;
   box-shadow: 0 1px 3px rgba(28, 25, 23, 0.12);
 }
 
@@ -136,7 +137,7 @@
 
 .view-switch-step-badge {
   display: none;
-  font-family: var(--ams-serif);
+  font-family: var(--font-sans, 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif);
   font-size: 11px;
   font-weight: 600;
   padding: 1px 6px;
@@ -2332,6 +2333,7 @@ body.view-theatre #agentTheatreView {
 }
 
 .theatre-agent-cursor.is-sweeping svg {
+  transform-origin: 2px 2px;
   transform: rotate(-6deg) scale(1.03);
   transition: transform 0.18s ease;
 }

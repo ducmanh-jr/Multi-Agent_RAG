@@ -696,13 +696,15 @@ def test_phase4b_adapter_deadline_recomputation_and_mid_replan_interrupt_resume(
 
     # 1. Adapter deadline recomputation & in-flight crash reconciliation
     base_now = 1000.0
+    from core.checkpoint_provenance import task_fingerprint
+    signature = task_fingerprint(AgentTask(task_id="task_done", role="retrieval", objective="Committed"), {})
     adapted = AgentTaskAdapter.to_research_tasks(
         [
             AgentTask(task_id="task_done", role="retrieval", objective="Committed", status="completed", deadline_seconds=30.0, deadline_at=base_now + 30.0),
             AgentTask(task_id="task_inflight", role="retrieval", objective="In-flight", status="running", deadline_seconds=30.0, deadline_at=base_now + 30.0),
             AgentTask(task_id="task_expired", role="retrieval", objective="Expired", status="pending", deadline_seconds=10.0, deadline_at=base_now + 10.0),
         ],
-        committed_commits={"task_done": {"commit_id": "cmt_abc123", "task_id": "task_done", "status": "COMPLETED", "output": {"retrieved_docs": []}}},
+        committed_commits={"task_done": {"input_fingerprint": signature, "commit_id": "cmt_abc123", "task_id": "task_done", "status": "COMPLETED", "output": {"retrieved_docs": []}}},
         now_epoch=base_now + 20.0,
     )
     st_map = {rt.id: rt.status for rt in adapted.research_tasks}
@@ -1002,13 +1004,13 @@ def test_p1_langgraph_hub_executes_mixed_role_proposal_via_agent_task_executor(m
 
     def fake_summarizer(st: dict[str, Any]) -> dict[str, Any]:
         units = list(st.get("source_units") or [])
-        has_both = any("14.6" in str(u.get("text") or "") for u in units) and any("94.1" in str(u.get("text") or "") for u in units)
-        txt = "Alpha is 14.6 ms and Beta is 94.1% [1]." if has_both else "Partial info [1]."
-        u = units[0] if units else {"id": "chunk_a", "doc_id": "alpha.pdf", "page_no": 1, "text": "Alpha"}
+        spans = [{"id": f"sp_{u['id']}", "source_unit_id": u["id"], "doc_id": u["doc_id"],
+                  "page_no": u["page_no"], "quote": u["text"]} for u in units]
         return {
-            "answer": txt,
-            "claims": [{"id": "clm_both", "text": txt, "evidence_ids": ["sp_both"]}],
-            "evidence_spans": [{"id": "sp_both", "source_unit_id": u["id"], "doc_id": u["doc_id"], "page_no": 1, "quote": u["text"]}],
+            "answer": " ".join(f"{u['text']} [{i}]" for i, u in enumerate(units, 1)),
+            "claims": [{"id": f"c{i}", "text": span["quote"], "evidence_ids": [span["id"]]}
+                       for i, span in enumerate(spans, 1)],
+            "evidence_spans": spans,
         }
 
     def fake_checker(st: dict[str, Any]) -> dict[str, Any]:

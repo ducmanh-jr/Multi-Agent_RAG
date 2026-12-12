@@ -360,9 +360,10 @@ def test_step1_scout_duplicate_pdf_by_path_and_sha256_marks_no_new_documents(mon
             "retrieval": fake_retrieval,
             "reader": lambda s: {"source_units": list(s.get("retrieved_docs") or [])},
             "summarizer": lambda s: {
-                "answer": "Baseline 42.0 ms.",
-                "claims": [{"id": "c1", "text": "Baseline 42.0 ms.", "evidence_ids": ["sp1"]}],
-                "evidence_spans": [{"id": "sp1", "source_unit_id": "u1", "doc_id": "base", "page_no": 1, "quote": "Baseline measurement is 42.0 ms."}],
+                "answer": s["source_units"][0]["text"],
+                "claims": [{"id": "c1", "text": s["source_units"][0]["text"], "evidence_ids": ["sp1"]}],
+                "evidence_spans": [{"id": "sp1", "source_unit_id": u["id"], "doc_id": u["doc_id"],
+                                    "page_no": u["page_no"], "quote": u["text"]} for u in s["source_units"][:1]],
             },
             "fact_checker": lambda s: {"fact_check_label": "support", "verified_claims": s["claims"], "rejected_claims": []},
             "writer": lambda s: {"final_report": s["answer"]},

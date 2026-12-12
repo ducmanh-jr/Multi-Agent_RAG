@@ -218,7 +218,11 @@ def bind_evidence_spans(raw_spans: list, units: list[dict[str, Any]]) -> list[di
             continue
         seen.add(key)
         result.append(EvidenceSpan(id=f"ev_{len(result)+1}", quote=verbatim_quote, source_unit_id=unit["id"],
-                                   doc_id=unit["doc_id"], page_no=unit["page_no"], bbox=unit.get("bbox")).to_dict())
+                                   doc_id=unit["doc_id"], page_no=unit.get("page_no"), bbox=unit.get("bbox"),
+                                   source_path=unit.get("source_path"), document_sha256=unit.get("document_sha256"),
+                                   extractor_version=unit.get("extractor_version"), region_id=unit.get("region_id"),
+                                   character_offset=unit.get("character_offset"), coordinate_space=unit.get("coordinate_space"),
+                                   page_rotation=unit.get("page_rotation"), unit_type=unit.get("unit_type")).to_dict())
     return result
 
 

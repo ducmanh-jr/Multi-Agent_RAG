@@ -365,8 +365,16 @@ def add_figure_evidence(state: AgentState, update: dict, mode: str) -> dict:
 
     # Only original PDF text enters the quote verifier. OCR and model observations stay attributed.
     units = []
+    from core.pdf_ingest import compute_file_sha256
+    versions = {}
     selected_fig_ids = {fig["figure_id"] for fig in context["figures"]}
     for fig in context["figures"]:
+        source_path = fig.get("source_path")
+        if source_path and source_path not in versions:
+            try:
+                versions[source_path] = compute_file_sha256(source_path)
+            except OSError:
+                versions[source_path] = None
         fig_kind = str(fig.get("kind") or "").lower()
         fig_unit_type = "chart" if ("chart" in fig_kind or "plot" in fig_kind or "bar" in fig_kind) else "figure"
         for field in ("caption", "embedded_text"):
@@ -383,6 +391,7 @@ def add_figure_evidence(state: AgentState, update: dict, mode: str) -> dict:
                     list(bbox or fig["bbox"]),
                     unit_type=fig_unit_type,
                     source_path=fig["source_path"],
+                    document_sha256=versions.get(source_path),
                     extraction_method=ext_method,
                     confidence=conf,
                     metadata={"figure_id": fig["figure_id"], "figure_field": field},
@@ -397,6 +406,7 @@ def add_figure_evidence(state: AgentState, update: dict, mode: str) -> dict:
                 ref["bbox"],
                 unit_type=fig_unit_type,
                 source_path=fig["source_path"],
+                document_sha256=versions.get(source_path),
                 extraction_method="figure_reference",
                 confidence=0.95,
                 metadata={"figure_id": fig["figure_id"], "figure_field": "reference"},
@@ -573,7 +583,8 @@ def draft_visual_answer(state: AgentState, mode: str | None = None) -> dict:
                 continue
             seen_unit_ids.add(uid_cur)
             span = EvidenceSpan(id=f'ev:{unit["id"]}', quote=unit["text"], source_unit_id=unit["id"],
-                                doc_id=unit["doc_id"], page_no=unit["page_no"], bbox=unit["bbox"])
+                                doc_id=unit["doc_id"], page_no=unit["page_no"], bbox=unit["bbox"],
+                                document_sha256=unit.get("document_sha256"), source_path=unit.get("source_path"))
             spans.append(span.to_dict())
             claims.append(AtomicClaim(id=f'claim:{unit["id"]}', text=unit["text"], evidence_ids=[span.id]).to_dict())
             if unit["id"].endswith(":embedded_text"):
@@ -650,6 +661,7 @@ def draft_visual_answer(state: AgentState, mode: str | None = None) -> dict:
                 id=f"ev:{uid}",
                 quote=utext,
                 source_unit_id=uid,
+                document_sha256=unit.get("document_sha256"), source_path=unit.get("source_path"),
                 doc_id=udoc,
                 page_no=upage,
                 bbox=unit.get("bbox"),
@@ -736,8 +748,10 @@ def check_visual_answer(state: AgentState) -> dict:
     for claim in state.get("claims") or []:
         span = spans.get(claim["evidence_ids"][0], {})
         candidates = units_by_id.get(span.get("source_unit_id"), [])
-        supported = any(
+        supported = len(candidates) == 1 and any(
             unit.get("text") == claim["text"] == span.get("quote")
+            and unit.get("document_sha256") == span.get("document_sha256")
+            and unit.get("bbox") == span.get("bbox")
             and (unit.get("doc_id"), unit.get("page_no")) == (span.get("doc_id"), span.get("page_no"))
             for unit in candidates
         )

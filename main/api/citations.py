@@ -95,11 +95,20 @@ def citation_references(
                 "evidence_id": evidence_id,
             }
             span_obj = spans_by_id.get(evidence_id) or {}
+            version = docs_by_id[document_id].get("sha256")
+            if version:
+                if span_obj.get("document_sha256") not in (None, "", version):
+                    continue
+                entry["document_sha256"] = version
+            if span_obj.get("quote"):
+                entry["quote"] = span_obj["quote"]
             bbox = _valid_bbox(ref.get("bbox") or span_obj.get("bbox"))
             if bbox is not None:
                 entry["bbox"] = bbox
                 bbox_q = ",".join(f"{v:.2f}" for v in bbox)
                 entry["crop_url"] = f"/api/documents/{document_id}/crop?page={page}&bbox={bbox_q}"
+                if version:
+                    entry["crop_url"] += f"&sha256={version}"
                 doc_path = (docs_by_id.get(document_id) or {}).get("path")
                 if doc_path and Path(doc_path).exists():
                     try:
@@ -125,7 +134,10 @@ def pin_citation_provenance(
         eid for check in audit["claims"].values()
         if check["status"] == "verified" for eid in check["evidence_ids"]
     }
+    from core.document_identity import resolve_source
+
     units = citation_source_units(state, evidence_ids)
+    spans = {s["id"]: s for s in state.get("evidence_spans") or [] if isinstance(s, dict) and s.get("id")}
     aliases = _document_aliases(documents)
     by_id = {document["id"]: document for document in documents}
     by_path = {_norm_path_key(document["path"]): document["id"] for document in documents if document.get("path")}
@@ -136,7 +148,10 @@ def pin_citation_provenance(
         unit = units.get(evidence_id)
         if unit is None:
             continue
-        doc_id, page_no = citation_location(unit)
+        location = citation_location(unit)
+        if not location:
+            continue
+        doc_id, page_no = location
         text = evidence_quote(unit)
         digest = compute_context_hash(text, doc_id, page_no)
         if unit.get("context_hash") not in (None, "", digest):
@@ -162,6 +177,17 @@ def pin_citation_provenance(
             entry["status"] = "unresolved_document"
             continue
         document = by_id[source_id]
+        span = spans.get(evidence_id) or {}
+        if any(
+            (obj.get("document_sha256") and obj["document_sha256"] != document.get("sha256"))
+            or (obj.get("document_id") and obj["document_id"] != source_id)
+            or (obj.get("doc_id") in by_id and obj["doc_id"] != source_id)
+            or (obj.get("source_path") and resolve_source(obj, documents).document_id != source_id)
+            for obj in (unit, span)
+        ):
+            entry["status"] = "source_changed"
+            continue
+        entry["source_unit"]["document_sha256"] = unit.get("document_sha256")
         if source_id not in file_versions:
             file_versions[source_id] = file_sha256(Path(document["path"]))
         current = file_versions[source_id]
@@ -177,6 +203,35 @@ def pin_citation_provenance(
     for ref in audit.get("references") or []:
         source = provenance.get(ref.get("evidence_id"), {}).get("document", {}).get("id")
         ref["catalog_id"] = source if source and by_id[source]["catalogued"] else None
+
+
+def republish_valid_claims(trace: list[dict], state: AgentState, documents: list[dict]) -> dict | None:
+    """Drop whole claims with invalid dependencies and regenerate every visible surface once."""
+    from core.citation_audit import published_claim_id, write_with_citation_audit
+    from modes.cpu_min.writer import CPUMinWriterAgent
+
+    audit = get_citation_audit(trace)
+    valid = {eid for eid, item in audit.get("evidence_provenance", {}).items() if item.get("status") == "linked"}
+    keep, dropped = [], []
+    for pos, claim in enumerate(state.get("verified_claims") or [], 1):
+        cid = published_claim_id(claim, pos)
+        ids = audit["claims"].get(cid, {}).get("evidence_ids") or []
+        if ids and set(ids) <= valid:
+            keep.append({**claim, "evidence_ids": ids})
+        else:
+            dropped.append({"claim_id": cid, "status": "UNVERIFIED", "reason": "source_unavailable"})
+    if not keep or not dropped:
+        return None
+    subset = dict(state, verified_claims=keep, unverified_claims=dropped, answer="", short_answer="",
+                  answer_status="PARTIAL_EVIDENCE", evidence_gaps=[{"missing_aspect": "source_unavailable"}],
+                  evidence_spans=[s for s in state.get("evidence_spans") or [] if s.get("id") in valid])
+    result = write_with_citation_audit(subset, CPUMinWriterAgent().run)
+    result["evidence_spans"] = subset["evidence_spans"]
+    pin_citation_provenance(result["reasoning_trace"], subset, documents)
+    checked = get_citation_audit(result["reasoning_trace"]).get("evidence_provenance") or {}
+    if not checked or any(entry["status"] != "linked" for entry in checked.values()):
+        return None
+    return result
 
 
 def format_run_evidence(spans: list[Any], references: list[dict[str, Any]]) -> list[dict[str, Any]]:

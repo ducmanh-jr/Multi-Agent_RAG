@@ -11,7 +11,8 @@
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
   <link rel="stylesheet" href="assets/vendor/pdf_viewer.min.css">
   <link rel="stylesheet" href="assets/css/style.css?v=20261206_v34">
-  <link rel="stylesheet" href="assets/css/agent-motion.css?v=20261207_wave39_hl9">
+  <link rel="stylesheet" href="assets/css/agent-motion.css?v=20261213_wave39_rd48">
+  <link rel="stylesheet" href="assets/css/motion-workspace.css?v=20261213_wave39_rd48">
 </head>
 <body>
   <!-- Antigravity Interactive Background Canvas -->
@@ -173,6 +174,7 @@
             <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
             <span>Diễn hoạt PDF</span>
           </button>
+          <button type="button" class="view-switch-btn" id="rdmEnableBtn" title="Mở giao diện ResearchDesk mới với luồng Agent và bằng chứng">Giao diện mới</button>
         </nav>
 
         <!-- Top-Right Panel Controls (Khối điều khiển bố cục góc cao bên phải) -->
@@ -1003,7 +1005,9 @@
               <span class="theatre-page-ind" id="theatrePdfPageInd">Trang 1 / 1</span>
               <button type="button" class="theatre-mini-btn" id="theatrePdfNextBtn" title="Trang sau">▶</button>
               <button type="button" class="theatre-mini-btn" id="theatrePdfZoomOutBtn" title="Thu nhỏ">−</button>
+              <span id="rdmZoom" class="rdm-only">100%</span>
               <button type="button" class="theatre-mini-btn" id="theatrePdfZoomInBtn" title="Phóng to">+</button>
+              <button type="button" class="rdm-only" id="rdmExpandPdf" title="Mở rộng tài liệu" aria-label="Mở rộng tài liệu" aria-pressed="false"><i data-icon="expand"></i></button>
             </div>
           </div>
 
@@ -1047,6 +1051,7 @@
 
           <!-- PDF Viewport + Off-Screen Edge Indicators + Vertical Document Minimap Rail -->
           <div class="theatre-pdf-stage-wrap">
+            <div id="rdmPdfNotice" class="rdm-only" role="status"></div>
             <div class="theatre-offscreen-tray is-top" id="theatreOffscreenTop" aria-live="polite"></div>
             <div class="theatre-pdf-scroll" id="theatrePdfScroll">
               <div class="theatre-pdf-stack" id="theatrePdfStack"></div>
@@ -1104,6 +1109,121 @@
       </div>
     </section>
 
+    <!-- 7. V2 THREE-COLUMN MOTION WORKSPACE SHELL (Active only when motion_ui=v2; zero duplicate IDs) -->
+    <section id="rdMotionWorkspace" aria-label="Không gian làm việc đa tác tử V2" data-center-pane="pdf" data-map-mode="orbital" data-mobile-col="center">
+      <header class="rdm-topbar">
+        <div class="rdm-topbar-left">
+          <button type="button" class="rdm-sidebar-toggle active" id="rdmToggleSidebarBtn" title="Đóng/Mở thanh Lịch sử &amp; Kho tài liệu (Ctrl+S)" aria-label="Đóng/Mở thanh bên trái">
+            <svg width="17" height="15" viewBox="0 0 20 18" fill="none" aria-hidden="true">
+              <path class="rdm-sb-fill" d="M 1.5 4.5 C 1.5 2.8 2.8 1.5 4.5 1.5 L 7.5 1.5 L 7.5 16.5 L 4.5 16.5 C 2.8 16.5 1.5 15.2 1.5 13.5 Z" fill="currentColor"/>
+              <line x1="7.5" y1="1.5" x2="7.5" y2="16.5" stroke="currentColor" stroke-width="1.8"/>
+              <rect x="1.5" y="1.5" width="17" height="15" rx="3" stroke="currentColor" stroke-width="1.8"/>
+            </svg>
+          </button>
+          <button type="button" class="rdm-brand" data-rdm-back-research="1" title="Quay lại Nghiên cứu">
+            <img src="assets/icons/medicine-icon-svgrepo-com.svg?v=20261106_flat_sticker_v3" alt="" class="rdm-brand-logo" width="24" height="24">
+            <span>ResearchDesk</span>
+          </button>
+        </div>
+        <nav class="rdm-center-tabs" aria-label="Chế độ màn hình làm việc">
+          <button type="button" class="rdm-tab-btn rdm-tab-research" data-rdm-back-research="1" title="Quay lại màn hình Nghiên cứu">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <span>Nghiên cứu</span>
+          </button>
+          <button type="button" class="rdm-tab-btn" data-rdm-pane="map" aria-pressed="false">
+            <span class="rdm-tab-live-dot" id="rdmNavLiveDot"></span>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="4" cy="6" r="2"/><circle cx="20" cy="6" r="2"/><circle cx="4" cy="18" r="2"/><circle cx="20" cy="18" r="2"/><line x1="6" y1="7" x2="9.5" y2="10"/><line x1="18" y1="7" x2="14.5" y2="10"/><line x1="6" y1="17" x2="9.5" y2="14"/><line x1="18" y1="17" x2="14.5" y2="14"/></svg>
+            <span>Sơ đồ Agent</span>
+            <span class="rdm-tab-step-badge" id="rdmNavStepBadge"></span>
+          </button>
+          <button type="button" class="rdm-tab-btn active" data-rdm-pane="pdf" aria-pressed="true">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <span>Diễn hoạt PDF</span>
+          </button>
+          <button type="button" class="rdm-tab-btn" data-rdm-pane="report" aria-pressed="false">
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            <span>Báo cáo</span>
+          </button>
+        </nav>
+        <div class="rdm-topbar-right">
+          <span class="rdm-status-chip" id="rdMotionStatusChip">Sẵn sàng</span>
+        </div>
+      </header>
+      <div class="rdm-question">
+        <i data-icon="question"></i>
+        <h1 id="rdmQuestion">Phiên nghiên cứu</h1>
+        <details id="rdmDisplay">
+          <summary><i data-icon="sliders"></i>Hiển thị<i data-icon="down"></i></summary>
+          <div class="rdm-options">
+            <strong>Tùy chỉnh hiển thị</strong>
+            <label>Con trỏ Agent<input type="checkbox" role="switch" data-rdm-opt="cursors" checked></label>
+            <label>Tô sáng bằng chứng<input type="checkbox" role="switch" data-rdm-opt="markers" checked></label>
+            <label>Giảm chuyển động<input type="checkbox" role="switch" data-rdm-opt="reduced"></label>
+            <button type="button" id="rdmRollbackLegacyBtn" data-rdm-rollback="1"><i data-icon="back"></i>Giao diện cũ</button>
+          </div>
+        </details>
+      </div>
+      <nav class="rdm-mobile-switcher" aria-label="Chọn cột hiển thị trên màn hình hẹp">
+        <button type="button" class="rdm-mobile-col-btn" data-rdm-mobile-col="rail">Agent</button>
+        <button type="button" class="rdm-mobile-col-btn active" data-rdm-mobile-col="center">Tài liệu</button>
+        <button type="button" class="rdm-mobile-col-btn" data-rdm-mobile-col="inspector">Hoạt động</button>
+      </nav>
+
+      <div class="rdm-columns">
+        <!-- Column 1: 7 Separate Agent Roles -->
+        <aside class="rdm-rail" aria-label="Danh sách 7 vai trò Agent">
+          <div class="rdm-panel-head">
+            <span class="rdm-panel-title">Luồng Agent</span><span class="rdm-count">7</span>
+            <button type="button" class="rdm-info" id="rdmInfo" aria-label="Chi tiết Agent" title="Chọn một Agent để lọc hoạt động và xem chi tiết"><i data-icon="detail"></i></button>
+          </div>
+          <div class="rdm-rail-list" id="rdMotionAgentRail"></div>
+          <div class="rdm-rail-footer" id="rdMotionParallelFooter">
+            <i data-icon="parallel"></i>
+            <span id="rdMotionConcurrencyBadge">Chờ khởi chạy</span>
+          </div>
+        </aside>
+
+        <!-- Column 2: Unified Center Stage (PDF | 7-Role Map | Report) -->
+        <div class="rdm-center">
+          <div class="rdm-center-host" id="rdMotionCenterHost">
+            <section id="rdmReport" hidden aria-label="Báo cáo theo bước">
+              <div class="rdm-panel-head">Báo cáo nghiên cứu<span id="rdmReportState"></span></div>
+              <article id="rdmReportBody"></article>
+            </section>
+            <div class="rdm-map-v2" id="rdMotionMapV2" hidden></div>
+            <div class="rdm-handoff-overlay" id="rdMotionHandoffOverlay" hidden aria-live="polite"></div>
+          </div>
+        </div>
+
+        <!-- Column 3: Activity / Evidence / Agent Detail Inspector -->
+        <aside class="rdm-inspector" aria-label="Nhật ký, bằng chứng và chi tiết Agent">
+          <div class="rdm-inspector-tabs" role="tablist" aria-label="Chọn bảng bên phải">
+            <button type="button" class="rdm-insp-tab active" data-rdm-insp="activity" role="tab" aria-selected="true"><i data-icon="history"></i>Hoạt động</button>
+            <button type="button" class="rdm-insp-tab" data-rdm-insp="evidence" role="tab" aria-selected="false"><i data-icon="evidence"></i>Bằng chứng <span id="rdmEvidenceCount" class="rdm-count">0</span></button>
+            <button type="button" class="rdm-insp-tab" data-rdm-insp="detail" hidden role="tab" aria-selected="false">Chi tiết</button>
+          </div>
+          <div id="rdmFilter" hidden><button type="button" id="rdmFilterClear"></button><button type="button" id="rdmAgentDetails">Chi tiết</button></div>
+          <div class="rdm-inspector-body" id="rdMotionInspectorBody"></div>
+        </aside>
+      </div>
+
+      <!-- Unified Single-Clock Playback Bar -->
+      <footer class="rdm-player" aria-label="Điều khiển phát lại dòng thời gian">
+        <button type="button" id="rdmResetBtn" aria-label="Về đầu" title="Về đầu"><i data-icon="reset"></i></button>
+        <button type="button" id="rdmPrevBtn" aria-label="Bước trước"><i data-icon="skipback"></i></button>
+        <button type="button" id="rdmPlayBtn" aria-label="Phát lại"><i data-icon="play"></i></button>
+        <button type="button" id="rdmNextBtn" aria-label="Bước sau"><i data-icon="skipforward"></i></button>
+        <span class="rdm-clock" id="rdmClock">Chưa có bước</span>
+        <div class="rdm-timeline"><input type="range" class="rdm-scrubber" id="rdmScrubber" min="0" max="0" value="0" aria-label="Tua bước thực thi"></div>
+        <button type="button" id="rdmLiveBtn" hidden>Trực tiếp</button>
+        <select id="rdmSpeed" aria-label="Tốc độ phát lại">
+          <option value="0.5">0.5×</option><option value="1" selected>1×</option><option value="1.5">1.5×</option><option value="2">2×</option>
+        </select>
+        <span class="rdm-rule"></span>
+        <button type="button" id="rdmFullScreen" title="Toàn màn hình" aria-label="Toàn màn hình"><i data-icon="expand"></i></button>
+      </footer>
+    </section>
+
   </div>
 
   <dialog id="workspaceAuthDialog" aria-labelledby="workspaceAuthTitle">
@@ -1122,7 +1242,11 @@
   <script src="assets/js/winter-frost.js?v=20261204_v28"></script>
   <script src="assets/vendor/pdf.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-  <script src="assets/js/agent-motion.js?v=20261207_wave39_hl9"></script>
-  <script src="assets/js/app.js?v=20261207_wave39_hl9"></script>
+  <script src="assets/js/agent-motion.js?v=20261213_wave39_rd48"></script>
+  <script src="assets/js/motion-art.js?v=20261213_wave39_rd48"></script>
+  <script src="assets/js/motion-session.js?v=20261213_wave39_rd48"></script>
+  <script src="assets/js/motion-playback.js?v=20261213_wave39_rd48"></script>
+  <script src="assets/js/motion-workspace.js?v=20261213_wave39_rd48"></script>
+  <script src="assets/js/app.js?v=20261213_wave39_rd48"></script>
 </body>
 </html>

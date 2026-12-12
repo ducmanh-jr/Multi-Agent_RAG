@@ -606,7 +606,7 @@ def _is_zero_progress_revision_loop(state: Mapping[str, Any]) -> bool:
     return True
 
 
-def supervisor_evaluate_decision(
+def evaluate_handoff_policy(
     decision: AgentDecision | Mapping[str, Any] | None,
     state: AgentState,
     *,
@@ -677,7 +677,9 @@ def supervisor_evaluate_decision(
     }
 
     rejection_reason: str | None = None
-    if expected_sender is not None and decision.source_agent != expected_sender:
+    if state.get("cancelled") or str(state.get("processing_status") or "").lower() == "cancelled":
+        rejection_reason = "run_cancelled"
+    elif expected_sender is not None and decision.source_agent != expected_sender:
         rejection_reason = f"source_agent_mismatch:{decision.source_agent}!={expected_sender}"
     elif decision.source_agent not in VALID_SENDERS:
         rejection_reason = f"invalid_source_agent:{decision.source_agent}"
@@ -692,7 +694,7 @@ def supervisor_evaluate_decision(
             rejection_reason = None
     elif decision.source_agent in disabled_senders:
         rejection_reason = f"agent_handoff_disabled:{decision.source_agent}"
-    elif total_used >= effective_total_limit:
+    elif state.get("budget_exhausted") or total_used >= effective_total_limit:
         rejection_reason = "reflection_budget_exhausted"
     elif decision.round_index != current_round:
         rejection_reason = f"round_index_mismatch:{decision.round_index}!={current_round}"
@@ -763,6 +765,15 @@ def supervisor_evaluate_decision(
     return decision.to_handoff(), audit_event
 
 
+def supervisor_evaluate_decision(
+    decision: AgentDecision | Mapping[str, Any] | None,
+    state: AgentState,
+    *,
+    expected_sender: Sender | None = None,
+) -> tuple[Handoff | None, dict[str, Any] | None]:
+    return evaluate_handoff_policy(decision, state, expected_sender=expected_sender)
+
+
 def supervisor_evaluate_proceed(
     decision: AgentDecision | Mapping[str, Any] | None,
     state: AgentState,
@@ -793,7 +804,9 @@ def supervisor_evaluate_proceed(
     allowed_targets = ALLOWED_PROCEED_TARGETS.get(decision.source_agent, set())
 
     rejection_reason: str | None = None
-    if expected_sender is not None and decision.source_agent != expected_sender:
+    if state.get("cancelled") or str(state.get("processing_status") or "").lower() == "cancelled":
+        rejection_reason = "run_cancelled"
+    elif expected_sender is not None and decision.source_agent != expected_sender:
         rejection_reason = f"source_agent_mismatch:{decision.source_agent}!={expected_sender}"
     elif decision.source_agent not in VALID_PROCEED_SENDERS:
         rejection_reason = f"invalid_source_agent:{decision.source_agent}"

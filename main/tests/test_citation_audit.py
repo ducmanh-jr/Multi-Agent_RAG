@@ -62,9 +62,13 @@ def test_legacy_claim_without_links_requires_unique_verbatim_page(source_state):
 def test_raw_report_cannot_adopt_existing_span_numbering(source_state):
     result = write_with_citation_audit(source_state, lambda _: {
         "final_report": "An answer from a remote writer [1].",
-        "written_report_data": {"citation_references": [{"ref_id": 1, "evidence_id": "ev-a"}]},
+        "written_report_data": {"citation_references": [{"ref_id": 43, "evidence_id": "forged"}]},
     })
-    assert get_citation_audit(result["reasoning_trace"])["references"] == []
+    audit = get_citation_audit(result["reasoning_trace"])
+    assert audit["post_writer_fallback"]["triggered"]
+    assert "remote writer" not in result["final_report"]
+    assert source_state["verified_claims"][0]["text"] in result["final_report"]
+    assert [(r["ref_id"], r["evidence_id"]) for r in audit["references"]] == [(1, "ev-a")]
 
 
 def _report_trace(source_state):
@@ -90,7 +94,8 @@ def test_document_link_is_never_reassigned_after_reupload(source_state, tmp_path
     assert citation_references(trace, spans, [original, replacement]) == []
     pin_citation_provenance(trace, source_state, [original])
     references = citation_references(trace, spans, [original, replacement])
-    assert references == [{"ref_id": 1, "document_id": "old", "page": 2, "evidence_id": "ev-a"}]
+    assert references == [{"ref_id": 1, "document_id": "old", "page": 2, "evidence_id": "ev-a",
+                           "document_sha256": original["sha256"]}]
     assert format_run_evidence(spans, references)[0]["document_id"] == "old"
     assert citation_references(trace, spans, [replacement]) == []
     assert citation_references([], spans, [original]) == []

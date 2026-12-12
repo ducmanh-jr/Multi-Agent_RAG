@@ -27,7 +27,6 @@ MAX_TABLE_SHARD_TOKENS = 380  # Strictly below worker 512-token ceiling for BGE-
 
 _SCAN_OCR_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
 _INGEST_MANIFEST_CACHE: OrderedDict[str, dict[str, Any]] = OrderedDict()
-_SHA256_CACHE: OrderedDict[tuple[str, int, int], str] = OrderedDict()
 _INGEST_LOCK = threading.Lock()
 _MAX_CACHE = 32
 _MAX_OCR_CACHE = 512
@@ -37,7 +36,6 @@ def clear_ingest_caches() -> None:
     with _INGEST_LOCK:
         _SCAN_OCR_CACHE.clear()
         _INGEST_MANIFEST_CACHE.clear()
-        _SHA256_CACHE.clear()
     try:
         from agents.agent1_retrieval.tools.semantic_pipeline import clear_figure_chunks_cache
 
@@ -47,29 +45,14 @@ def clear_ingest_caches() -> None:
 
 
 def compute_file_sha256(path: str | Path) -> str:
-    abs_path = os.path.abspath(str(path))
-    stat_key: tuple[str, int, int] | None = None
-    try:
-        st = os.stat(abs_path)
-        stat_key = (abs_path, int(st.st_mtime_ns), int(st.st_size))
-        with _INGEST_LOCK:
-            cached = _SHA256_CACHE.get(stat_key)
-            if cached is not None:
-                _SHA256_CACHE.move_to_end(stat_key)
-                return cached
-    except OSError:
-        stat_key = None
-    h = hashlib.sha256()
-    with open(path, "rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    digest = h.hexdigest()
-    if stat_key is not None:
-        with _INGEST_LOCK:
-            if len(_SHA256_CACHE) >= 128:
-                _SHA256_CACHE.popitem(last=False)
-            _SHA256_CACHE[stat_key] = digest
-    return digest
+    # A replacement can preserve both size and mtime.
+    with open(path, "rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
+
+
+def parser_version() -> str:
+    return f"{EXTRACTOR_VERSION}:{get_run_settings().FIGURE_OCR_LANGUAGE}"
+
 
 
 # Non-Vietnamese Western European diacritics produced when an English-only OCR engine
@@ -420,7 +403,7 @@ def run_bilingual_ocr_on_png(png_bytes: bytes) -> dict[str, Any]:
 
 def get_cached_page_ocr(doc_sha256: str, page_no: int) -> dict[str, Any] | None:
     with _INGEST_LOCK:
-        return _SCAN_OCR_CACHE.get(f"{doc_sha256}:p{page_no}")
+        return _SCAN_OCR_CACHE.get(f"{doc_sha256}:{parser_version()}:p{page_no}")
 
 
 def _upload_ocr_sidecar_path(page: fitz.Page) -> Path | None:
@@ -440,7 +423,7 @@ def _upload_ocr_sidecar_path(page: fitz.Page) -> Path | None:
 
 def ocr_pdf_page_if_needed(page: fitz.Page, *, doc_sha256: str, page_no: int) -> dict[str, Any]:
     """Renders a scanned/image-only PDF page at ~180 DPI and runs cached calibrated bilingual OCR."""
-    cache_key = f"{doc_sha256}:p{page_no}"
+    cache_key = f"{doc_sha256}:{parser_version()}:p{page_no}"
     with _INGEST_LOCK:
         if cache_key in _SCAN_OCR_CACHE:
             _SCAN_OCR_CACHE.move_to_end(cache_key)
@@ -455,6 +438,7 @@ def ocr_pdf_page_if_needed(page: fitz.Page, *, doc_sha256: str, page_no: int) ->
             if (
                 isinstance(cached_doc, dict)
                 and cached_doc.get("sha256") == doc_sha256
+                and cached_doc.get("parser") == parser_version()
                 and isinstance(cached_doc.get("pages"), dict)
             ):
                 page_hit = cached_doc["pages"].get(str(page_no))
@@ -547,10 +531,10 @@ def ocr_pdf_page_if_needed(page: fitz.Page, *, doc_sha256: str, page_no: int) ->
             try:
                 import json as _json
 
-                disk_data: dict[str, Any] = {"sha256": doc_sha256, "pages": {}}
+                disk_data: dict[str, Any] = {"sha256": doc_sha256, "parser": parser_version(), "pages": {}}
                 if sidecar_path.is_file():
                     prev = _json.loads(sidecar_path.read_text(encoding="utf-8"))
-                    if isinstance(prev, dict) and prev.get("sha256") == doc_sha256 and isinstance(prev.get("pages"), dict):
+                    if isinstance(prev, dict) and prev.get("sha256") == doc_sha256 and prev.get("parser") == parser_version() and isinstance(prev.get("pages"), dict):
                         disk_data = prev
                 disk_data["pages"][str(page_no)] = out
                 sidecar_path.write_text(_json.dumps(disk_data, ensure_ascii=False), encoding="utf-8")
@@ -2594,12 +2578,16 @@ def compute_pdfjs_region_From_page(
         ux0, uy0, ux1, uy1 = (float(bbox[0]), float(bbox[1]), float(bbox[2]), float(bbox[3]))
     except (TypeError, ValueError):
         return None
-    if ux1 <= ux0 or uy1 <= uy0:
+    if not all(math.isfinite(v) for v in (ux0, uy0, ux1, uy1)):
         return None
 
     rotation = int(page.rotation or 0)
     unrot_rect = page.rect * page.derotation_matrix
     vis_rect = page.rect
+    if not (0 <= ux0 < ux1 <= unrot_rect.width and 0 <= uy0 < uy1 <= unrot_rect.height):
+        return None
+    if (ux1 - ux0) * (uy1 - uy0) >= 0.95 * unrot_rect.get_area():
+        return None
 
     # Transform unrotated PDF top-left box into visual rotated PDF.js viewport coordinates
     vis_box = (fitz.Rect(ux0, uy0, ux1, uy1) * page.rotation_matrix) & vis_rect
@@ -2624,6 +2612,7 @@ def compute_pdfjs_region_From_page(
             round(ux1, 2),
             round(uh - uy0, 2),
         ],
+        "crop_box": [round(v, 2) for v in page.cropbox],
         "page_rotation": rotation,
         "page_size": [round(vw, 2), round(vh, 2)],
         "unrotated_page_size": [round(uw, 2), round(uh, 2)],

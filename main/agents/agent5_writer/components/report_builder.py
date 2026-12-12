@@ -79,14 +79,14 @@ def citation_target_key(span: dict[str, Any]) -> tuple[str, int, Any] | None:
     loc = citation_location(span)
     if loc is None:
         return None
-    return (loc[0], loc[1], citation_region_key(span))
+    return (loc[0], loc[1], (span.get("document_sha256"), span.get("id"), citation_region_key(span)))
 
 
 def build_citation_references(evidence_spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
-    Number source regions/pages in the order of the supplied linked evidence.
+    Number evidence IDs in order of first use.
     Two distinct `bbox` regions on the same page receive distinct `[1]`, `[2]` ref_ids,
-    while legacy page-only spans (`bbox=None`) group cleanly per `(doc_id, page)`.
+    even when the reader has only a page and an offset.
     """
     references: dict[tuple[str, int, Any], dict[str, Any]] = {}
     for span in evidence_spans:
@@ -101,6 +101,9 @@ def build_citation_references(evidence_spans: list[dict[str, Any]]) -> list[dict
             "page": page,
             "evidence_id": evidence_id,
         }
+        for key in ("document_sha256", "occurrence_id", "region_id", "coordinate_space", "character_offset"):
+            if span.get(key) not in (None, ""):
+                entry[key] = span[key]
         bbox = _normalized_bbox(span.get("bbox"))
         if region_key is not None and bbox is not None:
             entry["bbox"] = bbox
@@ -253,10 +256,6 @@ def build_academic_report(
         for ref in citation_references
         if ref.get("evidence_id") in spans_by_id and citation_target_key(spans_by_id[ref["evidence_id"]]) is not None
     }
-    refs_by_page: dict[tuple[str, int], int] = {}
-    for ref in citation_references:
-        refs_by_page.setdefault((ref["document_id"], ref["page"]), ref["ref_id"])
-
     doc_title_lookup = {}
     for doc in sources_to_process:
         document_id = str(doc.get("doc_id") or doc.get("document_id") or "").strip()
@@ -279,6 +278,7 @@ def build_academic_report(
             "bbox": span.get("bbox"),
         })
 
+    published_claims = []
     supported = []
     unlinked = []
     findings_lines = []
@@ -296,13 +296,13 @@ def build_academic_report(
             t_key = citation_target_key(sp)
             if t_key in refs_by_target:
                 claim_ref_ids.add(refs_by_target[t_key])
-            elif citation_location(sp) in refs_by_page:
-                claim_ref_ids.add(refs_by_page[citation_location(sp)])
         refs = sorted(claim_ref_ids)
         if not refs:
             unlinked.append(claim)
             continue
         supported.append(claim)
+        published_claims.append({"text": text, "claim_ids": [claim.get("claim_id") or claim.get("id")],
+                                 "ref_ids": refs, "evidence_ids": list(_claim_evidence_ids(claim))})
         doc_ids_for_claim = list(dict.fromkeys(ref_doc_lookup[r] for r in refs if r in ref_doc_lookup))
         if len(doc_ids_for_claim) == 1:
             doc_claim_pairs.append((doc_ids_for_claim[0], text))
@@ -1168,6 +1168,7 @@ def build_academic_report(
         "rejected_claims": rejected_claims,
         "references": references,
         "citation_renderer": "academic_report",
+        "published_claims": published_claims,
         "citation_references": citation_references,
         "statistical_audit": statistical_audit,
         "code_verification": code_verification,

@@ -327,7 +327,6 @@ def select_workflow_strategy(
 
     is_compare = bool(
         comparison_plan
-        or len(attached_pdfs) >= 2
         or state.get("is_comparative_query")
         or re.search(r"\b(?:compare|contrast|versus|vs\.?|so\s+sánh|đối\s+chiếu)\b", q_low, re.IGNORECASE)
     )

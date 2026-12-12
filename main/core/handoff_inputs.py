@@ -1,5 +1,6 @@
 """Translate one agent's review into the existing inputs of its recipient."""
 
+from copy import deepcopy
 import json
 import re
 
@@ -29,13 +30,21 @@ def is_focused_retrieval(state: AgentState) -> bool:
 
 def prepare_handoff_input(state: AgentState, request: dict) -> AgentState:
     """Build a recipient-only view. Requests may rank existing sources, never supply new ones."""
-    view = state.copy()
+    from core.agent_executor import COMMON_TASK_STATE_KEYS, ROLE_SCOPED_STATE_KEYS, _sanitize_document_schema
+
+    role = request.get("recipient")
+    keys = COMMON_TASK_STATE_KEYS | ROLE_SCOPED_STATE_KEYS.get(role, frozenset()) | {"critic_feedback"}
+    view = {key: deepcopy(value) for key, value in state.items() if key in keys}
+    view["pending_tasks"] = deepcopy([task for task in state.get("pending_tasks") or []
+                                      if isinstance(task, dict) and task.get("role") == role])
+    if "document_schema" in view:
+        view["document_schema"] = _sanitize_document_schema(view["document_schema"], role)
     focus = [point for point in (request.get("focus") or []) if isinstance(point, str) and point.strip()]
     recipient = request.get("recipient")
     if recipient == "retrieval":
         queries = [*focus[:3], state.get("query", ""), *(state.get("sub_queries") or [])]
         view["sub_queries"] = list(dict.fromkeys(q for q in queries if q))
-        feedback = dict(state.get("critic_feedback") or {})
+        feedback = dict(view.get("critic_feedback") or {})
         if focus:
             feedback["retrieval_focus"] = True
         strategy_hint = request.get("strategy_hint")
@@ -62,10 +71,10 @@ def prepare_handoff_input(state: AgentState, request: dict) -> AgentState:
         return requested, focus_matches(text, terms)
 
     if recipient == "reader":
-        view["retrieved_docs"] = sorted(state.get("retrieved_docs") or [], key=priority, reverse=True)
+        view["retrieved_docs"] = sorted(view.get("retrieved_docs") or [], key=priority, reverse=True)
     else:
-        view["source_units"] = sorted(state.get("source_units") or [], key=priority, reverse=True)
-        feedback = dict(state.get("critic_feedback") or {})
+        view["source_units"] = sorted(view.get("source_units") or [], key=priority, reverse=True)
+        feedback = dict(view.get("critic_feedback") or {})
         feedback["revision_terms"] = sorted(terms)
         # Keep review excerpts from looking like packed source-unit headers to fallback parsers.
         review_points = json.dumps(focus, ensure_ascii=False).replace("[Unit ID:", r"\u005bUnit ID:")

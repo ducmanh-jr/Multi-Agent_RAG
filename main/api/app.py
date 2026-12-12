@@ -26,6 +26,8 @@ import datetime
 import json
 
 import os
+import hashlib
+from pathlib import Path
 import re
 
 import shutil
@@ -37,7 +39,7 @@ from typing import Any, AsyncGenerator, Optional
 
 
 
-from fastapi import FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import FastAPI, File, HTTPException, Query, Request, UploadFile
 
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -1261,8 +1263,19 @@ def list_documents():
 
 
 
+def _check_document_version(path: str, expected: str | None, *, return_content=False):
+    if not expected:
+        return None
+    with Path(path).open("rb") as stream:
+        content = stream.read() if return_content else None
+        digest = hashlib.sha256(content) if content is not None else hashlib.file_digest(stream, "sha256")
+    if digest.hexdigest() != expected.lower():
+        raise HTTPException(status_code=409, detail="Document version changed")
+    return content
+
+
 @app.get("/api/documents/{doc_id}/file")
-def get_document_file(doc_id: str):
+def get_document_file(doc_id: str, sha256: str | None = None):
     doc = db.get_document(doc_id)
     if not doc or not os.path.exists(doc.get("path", "")):
         raise HTTPException(status_code=404, detail="Document file not found")
@@ -1278,32 +1291,38 @@ def get_document_file(doc_id: str):
     else:
         media_type = "text/plain; charset=utf-8"
 
+    if sha256:
+        content = _check_document_version(file_path, sha256, return_content=True)
+        return Response(content, media_type=media_type,
+                        headers={"Cache-Control": "private, no-cache", "ETag": f'"{sha256.lower()}"'})
     return FileResponse(
         file_path,
         filename=name or "document",
         media_type=media_type,
         content_disposition_type="inline",
-        headers={"Cache-Control": "private, max-age=3600"},
+        headers={"Cache-Control": "private, no-cache"},
     )
 
 
 @app.get("/api/documents/{doc_id}/figures/{figure_id}")
-def get_document_figure(doc_id: str, figure_id: str):
+def get_document_figure(doc_id: str, figure_id: str, sha256: str | None = None):
     from core.pdf_figures import render_pdf_figure
 
     doc = db.get_document(doc_id)
     path = (doc or {}).get("path") or ""
     if not doc or doc["id"] != doc_id or not path.lower().endswith(".pdf") or not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="Source PDF not found")
+    _check_document_version(path, sha256)
     try:
         png = render_pdf_figure(path, figure_id)
     except (KeyError, OSError, ValueError, RuntimeError):
         raise HTTPException(status_code=404, detail="Figure not found in the current PDF")
-    return Response(png, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+    _check_document_version(path, sha256)
+    return Response(png, media_type="image/png", headers={"Cache-Control": "private, no-cache"})
 
 
 @app.get("/api/documents/{doc_id}/crop")
-def get_document_region_crop(doc_id: str, page: int = 1, bbox: str = ""):
+def get_document_region_crop(doc_id: str, page: int = 1, bbox: str = "", sha256: str | None = None):
     """Renders an arbitrary unrotated `[x0,y0,x1,y1]` PDF region (equations, table cells, spans) as PNG."""
     from core.pdf_ingest import render_pdf_region_crop
 
@@ -1311,12 +1330,14 @@ def get_document_region_crop(doc_id: str, page: int = 1, bbox: str = ""):
     path = (doc or {}).get("path") or ""
     if not doc or doc["id"] != doc_id or not path.lower().endswith(".pdf") or not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="Source PDF not found")
+    _check_document_version(path, sha256)
     try:
         coords = [float(x.strip()) for x in bbox.split(",") if x.strip()]
         png = render_pdf_region_crop(path, page, coords)
     except (KeyError, OSError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=400, detail=f"Invalid crop region: {exc}")
-    return Response(png, media_type="image/png", headers={"Cache-Control": "private, max-age=3600"})
+    _check_document_version(path, sha256)
+    return Response(png, media_type="image/png", headers={"Cache-Control": "private, no-cache"})
 
 
 
@@ -1941,7 +1962,36 @@ def delete_run_endpoint(run_id: str):
 
         raise HTTPException(status_code=404, detail="Phiên nghiên cứu không tồn tại.")
 
+    research_runs.discard_deleted_run(run_id)
+
     return {"status": "deleted", "id": run_id}
+
+
+@app.get("/api/runs/{run_id}/motion-events")
+def list_run_motion_events_endpoint(
+    run_id: str,
+    after_sequence: int = Query(default=0, ge=0),
+    limit: int = Query(default=200, ge=1, le=500),
+):
+    """PR 6: Paginated persisted motion event history for reload replay & disconnect recovery."""
+    run_record = db.get_run(run_id)
+    if not run_record:
+        raise HTTPException(status_code=404, detail="Run not found.")
+    research_runs.flush_motion_events(run_id)
+    page = db.list_run_motion_events(run_id, after_sequence=after_sequence, limit=limit)
+    live_snap = research_runs.get_live_progress(run_id) or {}
+    persisted_complete = bool(live_snap.get("history_persisted_complete"))
+    if not live_snap and page.get("complete_through", 0) > 0:
+        # Run reloaded from SQLite after process restart: complete_through reports contiguous stored prefix
+        persisted_complete = not bool(page.get("has_more"))
+    return {
+        "run_id": run_id,
+        "events": page.get("events", []),
+        "next_sequence": int(page.get("next_sequence", after_sequence)),
+        "has_more": bool(page.get("has_more", False)),
+        "complete_through": int(page.get("complete_through", 0)),
+        "history_persisted_complete": persisted_complete,
+    }
 
 
 @app.delete("/api/runs")
@@ -2006,6 +2056,8 @@ async def resume_run_endpoint(run_id: str, mode: Optional[str] = None):
     except KeyError:
         raise HTTPException(status_code=404, detail="Run not found.")
     except ValueError as exc:
+        if str(exc) in {"checkpoint_unverified", "source_changed", "source_unavailable", "input_changed"}:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         raise HTTPException(status_code=400, detail=str(exc))
     manifest = get_run_manifest(run.record)
     resolved_mode = resolve_run_execution_mode(run.record, manifest)
@@ -2481,7 +2533,6 @@ async def execute_research_stream(req: DirectResearchRequest):
     steps = run.steps
     assert steps is not None
     manifest = get_run_manifest(run.record)
-    wait_for_final = req.token_budget is not None or bool(manifest and manifest["configuration"]["comparison_plan_enabled"])
 
     def event(payload):
         return f"data: {json.dumps(payload, ensure_ascii=False)}\n\n"
@@ -2494,12 +2545,6 @@ async def execute_research_stream(req: DirectResearchRequest):
             while (step := await steps.get()) is not None:
                 output, traces = step.output, step.traces
                 trace = next((item for item in reversed(traces) if item.get("action") != "citation_audit"), {})
-                step_audit = get_citation_audit(traces)
-                audited_partial = (
-                    (output.get("short_answer") or output.get("answer") or output.get("final_report"))
-                    if (not wait_for_final and bool(step_audit))
-                    else None
-                )
                 yield event({
                     "event": "node_update", "node": step.node, "run_id": run_id,
                     "action": trace.get("action", "completed"),
@@ -2507,9 +2552,9 @@ async def execute_research_stream(req: DirectResearchRequest):
                         "fact_check_label": output.get("fact_check_label"),
                         "verification_status": output.get("verification_status"),
                         "retry_count": output.get("retry_count"),
-                        "partial_answer": audited_partial,
-                        "citation_audit": {} if wait_for_final else step_audit,
-                        "figures": [] if wait_for_final else answer_figures(traces),
+                        "partial_answer": None,
+                        "citation_audit": {},
+                        "figures": [],
                         "handoffs": [
                             {**entry, "message": _trace_message(entry)} for entry in traces
                             if entry.get("action") in _HANDOFF_ACTIONS

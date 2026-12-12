@@ -121,6 +121,8 @@ def test_conversational_coreference_inherits_method_pair_and_persists_in_checkpo
     )
     base_cfg = RunConfig.capture(remote_inference_url="", corpus_path=str(tmp_path / "empty.jsonl"))
     run_cfg = RunConfig({**base_cfg._values, "EXECUTION_MODE": "cpu_min"})
+    import hashlib
+    digest = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
     admission = manifest_event(run_cfg, mode="cpu_min", auto_scout=False, scout_enabled=False, reflection_loops=1)
     src_run = db.save_run(
         run_id="run_m3_src",
@@ -131,7 +133,7 @@ def test_conversational_coreference_inherits_method_pair_and_persists_in_checkpo
             "id": saved_doc["id"],
             "name": saved_doc["name"],
             "path": saved_doc["path"],
-            "sha256": "a" * 64,
+            "sha256": digest,
         }],
     )
     db.save_run_checkpoint(
@@ -149,11 +151,12 @@ def test_conversational_coreference_inherits_method_pair_and_persists_in_checkpo
             "source_language": "en",
             "pdf_path": str(pdf_path),
             "pdf_paths": [str(pdf_path)],
-            "document_scope": [{"id": saved_doc["id"], "name": "study.pdf", "path": str(pdf_path), "catalogued": True}],
+            "document_scope": [{"id": saved_doc["id"], "name": "study.pdf", "path": str(pdf_path), "catalogued": True, "sha256": digest}],
             "sub_queries": routed["sub_queries"],
             "required_entities": routed["required_entities"],
             "retry_count": 0,
         },
+        config=run_cfg, mode="cpu_min",
     )
 
     service = ResearchRunService()

@@ -282,6 +282,7 @@ class QuerySlotSpec:
     requested_attributes: tuple[str, ...] = ()
     requested_units: tuple[str, ...] = ()
     required_condition_entities: tuple[str, ...] = ()
+    required_splits: tuple[str, ...] = ()
 
     @property
     def has_strict_slots(self) -> bool:
@@ -289,6 +290,7 @@ class QuerySlotSpec:
             self.requested_attributes
             or self.requested_units
             or self.required_condition_entities
+            or self.required_splits
         )
 
 
@@ -312,6 +314,7 @@ class AnswerabilityAssessment:
             "requested_attributes": list(self.slots.requested_attributes),
             "requested_units": list(self.slots.requested_units),
             "required_condition_entities": list(self.slots.required_condition_entities),
+            "required_splits": list(self.slots.required_splits),
             "matched_attributes": list(self.matched_attributes),
             "missing_attributes": list(self.missing_attributes),
             "matched_units": list(self.matched_units),
@@ -393,12 +396,15 @@ def extract_query_slots(query: str) -> QuerySlotSpec:
         if not req_units:
             req_attrs = []
 
+    from core.claim_semantics import dataset_splits
+
     cond_ents = _extract_condition_entities(clean_q)
     return QuerySlotSpec(
         query=clean_q,
         requested_attributes=tuple(dict.fromkeys(req_attrs)),
         requested_units=tuple(dict.fromkeys(req_units)),
         required_condition_entities=cond_ents,
+        required_splits=tuple(sorted(dataset_splits(clean_q))),
     )
 
 
@@ -589,6 +595,11 @@ def assess_answerability(
         r"efforts?\s+are\s+under\s+way|upcoming|expected\s+to)\b",
         re.IGNORECASE,
     )
+    if slots.required_splits:
+        from core.claim_semantics import dataset_splits
+        available = dataset_splits(claims_l if claims_list else text_l)
+        for split in slots.required_splits:
+            (matched_conds if split in available else missing_conds).append(split)
     for ent in slots.required_condition_entities:
         if claims_list and _entity_present_in_text(ent, claims_l):
             matched_conds.append(ent)

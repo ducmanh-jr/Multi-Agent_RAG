@@ -16,6 +16,7 @@ from collections import defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Mapping, Sequence
 
+from core.document_identity import make_occurrence_id, physical_page
 from core.schemas import resolve_verification_status
 from core.state import (
     compute_content_hash,
@@ -42,10 +43,7 @@ class EvidenceStore:
                 continue
             uid = str(raw.get("id") or f"unit_{idx}")
             doc_id = str(raw.get("doc_id") or raw.get("document_id") or "unknown")
-            try:
-                page_no = int(raw.get("page_no") or raw.get("page") or 1)
-            except Exception:
-                page_no = 1
+            page_no = physical_page(raw.get("page_no", raw.get("page")))
             full_text = str(raw.get("text") or raw.get("content") or raw.get("text_preview") or "")
             ctx_hash = str(raw.get("context_hash") or "") or (
                 compute_context_hash(full_text, doc_id, page_no) if full_text.strip() else ""
@@ -70,6 +68,12 @@ class EvidenceStore:
             )
             record: dict[str, Any] = {
                 "id": uid,
+                "end_offset": raw.get("end_offset"),
+                "region_id": raw.get("region_id"),
+                "text_raw": raw.get("text_raw") or full_text,
+                "character_offset": raw.get("character_offset"),
+                "offset_map": raw.get("offset_map"),
+                "source_path": raw.get("source_path"),
                 "doc_id": doc_id,
                 "document_sha256": str(raw.get("document_sha256") or ""),
                 "page_no": page_no,
@@ -90,20 +94,25 @@ class EvidenceStore:
                 "text_preview": full_text[:240],
                 "metadata": raw_meta,
             }
+            record["occurrence_id"] = make_occurrence_id(record)
             if uid not in self.sources:
                 self.sources[uid] = record
                 added += 1
             else:
+                previous = self.sources[uid]
+                if (previous.get("occurrence_id") != record["occurrence_id"] or previous["text"] != full_text
+                        or previous["context_hash"] != ctx_hash):
+                    raise ValueError(f"Conflicting source unit ID: {uid}")
                 # Merge any newly discovered multi-PDF provenance entries
                 existing_prov = list(self.sources[uid].get("provenance") or [])
                 seen = {
-                    (p.get("doc_id"), p.get("page_no"), p.get("unit_id") or p.get("source_unit_id"))
+                    (p.get("occurrence_id") or make_occurrence_id(p), p.get("unit_id") or p.get("source_unit_id"))
                     for p in existing_prov
                     if isinstance(p, Mapping)
                 }
                 for p in record["provenance"]:
                     if isinstance(p, Mapping):
-                        sig = (p.get("doc_id"), p.get("page_no"), p.get("unit_id") or p.get("source_unit_id"))
+                        sig = (p.get("occurrence_id") or make_occurrence_id(p), p.get("unit_id") or p.get("source_unit_id"))
                         if sig not in seen:
                             existing_prov.append(dict(p))
                             seen.add(sig)
@@ -127,16 +136,23 @@ class EvidenceStore:
                 prov_ok, prov_reason = verify_evidence_span_provenance(dict(raw), units_list)
             unit_id = str(raw.get("source_unit_id") or raw.get("unit_id") or "")
             doc_id = str(raw.get("doc_id") or "")
-            try:
-                page_no = int(raw.get("page_no") or raw.get("page") or 1)
-            except Exception:
-                page_no = 1
-            quote = str(raw.get("quote") or raw.get("text") or "")[:300]
+            page_no = physical_page(raw.get("page_no", raw.get("page")))
+            quote = str(raw.get("quote") or raw.get("text") or "")
             ctx_hash = str(raw.get("context_hash") or "") or (
                 compute_context_hash(quote, doc_id, page_no) if quote.strip() else ""
             )
+            occurrence = make_occurrence_id(raw)
+            if sid in self.spans:
+                old = self.spans[sid]
+                if old["occurrence_id"] != occurrence or old["source_unit_id"] != unit_id or old["context_hash"] != ctx_hash:
+                    raise ValueError(f"Conflicting evidence span ID: {sid}")
+                continue
             self.spans[sid] = {
                 "id": sid,
+                "occurrence_id": occurrence,
+                "document_sha256": raw.get("document_sha256"),
+                "character_offset": raw.get("character_offset"),
+                "source_path": raw.get("source_path"),
                 "source_unit_id": unit_id,
                 "doc_id": doc_id,
                 "page_no": page_no,
@@ -220,23 +236,14 @@ class EvidenceStore:
             return None, None
         span = self.spans.get(ref)
         if span is None:
-            # Check if any span points to a source_unit_id matching ref
-            span = next((s for s in self.spans.values() if s.get("source_unit_id") == ref), None)
-        unit: dict[str, Any] | None = None
-        if span is not None:
-            uid = str(span.get("source_unit_id") or "")
-            unit = self.sources.get(uid)
-            if unit is None and span.get("doc_id"):
-                unit = next(
-                    (
-                        u
-                        for u in self.sources.values()
-                        if u.get("doc_id") == span.get("doc_id") and u.get("page_no") == span.get("page_no")
-                    ),
-                    None,
-                )
-        elif ref in self.sources:
-            unit = self.sources[ref]
+            matches = [s for s in self.spans.values() if s.get("source_unit_id") == ref]
+            span = matches[0] if len(matches) == 1 else None
+        unit = self.sources.get(str(span.get("source_unit_id") or "") if span else ref)
+        if span and unit:
+            locations = [unit, *(unit.get("provenance") or [])]
+            if not any(all(not span.get(key) or span[key] == loc.get(key)
+                           for key in ("doc_id", "page_no", "document_sha256", "source_path")) for loc in locations):
+                return span, None
         return span, unit
 
     def trace_claim_lineage(self, claim_id: str) -> dict[str, Any] | None:
@@ -254,8 +261,8 @@ class EvidenceStore:
         for ev_id in claim.get("evidence_ids") or []:
             span, unit = self._resolve_span_and_unit(str(ev_id))
             if span is not None:
-                doc_id = (unit.get("doc_id") if unit else None) or span.get("doc_id") or "unknown"
-                page_no = int((unit.get("page_no") if unit else None) or span.get("page_no") or 1)
+                doc_id = span.get("doc_id") or (unit.get("doc_id") if unit else None) or "unknown"
+                page_no = physical_page(span.get("page_no"))
                 chain.append({
                     "evidence_ref": str(ev_id),
                     "span_id": span["id"],
@@ -284,7 +291,7 @@ class EvidenceStore:
                     "source_unit_id": unit["id"],
                     "source_unit_found": True,
                     "doc_id": unit.get("doc_id", "unknown"),
-                    "page_no": int(unit.get("page_no") or 1),
+                    "page_no": physical_page(unit.get("page_no")),
                     "unit_type": unit.get("unit_type", "text"),
                     "extraction_method": unit.get("extraction_method", "native_text"),
                     "confidence": float(unit.get("confidence", 1.0)),

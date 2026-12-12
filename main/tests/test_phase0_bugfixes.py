@@ -237,8 +237,8 @@ def test_0_5_orchestrator_router_fresh_run_matches_dispatch_next_node(monkeypatc
         return {}
 
     runners = {
-        "retrieval": lambda s: visited.append("retrieval") or {},
-        "reader": lambda s: visited.append("reader") or {"source_units": [{"id": "u1", "text": "x"}]},
+        "retrieval": lambda s: visited.append("retrieval") or {"retrieved_docs": []},
+        "reader": lambda s: visited.append("reader") or {"source_units": [{"id": "u1", "doc_id": "a.pdf", "text": "x"}]},
         "summarizer": lambda s: visited.append("summarizer") or {"answer": "x"},
         "fact_checker": lambda s: visited.append("fact_checker") or {"fact_check_label": "support"},
         "writer": lambda s: visited.append("writer") or {"final_report": "x"},

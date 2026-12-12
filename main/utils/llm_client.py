@@ -67,7 +67,11 @@ class UnifiedLLMClient:
         """
         config = self.settings
         mode_norm = (target_mode or "cpu_max").lower()
+        from core.pdf_ingest import EXTRACTOR_VERSION
+
         key_parts: list[Any] = [
+            EXTRACTOR_VERSION, getattr(config, "FIGURE_OCR_LANGUAGE", None),
+            getattr(config, "SOURCE_MANIFEST_SHA256", None),
             mode_norm, agent, prompt, system_instruction, json_mode, temperature, max_tokens,
         ]
         if mode_norm in {"cpu", "cpu_min", "cpu_max", "local_cpu"}:

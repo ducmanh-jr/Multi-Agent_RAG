@@ -165,16 +165,20 @@ def test_bilingual_paraphrase_containment_supports_vi_claims_on_en_table_and_blo
         ),
     }
     for cl in (
-        "Phương pháp Over_SMOTE đạt độ chính xác 69,76% trên tập kiểm thử.",
-        "Phương pháp Under_Clustering đạt độ chính xác 61,08% trên tập kiểm thử.",
-        "Phương pháp Under_Random đạt độ chính xác 64,33% trên tập kiểm thử.",
+        "Phương pháp Over_SMOTE đạt độ chính xác 69,76% trên tập xác thực.",
+        "Phương pháp Under_Clustering đạt độ chính xác 61,08% trên tập xác thực.",
+        "Phương pháp Under_Random đạt độ chính xác 64,33% trên tập xác thực.",
     ):
         res = _local_check({"id": "c", "text": cl, "evidence_ids": ["ctu_p7_c1"]}, [p7_unit])
         assert res["status"] == "SUPPORT", f"Expected SUPPORT for {cl}, got {res}"
 
+        wrong_split = cl.replace("tập xác thực", "tập kiểm thử")
+        assert _local_check({"id": "c", "text": wrong_split, "evidence_ids": ["ctu_p7_c1"]},
+                            [p7_unit])["status"] == "NOT_ENOUGH_INFO"
+
     # Fabricated method name must still be rejected as CONTRADICT
     fab = _local_check(
-        {"id": "fab", "text": "Phương pháp FakeNet đạt độ chính xác 69,76% trên tập kiểm thử.", "evidence_ids": ["ctu_p7_c1"]},
+        {"id": "fab", "text": "Phương pháp FakeNet đạt độ chính xác 69,76% trên tập xác thực.", "evidence_ids": ["ctu_p7_c1"]},
         [p7_unit],
     )
     assert fab["status"] == "CONTRADICT"

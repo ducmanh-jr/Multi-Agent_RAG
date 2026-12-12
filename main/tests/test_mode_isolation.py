@@ -88,7 +88,10 @@ def test_overlapping_graphs_keep_their_own_agents_and_provider_modes(monkeypatch
                 return {"fact_check_label": "support"}
             if self.role == "writer":
                 return {"final_report": client.generate("shared prompt", agent="writer")}
-            return {}
+            return {
+                "retrieval": {"retrieved_docs": []}, "reader": {"source_units": []},
+                "summarizer": {"claims": [], "evidence_spans": []},
+            }.get(self.role, {})
 
     monkeypatch.setattr(settings, "EXECUTION_MODE", "gpu_finetune")
     initial_agent_modes = settings.get_all_agent_modes()

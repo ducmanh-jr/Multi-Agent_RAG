@@ -23,9 +23,17 @@ import threading
 import time
 from typing import Any
 
+from copy import deepcopy
+
+from core.checkpoint_provenance import task_fingerprint
+from core.document_identity import canonical_path, physical_page, resolve_document, valid_bbox
 from core.agent_protocol import (
     AgentResult,
     AgentTask,
+    CONTROLLED_RESULT_KEYS,
+    RESULT_WRITERS,
+    ROLE_REQUIRED_RESULTS,
+    ROLE_RESULT_LISTS,
     compact_result_summary,
     make_agent_message,
     normalize_decision_dict,
@@ -123,6 +131,7 @@ class AgentTaskAdapter:
         external_task_statuses: Mapping[str, TaskStatus | str] | None = None,
         now_epoch: float | None = None,
         default_timeout_seconds: float = 75.0,
+        state: Mapping[str, Any] | None = None,
     ) -> AdaptedTaskBatch:
         raw_list = [
             t if isinstance(t, AgentTask) else AgentTask.from_dict(t)
@@ -138,6 +147,19 @@ class AgentTaskAdapter:
         ]
 
         committed_map = dict(committed_commits or {})
+        invalid = {t.task_id for t in ordered
+                   if t.task_id not in committed_map
+                   or committed_map[t.task_id].get("input_fingerprint") != task_fingerprint(t, state or {})
+                   or not committed_map[t.task_id].get("commit_id")
+                   or committed_map[t.task_id].get("status", "COMPLETED") != "COMPLETED"}
+        while True:
+            affected = {t.task_id for t in ordered if t.task_id not in invalid and
+                        invalid.intersection(t.dependencies + t.depends_on_success + t.depends_on_terminal)}
+            if not affected:
+                break
+            invalid.update(affected)
+        for tid in invalid:
+            committed_map.pop(tid, None)
         ext_status_map: dict[str, TaskStatus] = {}
         for tid, st in (external_task_statuses or {}).items():
             ext_status_map[str(tid)] = st if isinstance(st, TaskStatus) else _to_task_status(str(st))
@@ -436,26 +458,44 @@ def _sanitize_document_schema(raw_schema: Any, role: str) -> dict[str, Any]:
     return {k: v for k, v in raw_schema.items() if k not in stripped}
 
 
-def _doc_matches_target(doc: Any, target_doc: str) -> bool:
-    """Checks whether a chunk/unit dict belongs to `target_doc` by path, doc_id, or normalized basename."""
+def _doc_matches_target(doc: Any, target_doc: str, paths: Iterable[str] = ()) -> bool:
+    """Resolve a catalogue ID or an unambiguous path within this task's scope."""
     if not isinstance(doc, Mapping) or not target_doc:
         return False
-    t_norm = os.path.normcase(os.path.abspath(target_doc)) if os.path.sep in target_doc or "/" in target_doc else target_doc.strip().lower()
-    t_base = os.path.basename(target_doc).strip().lower()
-    t_stem = os.path.splitext(t_base)[0]
-    for field_name in ("source_path", "pdf_path", "doc_id", "document_id", "title"):
-        val = str(doc.get(field_name) or "").strip()
-        if not val:
-            continue
-        v_low = val.lower()
-        v_base = os.path.basename(val).strip().lower()
-        v_stem = os.path.splitext(v_base)[0]
-        if v_low == target_doc.strip().lower() or v_base == t_base or (t_stem and v_stem == t_stem):
-            return True
-        if os.path.sep in val or "/" in val:
-            if os.path.normcase(os.path.abspath(val)) == t_norm:
-                return True
-    return False
+    target = canonical_path(target_doc)
+    path = canonical_path(doc.get("source_path") or doc.get("pdf_path") or "")
+    ids = {str(doc.get(k)) for k in ("catalog_id", "document_id", "doc_id") if doc.get(k)}
+    if path and "/" in target:
+        return path == target
+    if target in ids or target == path:
+        return True
+    if "/" not in target and not target.lower().endswith(".pdf"):
+        return False
+    choices = set(map(canonical_path, paths)) | {target}
+    rows = [{"id": p, "path": p} for p in choices if p]
+    return any(resolve_document(rows, alias=key).document_id == target for key in ids or [path])
+
+
+def scope_document_inputs(inputs: Mapping[str, Any], target: str) -> dict[str, Any]:
+    scoped = dict(inputs)
+    paths = [p for p in inputs.get("pdf_paths") or [inputs.get("pdf_path")] if p]
+    rows = [{"id": p, "path": p} for p in dict.fromkeys(paths)]
+    resolved = resolve_document(rows, path=target)
+    if not resolved.document and "/" not in canonical_path(target):
+        resolved = resolve_document(rows, alias=target)
+    selected = resolved.document_id or (target if not paths else "")
+    for key in ("retrieved_docs", "source_units", "evidence_spans", "seen_chunks"):
+        if key in scoped:
+            scoped[key] = [d for d in scoped[key] or [] if _doc_matches_target(d, selected, paths)]
+    if not paths and not any(scoped.get(k) for k in ("retrieved_docs", "source_units", "evidence_spans")):
+        selected = ""
+    scoped["pdf_path"] = selected or None
+    scoped["pdf_paths"] = [selected] if selected else []
+    if "document_scope" in scoped:
+        scoped["document_scope"] = [d for d in scoped["document_scope"] or []
+                                    if canonical_path(d.get("path") if isinstance(d, Mapping) else d)
+                                    == canonical_path(selected) and selected]
+    return scoped
 
 
 def _estimate_payload_bytes(payload: Mapping[str, Any]) -> int:
@@ -550,7 +590,7 @@ def _merge_role_outputs(
             doc_path_by_branch[task.task_id] = (
                 str(meta.get("target_doc_id") or meta.get("target_pdf") or "").strip() or None
             )
-        if isinstance(payload.get("source_units"), list):
+        if task.role == "reader" and isinstance(payload.get("source_units"), list):
             for u in payload["source_units"]:
                 if isinstance(u, dict):
                     uk = (u.get("doc_id"), u.get("page_no"), u.get("id") or u.get("text"))
@@ -703,9 +743,7 @@ class AgentTaskExecutor:
         if role_allow is not None:
             from core.agent_protocol import ALLOWED_EXTRA_STATE_KEYS_BY_ROLE
 
-            all_role_keys = set().union(*ROLE_SCOPED_STATE_KEYS.values())
-            other_role_restricted = all_role_keys - role_allow - ALLOWED_EXTRA_STATE_KEYS_BY_ROLE.get(role, frozenset())
-            permitted_extra = extra_keys - ORCHESTRATION_STRIP_KEYS - other_role_restricted
+            permitted_extra = extra_keys & ALLOWED_EXTRA_STATE_KEYS_BY_ROLE.get(role, frozenset())
             allowed_keys = (COMMON_TASK_STATE_KEYS | role_allow | permitted_extra) - ORCHESTRATION_STRIP_KEYS
             for k in allowed_keys:
                 if k not in base_state:
@@ -725,41 +763,92 @@ class AgentTaskExecutor:
 
         target_doc = str(meta.get("target_doc_id") or meta.get("target_pdf") or "").strip()
         if target_doc:
-            scoped["pdf_path"] = target_doc
-            scoped["pdf_paths"] = [target_doc]
-            if role == "reader" and isinstance(scoped.get("retrieved_docs"), list):
-                matched_docs = [d for d in scoped["retrieved_docs"] if _doc_matches_target(d, target_doc)]
-                if matched_docs:
-                    scoped["retrieved_docs"] = matched_docs
+            scoped = scope_document_inputs(scoped, target_doc)
         target_query = str(meta.get("target_query") or "").strip()
         if target_query:
             scoped["query"] = target_query
             scoped["sub_queries"] = [target_query]
         elif task.focus and role == "retrieval":
             scoped["sub_queries"] = list(task.focus)
-        return scoped
+        return deepcopy(scoped)
 
     @staticmethod
-    def _validate_runner_output(task: AgentTask, raw_output: Any) -> dict[str, Any]:
+    def _validate_runner_output(task: AgentTask, raw_output: Any, *, unit_ids=()) -> dict[str, Any]:
         if not isinstance(raw_output, dict):
             raise TaskExecutionValidationError(
                 f"Runner for role {task.role!r} (task {task.task_id!r}) returned {type(raw_output).__name__}, expected dict."
             )
         out = dict(raw_output)
         role = str(task.role or "").strip().lower()
-        # Role-aware output contract enforcement
-        _LIST_CONTRACTS: dict[str, tuple[str, ...]] = {
-            "retrieval": ("retrieved_docs",),
-            "reader": ("source_units",),
-            "summarizer": ("claims", "evidence_spans"),
-            "fact_checker": ("verified_claims", "rejected_claims", "evidence_gaps"),
-            "writer": ("verified_claims",),
-        }
-        for key in _LIST_CONTRACTS.get(role, ()):
-            if key in out and out[key] is not None and not isinstance(out[key], list):
-                raise TaskExecutionValidationError(
-                    f"Role {role!r} output field {key!r} must be a list, got {type(out[key]).__name__}."
-                )
+        if role not in ROLE_RESULT_LISTS:
+            return out
+
+        def reject(reason: str):
+            raise TaskExecutionValidationError(f"{role} ({task.task_id}): {reason}")
+
+        for field, expected in (("role", role), ("task_id", task.task_id), ("run_id", task.run_id)):
+            if expected and field in out and out[field] != expected:
+                reject(f"conflicting {field}")
+        for key in out:
+            if key in CONTROLLED_RESULT_KEYS or (key in RESULT_WRITERS and role not in RESULT_WRITERS[key]):
+                reject(f"unauthorized field {key}")
+        status = str(out.get("status") or "completed").lower()
+        if status not in {"completed", "success", "ok", "insufficient", "no_data", "blocked"}:
+            reject(f"{status}: {out.get('reason', '')}")
+        missing = status in {"blocked", "insufficient", "no_data"}
+        if missing and not str(out.get("reason") or "").strip():
+            reject("missing data requires a reason")
+        for key in ROLE_REQUIRED_RESULTS.get(role, ()):
+            if key not in out and not missing:
+                reject(f"missing {key}")
+        for key in ROLE_RESULT_LISTS[role]:
+            if key not in out:
+                continue
+            rows = out[key]
+            if not isinstance(rows, list):
+                reject(f"{key} must be a list")
+            if missing and key in {"source_units", "retrieved_docs", "verified_claims"} and rows:
+                reject("missing-data result must not supply successful evidence")
+            if key == "pdf_paths":
+                if not all(isinstance(path, str) and path.strip() for path in rows):
+                    reject("invalid source paths")
+                continue
+            for row in rows:
+                if not isinstance(row, dict) or not row:
+                    reject(f"invalid {key} item")
+                if key in {"retrieved_docs", "source_units", "evidence_spans"}:
+                    text = row.get("text") or row.get("content") or row.get("quote")
+                    if not (isinstance(text, str) and text.strip()) and not valid_bbox(row.get("bbox")):
+                        reject(f"{key} item has no text or region")
+                    if not any(row.get(k) for k in ("doc_id", "document_id", "source_path", "catalog_id")):
+                        reject(f"{key} item has no source")
+                    for page_key in ("page", "page_no"):
+                        if row.get(page_key) is not None and physical_page(row[page_key]) is None:
+                            reject(f"invalid {page_key}")
+                    if row.get("bbox") is not None and not valid_bbox(row["bbox"]):
+                        reject("invalid region")
+                    target = str(task.metadata.get("target_doc_id") or task.metadata.get("target_pdf") or "")
+                    if target and role == "reader" and not _doc_matches_target(row, target):
+                        reject("source outside task scope")
+        if role == "reader" and not out.get("source_units") and not missing:
+            reject("empty source_units without an explicit missing-data result")
+        if role == "summarizer":
+            evidence = set(unit_ids) | {e.get("id") or e.get("evidence_id") for e in out.get("evidence_spans", [])}
+            for claim in out.get("claims", []):
+                for ref in claim.get("evidence_ids") or []:
+                    if not ref or ref not in evidence:
+                        reject("orphan evidence ID")
+        if role == "fact_checker":
+            if not any(k in out for k in ("verified_claims", "rejected_claims", "unverified_claims", "fact_check_label")) and not missing:
+                reject("missing verdicts")
+            ids = [c.get("id") or c.get("claim_id") for key in ("verified_claims", "rejected_claims", "unverified_claims")
+                   for c in out.get(key, []) if c.get("id") or c.get("claim_id")]
+            if len(set(ids)) != len(ids):
+                reject("duplicate claim verdict")
+        if role == "writer" and not missing and not str(out.get("final_report") or "").strip():
+            reject("empty final_report")
+        if role == "scout" and not missing and not any(out.get(k) for k in ("pdf_paths", "pdf_path", "scout_decision")):
+            reject("missing scout decision")
         if role == "fact_checker" and "fact_check_label" in out and out["fact_check_label"] is not None:
             lbl = str(out["fact_check_label"]).strip().lower()
             if lbl not in {"support", "supported", "contradict", "contradicted", "not_enough_info", "insufficient", "partial"}:
@@ -771,6 +860,39 @@ class AgentTaskExecutor:
                 f"Role 'writer' output field 'final_report' must be str, got {type(out['final_report']).__name__}."
             )
         return out
+
+    @staticmethod
+    def validate_specialist_result(task: AgentTask, payload: Any, inputs: Mapping[str, Any]) -> dict[str, Any]:
+        """Translate earlier runner shapes once, before either execution path can publish results."""
+        if not isinstance(payload, dict):
+            return AgentTaskExecutor._validate_runner_output(task, payload)
+        out = dict(payload)
+        role = task.role
+        if role == "reader" and out.get("source_units") == [] and "status" not in out:
+            out.update(status="insufficient", reason="no_source_units")
+        if role == "summarizer" and out.get("critic_action") == "request_more_context":
+            out.setdefault("status", "insufficient")
+            out.setdefault("reason", "request_more_context")
+        if role == "summarizer" and "answer" in out:
+            out.setdefault("claims", [])
+            out.setdefault("evidence_spans", [])
+        if role == "retrieval" and out.get("retrieved_docs") == [] and "status" not in out:
+            out.update(status="insufficient", reason="no_retrieval_matches")
+        units = {u.get("id") for u in inputs.get("source_units") or [] if isinstance(u, Mapping)}
+        if role == "summarizer":
+            for span in out.get("evidence_spans") or []:
+                if isinstance(span, dict) and span.get("source_unit_id") and span["source_unit_id"] not in units:
+                    raise TaskExecutionValidationError(f"{task.task_id}: orphan source unit")
+        if role == "fact_checker" and inputs.get("claims"):
+            assigned = {c.get("id") or c.get("claim_id") for c in inputs["claims"] if isinstance(c, Mapping)}
+            assigned.discard(None)
+            returned = {c.get("claim_id") or c.get("id") for field in
+                        ("verified_claims", "rejected_claims", "unverified_claims")
+                        for c in out.get(field) or [] if isinstance(c, Mapping)}
+            returned.discard(None)
+            if assigned and returned and assigned != returned:
+                raise TaskExecutionValidationError(f"{task.task_id}: verdict IDs {returned} do not match claims {assigned}")
+        return AgentTaskExecutor._validate_runner_output(task, out, unit_ids=units)
 
     async def execute_tasks_async(
         self,
@@ -790,10 +912,15 @@ class AgentTaskExecutor:
         }
         adapted = AgentTaskAdapter.to_research_tasks(
             agent_tasks,
+            state=state,
             committed_commits=commit_store,
             external_task_statuses=external_task_statuses,
             now_epoch=now_epoch,
         )
+
+        for task in adapted.ordered_tasks:
+            if task.task_id not in adapted.skipped_committed_ids:
+                commit_store.pop(task.task_id, None)
 
         batch_result = AgentExecutionBatchResult(
             committed_commits=commit_store,
@@ -826,7 +953,7 @@ class AgentTaskExecutor:
             if not isinstance(output_payload, Mapping):
                 return []
             refs: list[dict[str, Any]] = []
-            seen_keys: set[tuple[str, int, str]] = set()
+            seen_keys: set[tuple] = set()
             for bucket_key in ("evidence_spans", "source_units", "retrieved_docs"):
                 items = output_payload.get(bucket_key)
                 if not isinstance(items, list):
@@ -853,19 +980,40 @@ class AgentTaskExecutor:
                     ev_id = str(item.get("evidence_id") or item.get("id") or "").strip() or None
                     unit_id = str(item.get("source_unit_id") or item.get("unit_id") or "").strip() or None
                     quote = str(item.get("quote") or item.get("text") or item.get("content") or "").strip()[:220]
-                    k = (doc_ref or "", page_no, ev_id or unit_id or quote[:32])
+                    k = (doc_ref or "", item.get("document_sha256"), page_no, ev_id, unit_id,
+                         str(item.get("bbox")), str(item.get("quote") or item.get("text") or item.get("content") or ""))
                     if k in seen_keys:
                         continue
                     seen_keys.add(k)
-                    refs.append({
+                    ref_rec: dict[str, Any] = {
                         "evidence_id": ev_id,
                         "source_unit_id": unit_id,
                         "document_id": doc_ref,
+                        "document_sha256": item.get("document_sha256"),
                         "page": page_no,
                         "quote": quote,
                         "bbox": item.get("bbox") if isinstance(item.get("bbox"), list) else None,
+                        "unit_type": str(item.get("unit_type") or "text"),
+                        "extraction_method": str(item.get("extraction_method") or ""),
+                        "role": str(atask.role),
+                        "origin_task_id": str(atask.task_id),
+                        "origin_role": str(atask.role),
+                        "is_cited": bool(item.get("is_cited")) if isinstance(item.get("is_cited"), bool) else False,
                         "verification_state": "retrieved",
-                    })
+                    }
+                    if item.get("chunk_id"):
+                        ref_rec["chunk_id"] = str(item["chunk_id"])
+                    if item.get("figure_id"):
+                        ref_rec["figure_id"] = str(item["figure_id"])
+                    if isinstance(item.get("regions"), list) and item["regions"]:
+                        ref_rec["regions"] = item["regions"]
+                    if isinstance(item.get("pdfjs_region"), dict):
+                        ref_rec["pdfjs_region"] = item["pdfjs_region"]
+                    if isinstance(item.get("normalized_bbox"), list) and len(item["normalized_bbox"]) >= 4:
+                        ref_rec["normalized_bbox"] = item["normalized_bbox"]
+                    if isinstance(item.get("visual_bbox"), list) and len(item["visual_bbox"]) >= 4:
+                        ref_rec["visual_bbox"] = item["visual_bbox"]
+                    refs.append(ref_rec)
                     if len(refs) >= 6:
                         return refs
             return refs
@@ -945,7 +1093,7 @@ class AgentTaskExecutor:
             rec = commit_store.get(tid) or {}
             cached_out = rec.get("output")
             if isinstance(cached_out, Mapping):
-                live_outputs[tid] = dict(cached_out)
+                live_outputs[tid] = self.validate_specialist_result(adapted.task_by_id[tid], dict(cached_out), state)
             cached_res = rec.get("agent_result")
             if isinstance(cached_res, Mapping):
                 batch_result.agent_results[tid] = AgentResult.from_dict(cached_res)
@@ -1009,7 +1157,7 @@ class AgentTaskExecutor:
             raise_if_task_cancelled(f"agent_executor:{atask.task_id}")
             raw_out = await run_in_thread_cancellable(runner, task_state)
             raise_if_task_cancelled(f"agent_executor_validate:{atask.task_id}")
-            validated = self._validate_runner_output(atask, raw_out)
+            validated = self.validate_specialist_result(atask, raw_out, task_state)
 
             # Atomic commit step: ONLY after validation succeeds and cancellation wasn't triggered!
             summary = compact_result_summary(atask.role, task_state, validated)
@@ -1029,7 +1177,7 @@ class AgentTaskExecutor:
             a_result = AgentResult(
                 task_id=atask.task_id,
                 role=atask.role,
-                status="completed",
+                status="insufficient" if validated.get("status") in {"insufficient", "no_data", "blocked"} else "completed",
                 decision=dec_dict,
                 summary=summary,
                 tools_used=tuple(validated.get("tools_used") or ()),
@@ -1045,6 +1193,7 @@ class AgentTaskExecutor:
                 if k not in {"committed_task_commits", "agent_messages", "pending_tasks", "last_result"}
             }
             commit_record = {
+                "input_fingerprint": task_fingerprint(atask, state),
                 "commit_id": cid,
                 "task_id": atask.task_id,
                 "role": atask.role,
@@ -1055,6 +1204,7 @@ class AgentTaskExecutor:
                 "agent_result": a_result.to_dict(),
             }
             with commit_lock:
+                raise_if_task_cancelled(f"agent_executor_commit:{atask.task_id}")
                 if atask.task_id not in commit_store:
                     commit_store[atask.task_id] = commit_record
                     live_outputs[atask.task_id] = validated

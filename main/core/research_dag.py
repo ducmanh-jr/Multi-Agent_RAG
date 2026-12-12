@@ -15,6 +15,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal
 
 from core.comparison_plan import run_coro_sync
+from core.document_identity import make_occurrence_id, physical_page
 from core.research_tasks import ResearchPlan, ResearchTask, TaskStatus
 from core.schemas import RouterPlanOutput
 from core.task_scheduler import TaskOutcome, TaskPolicy, TaskScheduler, run_in_thread_cancellable
@@ -438,29 +439,17 @@ def replan_research_dag_for_gaps(
 
 
 def _chunk_dedup_key(chunk: Mapping[str, Any]) -> str:
-    cid = str(chunk.get("id") or chunk.get("chunk_id") or "").strip()
-    if cid:
-        return f"id:{cid}"
-    ctx_hash = str(chunk.get("context_hash") or "").strip()
-    if ctx_hash:
-        return f"ctx:{ctx_hash}"
-    doc_id = str(chunk.get("doc_id") or chunk.get("document_id") or "").strip().lower()
-    page_no = str(chunk.get("page_no") or chunk.get("page") or 1)
-    text = " ".join(str(chunk.get("text") or chunk.get("content") or "").split())[:200].lower()
-    return f"loc:{doc_id}:{page_no}:{hashlib.sha1(text.encode('utf-8')).hexdigest()[:10]}"
+    return make_occurrence_id(chunk)
 
 
 def _extract_chunk_provenance(chunk: Mapping[str, Any], *, branch_id: str | None = None) -> list[dict[str, Any]]:
     """Extracts normalized provenance records from a chunk, including its primary doc/page/unit identity."""
     entries: list[dict[str, Any]] = []
-    seen_sigs: set[tuple[str, int, str]] = set()
+    seen_sigs: set[tuple[str, int | None, str, str]] = set()
 
     raw_list = list(chunk.get("provenance") or [])
     doc_id = str(chunk.get("doc_id") or chunk.get("document_id") or "").strip()
-    try:
-        page_no = int(chunk.get("page_no") or chunk.get("page") or 1)
-    except Exception:
-        page_no = 1
+    page_no = physical_page(chunk.get("page_no", chunk.get("page")))
     unit_id = str(chunk.get("id") or chunk.get("chunk_id") or chunk.get("source_unit_id") or "").strip()
 
     if doc_id or unit_id:
@@ -468,6 +457,7 @@ def _extract_chunk_provenance(chunk: Mapping[str, Any], *, branch_id: str | None
             "doc_id": doc_id or "unknown",
             "page_no": page_no,
             "unit_id": unit_id or "chunk",
+            "occurrence_id": make_occurrence_id(chunk),
         }
         if chunk.get("context_hash"):
             primary["context_hash"] = str(chunk["context_hash"])
@@ -486,12 +476,9 @@ def _extract_chunk_provenance(chunk: Mapping[str, Any], *, branch_id: str | None
         if not isinstance(item, Mapping):
             continue
         p_doc = str(item.get("doc_id") or item.get("document_id") or doc_id or "unknown").strip()
-        try:
-            p_page = int(item.get("page_no") or item.get("page") or page_no or 1)
-        except Exception:
-            p_page = 1
+        p_page = physical_page(item.get("page_no", item.get("page", page_no)))
         p_uid = str(item.get("unit_id") or item.get("source_unit_id") or unit_id or "chunk").strip()
-        sig = (p_doc, p_page, p_uid)
+        sig = (p_doc, p_page, p_uid, item.get("occurrence_id") or make_occurrence_id(item))
         if sig not in seen_sigs:
             seen_sigs.add(sig)
             entry = dict(item)
@@ -518,12 +505,13 @@ def _merge_chunk_records(
 
     # Merge provenance entries across both records
     merged_prov: list[dict[str, Any]] = []
-    seen_sigs: set[tuple[str, int, str]] = set()
+    seen_sigs: set[tuple[str, int | None, str, str]] = set()
     for p in [
         *_extract_chunk_provenance(existing),
         *_extract_chunk_provenance(incoming, branch_id=branch_id),
     ]:
-        sig = (str(p.get("doc_id") or ""), int(p.get("page_no") or 1), str(p.get("unit_id") or ""))
+        sig = (str(p.get("doc_id") or ""), physical_page(p.get("page_no")), str(p.get("unit_id") or ""),
+               p.get("occurrence_id") or make_occurrence_id(p))
         if sig not in seen_sigs:
             seen_sigs.add(sig)
             merged_prov.append(p)
@@ -582,7 +570,7 @@ def merge_branch_chunks(
 
     ordered_keys = sorted(
         best_chunk.keys(),
-        key=lambda k: (fused_scores[k], float(best_chunk[k].get("rrf_score") or best_chunk[k].get("score") or 0.0)),
+        key=lambda k: (fused_scores[k], float(best_chunk[k].get("rrf_score") or best_chunk[k].get("score") or 0.0), k),
         reverse=True,
     )
     merged: list[dict[str, Any]] = []

@@ -28,6 +28,7 @@ from core.claim_semantics import (
     check_diagram_graph_consistency,
     check_math_and_domain_consistency,
     check_sentence_entailment_guards,
+    validate_support,
     expand_unicode_scripts_preserving_role,
     infer_and_bind_derived_claim,
     normalize_math_preserving_structure,
@@ -2006,7 +2007,9 @@ def verify_evidence_span_provenance(
             p_uid = str(prov.get("unit_id") or "").strip()
             if p_doc != doc_id or p_page != page_no:
                 continue
-            if unit_id and unit_id not in ("unknown", "u1") and p_uid and p_uid != unit_id:
+            if span.get("document_sha256") and span["document_sha256"] != (prov.get("document_sha256") or unit.get("document_sha256")):
+                continue
+            if unit_id and p_uid and p_uid != unit_id:
                 if str(unit.get("id") or "").strip() != unit_id:
                     continue
             if span_hash:
@@ -2259,6 +2262,7 @@ def _result(
         claim_type=eff_type,
         derivation=eff_deriv if isinstance(eff_deriv, dict) else None,
     ).to_dict()
+    result["score_type"] = "binary_verdict"
     if status == "SUPPORT":
         if evidence_ids:
             result["evidence_ids"] = list(dict.fromkeys(evidence_ids))
@@ -2289,8 +2293,11 @@ def _strip_verified_derived_values(claim_text: str, computed_values: list[float]
 def _local_check(claim: dict[str, Any], units: list[dict[str, Any]]) -> dict[str, Any]:
     text = claim["text"]
     units_by_id = {u.get("id"): u for u in units if isinstance(u, dict) and u.get("id")}
-    bound_ids = [uid for uid in (claim.get("evidence_ids") or []) if uid in units_by_id]
+    bound_ids = claim.get("evidence_ids") or []
+    if any(uid not in units_by_id or sum(u.get("id") == uid for u in units) != 1 for uid in bound_ids):
+        return _result(claim, "NOT_ENOUGH_INFO", "unresolved_evidence_id")
     bound_units = [units_by_id[uid] for uid in bound_ids] if bound_ids else list(units)
+    units = bound_units
     bound_source = "\n".join(str(u.get("text") or u.get("content") or "") for u in bound_units)
 
     # 1. Enclosing-sentence negation/polarity, conditional framing, quantifier & directed-relation guard
@@ -2320,14 +2327,11 @@ def _local_check(claim: dict[str, Any], units: list[dict[str, Any]]) -> dict[str
     inferred_deriv = (
         explicit_deriv
         if isinstance(explicit_deriv, dict)
-        else (infer_and_bind_derived_claim(text, bound_units) or infer_and_bind_derived_claim(text, units))
+        else infer_and_bind_derived_claim(text, bound_units)
     )
     if isinstance(inferred_deriv, dict):
         d_src_pool = bound_units
         d_res = verify_derived_claim(text, inferred_deriv, d_src_pool)
-        if not d_res.get("passed") and len(units) > len(bound_units):
-            d_src_pool = units
-            d_res = verify_derived_claim(text, inferred_deriv, d_src_pool)
         if d_res.get("passed"):
             evb_deriv_ok = True
             if str(inferred_deriv.get("op") or "").lower() == "multi_diff":
@@ -2359,12 +2363,6 @@ def _local_check(claim: dict[str, Any], units: list[dict[str, Any]]) -> dict[str
     for unit in bound_units:
         if _verbatim(text, unit.get("text") or unit.get("content") or ""):
             return _result(claim, "SUPPORT", "Đã đối chiếu trực tiếp với văn bản gốc.", unit)
-    if bound_ids:
-        for unit in units:
-            u_txt = unit.get("text") or unit.get("content") or ""
-            if unit not in bound_units and _verbatim(text, u_txt):
-                return _result(claim, "SUPPORT", "Đã đối chiếu trực tiếp với văn bản gốc.", unit)
-
     # 4. Numerical consistency against bound unit(s) first, then full source pool
     num_ok, date_ok, missing = check_numerical_and_date_consistency(text, bound_source)
     if bound_source and (not num_ok or not date_ok):
@@ -2592,8 +2590,10 @@ def review_abstention(state):
     else:
         reason = ("Không tìm thấy chủ đề trong các đoạn nguồn đã truy xuất." if justified
                   else "Chưa xác nhận được việc thiếu thông tin. Cần đối chiếu thêm đoạn nguồn.")
+    refusal_claims = [c for c in state.get("claims") or [] if isinstance(c, dict)]
     rejected_list = [] if justified else [
-        _result({"id": "refusal", "text": state.get("answer") or query}, "NOT_ENOUGH_INFO", reason)
+        _result(c, "NOT_ENOUGH_INFO", reason)
+        for c in (refusal_claims or [{"id": "refusal", "text": state.get("answer") or query}])
     ]
     if justified:
         gaps_list = []
@@ -3321,12 +3321,23 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
         batch = claims[begin:begin + 4]
         premises = []
         anchors = []
+        scopes = []
         for c in batch:
             candidate_ids = list(c.get("evidence_ids") or [])
             if c.get("unit_id") and c["unit_id"] not in candidate_ids:
                 candidate_ids.append(c["unit_id"])
             linked = [units_by_id[uid] for eid in candidate_ids
                       if (uid := spans.get(eid, eid)) in units_by_id]
+            if len(linked) != len(candidate_ids) or any(
+                sum(u.get("id") == row.get("id") for u in units) != 1 for row in linked
+            ):
+                scopes.append([])
+                premises.append(None)
+                anchors.append("")
+                continue
+            linked = [dict(u, _bound_evidence_ids=[eid for eid in candidate_ids if spans.get(eid) == u["id"]])
+                      for u in linked]
+            scopes.append(list({u["id"]: u for u in linked}.values()))
             candidate_quotes = [span_quotes[eid] for eid in candidate_ids if span_quotes.get(eid)]
             if len(candidate_quotes) > 1:
                 c_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", c["text"].lower()) if len(w) >= 3}
@@ -3338,28 +3349,9 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
             else:
                 anchor_quote = candidate_quotes[0] if candidate_quotes else ""
             search_probe = anchor_quote or c["text"]
-            best_premise = find_best_supporting_unit(search_probe, linked or units)
+            best_premise = find_best_supporting_unit(search_probe, linked) if linked else None
             if best_premise is None and linked:
                 best_premise = linked[0]
-            elif best_premise is None and units:
-                best_premise = find_best_supporting_unit(search_probe, units, min_overlap=0.05)
-            # If the Summarizer mis-linked a claim with specific numeric values to a chunk lacking those
-            # numbers (e.g., citing Algorithm 1 p.4 instead of Table 1 p.5), recover the true supporting unit
-            # from the full retrieved `units` pool so NLI checks the right table/passage!
-            if best_premise is not None and units and len(units) > 1:
-                c_nums_probe = extract_numbers_and_years(c["text"])
-                bp_txt = str(best_premise.get("text") or best_premise.get("content") or "")
-                bp_doc = best_premise.get("doc_id")
-                if c_nums_probe and not check_numerical_and_date_consistency(c["text"], bp_txt)[0]:
-                    num_exact_units = [
-                        u for u in units
-                        if (not bp_doc or u.get("doc_id") == bp_doc)
-                        and check_numerical_and_date_consistency(c["text"], str(u.get("text") or u.get("content") or ""))[0]
-                    ]
-                    if num_exact_units:
-                        recovered = find_best_supporting_unit(c["text"], num_exact_units, min_overlap=0.0) or num_exact_units[0]
-                        best_premise = recovered
-                        anchor_quote = ""
             premises.append(best_premise)
             anchors.append(anchor_quote or c["text"])
         pairs = [
@@ -3379,22 +3371,36 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
         if reviewer and pairs:
             try:
                 rows = reviewer(pairs)
-                if not isinstance(rows, list):
+                expected_ids = {pair["claim_id"] for pair in pairs}
+                if (not isinstance(rows, list) or len(rows) != len(pairs)
+                        or any(not isinstance(row, dict) or not isinstance(row.get("claim_id"), str) for row in rows)
+                        or {row["claim_id"] for row in rows} != expected_ids):
                     rows = []
+                    nli_degraded = True
             except Exception as exc:
                 nli_degraded = True
                 logger.warning("NLI service unavailable (%s); using source text.", type(exc).__name__)
-        for claim, unit in zip(batch, premises):
+        for claim, unit, scoped in zip(batch, premises, scopes):
+            bound_text = "\n".join(str(u.get("text") or u.get("content") or "") for u in scoped)
+            valid, verdict, failure = validate_support(claim["text"], bound_text)
             if unit is None:
-                checked = _local_check(claim, units)
-                if checked["status"] != "CONTRADICT" and checked["status"] != "SUPPORT":
-                    checked = _result(claim, "NOT_ENOUGH_INFO", "Không tìm thấy đoạn bằng chứng phù hợp trong tài liệu nguồn.")
+                checked = _result(claim, "NOT_ENOUGH_INFO", "unresolved_evidence_id")
+            elif not valid:
+                checked = _result(claim, verdict, failure)
             elif rows is None:
-                checked = _local_check(claim, units)
+                local = dict(claim, evidence_ids=[u["id"] for u in scoped])
+                checked = _local_check(local, scoped)
+                if checked["status"] == "SUPPORT":
+                    used = checked.get("evidence_ids", [])
+                    linked_ids = [eid for eid in claim.get("evidence_ids", []) if spans.get(eid, eid) in used]
+                    if linked_ids:
+                        checked["evidence_ids"] = linked_ids
+            elif not rows:
+                checked = _result(claim, "NOT_ENOUGH_INFO", "invalid_reviewer_response")
             else:
                 # Honor M2b deterministic diagram graph & cross-page derived_claim verification before/alongside external NLI
                 diag_ok_r, diag_st_r, diag_rsn_r, diag_u_r = check_diagram_graph_consistency(
-                    claim["text"], [unit] if unit else units
+                    claim["text"], [unit] if unit else scoped
                 )
                 if not diag_ok_r:
                     checked = _result(claim, "CONTRADICT", f"Lệch đồ thị sơ đồ nút–cạnh: {diag_rsn_r}")
@@ -3418,15 +3424,15 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
                     explicit_deriv
                     if isinstance(explicit_deriv, dict)
                     else (
-                        infer_and_bind_derived_claim(claim["text"], [unit] if unit else units)
-                        or infer_and_bind_derived_claim(claim["text"], units)
+                        infer_and_bind_derived_claim(claim["text"], [unit] if unit else scoped)
+                        or infer_and_bind_derived_claim(claim["text"], scoped)
                     )
                 )
                 if isinstance(inferred_deriv, dict):
-                    d_src_pool = [unit] if unit else units
+                    d_src_pool = [unit] if unit else scoped
                     d_res = verify_derived_claim(claim["text"], inferred_deriv, d_src_pool)
-                    if not d_res.get("passed") and len(units) > 1:
-                        d_src_pool = units
+                    if not d_res.get("passed") and len(scoped) > 1:
+                        d_src_pool = scoped
                         d_res = verify_derived_claim(claim["text"], inferred_deriv, d_src_pool)
                     if d_res.get("passed"):
                         evb_deriv_ok = True
@@ -3494,7 +3500,7 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
                     elif not math_ok:
                         status = "CONTRADICT"
                         reason = f"Cổng toán học bác bỏ kết quả NLI: {math_reason}"
-                    elif not check_table_cell_binding(claim["text"], [unit] if unit else units)[0]:
+                    elif not check_table_cell_binding(claim["text"], [unit] if unit else scoped)[0]:
                         status = "CONTRADICT"
                         reason = "Cổng đối chiếu ô bảng bác bỏ kết quả NLI (lệch hàng/cột)."
                     else:
@@ -3525,7 +3531,7 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
                                 u_page = unit.get("page_no")
                                 if u_doc and type(u_page) is int:
                                     same_page_caps = []
-                                    for other_u in units:
+                                    for other_u in scoped:
                                         if (
                                             isinstance(other_u, dict)
                                             and other_u.get("doc_id") == u_doc
@@ -3625,6 +3631,8 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
                                     source_unit_id=unit["id"],
                                     doc_id=unit["doc_id"],
                                     page_no=unit["page_no"],
+                                    document_sha256=unit.get("document_sha256"), source_path=unit.get("source_path"),
+                                    extractor_version=unit.get("extractor_version"), region_id=unit.get("region_id"),
                                     bbox=unit.get("bbox"),
                                 ).to_dict()
                                 synthesized_spans.append(new_sp)

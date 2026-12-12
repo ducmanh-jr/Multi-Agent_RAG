@@ -22,6 +22,7 @@ import os
 import re
 import threading
 from collections import OrderedDict
+from copy import deepcopy
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -29,6 +30,7 @@ from core.config import get_run_settings
 from core.pdf_ingest import (
     EXTRACTOR_VERSION,
     clear_ingest_caches,
+    parser_version,
     compute_file_sha256,
     extract_page_diagrams_graph,
     extract_page_equations_2d,
@@ -40,7 +42,7 @@ from core.pdf_ingest import (
 from utils.logger import logger
 
 
-# In-memory LRU cache of parsed PDF chunks keyed by absolute file path + mtime
+# In-memory LRU cache of parsed PDF chunks keyed by file path, content, parser and chunking parameters
 _PDF_CHUNK_CACHE: OrderedDict[str, list[dict[str, Any]]] = OrderedDict()
 _PDF_CACHE_LOCK = threading.Lock()
 _MAX_PDF_CACHE_ENTRIES = 16
@@ -453,27 +455,28 @@ def load_or_parse_selected_pdf(
     explicit_doc_id = str(doc_id).strip() if isinstance(doc_id, str) and doc_id.strip() else None
 
     resolved = str(pdf_path).strip()
-    if not os.path.exists(resolved):
-        candidate = os.path.join(get_run_settings().UPLOAD_DIR, os.path.basename(resolved))
-        if os.path.exists(candidate):
-            resolved = candidate
-        elif root_dir and os.path.exists(os.path.join(root_dir, "uploads", os.path.basename(resolved))):
-            resolved = os.path.join(root_dir, "uploads", os.path.basename(resolved))
-        else:
+    if not os.path.isfile(resolved):
+        if not resolved or "/" in resolved or "\\" in resolved:
             return []
-
+        roots = [Path(get_run_settings().UPLOAD_DIR)]
+        if root_dir:
+            roots.append(Path(root_dir) / "uploads")
+        candidates = {(root / resolved).resolve() for root in roots if (root / resolved).is_file()}
+        if len(candidates) != 1:
+            return []
+        resolved = str(candidates.pop())
     try:
-        mtime = os.path.getmtime(resolved)
-    except Exception:
-        mtime = 0.0
+        digest = compute_file_sha256(resolved)
+    except OSError:
+        return []
     cache_key = (
-        f"{os.path.abspath(resolved)}::{mtime}::cs{chunk_size_words}"
-        f"::ov{int(overlap_words or 0)}::v{EXTRACTOR_VERSION}::doc{explicit_doc_id or ''}"
+        f"{os.path.abspath(resolved)}::{digest}::cs{chunk_size_words}"
+        f"::ov{int(overlap_words or 0)}::v{parser_version()}::doc{explicit_doc_id or ''}"
     )
     with _PDF_CACHE_LOCK:
         if cache_key in _PDF_CHUNK_CACHE:
             _PDF_CHUNK_CACHE.move_to_end(cache_key)
-            return _PDF_CHUNK_CACHE[cache_key]
+            return deepcopy(_PDF_CHUNK_CACHE[cache_key])
         parse_locks = getattr(load_or_parse_selected_pdf, "_parse_locks", None)
         if parse_locks is None:
             parse_locks = {}
@@ -492,11 +495,12 @@ def load_or_parse_selected_pdf(
         with _PDF_CACHE_LOCK:
             if cache_key in _PDF_CHUNK_CACHE:
                 _PDF_CHUNK_CACHE.move_to_end(cache_key)
-                return _PDF_CHUNK_CACHE[cache_key]
+                return deepcopy(_PDF_CHUNK_CACHE[cache_key])
         return _parse_and_cache_selected_pdf_locked(
             resolved,
             cache_key,
             chunk_size_words,
+            expected_sha256=digest,
             explicit_doc_id=explicit_doc_id,
         )
 
@@ -539,16 +543,13 @@ def _parse_and_cache_selected_pdf_locked(
     cache_key: str,
     chunk_size_words: int,
     *,
+    expected_sha256: str,
     explicit_doc_id: Optional[str] = None,
 ) -> list[dict[str, Any]]:
 
     chunks: list[dict[str, Any]] = []
     pages_status: list[dict[str, Any]] = []
-    doc_sha256 = ""
-    try:
-        doc_sha256 = compute_file_sha256(resolved)
-    except Exception:
-        doc_sha256 = ""
+    doc_sha256 = expected_sha256
     doc_title, display_title = _resolve_stable_doc_identity(resolved, doc_sha256, explicit_doc_id)
 
     # Support plain text / markdown files selected via local path
@@ -595,7 +596,9 @@ def _parse_and_cache_selected_pdf_locked(
             with _PDF_CACHE_LOCK:
                 if len(_PDF_CHUNK_CACHE) >= _MAX_PDF_CACHE_ENTRIES:
                     _PDF_CHUNK_CACHE.popitem(last=False)
-                _PDF_CHUNK_CACHE[cache_key] = chunks
+                if compute_file_sha256(resolved) != expected_sha256:
+                    return []
+                _PDF_CHUNK_CACHE[cache_key] = deepcopy(chunks)
         return chunks
 
     try:
@@ -962,7 +965,9 @@ def _parse_and_cache_selected_pdf_locked(
             else:
                 if len(_PDF_CHUNK_CACHE) >= _MAX_PDF_CACHE_ENTRIES:
                     _PDF_CHUNK_CACHE.popitem(last=False)
-            _PDF_CHUNK_CACHE[cache_key] = chunks
+            if compute_file_sha256(resolved) != expected_sha256:
+                return []
+            _PDF_CHUNK_CACHE[cache_key] = deepcopy(chunks)
     return chunks
 
 

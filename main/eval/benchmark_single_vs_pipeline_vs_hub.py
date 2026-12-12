@@ -35,6 +35,7 @@ Outputs:
 
 from __future__ import annotations
 
+import argparse
 import json
 import math
 import os
@@ -1288,6 +1289,42 @@ def _render_markdown(report: dict[str, Any]) -> str:
     return "\n".join(lines) + "\n"
 
 
+def run_production_comparison(output_dir: Path, limit: int = 0) -> dict:
+    """Run unpatched CPU graphs separately from the controlled four-runner experiment."""
+    from eval.run_benchmark import run_mode_evaluation, write_results
+    output_dir.mkdir(parents=True, exist_ok=True)
+    predictions = output_dir / "predictions.jsonl"
+    predictions.write_text("", encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix="production-graphs-") as tmp:
+        root = Path(tmp)
+        corpus = _build_corpus(root)
+        tasks = _build_tasks()
+        questions = [
+            {"id": task.task_id, "question": task.query, "category": task.category,
+             "documents": [str(corpus[k].relative_to(root)) for k in task.pdf_keys],
+             "is_unanswerable": not task.expected_answerable}
+            for task in (tasks[:limit] if limit else tasks)
+        ]
+        summaries = [
+            run_mode_evaluation("cpu_min", questions, root, cache_regime="cold",
+                                supervisor_mode=mode, parallel_policy="AUTO", predictions_path=predictions)
+            for mode in ("pipeline", "hub", "hybrid_p2p")
+        ]
+        write_results(output_dir, {"dataset": "architecture", "limit": limit, "patched_runners": False}, summaries)
+        return {item["supervisor_mode"]: {"scored": item["scored_questions"], "errors": item["errors"],
+                                          "mode_mismatches": item["mode_mismatches"]} for item in summaries}
+
+
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--production-output", type=Path, help="Run unpatched CPU specialists for all three modes")
+    parser.add_argument("--limit", type=int, default=0)
+    args = parser.parse_args()
+    if args.production_output:
+        if args.limit < 0:
+            parser.error("--limit must be nonnegative")
+        result = run_production_comparison(args.production_output, args.limit)
+        print(json.dumps(result, indent=2))
+        sys.exit(int(any(row["errors"] or row["mode_mismatches"] for row in result.values())))
     result = run_benchmark()
     print(json.dumps(result["summary"], indent=2, ensure_ascii=False))

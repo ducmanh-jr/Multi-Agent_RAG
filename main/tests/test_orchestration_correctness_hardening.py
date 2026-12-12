@@ -962,10 +962,10 @@ def test_p1_parallel_dispatch_enforces_dependencies_priority_and_deadlines(monke
         runners = {
             "retrieval": retrieval_fn,
             "reader": lambda s: {"source_units": list(s.get("retrieved_docs") or [])},
-            "summarizer": lambda s: {"answer": "Hit 42 [1].", "claims": [{"id": "cl1", "text": "Hit 42.", "evidence_ids": ["c_high"]}]},
+            "summarizer": lambda s: {"answer": "Hit 42 [1].", "claims": [{"id": "cl1", "text": "Hit 42.", "evidence_ids": [u["id"] for u in s.get("source_units", [])[:1]]}]},
             "fact_checker": lambda s: {
                 "fact_check_label": "support",
-                "verified_claims": [{"id": "cl1", "claim_text": "Hit 42.", "status": "SUPPORT", "evidence_ids": ["c_high"]}],
+                "verified_claims": [{"id": "cl1", "claim_text": "Hit 42.", "status": "SUPPORT", "evidence_ids": [u["id"] for u in s.get("source_units", [])[:1]]}],
                 "rejected_claims": [],
             },
             "writer": lambda s: {"final_report": "Hit 42 [1]."},
@@ -4650,13 +4650,15 @@ def test_wave10_step2_cross_family_aliases_and_checkpoint_resume_legacy(tmp_path
     nli_calls.clear()
     seen_gen_families.clear()
 
+    import hashlib
+    digest = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
     admission = manifest_event(run_cfg, mode="hybrid", auto_scout=False, scout_enabled=False, reflection_loops=0, supervisor_mode="pipeline")
     legacy_run = test_db.save_run(
         run_id="run_w10_legacy_ckpt",
         question="How much does LoRA reduce trainable parameters?",
         status="failed",
         reasoning_trace=[admission],
-        documents=[{"id": saved_doc["id"], "name": saved_doc["name"], "path": saved_doc["path"], "sha256": "b" * 64}],
+        documents=[{"id": saved_doc["id"], "name": saved_doc["name"], "path": saved_doc["path"], "sha256": digest}],
     )
     test_db.save_run_checkpoint(
         legacy_run["id"],
@@ -4666,17 +4668,18 @@ def test_wave10_step2_cross_family_aliases_and_checkpoint_resume_legacy(tmp_path
             "query": "How much does LoRA reduce trainable parameters?",
             "pdf_path": str(pdf_path),
             "pdf_paths": [str(pdf_path)],
-            "document_scope": [{"id": saved_doc["id"], "name": "lora_note.pdf", "path": str(pdf_path), "catalogued": True}],
+            "document_scope": [{"id": saved_doc["id"], "name": "lora_note.pdf", "path": str(pdf_path), "catalogued": True, "sha256": digest}],
             "supervisor_mode": "pipeline",
-            "retrieved_docs": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
-            "source_units": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
+            "retrieved_docs": [{"id": "u1", "doc_id": "lora_note", "document_sha256": digest, "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
+            "source_units": [{"id": "u1", "doc_id": "lora_note", "document_sha256": digest, "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
             "answer": "LoRA reduces trainable parameters by 10,000 times [1].",
             "claims": [{"id": "c1", "text": "LoRA reduces trainable parameters by 10,000 times.", "evidence_ids": ["u1"]}],
-            "evidence_spans": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "quote": "LoRA reduces trainable parameters by 10,000 times."}],
+            "evidence_spans": [{"id": "u1", "doc_id": "lora_note", "document_sha256": digest, "page_no": 1, "quote": "LoRA reduces trainable parameters by 10,000 times."}],
             "critic_action": "approve",
             "retry_count": 0,
             # Intentionally OMIT generator_model_family and verifier_model_family (legacy format)
         },
+        config=run_cfg, mode="hybrid",
     )
 
     async def _run_legacy_resume():
@@ -7429,7 +7432,8 @@ def test_wave23_session_switch_auto_pdf_sync_and_caching():
     app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
     index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
 
-    assert '"Cache-Control": "private, max-age=3600"' in app_py
+    assert '"Cache-Control": "private, no-cache"' in app_py
+    assert '"ETag":' in app_py and "sha256.lower()" in app_py
     assert re.search(r"app\.js\?v=202612\d+_wave(?:2[3-9]|3\d)", index_html)
 
     assert "const sessionDetailCache = new Map();" in app_js

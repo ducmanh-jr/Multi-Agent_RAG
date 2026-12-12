@@ -171,34 +171,135 @@ document.addEventListener("DOMContentLoaded", () => {
   }
   window.showResearchDeskToast = showToast;
 
-  // ==================== AGENT MOTION STUDIO & LIVE PDF OVERLAY (WAVE 25) ====================
+  // ==================== AGENT MOTION STUDIO & LIVE PDF OVERLAY (WAVE 25 + PR 1 SHARED SESSION) ====================
   let activeWorkspaceView = "research";
   let pendingPdfCitationCursor = null;
+
+  const sharedMotionSession = (window.ResearchDeskMotionSession && typeof window.ResearchDeskMotionSession.createMotionSession === "function")
+    ? window.ResearchDeskMotionSession.createMotionSession(window.ResearchDeskMotion)
+    : null;
+  if (sharedMotionSession) {
+    window.ResearchDeskActiveMotionSession = sharedMotionSession;
+  }
+
+  function resolveMotionDocumentStrict(docRef, { allowUniqueNameFallback = true, preferredDocs = null } = {}) {
+    if (!docRef) return null;
+    const raw = typeof docRef === "object"
+      ? String(docRef.catalog_id || docRef.catalogId || docRef.document_id || docRef.documentId || docRef.id || docRef.doc_id || docRef.docId || "").trim()
+      : String(docRef).trim();
+    const rawName = typeof docRef === "object"
+      ? String(docRef.doc_name || docRef.docName || docRef.document_name || docRef.title || docRef.name || "").trim()
+      : "";
+    const catalog = Array.isArray(preferredDocs) && preferredDocs.length > 0
+      ? preferredDocs
+      : (Array.isArray(state.documents) ? state.documents : []);
+
+    // 1. Strict exact ID match first (never fall back to selectedDocId or docs[0]!)
+    if (raw) {
+      const exactId = catalog.find(d => d && (
+        String(d.id || "") === raw ||
+        String(d.doc_id || "") === raw ||
+        String(d.document_id || "") === raw
+      ));
+      if (exactId) return exactId;
+      // Also check global catalog if preferredDocs didn't contain it
+      if (preferredDocs && Array.isArray(state.documents)) {
+        const globalExact = state.documents.find(d => d && (
+          String(d.id || "") === raw ||
+          String(d.doc_id || "") === raw ||
+          String(d.document_id || "") === raw
+        ));
+        if (globalExact) return globalExact;
+      }
+      // If caller gave an explicit ID that doesn't exist, check if it matches a UNIQUE display name ONLY when not clearly an unknown ID
+      if (!allowUniqueNameFallback) return null;
+    }
+
+    // 2. Only allow display-name lookup if missing explicit ID AND name is strictly unique across catalog!
+    const nameCandidate = !raw ? rawName : raw;
+    if (allowUniqueNameFallback && nameCandidate) {
+      const normTarget = normalizeDocLookupKey(nameCandidate);
+      if (normTarget) {
+        const exactNameHits = catalog.filter(d => d && (
+          String(d.name || "").trim() === nameCandidate ||
+          String(d.title || "").trim() === nameCandidate
+        ));
+        if (exactNameHits.length === 1) return exactNameHits[0];
+        if (exactNameHits.length > 1) return null; // Ambiguous duplicate display name -> DO NOT guess!
+
+        const normHits = catalog.filter(d => {
+          if (!d) return false;
+          const dNormName = normalizeDocLookupKey(d.name || d.title || "");
+          return Boolean(dNormName && dNormName === normTarget);
+        });
+        if (normHits.length === 1) return normHits[0];
+        if (normHits.length > 1) return null; // Ambiguous duplicate display name -> DO NOT guess!
+      }
+    }
+    return null;
+  }
 
   function buildMotionSessionMeta(sessionObj = null, runObj = null) {
     const docs = [];
     const seen = new Set();
+    const aliases = {};
     const pushDoc = (d) => {
       if (!d || !d.id || seen.has(d.id)) return;
       seen.add(d.id);
       docs.push(d);
+      aliases[String(d.id)] = d.id;
+      if (d.name) aliases[String(d.name)] = d.id;
+      if (d.title) aliases[String(d.title)] = d.id;
     };
-    if (sessionObj && sessionObj.document_id) {
-      pushDoc(resolveTargetDocument(sessionObj.document_id));
+    if (runObj && Array.isArray(runObj.documents)) {
+      runObj.documents.forEach(d => {
+        if (d && typeof d === "object" && d.id) {
+          pushDoc({ ...resolveMotionDocumentStrict(d.id, { allowUniqueNameFallback: false }), ...d });
+        }
+      });
     }
     if (runObj && Array.isArray(runObj.document_ids)) {
-      runObj.document_ids.forEach(id => pushDoc(resolveTargetDocument(id)));
+      runObj.document_ids.forEach(id => {
+        const resolved = resolveMotionDocumentStrict(id, { allowUniqueNameFallback: true });
+        if (resolved) pushDoc(resolved);
+      });
     }
-    if (state.checkedDocIds && state.checkedDocIds.size > 0) {
-      state.checkedDocIds.forEach(id => pushDoc(resolveTargetDocument(id)));
-    } else if (state.selectedDocId) {
-      pushDoc(resolveTargetDocument(state.selectedDocId));
+    if (runObj && Array.isArray(runObj.live_progress?.documents)) {
+      runObj.live_progress.documents.forEach(d => {
+        if (d && typeof d === "object" && d.id) {
+          pushDoc({ ...resolveMotionDocumentStrict(d.id, { allowUniqueNameFallback: false }), ...d });
+        }
+      });
     }
-    return { documents: docs };
+    if (sessionObj && sessionObj.document_id) {
+      const sDoc = resolveMotionDocumentStrict(sessionObj.document_id, { allowUniqueNameFallback: true });
+      if (sDoc) pushDoc(sDoc);
+    }
+    // Never mix currently checked draft documents into a historical run that already has or owns its scope!
+    const runStatus = String(runObj?.status || "").toLowerCase();
+    const isHistoricalRun = Boolean(runObj && (runStatus === "completed" || runStatus === "failed" || runStatus === "cancelled" || Array.isArray(runObj.document_ids)));
+    if (docs.length === 0 && !isHistoricalRun) {
+      if (state.checkedDocIds && state.checkedDocIds.size > 0) {
+        state.checkedDocIds.forEach(id => {
+          const d = resolveMotionDocumentStrict(id, { allowUniqueNameFallback: false });
+          if (d) pushDoc(d);
+        });
+      } else if (state.selectedDocId) {
+        const d = resolveMotionDocumentStrict(state.selectedDocId, { allowUniqueNameFallback: false });
+        if (d) pushDoc(d);
+      }
+    }
+    return {
+      documents: docs,
+      aliases,
+      sessionId: sessionObj?.id || runObj?.session_id || state.activeSessionId || null,
+      runId: runObj?.id || null,
+    };
   }
 
   const pdfAgentOverlay = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.createPdfAgentOverlay === "function")
     ? window.ResearchDeskMotion.createPdfAgentOverlay({
+        session: sharedMotionSession,
         computeExactHighlightRects: computeExactHighlightRectsForTheatre,
         getPageSlot: (p) => pdfPageSlots.get(p),
         getPdfScale: () => currentPdfScale,
@@ -212,6 +313,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const agentMotionStudio = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.createAgentMotionStudio === "function")
     ? window.ResearchDeskMotion.createAgentMotionStudio({
+        session: sharedMotionSession,
         onJumpToPdfPage: ({ page, docId, quote, figureBox, agentLabel, color }) => {
           pendingPdfCitationCursor = {
             agentLabel: agentLabel || "Reader • Đối chiếu",
@@ -272,45 +374,64 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  function documentFileUrl(id, hash) {
+    const validSha = typeof hash === "string" && /^[a-f0-9]{64}$/i.test(hash.trim()) ? hash.trim() : "";
+    return `/api/documents/${encodeURIComponent(id)}/file` + (validSha ? "?sha256=" + encodeURIComponent(validSha) : "");
+  }
+
   async function loadPdfForTheatre(runData, sessionMeta, preferredDocId = null) {
     if (typeof window.pdfjsLib === "undefined") return null;
     try {
       window.pdfjsLib.GlobalWorkerOptions.workerSrc = "assets/vendor/pdf.worker.min.js";
       let targetDoc = null;
-      const candidates = [];
-      if (preferredDocId) candidates.push(preferredDocId);
-      if (Array.isArray(sessionMeta?.documents)) {
-        sessionMeta.documents.forEach(d => { if (d && d.id) candidates.push(d.id); });
-      }
-      if (runData?.document_id) candidates.push(runData.document_id);
-      if (Array.isArray(runData?.document_ids)) runData.document_ids.forEach(id => candidates.push(id));
-      const traces = Array.isArray(runData?.reasoning_trace) ? runData.reasoning_trace : [];
-      for (const ev of traces) {
-        if (ev && ev.action === "citation_audit" && ev.citation_audit && Array.isArray(ev.citation_audit.references)) {
-          ev.citation_audit.references.forEach(r => {
-            if (r?.catalog_id) candidates.push(r.catalog_id);
-            if (r?.document_id) candidates.push(r.document_id);
+      const runDocs = Array.isArray(sessionMeta?.documents) ? sessionMeta.documents : null;
+      // 1. Source navigation: STRICT resolution when explicit preferredDocId is requested (NEVER fall back to selected/first doc! D02)
+      if (preferredDocId) {
+        targetDoc = resolveMotionDocumentStrict(preferredDocId, {
+          allowUniqueNameFallback: true,
+          preferredDocs: runDocs,
+        });
+        if (!targetDoc) {
+          recordMotionUiMetric("sourceErrors", 1);
+          return null;
+        }
+      } else {
+        // 2. Default initial load only when no explicit source doc was requested
+        const candidates = [];
+        if (Array.isArray(sessionMeta?.documents)) {
+          sessionMeta.documents.forEach(d => { if (d && d.id) candidates.push(d.id); });
+        }
+        if (runData?.document_id) candidates.push(runData.document_id);
+        if (Array.isArray(runData?.document_ids)) runData.document_ids.forEach(id => candidates.push(id));
+        const traces = Array.isArray(runData?.reasoning_trace) ? runData.reasoning_trace : [];
+        for (const ev of traces) {
+          if (ev && ev.action === "citation_audit" && ev.citation_audit && Array.isArray(ev.citation_audit.references)) {
+            ev.citation_audit.references.forEach(r => {
+              if (r?.catalog_id) candidates.push(r.catalog_id);
+              if (r?.document_id) candidates.push(r.document_id);
+            });
+          }
+        }
+        const evs = runData?.evidence_spans || runData?.evidence || [];
+        if (Array.isArray(evs)) {
+          evs.forEach(e => {
+            if (e?.document_id) candidates.push(e.document_id);
+            if (e?.doc_id) candidates.push(e.doc_id);
           });
         }
-      }
-      const evs = runData?.evidence_spans || runData?.evidence || [];
-      if (Array.isArray(evs)) {
-        evs.forEach(e => {
-          if (e?.document_id) candidates.push(e.document_id);
-          if (e?.doc_id) candidates.push(e.doc_id);
-        });
-      }
-      if (state.selectedDocId) candidates.push(state.selectedDocId);
+        if (state.selectedDocId) candidates.push(state.selectedDocId);
 
-      for (const c of candidates) {
-        const resolved = resolveTargetDocument(c);
-        if (resolved && resolved.id) {
-          targetDoc = resolved;
-          break;
+        for (const c of candidates) {
+          const resolved = resolveMotionDocumentStrict(c, { allowUniqueNameFallback: true, preferredDocs: runDocs });
+          if (resolved && resolved.id) {
+            targetDoc = resolved;
+            break;
+          }
         }
       }
       if (!targetDoc) return null;
-      const url = `/api/documents/${encodeURIComponent(targetDoc.id)}/file`;
+      const url = documentFileUrl(targetDoc.id, targetDoc.document_sha256 || targetDoc.sha256);
+      recordMotionUiMetric("pdfLoads", 1);
       const pdfDoc = await getOrLoadPdfDocument(url);
       return { pdfDoc, docName: targetDoc.title || targetDoc.name || "Tài liệu PDF gốc", docId: targetDoc.id };
     } catch (err) {
@@ -372,10 +493,22 @@ document.addEventListener("DOMContentLoaded", () => {
       let quote = String(item.quote || item.text || item.snippet || item.excerpt || item.caption || "").trim();
       let matchedSpan = null;
       if (!quote && Array.isArray(evidence) && evidence.length) {
-        matchedSpan = (item.evidence_id && evidence.find(s => s && String(s.id || s.evidence_id) === String(item.evidence_id)))
-          || (itemDocKey && evidence.find(s => s && normDocKey(s) === itemDocKey && Number(s.page ?? s.page_no) === page && String(s.quote || s.text || "").trim()))
-          || (singleDocEvidence && evidence.find(s => s && Number(s.page ?? s.page_no) === page && String(s.quote || s.text || "").trim()))
-          || null;
+        const byExactId = item.evidence_id
+          ? evidence.find(s => s && String(s.id || s.evidence_id) === String(item.evidence_id))
+          : null;
+        if (byExactId) {
+          matchedSpan = byExactId;
+        } else {
+          const sameDocPage = itemDocKey
+            ? evidence.filter(s => s && normDocKey(s) === itemDocKey && Number(s.page ?? s.page_no) === page && String(s.quote || s.text || "").trim())
+            : (singleDocEvidence
+                ? evidence.filter(s => s && Number(s.page ?? s.page_no) === page && String(s.quote || s.text || "").trim())
+                : []);
+          // Only fall back by (doc, page) when there is a single unambiguous passage on that page (D03)
+          if (sameDocPage.length === 1) {
+            matchedSpan = sameDocPage[0];
+          }
+        }
         if (matchedSpan) {
           quote = String(matchedSpan.quote || matchedSpan.text || "").trim();
         }
@@ -406,8 +539,11 @@ document.addEventListener("DOMContentLoaded", () => {
       const docName = item.doc_name || item.document_name || matchedSpan?.doc_name || matchedSpan?.document_name || null;
       const dedupDoc = itemDocKey || normDocKey({ docId, docName }) || "_doc";
       const key = `${dedupDoc}:${page}:${quote.slice(0, 64)}:${isFigure ? "fig" : "txt"}`;
-      if (seen.has(key)) return;
-      seen.add(key);
+      const uniqueKey = (evId || unitId)
+        ? `${dedupDoc}:${page}:id:${evId || unitId}:${isFigure ? "fig" : "txt"}`
+        : `${key}:${quote.length}:${regions[0]?.bbox ? regions[0].bbox.join(",") : ""}`;
+      if (seen.has(uniqueKey)) return;
+      seen.add(uniqueKey);
 
       let verificationState = isCited ? "cited" : "retrieved";
       if ((evId && rejectedEvIds.has(evId)) || (unitId && rejectedEvIds.has(unitId))) {
@@ -461,13 +597,26 @@ document.addEventListener("DOMContentLoaded", () => {
         const tmpTextLayer = document.createElement("div");
         tmpTextLayer.style.setProperty("--scale-factor", String(effScale));
         const tmpHighlightLayer = document.createElement("div");
-        applyYellowHighlightOnTextLayer(tmpTextLayer, quote, {
+        let matchRes = applyYellowHighlightOnTextLayer(tmpTextLayer, quote, {
           textContent: slot.textContent,
           viewport: vp,
           highlightLayer: tmpHighlightLayer,
           regions: Array.isArray(regions) ? regions : [],
           scale: effScale,
         });
+        // If strict literal substring missed (e.g. LaTeX spacing, hyphenation, Vietnamese surrogates, table/equation),
+        // retry with Wave 40/41 candidate matcher (NEVER guess when exact match found multiple ambiguous occurrences!)
+        if ((!matchRes || matchRes.matchedCount === 0) && matchRes?.location !== "ambiguous") {
+          tmpHighlightLayer.innerHTML = "";
+          applyYellowHighlightOnTextLayer(tmpTextLayer, quote, {
+            textContent: slot.textContent,
+            viewport: vp,
+            highlightLayer: tmpHighlightLayer,
+            regions: Array.isArray(regions) ? regions : [],
+            scale: effScale,
+            previewCandidates: true,
+          });
+        }
         // Wave 21 emits `.pdf-text-highlight-ribbon` (keep `.pdf-highlight-ribbon` for backwards compat)
         tmpHighlightLayer.querySelectorAll(".pdf-text-highlight-ribbon, .pdf-highlight-ribbon").forEach((el) => {
           const left = parseFloat(el.style.left);
@@ -487,9 +636,9 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
 
-      // Only accept compact region bboxes as fallback (NEVER turn an entire-page chunk bbox into a highlight!)
+      // Accept compact vision/region bboxes as fallback when text match missed (NEVER accept oversized full-page chunks!)
       if (ribbons.length === 0 && !figureRect && Array.isArray(regions) && regions.length > 0) {
-        const maxFallbackH = (vp.height || 660) * 0.32;
+        const maxFallbackH = (vp.height || 660) * 0.30;
         for (const reg of regions) {
           if (!reg || (reg.page && Number(reg.page) !== pageNo)) continue;
           const rr = computeOverlayRectFromDescriptor(reg, vp, effScale);
@@ -526,8 +675,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const agentTheatre = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.createAgentTheatre === "function")
     ? window.ResearchDeskMotion.createAgentTheatre({
+        session: sharedMotionSession,
+        getPlayback: () => sharedPlaybackController,
+        isV2: () => isMotionUiV2Enabled(),
+        onEvidenceUnlocated: (target) => {
+          if (motionWorkspaceV2Controller && typeof motionWorkspaceV2Controller.markEvidenceUnlocated === "function") {
+            const k = target?.key || target?.evidenceId || target?.sourceUnitId || `${target?.docId || "doc"}:${target?.page || 1}`;
+            motionWorkspaceV2Controller.markEvidenceUnlocated(k, true);
+          }
+        },
         loadPdfForRun: loadPdfForTheatre,
-        renderReportHtmlForRun: extractCleanAnswerHtmlForTheatre,
+        renderReportHtmlForRun: (runData) => isMotionUiV2Enabled() ? renderFullReport(runData) : extractCleanAnswerHtmlForTheatre(runData),
         resolveEvidenceTargetsForRun: resolveEvidenceTargetsForTheatre,
         computeExactHighlightRects: computeExactHighlightRectsForTheatre,
         onRequestResearchView: () => switchWorkspaceView("research"),
@@ -554,8 +712,112 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
-  function switchWorkspaceView(viewName = "research", { autoPlayIfReplay = false } = {}) {
+  let activeTheatrePane = "pdf";
+
+  function renderFullReport(data) {
+    if (!data || typeof data !== "object") {
+      return `<div class="rdm-detail-box">Chưa có báo cáo.</div>`;
+    }
+    const rawReport = String(data.report || data.final_report || (data.result && data.result.report) || "").trim();
+    const ansStatus = String(data.answer_status || data.result?.answer_status || "").trim();
+    const verStatus = String(data.verification_status || data.result?.verification_status || "").trim();
+    const warnings = [];
+    if (data.error) warnings.push(String(data.error));
+    if (data.warning) warnings.push(String(data.warning));
+    if (Array.isArray(data.warnings)) warnings.push(...data.warnings.map(String));
+
+    if (!rawReport) {
+      const warnHtml = warnings.length
+        ? `<div class="rdm-detail-box" style="margin-top:8px;color:#991b1b;">${warnings.map(w => `<div>${escapeHtml(w)}</div>`).join("")}</div>`
+        : "";
+      return `<div class="rdm-detail-box"><strong>Chưa có báo cáo</strong>${ansStatus ? ` · ${escapeHtml(ansStatus)}` : ""}</div>${warnHtml}`;
+    }
+
+    const rawEvidence = data?.result?.evidence ?? data?.evidence ?? data?.evidence_spans;
+    const evidence = Array.isArray(rawEvidence) ? rawEvidence : [];
+    const figures = data?.result?.figures ?? data?.figures ?? [];
+    const citations = readCitationReferences(data, evidence, figures);
+    const singleDoc = isSingleDocumentMode(data, citations, evidence);
+    const metaBadges = [];
+    if (ansStatus) metaBadges.push(`<span class="rdm-badge">Trạng thái: ${escapeHtml(ansStatus)}</span>`);
+    if (verStatus) metaBadges.push(`<span class="rdm-badge">Kiểm chứng: ${escapeHtml(verStatus)}</span>`);
+    const headerHtml = metaBadges.length ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:10px;">${metaBadges.join("")}</div>` : "";
+    const warnBanner = warnings.length
+      ? `<div style="margin-bottom:10px;padding:8px 10px;border-radius:8px;background:#fffbeb;border-left:3px solid #f59e0b;color:#92400e;font-size:12px;">${warnings.map(w => `<div>${escapeHtml(w)}</div>`).join("")}</div>`
+      : "";
+    return `${headerHtml}${warnBanner}${renderMarkdown(rawReport, citations, { singleDoc })}`;
+  }
+
+  function jumpToEvidence(item = {}) {
+    if (!item || typeof item !== "object") return false;
+    const rawDocRef = item.catalog_id || item.document_id || item.docId || item.doc_id || "";
+    const rawDocName = item.doc_name || item.docName || item.document_name || "";
+    const hasDocHint = Boolean(String(rawDocRef).trim() || String(rawDocName).trim());
+    const strictDoc = hasDocHint
+      ? resolveMotionDocumentStrict(
+          rawDocRef ? { catalog_id: rawDocRef, document_id: rawDocRef, doc_name: rawDocName } : { doc_name: rawDocName },
+          { allowUniqueNameFallback: !String(rawDocRef).trim() }
+        )
+      : null;
+
+    if (hasDocHint && !strictDoc) {
+      recordMotionUiMetric("sourceErrors", 1);
+      if (typeof showToast === "function") {
+        showToast("Nguồn tài liệu không còn khả dụng hoặc chưa xác định chính xác tệp.", "warning");
+      }
+      return false;
+    }
+
+    const page = Number(item.page ?? item.page_no);
+    if (!strictDoc || !Number.isSafeInteger(page) || page < 1) return false;
+    const targetDocId = strictDoc.id;
+    if (item.document_sha256 && strictDoc.sha256 && strictDoc.sha256 !== item.document_sha256) {
+      recordMotionUiMetric("sourceErrors", 1);
+      window.showResearchDeskToast?.("Phiên bản tài liệu đã thay đổi.", "warning");
+      return false;
+    }
+    const regions = Array.isArray(item.regions) ? item.regions : (item.pdfjs_region ? [{ page, ...item.pdfjs_region }] : (Array.isArray(item.bbox) ? [{ page, bbox: item.bbox }] : []));
+    const figureBox = item.figureBox || item.figure_box || (item.figure_id ? item : null);
+
+    if (isMotionUiV2Enabled() && (activeWorkspaceView === "theatre" || activeWorkspaceView === "motion")) {
+      // Preserve current playhead when switching pane to PDF (Section 10 / R03)
+      switchWorkspaceView("theatre", { pane: "pdf", autoPlayIfReplay: false });
+      if (agentTheatre && typeof agentTheatre.extractAndSweepTarget === "function") {
+        agentTheatre.extractAndSweepTarget({
+          agentKey: item.origin_role || item.role || "reader",
+          target: {
+            page,
+            docId: targetDocId,
+            docName: strictDoc ? (strictDoc.title || strictDoc.name) : rawDocName,
+            quote: item.quote || "",
+            regions,
+            figureBox,
+            evidenceId: item.evidence_id || item.evidenceId || null,
+            sourceUnitId: item.source_unit_id || item.sourceUnitId || null,
+          },
+          autoScroll: true,
+          instant: true,
+          keepPrevious: true,
+        });
+      }
+      return true;
+    }
+
+    jumpToPdfPage(page, targetDocId, item.quote || null, {
+      exactDocument: Boolean(targetDocId),
+      sha256: item.document_sha256,
+      regions,
+      figureBox,
+    });
+    return true;
+  }
+
+  function switchWorkspaceView(viewName = "research", { autoPlayIfReplay = false, pane = null } = {}) {
     const next = viewName === "motion" ? "motion" : (viewName === "theatre" ? "theatre" : "research");
+    const resolvedPane = pane === "report" ? "report" : (pane === "pdf" ? "pdf" : (next === "motion" ? "map" : activeTheatrePane));
+    if (next === "theatre" && (resolvedPane === "pdf" || resolvedPane === "report")) {
+      activeTheatrePane = resolvedPane;
+    }
     activeWorkspaceView = next;
     document.body.classList.toggle("view-motion", next === "motion");
     document.body.classList.toggle("view-theatre", next === "theatre");
@@ -567,6 +829,53 @@ document.addEventListener("DOMContentLoaded", () => {
     if (next !== "research") {
       pauseAllInlineMotionReplays();
     }
+
+    if (isMotionUiV2Enabled() && motionWorkspaceV2Controller) {
+      if (next === "research") {
+        if (sharedPlaybackController && typeof sharedPlaybackController.pause === "function") {
+          try { sharedPlaybackController.pause(); } catch (_) {}
+        }
+        if (agentMotionStudio) agentMotionStudio.setVisible(false);
+        if (agentTheatre) agentTheatre.setVisible(false);
+      } else {
+        const wasResearch = !document.body.classList.contains("rdm-v2-active");
+        document.body.classList.add("rdm-v2-active");
+        if (!motionWorkspaceV2Controller.isMounted()) {
+          motionWorkspaceV2Controller.mount();
+        }
+        const targetCenterPane = next === "motion" ? "map" : resolvedPane;
+        const curV2State = motionWorkspaceV2Controller.getState();
+        if (curV2State.centerPane !== targetCenterPane) {
+          motionWorkspaceV2Controller.setCenterPane(targetCenterPane);
+        }
+        const isClassicMapVisible = targetCenterPane === "map" && motionWorkspaceV2Controller.getState().mapMode === "classic";
+        if (agentMotionStudio) {
+          agentMotionStudio.setVisible(isClassicMapVisible, { autoPlayIfReplay: false });
+          if (isClassicMapVisible && sharedMotionSession && typeof agentMotionStudio.syncToFrame === "function") {
+            agentMotionStudio.syncToFrame(sharedMotionSession.getFrame());
+          }
+        }
+        // Only activate Theatre PDF renderer when PDF pane is visible; report remains readable on PDF error!
+        if (agentTheatre) {
+          agentTheatre.setVisible(targetCenterPane === "pdf");
+        }
+        // When entering V2 PDF/Map on a completed run parked at the final step, immediately play step-by-step
+        // so the user watches live cursor gliding, PDF highlights, handoffs, and orchestration flow!
+        if ((autoPlayIfReplay || wasResearch) && targetCenterPane !== "report" && sharedMotionSession && sharedPlaybackController) {
+          const curFrame = sharedMotionSession.getFrame();
+          const pbSt = sharedPlaybackController.getState();
+          if (curFrame && !curFrame.isLive && curFrame.allEventCount >= 2 && !pbSt.isPlaying && pbSt.playhead >= pbSt.liveHead) {
+            sharedPlaybackController.seek(0);
+            sharedPlaybackController.resume();
+          }
+        }
+      }
+      if (next === "research") {
+        document.body.classList.remove("rdm-v2-active");
+      }
+      return;
+    }
+
     if (agentMotionStudio) {
       agentMotionStudio.setVisible(next === "motion", { autoPlayIfReplay });
     }
@@ -575,25 +884,147 @@ document.addEventListener("DOMContentLoaded", () => {
     }
   }
 
+  const persistedBackfillInFlight = new Map();
+  const persistedBackfillUnsupportedRuns = new Set();
+
+  async function backfillPersistedMotionEvents(runId, opts = {}) {
+    const rid = String(runId || "").trim();
+    const session = opts.session || sharedMotionSession;
+    if (!rid || !session || typeof session.ingestPersistedEvents !== "function") {
+      return { ok: false, skipped: true, fetched: 0, completeThrough: 0 };
+    }
+    if (persistedBackfillUnsupportedRuns.has(rid) && !opts.force) {
+      return { ok: false, unsupported: true, fetched: 0, completeThrough: 0 };
+    }
+    if (persistedBackfillInFlight.has(rid)) {
+      return persistedBackfillInFlight.get(rid);
+    }
+
+    const limit = Math.max(1, Math.min(500, parseInt(opts.limit || 200, 10) || 200));
+    const maxPages = Math.max(1, Math.min(50, parseInt(opts.maxPages || 20, 10) || 20));
+    const curFrame = typeof session.getFrame === "function" ? session.getFrame(rid) : null;
+
+    let cursor = Number.isInteger(opts.afterSequence) && opts.afterSequence >= 0 ? opts.afterSequence : 0;
+    if (
+      !Number.isInteger(opts.afterSequence) &&
+      curFrame &&
+      curFrame.historyCoverage !== "step_replay" &&
+      Array.isArray(curFrame.events) &&
+      curFrame.events.length > 0
+    ) {
+      // Compute highest contiguous prefix already in store so we only fetch missing tail/gaps
+      const seqs = curFrame.events
+        .map(e => (e && Number.isInteger(e.sequence) && e.sequence > 0 ? e.sequence : 0))
+        .filter(s => s > 0)
+        .sort((a, b) => a - b);
+      let contiguous = 0;
+      for (const s of seqs) {
+        if (s === contiguous + 1) contiguous = s;
+        else if (s > contiguous + 1) break;
+      }
+      cursor = contiguous;
+    }
+
+    const task = (async () => {
+      let totalFetched = 0;
+      let completeThrough = 0;
+      let hasMore = true;
+      let pages = 0;
+      let historyComplete = false;
+      try {
+        while (hasMore && pages < maxPages) {
+          pages += 1;
+          const url = `/api/runs/${encodeURIComponent(rid)}/motion-events?after_sequence=${encodeURIComponent(cursor)}&limit=${encodeURIComponent(limit)}`;
+          const fetchOpts = opts.signal ? { signal: opts.signal } : undefined;
+          const res = await fetch(url, fetchOpts);
+          if (!res || res.status === 404 || res.status === 405 || res.status === 501) {
+            persistedBackfillUnsupportedRuns.add(rid);
+            return { ok: false, unsupported: true, fetched: totalFetched, completeThrough };
+          }
+          if (!res.ok) {
+            return { ok: false, status: res.status, fetched: totalFetched, completeThrough };
+          }
+          const page = await res.json();
+          const evs = Array.isArray(page?.events) ? page.events : [];
+          completeThrough = Math.max(completeThrough, Number(page?.complete_through || 0) || 0);
+          historyComplete = Boolean(page?.history_persisted_complete);
+          if (evs.length > 0) {
+            session.ingestPersistedEvents(rid, evs, { completeThrough });
+            totalFetched += evs.length;
+          } else if (completeThrough > 0) {
+            session.ingestPersistedEvents(rid, [], { completeThrough });
+          }
+          const nextSeq = Number(page?.next_sequence || cursor) || cursor;
+          hasMore = Boolean(page?.has_more) && nextSeq > cursor;
+          cursor = nextSeq;
+        }
+        return {
+          ok: true,
+          fetched: totalFetched,
+          completeThrough,
+          hasMore,
+          historyPersistedComplete: historyComplete,
+        };
+      } catch (err) {
+        if (err && err.name === "AbortError") {
+          return { ok: false, aborted: true, fetched: totalFetched, completeThrough };
+        }
+        return { ok: false, error: String(err?.message || err), fetched: totalFetched, completeThrough };
+      } finally {
+        persistedBackfillInFlight.delete(rid);
+      }
+    })();
+
+    persistedBackfillInFlight.set(rid, task);
+    return task;
+  }
+
   function openMotionStudioForRun(runData) {
     if (!agentMotionStudio || !runData) {
       switchWorkspaceView("motion");
       return;
     }
     const meta = buildMotionSessionMeta(null, runData);
+    if (sharedMotionSession && runData.id) {
+      if (sharedMotionSession.getViewingRunId() !== String(runData.id)) {
+        sharedMotionSession.setViewingRun(runData.id, runData, meta);
+      }
+      const f = sharedMotionSession.getFrame(runData.id);
+      if (!f || f.hasHistoryGap || f.hasPrefixEviction || f.historyCoverage === "step_replay") {
+        backfillPersistedMotionEvents(runData.id).catch(() => {});
+      }
+    }
+    if (isMotionUiV2Enabled()) {
+      switchWorkspaceView("motion", { autoPlayIfReplay: true });
+      return;
+    }
     agentMotionStudio.openRunReplay(runData, meta, { autoPlay: true });
     if (agentTheatre) agentTheatre.openRun(runData, meta);
     switchWorkspaceView("motion", { autoPlayIfReplay: true });
   }
 
-  function openTheatreForRun(runData) {
+  function openTheatreForRun(runData, { pane = "pdf" } = {}) {
     if (!agentTheatre || !runData) {
-      switchWorkspaceView("theatre");
+      switchWorkspaceView("theatre", { pane });
       return;
     }
     const meta = buildMotionSessionMeta(null, runData);
+    if (sharedMotionSession && runData.id) {
+      if (sharedMotionSession.getViewingRunId() !== String(runData.id)) {
+        sharedMotionSession.setViewingRun(runData.id, runData, meta);
+      }
+      const f = sharedMotionSession.getFrame(runData.id);
+      if (!f || f.hasHistoryGap || f.hasPrefixEviction || f.historyCoverage === "step_replay") {
+        backfillPersistedMotionEvents(runData.id).catch(() => {});
+      }
+    }
+    if (isMotionUiV2Enabled()) {
+      agentTheatre.openRun(runData, meta);
+      switchWorkspaceView("theatre", { pane, autoPlayIfReplay: pane === "pdf" });
+      return;
+    }
     agentTheatre.openRun(runData, meta);
-    switchWorkspaceView("theatre");
+    switchWorkspaceView("theatre", { pane });
   }
 
   function ensurePdfSidecarReadyForMotion(runData) {
@@ -780,6 +1211,10 @@ document.addEventListener("DOMContentLoaded", () => {
   if (theatreToggleSidebarBtn && toggleSidebarBtn) {
     theatreToggleSidebarBtn.addEventListener("click", () => toggleSidebarBtn.click());
   }
+  const rdmToggleSidebarBtn = document.getElementById("rdmToggleSidebarBtn");
+  if (rdmToggleSidebarBtn && toggleSidebarBtn) {
+    rdmToggleSidebarBtn.addEventListener("click", () => toggleSidebarBtn.click());
+  }
 
   async function copyTextToClipboard(text) {
     const val = String(text || "");
@@ -823,8 +1258,15 @@ document.addEventListener("DOMContentLoaded", () => {
   let activeTimerInterval = null;
   let activeMessageCard = null;
   let pendingSubmission = null;
+  let activePollEpoch = 0;
+  let activePollAbortController = null;
 
-  function clearActivePolling() {
+  function clearActivePolling({ preserveFrame = false } = {}) {
+    activePollEpoch += 1;
+    if (activePollAbortController) {
+      try { activePollAbortController.abort(); } catch (_) {}
+      activePollAbortController = null;
+    }
     if (activePollTimeout) {
       clearTimeout(activePollTimeout);
       activePollTimeout = null;
@@ -836,6 +1278,9 @@ document.addEventListener("DOMContentLoaded", () => {
     if (activeLiveSidecarSync) {
       activeLiveSidecarSync.reset(null);
       activeLiveSidecarSync = null;
+    }
+    if (!preserveFrame && sharedMotionSession) {
+      sharedMotionSession.resetEffects();
     }
   }
 
@@ -1438,18 +1883,56 @@ document.addEventListener("DOMContentLoaded", () => {
         state.activeRunId = lastRun.id;
         syncSessionDocumentsAndPdf(sessionMeta, lastRun);
       }
+      const sessionMotionMeta = buildMotionSessionMeta(sessionMeta, lastRun);
+      if (sharedMotionSession && lastRun) {
+        const lastRunLive = lastRun.status === "processing" || lastRun.status === "running" || lastRun.status === "queued";
+        if (!activePollingSpec) {
+          sharedMotionSession.beginRun({
+            sessionId: sessionId,
+            runId: lastRun.id,
+            question: lastRun.question || "",
+            documents: sessionMotionMeta.documents,
+            isPolling: lastRunLive,
+          });
+          const restoredFrame = sharedMotionSession.ingestRun(lastRun, sessionMotionMeta, { isViewingOnly: !lastRunLive });
+          if (
+            restoredFrame &&
+            (restoredFrame.hasHistoryGap || restoredFrame.hasPrefixEviction || restoredFrame.historyCoverage === "step_replay")
+          ) {
+            backfillPersistedMotionEvents(lastRun.id).catch(() => {});
+          }
+        }
+      }
       if (pdfAgentOverlay) {
         pdfAgentOverlay.clearCursor();
       }
       if (agentMotionStudio) {
-        agentMotionStudio.setSessionRuns(runs, buildMotionSessionMeta(sessionMeta, lastRun), {
+        agentMotionStudio.setSessionRuns(runs, sessionMotionMeta, {
           selectRunId: lastRun?.id || null,
         });
       }
       if (agentTheatre) {
-        agentTheatre.setSessionRuns(runs, buildMotionSessionMeta(sessionMeta, lastRun), {
+        agentTheatre.setSessionRuns(runs, sessionMotionMeta, {
           selectRunId: lastRun?.id || null,
         });
+      }
+      if (isMotionUiV2Enabled() && activeWorkspaceView !== "research" && sharedMotionSession && lastRun) {
+        if (sharedPlaybackController && typeof sharedPlaybackController.pause === "function") {
+          try { sharedPlaybackController.pause(); } catch (_) {}
+        }
+        const activeFrame = sharedMotionSession.getFrame();
+        if (agentTheatre && activeWorkspaceView === "theatre") {
+          agentTheatre.setVisible(motionWorkspaceV2Controller?.getState?.().centerPane === "pdf");
+        }
+        if (
+          agentMotionStudio &&
+          activeWorkspaceView === "motion" &&
+          motionWorkspaceV2Controller?.getState?.().mapMode === "classic" &&
+          typeof agentMotionStudio.syncToFrame === "function"
+        ) {
+          agentMotionStudio.setVisible(true, { autoPlayIfReplay: false });
+          agentMotionStudio.syncToFrame(activeFrame);
+        }
       }
 
       // Snap immediately to the latest message without sluggish 500ms smooth-scroll delay
@@ -1515,6 +1998,9 @@ document.addEventListener("DOMContentLoaded", () => {
     renderActiveScopeBar();
     if (agentMotionStudio) agentMotionStudio.reset();
     if (agentTheatre) agentTheatre.reset();
+    if (sharedMotionSession) {
+      sharedMotionSession.beginRun({ sessionId: null, runId: null, isPolling: false });
+    }
     if (pdfAgentOverlay) {
       pdfAgentOverlay.clearCursor({ keepOverlays: false });
       if (typeof pdfAgentOverlay.hideLiveTheatreBar === "function") pdfAgentOverlay.hideLiveTheatreBar();
@@ -2245,16 +2731,45 @@ document.addEventListener("DOMContentLoaded", () => {
       const data = await res.json();
       state.activeRunId = data.id;
       pendingSubmission = null;
-      if (submission.cancelRequested) await requestRunCancellation(data.id);
+      if (submission.cancelRequested) {
+        await requestRunCancellation(data.id);
+      }
       if (data.session_id) {
         state.activeSessionId = data.session_id;
         localStorage.setItem("researchdesk_active_session", data.session_id);
       }
       setButtonState("running");
-      const liveRunStub = { id: data.id, question: text, status: "processing", document_ids: docIds, reasoning_trace: [] };
-      const liveMeta = buildMotionSessionMeta(null, { document_ids: docIds });
+      const liveRunStub = {
+        id: data.id,
+        session_id: data.session_id || state.activeSessionId || null,
+        question: text,
+        status: submission.cancelRequested ? "cancelled" : "queued",
+        submission_state: "submitted",
+        document_ids: docIds,
+        reasoning_trace: [],
+      };
+      const liveMeta = buildMotionSessionMeta(null, { document_ids: docIds, session_id: data.session_id });
+      if (sharedMotionSession) {
+        sharedMotionSession.beginRun({
+          sessionId: data.session_id || state.activeSessionId || null,
+          runId: data.id,
+          question: text,
+          documents: liveMeta.documents,
+          isPolling: !submission.cancelRequested,
+        });
+      }
       if (docIds && docIds.length > 0) {
-        ensurePdfSidecarReadyForMotion(liveRunStub);
+        // Avoid racing default PDF load against pollRunStatus's sidecarSync controller (Section 09)
+        const hasSidecarController = Boolean(
+          pdfAgentOverlay &&
+          window.ResearchDeskMotion &&
+          typeof window.ResearchDeskMotion.createLiveSidecarSyncController === "function"
+        );
+        if (hasSidecarController) {
+          try { openSidecar(); } catch (_) {}
+        } else {
+          ensurePdfSidecarReadyForMotion(liveRunStub);
+        }
       }
       if (pdfAgentOverlay) pdfAgentOverlay.onLiveRunStart(liveRunStub);
       const inlineStage = ensureInlineLiveStage(messageCard);
@@ -2300,10 +2815,11 @@ document.addEventListener("DOMContentLoaded", () => {
     let consecutiveErrors = 0;
     let terminalGracePolls = 0;
     let isStopped = false;
+    let hasFinalized = false;
     const initMotionApi = window.ResearchDeskMotion || {};
     const sidecarSync = (pdfAgentOverlay && typeof initMotionApi.createLiveSidecarSyncController === "function")
       ? initMotionApi.createLiveSidecarSyncController({
-          resolveDocument: (ref) => resolveTargetDocument(ref),
+          resolveDocument: (ref) => resolveMotionDocumentStrict(ref, { allowUniqueNameFallback: true }),
           getMountedDocId: () => currentPdfDocId,
           getRenderJobId: () => pdfRenderJobCounter,
           isPageReady: (docId, pageNo) => {
@@ -2317,6 +2833,7 @@ document.addEventListener("DOMContentLoaded", () => {
           openDocument: async (docId, pageNo, _picked, cancelSignal = null) => {
             const desiredUrl = `/api/documents/${encodeURIComponent(docId)}/file`;
             window._rdLiveSwitchingUrl = desiredUrl;
+            recordMotionUiMetric("pdfLoads", 1);
             try {
               return await viewDocumentInSidecar(docId, {
                 preserveTab: false,
@@ -2338,17 +2855,147 @@ document.addEventListener("DOMContentLoaded", () => {
         })
       : null;
     clearActivePolling();
+    const pollEpoch = activePollEpoch;
+    state.activeRunId = runId;
+    const boundSessionId = state.activeSessionId || null;
+    if (sharedMotionSession && sharedMotionSession.getPollingRunId() !== String(runId)) {
+      sharedMotionSession.beginRun({
+        sessionId: boundSessionId,
+        runId,
+        question: query || "",
+        documents: buildMotionSessionMeta(null, { id: runId }).documents,
+        isPolling: true,
+      });
+    }
+    const sessionEpoch = sharedMotionSession ? sharedMotionSession.getEpoch() : 0;
     if (sidecarSync) sidecarSync.reset(runId);
     activeLiveSidecarSync = sidecarSync;
     setButtonState("running");
 
+    function capturePollContext() {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      if (activePollAbortController) {
+        try { activePollAbortController.abort(); } catch (_) {}
+      }
+      activePollAbortController = controller;
+      return {
+        epoch: pollEpoch,
+        sessionEpoch,
+        runId: String(runId),
+        sessionId: boundSessionId,
+        controller,
+        signal: controller ? controller.signal : undefined,
+      };
+    }
+
+    function isCurrent(ctx) {
+      if (isStopped) return false;
+      if (!ctx || ctx.epoch !== activePollEpoch) return false;
+      if (state.activeRunId && String(state.activeRunId) !== ctx.runId) return false;
+      if (ctx.sessionId && state.activeSessionId && String(state.activeSessionId) !== String(ctx.sessionId)) return false;
+      return true;
+    }
+
+    async function finalizeOnce(ctx, data, pollMeta, liveOpts, pollDecision) {
+      if (hasFinalized || !isCurrent(ctx)) return;
+      hasFinalized = true;
+      isStopped = true;
+      if (timerInterval) clearInterval(timerInterval);
+      clearActiveTimer();
+      clearActivePolling({ preserveFrame: true });
+      activeMessageCard = null;
+
+      const lowStatus = String(data?.status || "").toLowerCase();
+      const ansStatus = String(data?.answer_status || data?.result?.answer_status || "").toUpperCase();
+      if (ansStatus === "WAITING_FOR_DOCUMENT" || lowStatus === "waiting_for_document") {
+        updateThinkingTraces(messageCard, data, startTime, true);
+        if (agentTheatre && typeof agentTheatre.onLiveRunUpdate === "function") {
+          agentTheatre.onLiveRunUpdate(data, pollMeta, liveOpts);
+        }
+        updateAgentSkeletonError(
+          messageCard,
+          "Chưa có tài liệu được chọn. Vui lòng chọn hoặc tải lên ít nhất một tệp PDF ở thanh bên trái để tiếp tục nghiên cứu.",
+          false
+        );
+        await loadChatHistory();
+        updateGeminiUsageBadge();
+        setButtonState(promptInput && promptInput.value.trim().length > 0 ? "ready" : "idle");
+        return;
+      }
+
+      if (lowStatus === "completed") {
+        const finalElapsed = startTime ? ((performance.now() - startTime) / 1000).toFixed(1) : null;
+        updateThinkingTraces(messageCard, data, startTime, true, finalElapsed);
+        if ((data.document_ids || []).some(id => !state.documents.some(doc => doc.id === id))) {
+          await loadDocuments();
+          if (state.activeRunId && String(state.activeRunId) !== ctx.runId) return;
+        }
+        if (state.activeSessionId) invalidateSessionCache(state.activeSessionId);
+        const finalMeta = buildMotionSessionMeta(null, data);
+        if (agentTheatre) {
+          if (typeof agentTheatre.onLiveRunUpdate === "function") {
+            agentTheatre.onLiveRunUpdate(data, finalMeta, liveOpts);
+          } else {
+            agentTheatre.openRun(data, finalMeta);
+          }
+        }
+        renderFinalAnswer(messageCard, data, query, finalElapsed, { animateReveal: true });
+        if (pollDecision.timedOutAwaitingFinalMotion) {
+          appendTimelineIncompleteNotice(messageCard);
+        }
+        await loadChatHistory();
+        updateGeminiUsageBadge();
+        setButtonState(promptInput && promptInput.value.trim().length > 0 ? "ready" : "idle");
+        return;
+      }
+
+      if (lowStatus === "failed" || lowStatus === "cancelled") {
+        updateThinkingTraces(messageCard, data, startTime, true);
+        if (agentTheatre && typeof agentTheatre.onLiveRunUpdate === "function") {
+          agentTheatre.onLiveRunUpdate(data, pollMeta, liveOpts);
+        }
+        const baseErrMsg = lowStatus === "cancelled"
+          ? "Đã dừng quá trình thực thi theo yêu cầu người dùng."
+          : (data.error || "Quá trình nghiên cứu và đối soát tài liệu thất bại.");
+        const errMsg = pollDecision.timedOutAwaitingFinalMotion
+          ? `${baseErrMsg} (Timeline chưa nhận đủ sự kiện cuối.)`
+          : baseErrMsg;
+        updateAgentSkeletonError(messageCard, errMsg, lowStatus === "cancelled");
+        await loadChatHistory();
+        updateGeminiUsageBadge();
+        setButtonState(promptInput && promptInput.value.trim().length > 0 ? "ready" : "idle");
+        return;
+      }
+
+      // Max polls timeout
+      const finalElapsed = startTime ? ((performance.now() - startTime) / 1000).toFixed(1) : null;
+      updateThinkingTraces(messageCard, data, startTime, true, finalElapsed);
+      if (data && (data.final_report || data.answer)) {
+        renderFinalAnswer(messageCard, data, query, finalElapsed);
+      } else {
+        updateAgentSkeletonError(messageCard, "Quá thời gian xử lý yêu cầu (timeout). Vui lòng thử lại hoặc giảm độ phức tạp truy vấn.");
+      }
+      await loadChatHistory();
+      updateGeminiUsageBadge();
+      setButtonState(promptInput && promptInput.value.trim().length > 0 ? "ready" : "idle");
+    }
+
     async function pollStep() {
-      if (isStopped) return;
+      if (isStopped || pollEpoch !== activePollEpoch) return;
+      const ctx = capturePollContext();
+      if (!isCurrent(ctx)) return;
       polls++;
+      const reqStart = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
       try {
-        const res = await fetch(`/api/runs/${runId}`);
+        const fetchOpts = ctx.signal ? { signal: ctx.signal } : undefined;
+        const res = await fetch(`/api/runs/${runId}`, fetchOpts);
+        if (!isCurrent(ctx)) return;
         if (!res.ok) throw new Error("HTTP " + res.status);
         const data = await res.json();
+        if (!isCurrent(ctx)) return;
+        if (data && data.id && String(data.id) !== ctx.runId) return;
+        const reqEnd = typeof performance !== "undefined" && performance.now ? performance.now() : Date.now();
+        recordMotionUiMetric("pollLatencyMs", reqEnd - reqStart);
         consecutiveErrors = 0;
 
         const motionApi = window.ResearchDeskMotion || {};
@@ -2366,15 +3013,35 @@ document.addEventListener("DOMContentLoaded", () => {
                 shouldStopPolling: isTerm,
               };
             })();
+        const ansStatusUp = String(data?.answer_status || data?.result?.answer_status || "").toUpperCase();
+        const isWaitingDoc = ansStatusUp === "WAITING_FOR_DOCUMENT" || String(data?.status || "").toLowerCase() === "waiting_for_document";
+        if (isWaitingDoc) {
+          pollDecision.shouldStopPolling = true;
+          pollDecision.awaitingFinalMotion = false;
+        }
         const liveOpts = {
           awaitingFinalMotion: Boolean(pollDecision.awaitingFinalMotion),
           timelineIncomplete: Boolean(pollDecision.timedOutAwaitingFinalMotion),
         };
+        const pollMeta = buildMotionSessionMeta(null, data);
+        if (sharedMotionSession) {
+          liveOpts.frame = sharedMotionSession.ingestRun(data, pollMeta, {
+            ...liveOpts,
+            epoch: ctx.sessionEpoch,
+            expectedRunId: ctx.runId,
+          });
+          if (liveOpts.frame && (liveOpts.frame.hasHistoryGap || liveOpts.frame.hasPrefixEviction)) {
+            backfillPersistedMotionEvents(ctx.runId, { signal: ctx.signal }).catch(() => {});
+          }
+        }
 
         if (!pollDecision.shouldStopPolling) {
           updateThinkingTraces(messageCard, data, startTime);
+          if (pollDecision.awaitingFinalMotion && messageCard) {
+            const statusHintEl = messageCard.querySelector(".thinking-status-text, .live-status-text");
+            if (statusHintEl) statusHintEl.textContent = "Đang đồng bộ lượt cuối...";
+          }
         }
-        const pollMeta = buildMotionSessionMeta(null, data);
         const liveInlineStage = ensureInlineLiveStage(messageCard);
         if (liveInlineStage) {
           liveInlineStage.onLiveRunUpdate(data, pollMeta, liveOpts);
@@ -2403,70 +3070,8 @@ document.addEventListener("DOMContentLoaded", () => {
         if (pollDecision.awaitingFinalMotion) {
           terminalGracePolls += 1;
           setButtonState("running");
-        } else if (pollDecision.shouldStopPolling && data.status === "completed") {
-          isStopped = true;
-          if (timerInterval) clearInterval(timerInterval);
-          clearActiveTimer();
-          clearActivePolling();
-          activeMessageCard = null;
-          const finalElapsed = startTime ? ((performance.now() - startTime) / 1000).toFixed(1) : null;
-          updateThinkingTraces(messageCard, data, startTime, true, finalElapsed);
-          if ((data.document_ids || []).some(id => !state.documents.some(doc => doc.id === id))) {
-            await loadDocuments();
-          }
-          if (state.activeSessionId) invalidateSessionCache(state.activeSessionId);
-          if (agentTheatre) {
-            if (typeof agentTheatre.onLiveRunUpdate === "function") {
-              agentTheatre.onLiveRunUpdate(data, buildMotionSessionMeta(null, data), liveOpts);
-            } else {
-              agentTheatre.openRun(data, buildMotionSessionMeta(null, data));
-            }
-          }
-          renderFinalAnswer(messageCard, data, query, finalElapsed, { animateReveal: true });
-          if (pollDecision.timedOutAwaitingFinalMotion) {
-            appendTimelineIncompleteNotice(messageCard);
-          }
-          await loadChatHistory();
-          updateGeminiUsageBadge();
-          setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
-          return;
-        } else if (pollDecision.shouldStopPolling && (data.status === "failed" || data.status === "cancelled")) {
-          isStopped = true;
-          if (timerInterval) clearInterval(timerInterval);
-          clearActiveTimer();
-          clearActivePolling();
-          activeMessageCard = null;
-          updateThinkingTraces(messageCard, data, startTime, true);
-          if (agentTheatre && typeof agentTheatre.onLiveRunUpdate === "function") {
-            agentTheatre.onLiveRunUpdate(data, pollMeta, liveOpts);
-          }
-          const baseErrMsg = data.status === "cancelled"
-            ? "Đã dừng quá trình thực thi theo yêu cầu người dùng."
-            : (data.error || "Quá trình nghiên cứu và đối soát tài liệu thất bại.");
-          const errMsg = pollDecision.timedOutAwaitingFinalMotion
-            ? `${baseErrMsg} (Timeline chưa nhận đủ sự kiện cuối.)`
-            : baseErrMsg;
-          updateAgentSkeletonError(messageCard, errMsg, data.status === "cancelled");
-          await loadChatHistory();
-          updateGeminiUsageBadge();
-          setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
-          return;
-        } else if (polls >= maxPolls) {
-          isStopped = true;
-          if (timerInterval) clearInterval(timerInterval);
-          clearActiveTimer();
-          clearActivePolling();
-          activeMessageCard = null;
-          const finalElapsed = startTime ? ((performance.now() - startTime) / 1000).toFixed(1) : null;
-          updateThinkingTraces(messageCard, data, startTime, true, finalElapsed);
-          if (data && (data.final_report || data.answer)) {
-            renderFinalAnswer(messageCard, data, query, finalElapsed);
-          } else {
-            updateAgentSkeletonError(messageCard, "Quá thời gian xử lý yêu cầu (timeout). Vui lòng thử lại hoặc giảm độ phức tạp truy vấn.");
-          }
-          await loadChatHistory();
-          updateGeminiUsageBadge();
-          setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
+        } else if (pollDecision.shouldStopPolling || polls >= maxPolls) {
+          await finalizeOnce(ctx, data, pollMeta, liveOpts, pollDecision);
           return;
         } else {
           setButtonState("running");
@@ -2475,6 +3080,10 @@ document.addEventListener("DOMContentLoaded", () => {
           }
         }
       } catch (e) {
+        if (e && e.name === "AbortError") {
+          return;
+        }
+        if (!isCurrent(ctx)) return;
         console.error("Polling error:", e);
         consecutiveErrors++;
         if (consecutiveErrors >= 10) {
@@ -2484,12 +3093,12 @@ document.addEventListener("DOMContentLoaded", () => {
           clearActivePolling();
           activeMessageCard = null;
           updateAgentSkeletonError(messageCard, "Mất kết nối với máy chủ khi đang theo dõi tiến trình (Network error).");
-          setButtonState(promptInput.value.trim().length > 0 ? "ready" : "idle");
+          setButtonState(promptInput && promptInput.value.trim().length > 0 ? "ready" : "idle");
           return;
         }
       }
 
-      if (!isStopped) {
+      if (isCurrent(ctx)) {
         const delay = consecutiveErrors > 0
           ? Math.min(1000 * Math.pow(1.5, consecutiveErrors), 5000)
           : (terminalGracePolls > 0 ? 150 : 450);
@@ -3966,7 +4575,7 @@ document.addEventListener("DOMContentLoaded", () => {
       slot.highlightLayer,
       slot.viewport,
       currentPdfScale,
-      Array.isArray(regions) ? regions : [],
+      (!highlightText || matchedCount) && Array.isArray(regions) ? regions : [],
       figureBox || null,
       matchedCount,
       { clearLayer: false }
@@ -4505,33 +5114,95 @@ document.addEventListener("DOMContentLoaded", () => {
   function computeOverlayRectFromDescriptor(desc, viewport, scale) {
     if (!desc || !viewport) return null;
     const regionObj = desc.pdfjs_region && typeof desc.pdfjs_region === "object" ? desc.pdfjs_region : desc;
+    const vpW = Number(viewport.width) || 0;
+    const vpH = Number(viewport.height) || 0;
+
+    function validateViewportRect(rect) {
+      if (!rect) return null;
+      const { left, top, width, height } = rect;
+      if (![left, top, width, height].every(Number.isFinite)) return null;
+      if (width <= 2 || height <= 2) return null;
+      // Reject full-page chunk overlays (D04: never highlight an entire page!)
+      if (vpW > 0 && vpH > 0 && width >= vpW * 0.94 && height >= vpH * 0.88) {
+        return null;
+      }
+      return rect;
+    }
+
+    // 1. Native PDF user-space box transformed directly through PDF.js viewport (exact on 0/90/180/270 rotation!)
+    if (
+      Array.isArray(regionObj.pdf_bbox) &&
+      regionObj.pdf_bbox.length >= 4 &&
+      typeof viewport.convertToViewportRectangle === "function"
+    ) {
+      const pdfNums = regionObj.pdf_bbox.slice(0, 4).map(Number);
+      if (pdfNums.every(Number.isFinite) && pdfNums[2] > pdfNums[0] && pdfNums[3] > pdfNums[1]) {
+        const vr = viewport.convertToViewportRectangle(pdfNums);
+        if (Array.isArray(vr) && vr.length >= 4 && vr.every(Number.isFinite)) {
+          const x0 = Math.min(vr[0], vr[2]);
+          const y0 = Math.min(vr[1], vr[3]);
+          const x1 = Math.max(vr[0], vr[2]);
+          const y1 = Math.max(vr[1], vr[3]);
+          return validateViewportRect({ left: x0, top: y0, width: x1 - x0, height: y1 - y0 });
+        }
+      }
+    }
+
+    // 2. Normalized [0..1] viewport coordinates
     const normBox = Array.isArray(regionObj.normalized_bbox) && regionObj.normalized_bbox.length >= 4
       ? regionObj.normalized_bbox
       : null;
     if (normBox) {
       const [nx0, ny0, nx1, ny1] = normBox.map(Number);
-      if ([nx0, ny0, nx1, ny1].every(Number.isFinite) && nx1 > nx0 && ny1 > ny0) {
-        return {
-          left: nx0 * viewport.width,
-          top: ny0 * viewport.height,
-          width: (nx1 - nx0) * viewport.width,
-          height: (ny1 - ny0) * viewport.height,
-        };
+      if (
+        [nx0, ny0, nx1, ny1].every(Number.isFinite) &&
+        nx0 >= -0.02 && ny0 >= -0.02 && nx1 <= 1.05 && ny1 <= 1.05 &&
+        nx1 > nx0 && ny1 > ny0
+      ) {
+        const cx0 = Math.max(0, nx0);
+        const cy0 = Math.max(0, ny0);
+        const cx1 = Math.min(1, nx1);
+        const cy1 = Math.min(1, ny1);
+        return validateViewportRect({
+          left: cx0 * vpW,
+          top: cy0 * vpH,
+          width: (cx1 - cx0) * vpW,
+          height: (cy1 - cy0) * vpH,
+        });
       }
     }
+
+    // 3. Visual/page-space bbox (supports normalized <= 1.05 or point coordinates scaled cleanly)
     const rawBox = (Array.isArray(regionObj.visual_bbox) && regionObj.visual_bbox.length >= 4)
       ? regionObj.visual_bbox
       : ((Array.isArray(regionObj.bbox) && regionObj.bbox.length >= 4) ? regionObj.bbox : null);
     if (rawBox) {
       const [x0, y0, x1, y1] = rawBox.map(Number);
       if ([x0, y0, x1, y1].every(Number.isFinite) && x1 > x0 && y1 > y0) {
+        const isNorm = x0 >= 0 && y0 >= 0 && x1 <= 1.05 && y1 <= 1.05 && vpW > 10 && vpH > 10;
+        if (isNorm) {
+          return validateViewportRect({
+            left: x0 * vpW,
+            top: y0 * vpH,
+            width: (x1 - x0) * vpW,
+            height: (y1 - y0) * vpH,
+          });
+        }
         const effScale = Number.isFinite(scale) && scale > 0 ? scale : 1.0;
-        return {
+        const rot = ((Number(viewport.rotation) || 0) % 360 + 360) % 360;
+        if (rot === 90 && regionObj.coord_space === "unrotated" && vpW > 0) {
+          const rx0 = vpW - y1 * effScale;
+          const ry0 = x0 * effScale;
+          const rw = (y1 - y0) * effScale;
+          const rh = (x1 - x0) * effScale;
+          return validateViewportRect({ left: Math.max(0, rx0), top: Math.max(0, ry0), width: rw, height: rh });
+        }
+        return validateViewportRect({
           left: x0 * effScale,
           top: y0 * effScale,
           width: (x1 - x0) * effScale,
           height: (y1 - y0) * effScale,
-        };
+        });
       }
     }
     return null;
@@ -6034,6 +6705,49 @@ document.addEventListener("DOMContentLoaded", () => {
       return { matchedCount: count, firstMatchedSpan, firstHighlightEl: firstMatchedSpan };
     };
 
+    // Match the entire source passage before painting. Keep signs, decimals, case and
+    // units intact. A geometry hint may resolve duplicate occurrences, never a mismatch.
+    const normalizePassage = text => text.normalize("NFC").replace(/\s+/gu, " ");
+    const needle = normalizePassage(rawQuote);
+    const positions = [];
+    let pageText = "";
+    items.forEach((it, index) => {
+      if (!it.str) return;
+      if (pageText && !pageText.endsWith(" ") && !/^\s/.test(it.str)) {
+        pageText += " ";
+        positions.push(null);
+      }
+      for (const group of it.str.matchAll(/\P{M}\p{M}*|\p{M}/gu)) {
+        const char = normalizePassage(group[0]);
+        if (char === " " && pageText.endsWith(" ")) continue;
+        pageText += char;
+        for (let j = 0; j < char.length; j++) positions.push([index, group.index, group.index + group[0].length]);
+      }
+    });
+    const occurrences = [];
+    for (let start = pageText.indexOf(needle); start >= 0; start = pageText.indexOf(needle, start + 1)) {
+      const end = start + needle.length;
+      if (/[\p{L}\d]/u.test(pageText[start - 1] || "") && /^[\p{L}\d]/u.test(needle)) continue;
+      if (/[\p{L}\d]$/u.test(needle) && /[\p{L}\d]/u.test(pageText[end] || "")) continue;
+      if (/^\d/.test(needle) && /[+\-−.,]/.test(pageText[start - 1] || "")) continue;
+      if (/\d$/.test(needle) && /^(?:%|[.,]\d)/.test(pageText.slice(end))) continue;
+      const range = positions.slice(start, end).filter(Boolean);
+      if (!regionRects.length || range.some(([i, lo, hi]) => {
+        const it = items[i];
+        const step = (it.right - it.left) / it.str.length;
+        return regionRects.some(r => it.bottom > r.top && it.top < r.bottom &&
+          it.left + hi * step > r.left && it.left + lo * step < r.right);
+      })) occurrences.push(range);
+    }
+    if (occurrences.length === 1) {
+      for (const [i, lo, hi] of occurrences[0]) addItemRange(i, lo, hi);
+      return { ...finalizeHighlights(), location: "exact" };
+    }
+    const noMatch = { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null,
+      location: occurrences.length > 1 ? "ambiguous" : "page_only" };
+    if (occurrences.length || !options.previewCandidates) return noMatch;
+
+    // Below this point only the opt-in OCR/table candidate preview may run.
     // ==================== MODE B: Multi-row Markdown Pipe Table Matching ====================
     if (/^\s*\|.+\|\s*$/m.test(rawQuote) || (rawQuote.includes("|") && rawQuote.split("|").length >= 4)) {
       const parseMarkdownPipeRows = (src) => {
@@ -6941,7 +7655,9 @@ document.addEventListener("DOMContentLoaded", () => {
       // A1-full: Exact contiguous match of the entire quote token sequence
       const fullHits = findExactTokenOccurrences(quoteTokens);
       if (fullHits.length > 0) {
-        const chosenStart = fullHits.find(h => tokenSpanOverlapsRegion(h, h + quoteTokens.length - 1)) ?? fullHits[0];
+        const valid = fullHits.filter(h => !regionRects.length || tokenSpanOverlapsRegion(h, h + quoteTokens.length - 1));
+        if (valid.length !== 1) return noMatch;
+        const chosenStart = valid[0];
         addTokenSpan(chosenStart, chosenStart + quoteTokens.length - 1);
         if (isMathQuote) {
           const lines = buildVisualLines({ splitColumns: true });
@@ -7227,15 +7943,14 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   // ==================== JUMP TO EXACT PDF PAGE ====================
-  async function jumpToPdfPage(pageNo = 1, docId = null, highlightText = null, { exactDocument = false, regions = [], figureBox = null } = {}) {
-    let targetDoc = docId
-      ? (state.documents.find(doc => doc.id === docId) || resolveTargetDocument(docId))
-      : resolveTargetDocument(null);
+  async function jumpToPdfPage(pageNo = 1, docId = null, highlightText = null, { exactDocument = false, regions = [], figureBox = null, sha256 = "" } = {}) {
+    const resolve = () => exactDocument
+      ? state.documents.find(doc => doc.id === docId)
+      : (docId ? resolveMotionDocumentStrict(docId, {allowUniqueNameFallback:true}) : resolveTargetDocument(null));
+    let targetDoc = resolve();
     if (!targetDoc) {
       await loadDocuments();
-      targetDoc = docId
-        ? (state.documents.find(doc => doc.id === docId) || resolveTargetDocument(docId))
-        : resolveTargetDocument(null);
+      targetDoc = resolve();
     }
     if (!targetDoc) return;
 
@@ -7257,7 +7972,7 @@ document.addEventListener("DOMContentLoaded", () => {
       sidecarDocTitle.title = `${displayTitle} (Đang xem trang ${p})`;
     }
 
-    const docFileUrl = `/api/documents/${encodeURIComponent(targetDoc.id)}/file`;
+    const docFileUrl = documentFileUrl(targetDoc.id, sha256);
     const openExtBtn = document.getElementById("openExternalPdfBtn");
     if (openExtBtn) {
       const externalUrl = exactDocument ? docFileUrl : (targetDoc.source_url || docFileUrl);
@@ -7725,15 +8440,24 @@ document.addEventListener("DOMContentLoaded", () => {
   function toggleSidebar() {
     if (sidebar) {
       const isNowCollapsed = sidebar.classList.toggle("collapsed");
+      document.body.classList.toggle("sidebar-collapsed", isNowCollapsed);
       if (toggleSidebarBtn) {
         toggleSidebarBtn.classList.toggle("active", !isNowCollapsed);
+      }
+      const rdmSbBtn = document.getElementById("rdmToggleSidebarBtn");
+      if (rdmSbBtn) {
+        rdmSbBtn.classList.toggle("active", !isNowCollapsed);
       }
     }
   }
 
   // Initial sync for panel buttons & pane resizers
-  if (sidebar && toggleSidebarBtn) {
-    toggleSidebarBtn.classList.toggle("active", !sidebar.classList.contains("collapsed"));
+  if (sidebar) {
+    const sbCollapsed = sidebar.classList.contains("collapsed");
+    document.body.classList.toggle("sidebar-collapsed", sbCollapsed);
+    if (toggleSidebarBtn) toggleSidebarBtn.classList.toggle("active", !sbCollapsed);
+    const rdmSbBtn = document.getElementById("rdmToggleSidebarBtn");
+    if (rdmSbBtn) rdmSbBtn.classList.toggle("active", !sbCollapsed);
   }
   if (sidecar && toggleSidecarBtn) {
     toggleSidecarBtn.classList.toggle("active", !sidecar.classList.contains("collapsed"));
@@ -8821,7 +9545,8 @@ document.addEventListener("DOMContentLoaded", () => {
         documentId,
         page,
         name,
-        quote: match ? (span.quote || span.text || "") : "",
+        quote: ref.quote || (match ? (span.quote || span.text || "") : ""),
+        sha256: ref.document_sha256 || (match ? span.document_sha256 : null),
         regions,
         figureBox,
       });
@@ -8864,7 +9589,7 @@ document.addEventListener("DOMContentLoaded", () => {
     );
   }
 
-  function renderCitationButton({ documentId, page, name, quote, regions, figureBox }, marker = "", options = {}) {
+  function renderCitationButton({ documentId, page, name, quote, regions, figureBox, sha256 }, marker = "", options = {}) {
     const singleDoc = Boolean(options && options.singleDoc);
     const shortName = name.length > 20 ? name.slice(0, 18) + "..." : name;
     const regionsAttr = Array.isArray(regions) && regions.length
@@ -8876,7 +9601,7 @@ document.addEventListener("DOMContentLoaded", () => {
     const badgeLabel = singleDoc
       ? `Trang ${page}`
       : `${marker}${escapeHtml(shortName)} • Trang ${page}`;
-    return `<button type="button" class="inline-citation-badge" data-doc="${escapeHtml(documentId)}" data-page="${page}" data-quote="${escapeHtml(quote)}"${regionsAttr}${figAttr} title="Mở ${escapeHtml(name)} tại trang ${page}">${badgeLabel}</button>`;
+    return `<button type="button" class="inline-citation-badge" data-doc="${escapeHtml(documentId)}" data-sha256="${escapeHtml(sha256 || "")}" data-page="${page}" data-quote="${escapeHtml(quote)}"${regionsAttr}${figAttr} title="Mở ${escapeHtml(name)} tại trang ${page}">${badgeLabel}</button>`;
   }
 
   function renderUnverifiedCitation(marker) {
@@ -9316,12 +10041,18 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   document.addEventListener("keydown", (e) => {
+    const tgt = e.target;
+    const tag = tgt && tgt.tagName ? tgt.tagName.toLowerCase() : "";
+    const isRangeInput = tag === "input" && String(tgt.type || "").toLowerCase() === "range";
+    const isEditable = tag === "input" || tag === "textarea" || tag === "select" || Boolean(tgt && tgt.isContentEditable);
     if (e.key === "Escape") {
       if (sidecar) sidecar.classList.add("collapsed");
       if (toggleSidecarBtn) toggleSidecarBtn.classList.remove("active");
       syncSidecarResizerVisibility();
       if (agentMatrixPopover) agentMatrixPopover.classList.remove("open");
+      return;
     }
+    if (isEditable || isRangeInput) return;
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
       e.preventDefault();
       if (newChatBtn) newChatBtn.click();
@@ -9466,15 +10197,28 @@ document.addEventListener("DOMContentLoaded", () => {
     try {
       if (button.dataset.figureBox) figureBox = JSON.parse(button.dataset.figureBox);
     } catch (_) {}
-    const resolvedQuote = resolveContextualQuoteForBadge(button, button.dataset.quote);
-    jumpToPdfPage(button.dataset.page, button.dataset.doc, resolvedQuote, {
-      exactDocument: false,
-      regions,
-      figureBox,
-    });
+    const resolvedQuote = button.dataset.quote || "";
+    const hasExplicitDoc = Boolean(String(button.dataset.doc || "").trim());
+    if (hasExplicitDoc) {
+      jumpToEvidence({
+        page: button.dataset.page,
+        document_id: button.dataset.doc,
+        document_sha256: button.dataset.sha256,
+        quote: resolvedQuote,
+        regions,
+        figureBox,
+      });
+    } else {
+      jumpToPdfPage(button.dataset.page, button.dataset.doc, resolvedQuote, {
+        exactDocument: false,
+        regions,
+        figureBox,
+      });
+    }
     return true;
   }
 
+  document.getElementById("rdmReportBody")?.addEventListener("click", handleCitationClick);
   document.getElementById("sidecarReportPane")?.addEventListener("click", handleCitationClick);
   if (messageFeed) {
     messageFeed.addEventListener("click", (e) => {
@@ -9492,11 +10236,240 @@ document.addEventListener("DOMContentLoaded", () => {
     });
   }
 
+  // ==================== PR 0: MOTION UI V2 FEATURE FLAG & SAFE ROLLBACK ====================
+  const motionUiTelemetry = {
+    pdfLoads: 0,
+    duplicateEffects: 0,
+    sourceErrors: 0,
+    pollLatenciesMs: [],
+  };
+  let motionUiMode = "legacy";
+  let motionWorkspaceV2Controller = null;
+  let motionV2CleanupFns = [];
+
+  function resolveInitialMotionUiMode(configObj = null) {
+    try {
+      const search = (typeof window !== "undefined" && window.location && typeof window.location.search === "string")
+        ? window.location.search
+        : "";
+      if (search && typeof URLSearchParams !== "undefined") {
+        const params = new URLSearchParams(search);
+        const rawParam = String(params.get("motion_ui") || "").trim().toLowerCase();
+        if (rawParam === "v2") return "v2";
+        if (rawParam === "v1" || rawParam === "legacy" || rawParam === "off" || rawParam === "false") return "legacy";
+      }
+    } catch (_) {}
+    try {
+      if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.getItem === "function") {
+        const stored = String(localStorage.getItem("researchdesk_motion_ui") || "").trim().toLowerCase();
+        if (stored === "v2") return "v2";
+        if (stored === "v1" || stored === "legacy" || stored === "off") return "legacy";
+      }
+    } catch (_) {}
+    const cfgFlag = String(
+      (configObj && configObj.motion_ui) ||
+      (typeof window !== "undefined" && window.__RESEARCHDESK_CONFIG__ && window.__RESEARCHDESK_CONFIG__.motion_ui) ||
+      ""
+    ).trim().toLowerCase();
+    if (cfgFlag === "v2") return "v2";
+    if (cfgFlag === "v1" || cfgFlag === "legacy" || cfgFlag === "off" || cfgFlag === "false") return "legacy";
+    // Enable V2 Motion Workspace automatically in full browser runtime when the V2 module is loaded;
+    // headless Node legacy harnesses that don't load motion-workspace.js safely stay in legacy mode.
+    if (
+      typeof window !== "undefined" &&
+      window.ResearchDeskMotionWorkspace &&
+      typeof window.ResearchDeskMotionWorkspace.createMotionWorkspaceController === "function" &&
+      typeof document !== "undefined" &&
+      document.getElementById("rdMotionWorkspace")
+    ) {
+      return "v2";
+    }
+    return "legacy";
+  }
+
+  function isMotionUiV2Enabled() {
+    return motionUiMode === "v2";
+  }
+
+  function registerMotionV2Cleanup(fn) {
+    if (typeof fn === "function") motionV2CleanupFns.push(fn);
+  }
+
+  function recordMotionUiMetric(metricName, value = 1) {
+    if (metricName === "pollLatencyMs" && Number.isFinite(Number(value))) {
+      motionUiTelemetry.pollLatenciesMs.push(Math.max(0, Math.round(Number(value))));
+      if (motionUiTelemetry.pollLatenciesMs.length > 200) {
+        motionUiTelemetry.pollLatenciesMs.shift();
+      }
+      return;
+    }
+    if (Object.prototype.hasOwnProperty.call(motionUiTelemetry, metricName) && typeof motionUiTelemetry[metricName] === "number") {
+      motionUiTelemetry[metricName] += Number(value) || 1;
+    }
+  }
+
+  function applyMotionUiMode(nextMode, { persist = false, refetchActiveRun = false } = {}) {
+    const normalized = String(nextMode || "").trim().toLowerCase() === "v2" ? "v2" : "legacy";
+    const prevMode = motionUiMode;
+    motionUiMode = normalized;
+    if (persist) {
+      try {
+        if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.setItem === "function") {
+          localStorage.setItem("researchdesk_motion_ui", normalized);
+        }
+      } catch (_) {}
+    }
+    if (typeof document !== "undefined" && document.body && document.body.classList) {
+      document.body.classList.toggle("motion-ui-v2", normalized === "v2");
+      document.body.dataset.motionUi = normalized;
+    }
+    if (normalized !== "v2") {
+      while (motionV2CleanupFns.length > 0) {
+        const fn = motionV2CleanupFns.pop();
+        try { fn(); } catch (_) {}
+      }
+      if (motionWorkspaceV2Controller && typeof motionWorkspaceV2Controller.unmount === "function") {
+        try { motionWorkspaceV2Controller.unmount(); } catch (_) {}
+      }
+      if (prevMode === "v2" && refetchActiveRun && state.activeRunId) {
+        const currentRunId = state.activeRunId;
+        Promise.resolve(fetch(`/api/runs/${encodeURIComponent(currentRunId)}`))
+          .then(res => (res && res.ok ? res.json() : null))
+          .then((runData) => {
+            if (!runData || runData.id !== currentRunId) return;
+            const meta = buildMotionSessionMeta(null, runData);
+            if (agentMotionStudio && typeof agentMotionStudio.onLiveRunUpdate === "function") {
+              agentMotionStudio.onLiveRunUpdate(runData, meta);
+            }
+            if (agentTheatre && typeof agentTheatre.onLiveRunUpdate === "function") {
+              agentTheatre.onLiveRunUpdate(runData, meta);
+            }
+          })
+          .catch(() => {});
+      }
+    } else if (motionWorkspaceV2Controller && typeof motionWorkspaceV2Controller.mount === "function") {
+      try { motionWorkspaceV2Controller.mount(); } catch (_) {}
+    }
+    return motionUiMode;
+  }
+
+  const sharedPlaybackController = (
+    sharedMotionSession &&
+    window.ResearchDeskMotionPlayback &&
+    typeof window.ResearchDeskMotionPlayback.createPlaybackController === "function"
+  )
+    ? window.ResearchDeskMotionPlayback.createPlaybackController({
+        session: sharedMotionSession,
+        onCancelEffects: () => {
+          if (agentTheatre && typeof agentTheatre.cancelPendingEffects === "function") {
+            try { agentTheatre.cancelPendingEffects(); } catch (_) {}
+          }
+          if (sharedMotionSession) sharedMotionSession.resetEffects("transfer");
+        },
+      })
+    : null;
+  if (sharedPlaybackController) {
+    window.ResearchDeskActivePlayback = sharedPlaybackController;
+  }
+
+  motionWorkspaceV2Controller = (
+    sharedMotionSession &&
+    window.ResearchDeskMotionWorkspace &&
+    typeof window.ResearchDeskMotionWorkspace.createMotionWorkspaceController === "function"
+  )
+    ? window.ResearchDeskMotionWorkspace.createMotionWorkspaceController({
+        session: sharedMotionSession,
+        playback: sharedPlaybackController,
+        getMountedDocId: () => (agentTheatre && typeof agentTheatre.getDebugState === "function" ? agentTheatre.getDebugState().mountedDocId : currentPdfDocId),
+        renderReport: report => renderFullReport({
+          report: report.text, warnings: report.warnings, answer_status: report.answerStatus,
+          verification_status: report.verificationStatus, citation_references: report.citations,
+          evidence: report.evidence, figures: report.figures, reasoning_trace: report.trace,
+        }),
+        onSwitchPane: (pane, mapMode = "orbital") => {
+          if (pane === "map") {
+            activeWorkspaceView = "motion";
+            document.body.classList.add("view-motion");
+            document.body.classList.remove("view-theatre");
+            if (agentTheatre) agentTheatre.setVisible(false);
+            if (agentMotionStudio) {
+              const showClassic = mapMode === "classic";
+              agentMotionStudio.setVisible(showClassic, { autoPlayIfReplay: false });
+              if (showClassic && sharedMotionSession && typeof agentMotionStudio.syncToFrame === "function") {
+                agentMotionStudio.syncToFrame(sharedMotionSession.getFrame());
+              }
+            }
+          } else {
+            activeWorkspaceView = "theatre";
+            activeTheatrePane = pane;
+            document.body.classList.add("view-theatre");
+            document.body.classList.remove("view-motion");
+            if (agentMotionStudio) agentMotionStudio.setVisible(false);
+            if (agentTheatre) agentTheatre.setVisible(pane === "pdf");
+          }
+        },
+        onMapModeChange: (mapMode, centerPane, frame) => {
+          if (!agentMotionStudio) return;
+          const showClassic = centerPane === "map" && mapMode === "classic";
+          agentMotionStudio.setVisible(showClassic, { autoPlayIfReplay: false });
+          if (showClassic && frame && typeof agentMotionStudio.syncToFrame === "function") {
+            agentMotionStudio.syncToFrame(frame);
+          }
+        },
+        onSyncClassicMap: (frame) => {
+          if (agentMotionStudio && typeof agentMotionStudio.syncToFrame === "function") {
+            agentMotionStudio.syncToFrame(frame);
+          }
+        },
+        onUserPlaybackAction: () => {
+          if (agentTheatre && typeof agentTheatre.resetManualScroll === "function") {
+            agentTheatre.resetManualScroll();
+          }
+        },
+        onJumpToEvidence: (item) => jumpToEvidence(item),
+        onRequestResearchView: () => switchWorkspaceView("research"),
+        onRollbackLegacy: () => {
+          applyMotionUiMode("legacy", { persist: true, refetchActiveRun: false });
+          switchWorkspaceView(activeWorkspaceView, { pane: activeTheatrePane });
+        },
+      })
+    : null;
+
+  motionUiMode = resolveInitialMotionUiMode();
+  applyMotionUiMode(motionUiMode, { persist: false, refetchActiveRun: false });
+
+  document.getElementById("rdmEnableBtn")?.addEventListener("click", () => {
+    applyMotionUiMode("v2", { persist: true });
+    switchWorkspaceView("theatre", { pane: "pdf" });
+  });
+
+  window.ResearchDeskMotionUI = {
+    getMode: () => motionUiMode,
+    isV2: () => isMotionUiV2Enabled(),
+    setMode: (mode, opts = {}) => applyMotionUiMode(mode, { persist: Boolean(opts.persist), refetchActiveRun: opts.refetchActiveRun !== false }),
+    disableV2AndRestore: (opts = {}) => applyMotionUiMode("legacy", { persist: Boolean(opts.persist), refetchActiveRun: opts.refetchActiveRun !== false }),
+    renderFullReport,
+    jumpToEvidence,
+    resolveMotionDocumentStrict,
+    backfillPersistedMotionEvents,
+    getMetrics: () => ({
+      mode: motionUiMode,
+      pdfLoads: motionUiTelemetry.pdfLoads,
+      duplicateEffects: motionUiTelemetry.duplicateEffects,
+      sourceErrors: motionUiTelemetry.sourceErrors,
+      pollLatenciesMs: motionUiTelemetry.pollLatenciesMs.slice(),
+    }),
+  };
+
   async function init() {
     try {
       await loadDocuments();
       await loadChatHistory();
       await loadSystemConfig();
+      applyMotionUiMode(resolveInitialMotionUiMode(window.__RESEARCHDESK_CONFIG__ || null), {
+        persist: false,
+        refetchActiveRun: false,
+      });
 
       // KHÔI PHỤC ĐOẠN CHAT ĐANG MỞ HOẶC ĐOẠN CHAT MỚI NHẤT TRÊN TRANG
       const savedSession = localStorage.getItem("researchdesk_active_session");

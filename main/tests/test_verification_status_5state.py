@@ -617,7 +617,7 @@ def test_end_to_end_graph_emits_canonical_verification_status(monkeypatch, super
 
     def _base_runners(fc_fn, writer_fn=None):
         return {
-            "retrieval": lambda s: {"retrieved_docs": [u1], "source_units": [u1]},
+            "retrieval": lambda s: {"retrieved_docs": [u1]},
             "reader": lambda s: {"source_units": [u1]},
             "summarizer": lambda s: {
                 "answer": "Our Transformer achieves 28.4 BLEU on WMT14 En-De [1].",

@@ -341,13 +341,13 @@ def _page_figures(page):
     return sorted(figures, key=lambda row: (row["bbox"][1], row["bbox"][0]))
 
 
-def _file_version(path: Path):
-    stat = path.stat()
-    return stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns
+def _file_version(path: Path) -> str:
+    with path.open("rb") as pdf:
+        return hashlib.file_digest(pdf, "sha256").hexdigest()
 
 
 @lru_cache(maxsize=12)
-def _figure_index(path: Path, version: tuple[int, int, int]):
+def _figure_index(path: Path, version: str):
     with path.open("rb") as source:
         content_hash = hashlib.sha256()
         for chunk in iter(lambda: source.read(1 << 20), b""):

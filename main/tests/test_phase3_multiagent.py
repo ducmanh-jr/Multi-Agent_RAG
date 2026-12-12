@@ -241,7 +241,7 @@ def test_fact_checker_handoff_to_scout_when_local_evidence_exhausted(tmp_path, m
             return {
                 "fact_check_label": "not_enough_info",
                 "verified_claims": [],
-                "rejected_claims": [{"claim_id": "c1", "text": "Missing field yield.", "status": "NOT_ENOUGH_INFO"}],
+                "rejected_claims": [{**c, "status": "NOT_ENOUGH_INFO"} for c in state["claims"]],
                 "evidence_gaps": [{"missing_aspect": "field yield", "suggested_query": "photovoltaic panel field yield"}],
                 "reasoning_trace": [{"agent": "fact_checker", "action": "insufficient_local_evidence"}],
             }

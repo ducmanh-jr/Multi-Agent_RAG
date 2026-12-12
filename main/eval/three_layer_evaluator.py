@@ -913,10 +913,15 @@ def compute_bbox_iou(box_a: Sequence[float], box_b: Sequence[float]) -> tuple[fl
     """
     Returns `(iou, containment_ratio)` for two `[x0, y0, x1, y1]` bounding boxes.
     """
-    if len(box_a) < 4 or len(box_b) < 4:
+    if not all(isinstance(box, (list, tuple)) and len(box) == 4 for box in (box_a, box_b)):
         return 0.0, 0.0
-    ax0, ay0, ax1, ay1 = float(box_a[0]), float(box_a[1]), float(box_a[2]), float(box_a[3])
-    bx0, by0, bx1, by1 = float(box_b[0]), float(box_b[1]), float(box_b[2]), float(box_b[3])
+    try:
+        coords = [float(v) for box in (box_a, box_b) for v in box if not isinstance(v, bool)]
+    except (TypeError, ValueError, OverflowError):
+        return 0.0, 0.0
+    if len(coords) != 8 or not all(math.isfinite(v) for v in coords):
+        return 0.0, 0.0
+    ax0, ay0, ax1, ay1, bx0, by0, bx1, by1 = coords
     if ax1 <= ax0 or ay1 <= ay0 or bx1 <= bx0 or by1 <= by0:
         return 0.0, 0.0
 
@@ -931,10 +936,10 @@ def compute_bbox_iou(box_a: Sequence[float], box_b: Sequence[float]) -> tuple[fl
     union = area_a + area_b - inter
     iou = inter / union if union > 0 else 0.0
     containment = inter / min(area_a, area_b) if min(area_a, area_b) > 0 else 0.0
-    return round(iou, 4), round(containment, 4)
+    return (iou, containment) if math.isfinite(iou + containment) else (0.0, 0.0)
 
 
-def audit_citation_regions(
+def _legacy_regions(
     predicted_regions: Sequence[Mapping[str, Any]],
     gold_regions: Sequence[Mapping[str, Any]],
     *,
@@ -980,6 +985,93 @@ def audit_citation_regions(
         "passed": recall == 1.0 and precision >= 1.0,
         "region_precision": round(precision, 4),
         "region_recall": round(recall, 4),
+    }
+
+
+def _optimal_ious(weights: list[list[float]]) -> list[float]:
+    """Rectangular Hungarian assignment. Minimize 1 - IoU, one match per row and column."""
+    if not weights or not weights[0]:
+        return []
+    if len(weights) > len(weights[0]):
+        weights = [list(col) for col in zip(*weights)]
+    n, m = len(weights), len(weights[0])
+    u, v = [0.0] * (n + 1), [0.0] * (m + 1)
+    owner, prev = [0] * (m + 1), [0] * (m + 1)
+    for row in range(1, n + 1):
+        owner[0] = row
+        col = 0
+        costs, used = [math.inf] * (m + 1), [False] * (m + 1)
+        while owner[col]:
+            used[col] = True
+            i, delta, nxt = owner[col], math.inf, 0
+            for j in range(1, m + 1):
+                if used[j]:
+                    continue
+                cost = 1 - weights[i - 1][j - 1] - u[i] - v[j]
+                if cost < costs[j]:
+                    costs[j], prev[j] = cost, col
+                if costs[j] < delta:
+                    delta, nxt = costs[j], j
+            for j in range(m + 1):
+                if used[j]:
+                    u[owner[j]] += delta
+                    v[j] -= delta
+                else:
+                    costs[j] -= delta
+            col = nxt
+        while col:
+            owner[col] = owner[prev[col]]
+            col = prev[col]
+    return [weights[owner[j] - 1][j - 1] for j in range(1, m + 1) if owner[j]]
+
+
+def _region_key(region: Mapping[str, Any]) -> tuple | None:
+    sha = str(region.get("document_sha256") or region.get("sha256") or "").lower()
+    page = region.get("page_no", region.get("page"))
+    if not re.fullmatch("[a-f0-9]{64}", sha) or type(page) is not int or page < 1:
+        return None
+    if region.get("sha256") and sha != str(region["sha256"]).lower():
+        return None
+    return sha, page, region.get("coordinate_system", "pdf")
+
+
+def audit_citation_regions(
+    predicted_regions: Sequence[Mapping[str, Any]],
+    gold_regions: Sequence[Mapping[str, Any]],
+    *,
+    min_iou: float = 0.50,
+    min_containment: float = 0.70,
+) -> dict[str, Any]:
+    def clean(rows):
+        if not isinstance(rows, (list, tuple)):
+            return []
+        return [r if isinstance(r, Mapping) else {} for r in rows]
+
+    pred, gold = clean(predicted_regions), clean(gold_regions)
+    try:
+        legacy = _legacy_regions(pred, gold, min_containment=min_containment)
+    except (TypeError, ValueError, OverflowError):
+        legacy = None
+    if not gold:
+        return {"passed": True, "region_iou": None, "hit_at_0_5": None,
+                "region_precision": None, "region_recall": None, "legacy": legacy}
+
+    def weight(p, g):
+        key = _region_key(g)
+        if key is None or _region_key(p) != key:
+            return 0.0
+        return compute_bbox_iou(p.get("bbox"), g.get("bbox"))[0]
+
+    matches = _optimal_ious([[weight(p, g) for g in gold] for p in pred])
+    denominator = max(len(pred), len(gold))
+    hits = sum(iou >= min_iou and iou > 0 for iou in matches)
+    return {
+        "passed": hits == denominator,
+        "region_iou": round(sum(matches) / denominator, 6),
+        "hit_at_0_5": round(sum(iou >= 0.5 for iou in matches) / denominator, 6),
+        "region_precision": round(hits / len(pred), 4) if pred else 0.0,
+        "region_recall": round(hits / len(gold), 4),
+        "legacy": legacy,
     }
 
 
@@ -1359,7 +1451,7 @@ def evaluate_three_layer_case(
     # Citation region IoU check
     region_audit = None
     if case.get("gold_regions"):
-        pred_regions = prediction.get("cited_regions") or (report_data.get("references") or [])
+        pred_regions = prediction.get("cited_regions", report_data.get("citation_references", report_data.get("references", [])))
         region_audit = audit_citation_regions(pred_regions, case["gold_regions"])
         if not region_audit["passed"]:
             failures.append("citation_region_mismatch")

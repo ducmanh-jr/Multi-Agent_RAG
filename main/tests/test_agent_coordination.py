@@ -5,6 +5,7 @@ import importlib
 import pytest
 
 from core.config import settings
+from modes.cpu_min.writer import CPUMinWriterAgent
 
 pytestmark = pytest.mark.integration
 
@@ -27,11 +28,11 @@ def run_team(graph, monkeypatch, *, checker, summarizer=None, reader=None, retri
         return run
 
     runners = {
-        "retrieval": observe("retrieval", retrieval or (lambda s: {})),
+        "retrieval": observe("retrieval", retrieval or (lambda s: {"retrieved_docs": []})),
         "reader": observe("reader", reader or (lambda s: {"source_units": [{"id": "one", "doc_id": "trial", "page_no": 1, "text": "Yield was 14."}]})),
         "summarizer": observe("summarizer", summarizer or (lambda s: {"answer": "Yield was 14."})),
         "fact_checker": observe("fact_checker", checker),
-        "writer": observe("writer", lambda s: {"final_report": s["answer"]}),
+        "writer": observe("writer", CPUMinWriterAgent().run),
     }
     monkeypatch.setattr(graph, "get_agent_runners", lambda mode: runners)
     monkeypatch.setattr(graph.ScoutAgent, "run", lambda self, state: {})
@@ -45,7 +46,7 @@ def run_team(graph, monkeypatch, *, checker, summarizer=None, reader=None, retri
 def test_checker_delegates_revision_and_verifies_new_draft(graph_module, monkeypatch):
     def summarize(state):
         if not state.get("retry_count"):
-            return {"answer": "Yield was 40.", "evidence_spans": [{"evidence_id": "old"}]}
+            return {"answer": "Yield was 40.", "evidence_spans": [{"id": "old", "source_unit_id": "one", "doc_id": "trial", "page_no": 1, "quote": "Yield was 14."}]}
         feedback = state["critic_feedback"]["revision_note"]
         assert "Yield was 40." in feedback
         assert state["query"] == "What was the yield?" and state["pdf_paths"] == ["trial.pdf"]
@@ -63,7 +64,8 @@ def test_checker_delegates_revision_and_verifies_new_draft(graph_module, monkeyp
 
     calls, result = run_team(graph_module, monkeypatch, checker=check, summarizer=summarize)
     assert calls == ["retrieval", "reader", "summarizer", "fact_checker", "summarizer", "fact_checker", "writer"]
-    assert result["final_report"] == "Yield was 14."
+    assert "Yield was 14" in result["final_report"] and "Yield was 40" not in result["final_report"]
+    assert "[1]" in result["final_report"]
     assert result["retry_count"] == 1 and result["confidence"] == "high"
     request, receipt = [e for e in result["reasoning_trace"] if e.get("action", "").startswith("agent_handoff")]
     assert request["sender"] == "fact_checker" and request["recipient"] == "summarizer"
@@ -71,7 +73,7 @@ def test_checker_delegates_revision_and_verifies_new_draft(graph_module, monkeyp
 
 
 def test_checker_delegates_unread_chunk_before_search(graph_module, monkeypatch):
-    docs = [{"id": "one", "text": "Method."}, {"id": "two", "text": "Observed yield."}]
+    docs = [{"id": "one", "text": "Method.", "doc_id": "trial"}, {"id": "two", "text": "Observed yield.", "doc_id": "trial"}]
 
     def read(state):
         return {"source_units": state["retrieved_docs"][:1]}
@@ -152,7 +154,7 @@ def test_critic_requests_targeted_search_before_checking(graph_module, monkeypat
         if state.get("retry_count"):
             assert state["sub_queries"][0] == "measured yield"
             assert state["pdf_paths"] == ["trial.pdf"]
-        return {}
+        return {"retrieved_docs": []}
 
     def summarize(state):
         if state.get("retry_count"):

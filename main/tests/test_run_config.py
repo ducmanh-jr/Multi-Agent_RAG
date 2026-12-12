@@ -84,6 +84,8 @@ def test_concurrent_api_runs_keep_worker_mode_model_and_cache_identity(monkeypat
             if self.role == "writer":
                 text = llm_module.llm_client.generate("A shared prompt", agent="retrieval")
                 return {"final_report": f"{self.mode} {get_run_settings().LOCAL_CPU_MODEL} {text}"}
+            if self.role == "summarizer":
+                return {"claims": [], "evidence_spans": []}
             return {}
 
     monkeypatch.setattr(registry, "get_agent", TestAgent)
