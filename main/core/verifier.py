@@ -36,6 +36,7 @@ from core.claim_semantics import (
     strip_refuted_contrastive_clause,
     verify_derived_claim,
 )
+from core.provider_router import is_cross_family_verifier
 from core.schemas import (
     SummarizerCriticOutput,
     VerificationStatus,
@@ -2748,24 +2749,50 @@ def _batch_qwen_cross_lingual_nli(candidates: list[dict[str, Any]], client: Any)
         evals = parsed.get("evaluations")
         if not isinstance(evals, list):
             return {}
+        valid_ids = {
+            p["claim_id"]
+            for p in candidates
+            if isinstance(p, dict) and isinstance(p.get("claim_id"), str) and p["claim_id"].strip()
+        }
+        # First pass: count claim_id occurrences so ANY duplicate/ambiguous claim_id is
+        # dropped completely (100% order-independent; preserves original encoder NLI verdict).
+        cid_counts: dict[str, int] = {}
+        for item in evals:
+            if not isinstance(item, dict):
+                continue
+            raw_cid = item.get("claim_id")
+            if isinstance(raw_cid, str) and raw_cid.strip():
+                norm_cid = raw_cid.strip()
+                cid_counts[norm_cid] = cid_counts.get(norm_cid, 0) + 1
+
         out: dict[str, dict[str, Any]] = {}
-        for idx, item in enumerate(evals):
+        for item in evals:
             if not isinstance(item, dict):
                 continue
             cid = item.get("claim_id")
-            if not cid and idx < len(candidates):
-                cid = candidates[idx]["claim_id"]
+            if not isinstance(cid, str) or not cid.strip():
+                logger.debug("Cross-lingual Qwen3 NLI item skipped: missing claim_id (positional mapping forbidden)")
+                continue
+            cid = cid.strip()
+            if cid not in valid_ids:
+                logger.debug("Cross-lingual Qwen3 NLI item skipped: unknown claim_id=%r", cid)
+                continue
+            if cid_counts.get(cid, 0) > 1:
+                logger.warning("Cross-lingual Qwen3 NLI item skipped: duplicate/ambiguous claim_id=%r", cid)
+                continue
             verdict = str(item.get("verdict") or "").strip().upper()
             conf = item.get("confidence")
-            if (
-                isinstance(cid, str)
-                and verdict in {"SUPPORT", "CONTRADICT", "NOT_ENOUGH_INFO"}
-                and isinstance(conf, (int, float))
+            # Reject booleans (`isinstance(True, int)` is True in Python!) and non-finite floats.
+            valid_conf = (
+                type(conf) in (int, float)
+                and math.isfinite(float(conf))
                 and 0.0 < float(conf) <= 1.0
-            ):
+            )
+            if verdict in {"SUPPORT", "CONTRADICT", "NOT_ENOUGH_INFO"} and valid_conf:
                 out[cid] = {
                     "status": verdict,
                     "rationale": f"Qwen3 Cross-Lingual/Math NLI: {verdict} (p={float(conf):.2f}) — {str(item.get('reason') or '').strip()[:180]}",
+                    "verifier_source": "qwen3_cross_lingual_nli",
                 }
         return out
     except Exception as exc:
@@ -2774,7 +2801,7 @@ def _batch_qwen_cross_lingual_nli(candidates: list[dict[str, Any]], client: Any)
 
 
 _SPECIALIST_NLI_CACHE_LOCK = threading.Lock()
-_SPECIALIST_NLI_CACHE: OrderedDict[tuple[int, str, bool, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
+_SPECIALIST_NLI_CACHE: OrderedDict[tuple[int, str, bool, bool, str, str], tuple[float, dict[str, Any]]] = OrderedDict()
 _SPECIALIST_NLI_CACHE_MAX = 512
 _SPECIALIST_NLI_CACHE_TTL_SEC = 180.0
 
@@ -2784,7 +2811,14 @@ def clear_specialist_nli_cache() -> None:
         _SPECIALIST_NLI_CACHE.clear()
 
 
-def _specialist_nli_cache_key(client: Any, finetuned: bool, claim: str, evidence: str) -> tuple[int, str, bool, str, str] | None:
+def _specialist_nli_cache_key(
+    client: Any,
+    finetuned: bool,
+    claim: str,
+    evidence: str,
+    *,
+    allow_qwen_escalation: bool = False,
+) -> tuple[int, str, bool, bool, str, str] | None:
     base_url = (getattr(getattr(client, "settings", None), "REMOTE_INFERENCE_URL", "") or "").strip().rstrip("/")
     if not base_url.startswith(("http://", "https://")):
         return None
@@ -2799,21 +2833,55 @@ def _specialist_nli_cache_key(client: Any, finetuned: bool, claim: str, evidence
         pass
     c_hash = hashlib.sha1(" ".join(str(claim or "").split()).encode("utf-8", errors="ignore")).hexdigest()
     e_hash = hashlib.sha1(" ".join(str(evidence or "").split()).encode("utf-8", errors="ignore")).hexdigest()
-    return (id(client), base_url, bool(finetuned), c_hash, e_hash)
+    return (id(client), base_url, bool(finetuned), bool(allow_qwen_escalation), c_hash, e_hash)
 
 
-def specialist_nli(pairs, client, *, finetuned):
-    """Bind each classifier result to the single claim and premise used for inference (with per-client LRU caching)."""
+def specialist_nli(
+    pairs,
+    client,
+    *,
+    finetuned,
+    generator_model_family: str | None = None,
+    allow_qwen_escalation: bool | None = None,
+):
+    """
+    Bind each classifier result to the single claim and premise used for inference
+    (with cross-family-isolated per-client LRU caching).
+    Cross-lingual/table escalation to Qwen3 is strictly gated on cross-family independence
+    so a Qwen-generated draft is NEVER verified (directly or via cache) by Qwen3.
+    """
     pairs = list(pairs or [])
     if not pairs:
         return []
 
+    # Strict fail-closed cross-family gate:
+    # - When `generator_model_family` is provided, Qwen escalation is ONLY permitted if Qwen is
+    #   strictly cross-family (even `allow_qwen_escalation=True` CANNOT override a Qwen generator).
+    # - When neither `generator_model_family` nor `allow_qwen_escalation` is provided, fail closed (False).
+    if generator_model_family is not None:
+        cross_family_ok = is_cross_family_verifier(generator_model_family, "qwen")
+        can_escalate_qwen = (
+            bool(allow_qwen_escalation) and cross_family_ok
+            if allow_qwen_escalation is not None
+            else cross_family_ok
+        )
+    elif allow_qwen_escalation is not None:
+        can_escalate_qwen = bool(allow_qwen_escalation)
+    else:
+        can_escalate_qwen = False
+
     now_mono = time.monotonic()
     cached_results: dict[str, dict[str, Any]] = {}
     uncached_pairs: list[dict[str, Any]] = []
-    pair_cache_keys: dict[str, tuple[int, str, bool, str, str] | None] = {}
+    pair_cache_keys: dict[str, tuple[int, str, bool, bool, str, str] | None] = {}
     for pair in pairs:
-        ck = _specialist_nli_cache_key(client, finetuned, pair.get("claim", ""), pair.get("evidence", ""))
+        ck = _specialist_nli_cache_key(
+            client,
+            finetuned,
+            pair.get("claim", ""),
+            pair.get("evidence", ""),
+            allow_qwen_escalation=can_escalate_qwen,
+        )
         pair_cache_keys[pair["claim_id"]] = ck
         hit = None
         if ck is not None:
@@ -2822,8 +2890,12 @@ def specialist_nli(pairs, client, *, finetuned):
                 if cached_item is not None:
                     ts, cached_entry = cached_item
                     if (now_mono - ts) <= _SPECIALIST_NLI_CACHE_TTL_SEC:
-                        _SPECIALIST_NLI_CACHE.move_to_end(ck)
-                        hit = dict(cached_entry)
+                        # Defense-in-depth: never return a Qwen-escalated verdict when Qwen escalation is disallowed
+                        if not can_escalate_qwen and cached_entry.get("verifier_source") == "qwen3_cross_lingual_nli":
+                            hit = None
+                        else:
+                            _SPECIALIST_NLI_CACHE.move_to_end(ck)
+                            hit = dict(cached_entry)
                     else:
                         _SPECIALIST_NLI_CACHE.pop(ck, None)
         if hit is not None:
@@ -2866,8 +2938,14 @@ def specialist_nli(pairs, client, *, finetuned):
             row = items[0]
             verdict = row.get("verdict")
             confidence = row.get("confidence")
-            valid_conf = type(confidence) in (int, float) and 0 < confidence <= 1
-            if verdict in ("SUPPORT", "CONTRADICT") and not valid_conf:
+            valid_conf = (
+                type(confidence) in (int, float)
+                and math.isfinite(float(confidence))
+                and 0.0 < float(confidence) <= 1.0
+            )
+            # Operational failures (e.g. NLI model unavailable returning confidence=0.0) MUST NOT
+            # be treated as valid semantic verdicts or cached for 180s.
+            if not valid_conf:
                 continue
         else:
             row = response
@@ -2875,18 +2953,22 @@ def specialist_nli(pairs, client, *, finetuned):
             confidence = None
             valid_conf = False
         reason = str(row.get("reason") or "")
-        if re.search(r"\b(?:mock|fallback)\b", reason, re.I):
+        if re.search(r"\b(?:mock|fallback|unavailable|not\s+loaded|offline|timeout)\b", reason, re.I):
             continue
         entry = {
             "claim_id": pair["claim_id"],
             "status": verdict,
             "quote": row.get("quote", pair["evidence"]),
             "rationale": reason,
+            "verifier_source": "bge_nli" if finetuned else "specialist_nli",
         }
         fresh_results[pair["claim_id"]] = entry
         # Small encoder NLI (mDeBERTa/BGE 278M) struggles on EN<->VI translation, symbolic math, pipe/booktabs tables,
         # and entity/dataset paraphrases even when all claim numbers appear in evidence, and occasionally emits
-        # low-confidence CONTRADICT (p < 0.65) on dense English tables. Escalate qualifying pairs to Qwen3 on GPU 0.
+        # low-confidence CONTRADICT (p < 0.65) on dense English tables. Escalate qualifying pairs to Qwen3 on GPU 0
+        # ONLY when Qwen is strictly cross-family from the generator (`can_escalate_qwen=True`).
+        if not can_escalate_qwen:
+            continue
         claim_has_nums = bool(extract_numbers_and_years(pair["claim"]))
         nums_consistent = claim_has_nums and check_numerical_and_date_consistency(pair["claim"], pair["evidence"])[0]
         is_tbl_ev = _is_structured_table_evidence(pair["evidence"])
@@ -2912,7 +2994,7 @@ def specialist_nli(pairs, client, *, finetuned):
         if should_escalate:
             xl_math_candidates.append(pair)
 
-    if xl_math_candidates:
+    if xl_math_candidates and can_escalate_qwen:
         overrides = _batch_qwen_cross_lingual_nli(xl_math_candidates, client)
         if overrides:
             for cid, entry in fresh_results.items():
@@ -2920,6 +3002,7 @@ def specialist_nli(pairs, client, *, finetuned):
                 if ov:
                     entry["status"] = ov["status"]
                     entry["rationale"] = ov["rationale"]
+                    entry["verifier_source"] = "qwen3_cross_lingual_nli"
 
     # Populate per-client LRU cache for valid non-fallback fresh verdicts
     store_ts = time.monotonic()
