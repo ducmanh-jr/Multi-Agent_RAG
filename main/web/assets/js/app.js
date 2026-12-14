@@ -305,6 +305,7 @@ document.addEventListener("DOMContentLoaded", () => {
         getPdfScale: () => currentPdfScale,
         getMountedDocId: () => currentPdfDocId,
         getMountedDocName: () => currentPdfDocName,
+        getMountedDocSha256: getMountedPdfSha256,
         getRenderJobId: () => pdfRenderJobCounter,
         ensurePageRendered: (p) => ensurePdfPageRendered(p, pdfRenderJobCounter),
       })
@@ -314,7 +315,7 @@ document.addEventListener("DOMContentLoaded", () => {
   const agentMotionStudio = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.createAgentMotionStudio === "function")
     ? window.ResearchDeskMotion.createAgentMotionStudio({
         session: sharedMotionSession,
-        onJumpToPdfPage: ({ page, docId, quote, figureBox, agentLabel, color }) => {
+        onJumpToPdfPage: ({ page, docId, quote, figureBox, agentLabel, color, regions, ...metadata }) => {
           pendingPdfCitationCursor = {
             agentLabel: agentLabel || "Reader • Đối chiếu",
             actionText: `Đối chiếu Trang ${page}`,
@@ -323,7 +324,9 @@ document.addEventListener("DOMContentLoaded", () => {
           switchWorkspaceView("research");
           jumpToPdfPage(page || 1, docId || null, quote || null, {
             exactDocument: Boolean(docId),
-            figureBox: figureBox || null,
+            sha256: metadata.document_sha256,
+            regions: pdfRegionsForEvidence({ ...metadata, regions }, page),
+            figureBox: figureBox ? { ...metadata, page, ...figureBox } : null,
           });
         },
         onRequestResearchView: () => switchWorkspaceView("research"),
@@ -379,6 +382,36 @@ document.addEventListener("DOMContentLoaded", () => {
     return `/api/documents/${encodeURIComponent(id)}/file` + (validSha ? "?sha256=" + encodeURIComponent(validSha) : "");
   }
 
+  function getMountedPdfSha256() {
+    if (!currentPdfDoc || !currentPdfDocId) return null;
+    return currentPdfSha256;
+  }
+
+  function catalogPdfUrl(id) {
+    const doc = state.documents.find(d => d.id === id);
+    return documentFileUrl(id, doc?.document_sha256 || doc?.sha256);
+  }
+
+  // Carry occurrence identity across citation buttons, replay, and the sidecar.
+  // Only the verified descriptor from the backend can authorize a box-only hit.
+  function pdfRegionsForEvidence(item, page) {
+    const sha = item.document_sha256 || item.sha256;
+    const identity = {
+      page, document_sha256: sha, occurrence_id: item.occurrence_id,
+      extraction_method: item.extraction_method, unit_type: item.unit_type,
+      region_verified: item.region_verified === true,
+    };
+    if (item.pdfjs_region && typeof item.pdfjs_region === "object") {
+      return [{ ...identity, ...item.pdfjs_region, region_verified: item.region_verified === true }];
+    }
+    if (Array.isArray(item.regions) && item.regions.length) {
+      return item.regions.map(region => ({ ...identity, ...region }));
+    }
+    const { normalized_bbox, visual_bbox, bbox, coordinate_space, page_rotation } = item;
+    return (normalized_bbox || visual_bbox || bbox)
+      ? [{ ...identity, normalized_bbox, visual_bbox, bbox, coordinate_space, page_rotation }] : [];
+  }
+
   async function loadPdfForTheatre(runData, sessionMeta, preferredDocId = null) {
     if (typeof window.pdfjsLib === "undefined") return null;
     try {
@@ -430,7 +463,9 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       }
       if (!targetDoc) return null;
-      const url = documentFileUrl(targetDoc.id, targetDoc.document_sha256 || targetDoc.sha256);
+      const catalogDoc = state.documents.find(d => d && d.id === targetDoc.id) || null;
+      const resolvedSha = targetDoc.document_sha256 || targetDoc.sha256 || catalogDoc?.document_sha256 || catalogDoc?.sha256 || null;
+      const url = documentFileUrl(targetDoc.id, resolvedSha);
       recordMotionUiMetric("pdfLoads", 1);
       const pdfDoc = await getOrLoadPdfDocument(url);
       return { pdfDoc, docName: targetDoc.title || targetDoc.name || "Tài liệu PDF gốc", docId: targetDoc.id };
@@ -480,8 +515,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const normDocKey = (obj) => String(
       obj?.catalog_id || obj?.document_id || obj?.documentId || obj?.doc_id || obj?.docId || obj?.doc_name || obj?.document_name || ""
     ).trim().toLowerCase().replace(/\.pdf$/i, "");
-    const distinctEvidenceDocs = new Set(evidence.map(normDocKey).filter(Boolean));
-    const singleDocEvidence = distinctEvidenceDocs.size <= 1;
 
     const targets = [];
     const seen = new Set();
@@ -490,60 +523,24 @@ document.addEventListener("DOMContentLoaded", () => {
       const page = parseInt(item.page ?? item.page_no ?? item.page_number, 10);
       if (!Number.isSafeInteger(page) || page < 1) return;
       const itemDocKey = normDocKey(item);
-      let quote = String(item.quote || item.text || item.snippet || item.excerpt || item.caption || "").trim();
-      let matchedSpan = null;
-      if (!quote && Array.isArray(evidence) && evidence.length) {
-        const byExactId = item.evidence_id
-          ? evidence.find(s => s && String(s.id || s.evidence_id) === String(item.evidence_id))
-          : null;
-        if (byExactId) {
-          matchedSpan = byExactId;
-        } else {
-          const sameDocPage = itemDocKey
-            ? evidence.filter(s => s && normDocKey(s) === itemDocKey && Number(s.page ?? s.page_no) === page && String(s.quote || s.text || "").trim())
-            : (singleDocEvidence
-                ? evidence.filter(s => s && Number(s.page ?? s.page_no) === page && String(s.quote || s.text || "").trim())
-                : []);
-          // Only fall back by (doc, page) when there is a single unambiguous passage on that page (D03)
-          if (sameDocPage.length === 1) {
-            matchedSpan = sameDocPage[0];
-          }
-        }
-        if (matchedSpan) {
-          quote = String(matchedSpan.quote || matchedSpan.text || "").trim();
-        }
-      }
-      const regions = [];
-      if (Array.isArray(item.regions) && item.regions.length) {
-        regions.push(...item.regions);
-      } else if (item.pdfjs_region && typeof item.pdfjs_region === "object") {
-        regions.push({ page, ...item.pdfjs_region });
-      } else if (Array.isArray(item.bbox) && item.bbox.length >= 4) {
-        // Only treat compact bboxes (not full-page chunk boxes) as tie-breaking regions
-        const [bx0, by0, bx1, by1] = item.bbox.map(Number);
-        if ([bx0, by0, bx1, by1].every(Number.isFinite) && bx1 > bx0 && by1 > by0 && (by1 - by0) < 520) {
-          regions.push({ page, bbox: [bx0, by0, bx1, by1] });
-        }
-      }
-      const figureBox = item.figureBox || item.figure_box || (
-        (item.normalized_bbox || item.visual_bbox || item.bbox) && (kindHint === "figure" || item.figure_id || /^figure\s+\d/i.test(String(item.label || "")))
-          ? item
-          : null
-      );
-      const unitId = String(item.source_unit_id || item.unit_id || matchedSpan?.source_unit_id || "");
-      const evId = String(item.evidence_id || item.id || matchedSpan?.id || matchedSpan?.evidence_id || "");
+      const quote = String(item.quote || item.text || item.snippet || item.excerpt || "").trim();
+      const regions = pdfRegionsForEvidence(item, page);
+      const figureBox = buildFigureBoxPayload(item);
+      const unitId = String(item.source_unit_id || item.unit_id || "");
+      const evId = String(item.evidence_id || item.id || "");
       const isEquation = unitId.startsWith("vis_eq_") || quote.includes("$$") || /\\(?:frac|sum|alpha|beta|theta|sigma|nabla|int)/i.test(quote);
       const isFigure = Boolean(figureBox || kindHint === "figure" || item.figure_id || /^figure\s+\d/i.test(String(item.label || "")));
-      if (!quote && !isFigure) return;
-      const docId = item.catalog_id || item.document_id || item.documentId || item.doc_id || matchedSpan?.catalog_id || matchedSpan?.document_id || null;
-      const docName = item.doc_name || item.document_name || matchedSpan?.doc_name || matchedSpan?.document_name || null;
+      if (!quote && !isFigure && !regions.length) return;
+      const docId = item.catalog_id || item.document_id || item.documentId || item.doc_id || null;
+      const docName = item.doc_name || item.document_name || null;
       const dedupDoc = itemDocKey || normDocKey({ docId, docName }) || "_doc";
       const key = `${dedupDoc}:${page}:${quote.slice(0, 64)}:${isFigure ? "fig" : "txt"}`;
       const uniqueKey = (evId || unitId)
         ? `${dedupDoc}:${page}:id:${evId || unitId}:${isFigure ? "fig" : "txt"}`
         : `${key}:${quote.length}:${regions[0]?.bbox ? regions[0].bbox.join(",") : ""}`;
-      if (seen.has(uniqueKey)) return;
-      seen.add(uniqueKey);
+      const scopedKey = JSON.stringify([uniqueKey, item.document_sha256 || item.sha256, item.occurrence_id, item.figure_id]);
+      if (seen.has(scopedKey)) return;
+      seen.add(scopedKey);
 
       let verificationState = isCited ? "cited" : "retrieved";
       if ((evId && rejectedEvIds.has(evId)) || (unitId && rejectedEvIds.has(unitId))) {
@@ -561,6 +558,8 @@ document.addEventListener("DOMContentLoaded", () => {
         docName,
         evidenceId: evId || null,
         sourceUnitId: unitId || null,
+        document_sha256: item.document_sha256 || item.sha256,
+        occurrence_id: item.occurrence_id,
         verificationState,
         label: item.label || item.ref_label || null,
         isFigure,
@@ -580,97 +579,82 @@ document.addEventListener("DOMContentLoaded", () => {
     return targets;
   }
 
-  function computeExactHighlightRectsForTheatre({ slot, pageNo, quote = null, regions = [], figureBox = null, scale = 1.0 } = {}) {
-    if (!slot || !slot.viewport) {
-      return { ribbons: [], figureRect: null, clusterBounds: null };
-    }
-    const vp = slot.viewport;
-    const effScale = Number.isFinite(scale) && scale > 0 ? scale : 1.0;
-    const savedPage = currentPdfPage;
-    currentPdfPage = pageNo;
+  // One resolution per request. Geometry is local to this viewport and is never
+  // reused after a zoom, rerender, page switch, or another evidence occurrence.
+  function computeExactHighlightRectsForTheatre({
+    slot, pageNo, quote = "", regions = [], figureBox = null, scale = 1,
+    occurrence_id, document_sha256, unit_type, extraction_method, region_verified,
+  } = {}) {
+    const empty = (status = "PAGE_ONLY") => ({ status, ribbons: [], figureRect: null, clusterBounds: null });
+    const vp = slot?.viewport;
+    const slotPage = slot?.pageNo ?? slot?.wrapper?.dataset?.page;
+    if (!vp || !Number.isSafeInteger(pageNo) || pageNo < 1 ||
+        (slotPage != null && Number(slotPage) !== pageNo)) return empty();
 
-    const ribbons = [];
-    let figureRect = null;
-
-    try {
-      if (quote && slot.textContent) {
-        const tmpTextLayer = document.createElement("div");
-        tmpTextLayer.style.setProperty("--scale-factor", String(effScale));
-        const tmpHighlightLayer = document.createElement("div");
-        let matchRes = applyYellowHighlightOnTextLayer(tmpTextLayer, quote, {
-          textContent: slot.textContent,
-          viewport: vp,
-          highlightLayer: tmpHighlightLayer,
-          regions: Array.isArray(regions) ? regions : [],
-          scale: effScale,
-        });
-        // If strict literal substring missed (e.g. LaTeX spacing, hyphenation, Vietnamese surrogates, table/equation),
-        // retry with Wave 40/41 candidate matcher (NEVER guess when exact match found multiple ambiguous occurrences!)
-        if ((!matchRes || matchRes.matchedCount === 0) && matchRes?.location !== "ambiguous") {
-          tmpHighlightLayer.innerHTML = "";
-          applyYellowHighlightOnTextLayer(tmpTextLayer, quote, {
-            textContent: slot.textContent,
-            viewport: vp,
-            highlightLayer: tmpHighlightLayer,
-            regions: Array.isArray(regions) ? regions : [],
-            scale: effScale,
-            previewCandidates: true,
-          });
-        }
-        // Wave 21 emits `.pdf-text-highlight-ribbon` (keep `.pdf-highlight-ribbon` for backwards compat)
-        tmpHighlightLayer.querySelectorAll(".pdf-text-highlight-ribbon, .pdf-highlight-ribbon").forEach((el) => {
-          const left = parseFloat(el.style.left);
-          const top = parseFloat(el.style.top);
-          const width = parseFloat(el.style.width);
-          const height = parseFloat(el.style.height);
-          if ([left, top, width, height].every(Number.isFinite) && width > 2 && height > 2) {
-            ribbons.push({ left, top, width, height });
-          }
-        });
-      }
-
-      if (figureBox) {
-        const fr = computeOverlayRectFromDescriptor(figureBox, vp, effScale);
-        if (fr && fr.width > 4 && fr.height > 4) {
-          figureRect = fr;
-        }
-      }
-
-      // Accept compact vision/region bboxes as fallback when text match missed (NEVER accept oversized full-page chunks!)
-      if (ribbons.length === 0 && !figureRect && Array.isArray(regions) && regions.length > 0) {
-        const maxFallbackH = (vp.height || 660) * 0.30;
-        for (const reg of regions) {
-          if (!reg || (reg.page && Number(reg.page) !== pageNo)) continue;
-          const rr = computeOverlayRectFromDescriptor(reg, vp, effScale);
-          if (rr && rr.width > 4 && rr.height > 4 && rr.height <= maxFallbackH) {
-            ribbons.push(rr);
-          }
-        }
-      }
-    } catch (err) {
-      console.warn("[Theatre] Wave 21 highlight matcher warning:", err);
-    } finally {
-      currentPdfPage = savedPage;
+    const effScale = vp.scale || scale;
+    const onPage = reg => reg && [reg.page, reg.page_no, reg.pdfjs_region?.page]
+      .every(p => p == null || Number(p) === pageNo);
+    const sameSource = reg => (!reg?.document_sha256 || !document_sha256 || reg.document_sha256 === document_sha256) &&
+      (!reg?.occurrence_id || !occurrence_id || reg.occurrence_id === occurrence_id);
+    if (figureBox) {
+      if (!onPage(figureBox) || !sameSource(figureBox) ||
+          (figureBox.region_verified ?? region_verified) !== true ||
+          !(figureBox.occurrence_id || occurrence_id) || !(figureBox.document_sha256 || document_sha256)) return empty();
+      const rect = computeOverlayRectFromDescriptor(figureBox, vp, effScale);
+      if (!rect || rect.width <= 4 || rect.height <= 4) return empty();
+      return { status: "VERIFIED_FIGURE", ribbons: [], figureRect: rect, clusterBounds: rect };
     }
 
+    const hints = Array.isArray(regions) ? regions : [];
+    const local = hints.filter(onPage);
+    if ((hints.length && !local.length) || local.some(r => !sameSource(r))) return empty();
+    if (new Set(local.map(r => r.occurrence_id).filter(Boolean)).size > 1 ||
+        new Set(local.map(r => r.document_sha256).filter(Boolean)).size > 1) return empty("AMBIGUOUS");
+    const hasQuote = Boolean(String(quote || "").trim());
+    const hasVerifiedLatexEquation = hasQuote &&
+      (unit_type === "equation" || local.some(r => /^(?:equation|formula)$/i.test(r.unit_type || ""))) &&
+      (/\$\$|\\(?:frac|alpha|beta|gamma|mu|sigma|theta|epsilon|sum|int|sqrt|widehat|leftarrow|log)/i.test(String(quote))) &&
+      local.length > 0 &&
+      local.every(reg =>
+        (reg.region_verified ?? region_verified) === true &&
+        (reg.document_sha256 || document_sha256) &&
+        (reg.occurrence_id || occurrence_id)
+      );
+    let status = "EXACT_TEXT";
+    let ribbons = [];
+    if (hasQuote && !hasVerifiedLatexEquation && (slot.textContent || slot.textLayer)) {
+      const match = applyYellowHighlightOnTextLayer(slot.textLayer || document.createElement("div"), quote, {
+        pageNo, viewport: vp, scale: effScale, textContent: slot.textContent,
+        textDivs: slot.textDivs, pageWrapper: slot.wrapper, regions: local, measureOnly: true,
+      });
+      if (match.location === "ambiguous") return empty("AMBIGUOUS");
+      if (match.location === "outside_region") return empty();
+      ribbons = match.ribbons || [];
+    }
+
+    // A mapped non-text source may have no PDF glyphs. Never turn a generic
+    // chunk box, an ambiguous occurrence, or a contradictory text line into a hit.
+    if (!ribbons.length) {
+      status = "VERIFIED_REGION";
+      for (const reg of local) {
+        const proven = (reg.region_verified ?? region_verified) === true &&
+          (reg.document_sha256 || document_sha256) && (reg.occurrence_id || occurrence_id);
+        if (!proven) return empty();
+        const visual = /^(?:equation|formula|table|ocr)$/i.test(reg.unit_type || unit_type || "") ||
+          /^(?:ocr|vision)$/i.test(reg.extraction_method || extraction_method || "");
+        if (hasQuote && !visual) return empty();
+        const rect = computeOverlayRectFromDescriptor(reg, vp, effScale);
+        if (!rect || rect.height > vp.height * 0.30 || rect.width <= 4 || rect.height <= 4) return empty();
+        ribbons.push(rect);
+      }
+    }
+    if (!ribbons.length) return empty();
     ribbons.sort((a, b) => (a.top - b.top) || (a.left - b.left));
-
-    let clusterBounds = null;
-    const allRects = figureRect ? [figureRect, ...ribbons] : ribbons;
-    if (allRects.length > 0) {
-      let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
-      for (const r of allRects) {
-        minX = Math.min(minX, r.left);
-        minY = Math.min(minY, r.top);
-        maxX = Math.max(maxX, r.left + r.width);
-        maxY = Math.max(maxY, r.top + r.height);
-      }
-      if (Number.isFinite(minX) && maxX > minX && maxY > minY) {
-        clusterBounds = { left: minX, top: minY, width: maxX - minX, height: maxY - minY };
-      }
-    }
-
-    return { ribbons, figureRect, clusterBounds };
+    const left = Math.min(...ribbons.map(r => r.left));
+    const top = Math.min(...ribbons.map(r => r.top));
+    const right = Math.max(...ribbons.map(r => r.left + r.width));
+    const bottom = Math.max(...ribbons.map(r => r.top + r.height));
+    return { status, ribbons, figureRect: null, clusterBounds: { left, top, width: right - left, height: bottom - top } };
   }
 
   const agentTheatre = (window.ResearchDeskMotion && typeof window.ResearchDeskMotion.createAgentTheatre === "function")
@@ -771,13 +755,14 @@ document.addEventListener("DOMContentLoaded", () => {
     const page = Number(item.page ?? item.page_no);
     if (!strictDoc || !Number.isSafeInteger(page) || page < 1) return false;
     const targetDocId = strictDoc.id;
-    if (item.document_sha256 && strictDoc.sha256 && strictDoc.sha256 !== item.document_sha256) {
+    const mountedSha = strictDoc.document_sha256 || strictDoc.sha256;
+    if (item.document_sha256 && mountedSha && mountedSha !== item.document_sha256) {
       recordMotionUiMetric("sourceErrors", 1);
       window.showResearchDeskToast?.("Phiên bản tài liệu đã thay đổi.", "warning");
       return false;
     }
-    const regions = Array.isArray(item.regions) ? item.regions : (item.pdfjs_region ? [{ page, ...item.pdfjs_region }] : (Array.isArray(item.bbox) ? [{ page, bbox: item.bbox }] : []));
-    const figureBox = item.figureBox || item.figure_box || (item.figure_id ? item : null);
+    const regions = pdfRegionsForEvidence(item, page);
+    const figureBox = buildFigureBoxPayload(item);
 
     if (isMotionUiV2Enabled() && (activeWorkspaceView === "theatre" || activeWorkspaceView === "motion")) {
       // Preserve current playhead when switching pane to PDF (Section 10 / R03)
@@ -789,11 +774,16 @@ document.addEventListener("DOMContentLoaded", () => {
             page,
             docId: targetDocId,
             docName: strictDoc ? (strictDoc.title || strictDoc.name) : rawDocName,
+            unit_type: item.unit_type,
+            extraction_method: item.extraction_method,
             quote: item.quote || "",
             regions,
             figureBox,
             evidenceId: item.evidence_id || item.evidenceId || null,
             sourceUnitId: item.source_unit_id || item.sourceUnitId || null,
+            document_sha256: item.document_sha256,
+            occurrence_id: item.occurrence_id,
+            region_verified: item.region_verified === true,
           },
           autoScroll: true,
           instant: true,
@@ -822,7 +812,9 @@ document.addEventListener("DOMContentLoaded", () => {
     document.body.classList.toggle("view-motion", next === "motion");
     document.body.classList.toggle("view-theatre", next === "theatre");
     document.querySelectorAll("[data-workspace-view]").forEach((btn) => {
-      const isMatch = btn.dataset.workspaceView === next;
+      const btnView = btn.dataset.workspaceView;
+      const btnPane = btn.dataset.workspacePane || null;
+      const isMatch = btnView === next && (!btnPane || btnPane === resolvedPane);
       btn.classList.toggle("active", isMatch);
       btn.setAttribute("aria-pressed", isMatch ? "true" : "false");
     });
@@ -855,23 +847,31 @@ document.addEventListener("DOMContentLoaded", () => {
             agentMotionStudio.syncToFrame(sharedMotionSession.getFrame());
           }
         }
-        // Only activate Theatre PDF renderer when PDF pane is visible; report remains readable on PDF error!
-        if (agentTheatre) {
-          agentTheatre.setVisible(targetCenterPane === "pdf");
-        }
-        // When entering V2 PDF/Map on a completed run parked at the final step, immediately play step-by-step
-        // so the user watches live cursor gliding, PDF highlights, handoffs, and orchestration flow!
+        // Seek to step 0 BEFORE showing Theatre so mountTheatrePdf runs ONCE instead of aborting on seek(0)!
+        let willAutoResume = false;
         if ((autoPlayIfReplay || wasResearch) && targetCenterPane !== "report" && sharedMotionSession && sharedPlaybackController) {
           const curFrame = sharedMotionSession.getFrame();
           const pbSt = sharedPlaybackController.getState();
           if (curFrame && !curFrame.isLive && curFrame.allEventCount >= 2 && !pbSt.isPlaying && pbSt.playhead >= pbSt.liveHead) {
             sharedPlaybackController.seek(0);
-            sharedPlaybackController.resume();
+            willAutoResume = true;
           }
+        }
+        // Only activate Theatre PDF renderer when PDF pane is visible; report remains readable on PDF error!
+        if (agentTheatre) {
+          agentTheatre.setVisible(targetCenterPane === "pdf");
+        }
+        if (willAutoResume && sharedPlaybackController) {
+          sharedPlaybackController.resume();
         }
       }
       if (next === "research") {
         document.body.classList.remove("rdm-v2-active");
+        if (pendingSidecarSyncDocId && currentPdfDocId !== pendingSidecarSyncDocId) {
+          const docToSync = pendingSidecarSyncDocId;
+          pendingSidecarSyncDocId = null;
+          viewDocumentInSidecar(docToSync, { preserveTab: true, openIfCollapsed: false, pageNo: 1 });
+        }
       }
       return;
     }
@@ -1099,7 +1099,7 @@ document.addEventListener("DOMContentLoaded", () => {
         if (step && step.pdfDocId) {
           const targetDoc = resolveTargetDocument(step.pdfDocId);
           if (targetDoc && targetDoc.id) {
-            const targetUrl = `/api/documents/${encodeURIComponent(targetDoc.id)}/file`;
+            const targetUrl = catalogPdfUrl(targetDoc.id);
             if (currentPdfUrl !== targetUrl) {
               try {
                 await viewDocumentInSidecar(targetDoc.id, {
@@ -1199,7 +1199,9 @@ document.addEventListener("DOMContentLoaded", () => {
 
   document.querySelectorAll("[data-workspace-view]").forEach((btn) => {
     btn.addEventListener("click", () => {
-      switchWorkspaceView(btn.dataset.workspaceView || "research");
+      const targetView = btn.dataset.workspaceView || "research";
+      const targetPane = btn.dataset.workspacePane || null;
+      switchWorkspaceView(targetView, targetPane ? { pane: targetPane } : {});
     });
   });
 
@@ -1730,18 +1732,25 @@ document.addEventListener("DOMContentLoaded", () => {
     return { resolvedIds, primaryDocId: primaryId, initialPage };
   }
 
+  let pendingSidecarSyncDocId = null;
+
   function syncSessionDocumentsAndPdf(sessionObj, lastRun) {
     const { resolvedIds, primaryDocId } = resolveSessionDocumentsAndPage(sessionObj, lastRun);
     applyDocumentSelectionState(resolvedIds, { scrollSidebar: true });
 
     if (primaryDocId) {
-      // Automatically load the full original document from Page 1 in the right-hand Sidecar PDF viewer;
-      // jumping to a specific cited page only happens when the user clicks a citation in chat or Evidence tab.
-      viewDocumentInSidecar(primaryDocId, {
-        preserveTab: true,
-        openIfCollapsed: false,
-        pageNo: 1,
-      });
+      if (activeWorkspaceView !== "research") {
+        // Sidecar is hidden while viewing Diễn hoạt PDF / Sơ đồ Agent: preload PDF bytes without rendering hidden canvases!
+        pendingSidecarSyncDocId = primaryDocId;
+        preloadPdfDocument(catalogPdfUrl(primaryDocId));
+      } else {
+        pendingSidecarSyncDocId = null;
+        viewDocumentInSidecar(primaryDocId, {
+          preserveTab: true,
+          openIfCollapsed: false,
+          pageNo: 1,
+        });
+      }
       if (resolvedIds.length >= 2 && lastRun && Array.isArray(lastRun.evidence) && lastRun.evidence.length > 0) {
         syncSidecarHeaderFromEvidence(lastRun.evidence);
       }
@@ -1771,7 +1780,7 @@ document.addEventListener("DOMContentLoaded", () => {
     if (sessionHint && sessionHint.document_id) {
       const hintDoc = resolveTargetDocument(sessionHint.document_id);
       if (hintDoc) {
-        const hintUrl = `/api/documents/${encodeURIComponent(hintDoc.id)}/file`;
+        const hintUrl = catalogPdfUrl(hintDoc.id);
         applyDocumentSelectionState([hintDoc.id], { scrollSidebar: true });
         if (currentPdfUrl && currentPdfUrl !== hintUrl) {
           clearStalePdfCanvas(hintDoc.title || hintDoc.name || "Đang tải tài liệu...");
@@ -1906,23 +1915,53 @@ document.addEventListener("DOMContentLoaded", () => {
       if (pdfAgentOverlay) {
         pdfAgentOverlay.clearCursor();
       }
-      if (agentMotionStudio) {
-        agentMotionStudio.setSessionRuns(runs, sessionMotionMeta, {
-          selectRunId: lastRun?.id || null,
-        });
+      state.activeSessionRuns = runs;
+      if (motionWorkspaceV2Controller && typeof motionWorkspaceV2Controller.setSessionRuns === "function") {
+        motionWorkspaceV2Controller.setSessionRuns(runs, lastRun?.id || null);
       }
-      if (agentTheatre) {
-        agentTheatre.setSessionRuns(runs, sessionMotionMeta, {
-          selectRunId: lastRun?.id || null,
-        });
+      const syncMotionViews = () => {
+        if (mySwitchToken !== activeSessionSwitchToken) return;
+        if (agentMotionStudio) {
+          agentMotionStudio.setSessionRuns(runs, sessionMotionMeta, {
+            selectRunId: lastRun?.id || null,
+          });
+        }
+        if (agentTheatre) {
+          agentTheatre.setSessionRuns(runs, sessionMotionMeta, {
+            selectRunId: lastRun?.id || null,
+          });
+        }
+      };
+      if (activeWorkspaceView === "research") {
+        // Defer hidden motion/theatre storyboard compilation until after the chat response paints cleanly.
+        setTimeout(syncMotionViews, 0);
+      } else {
+        syncMotionViews();
       }
       if (isMotionUiV2Enabled() && activeWorkspaceView !== "research" && sharedMotionSession && lastRun) {
         if (sharedPlaybackController && typeof sharedPlaybackController.pause === "function") {
           try { sharedPlaybackController.pause(); } catch (_) {}
         }
         const activeFrame = sharedMotionSession.getFrame();
+        const isPdfPaneOpen = activeWorkspaceView === "theatre" && motionWorkspaceV2Controller?.getState?.().centerPane === "pdf";
+        let willAutoReplaySwitchedSession = false;
+        if (
+          isPdfPaneOpen &&
+          activeFrame &&
+          !activeFrame.isLive &&
+          activeFrame.allEventCount >= 2 &&
+          sharedPlaybackController &&
+          typeof sharedPlaybackController.seek === "function" &&
+          typeof sharedPlaybackController.resume === "function"
+        ) {
+          sharedPlaybackController.seek(0);
+          willAutoReplaySwitchedSession = true;
+        }
         if (agentTheatre && activeWorkspaceView === "theatre") {
-          agentTheatre.setVisible(motionWorkspaceV2Controller?.getState?.().centerPane === "pdf");
+          agentTheatre.setVisible(isPdfPaneOpen);
+        }
+        if (willAutoReplaySwitchedSession && sharedPlaybackController) {
+          sharedPlaybackController.resume();
         }
         if (
           agentMotionStudio &&
@@ -1996,10 +2035,19 @@ document.addEventListener("DOMContentLoaded", () => {
     }
     updateDocDeleteUI();
     renderActiveScopeBar();
+    state.activeSessionRuns = [];
     if (agentMotionStudio) agentMotionStudio.reset();
     if (agentTheatre) agentTheatre.reset();
     if (sharedMotionSession) {
       sharedMotionSession.beginRun({ sessionId: null, runId: null, isPolling: false });
+    }
+    if (motionWorkspaceV2Controller) {
+      if (typeof motionWorkspaceV2Controller.setSessionRuns === "function") {
+        motionWorkspaceV2Controller.setSessionRuns([], null);
+      }
+      if (typeof motionWorkspaceV2Controller.renderFrame === "function") {
+        motionWorkspaceV2Controller.renderFrame(null);
+      }
     }
     if (pdfAgentOverlay) {
       pdfAgentOverlay.clearCursor({ keepOverlays: false });
@@ -2831,7 +2879,7 @@ document.addEventListener("DOMContentLoaded", () => {
             return Boolean(slot && slot.rendered && slot.wrapper && slot.wrapper.isConnected);
           },
           openDocument: async (docId, pageNo, _picked, cancelSignal = null) => {
-            const desiredUrl = `/api/documents/${encodeURIComponent(docId)}/file`;
+            const desiredUrl = catalogPdfUrl(docId);
             window._rdLiveSwitchingUrl = desiredUrl;
             recordMotionUiMetric("pdfLoads", 1);
             try {
@@ -3560,13 +3608,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // ==================== 6. RENDER FINAL ANSWER ====================
   function buildFigureBoxPayload(ref) {
-    if (!ref || typeof ref !== "object") return null;
-    if (!ref.bbox && !ref.pdfjs_region) return null;
+    const box = ref?.figure_box || ref?.figureBox;
+    if (!box || typeof box !== "object") return null;
     return {
-      bbox: Array.isArray(ref.bbox) ? ref.bbox : null,
-      pdfjs_region: ref.pdfjs_region && typeof ref.pdfjs_region === "object" ? ref.pdfjs_region : null,
+      page: ref.page ?? ref.page_no,
+      document_sha256: ref.document_sha256 || ref.sha256,
+      occurrence_id: ref.occurrence_id,
+      region_verified: ref.region_verified === true,
       label: ref.label || "Hình trích xuất",
       figure_id: ref.figure_id || "",
+      ...box,
     };
   }
 
@@ -3600,14 +3651,45 @@ document.addEventListener("DOMContentLoaded", () => {
           ev.preventDefault();
           ev.stopPropagation();
         }
-        jumpToPdfPage(ref.page, ref.document_id, cleanCaption, {
-          exactDocument: false,
+        if (isMotionUiV2Enabled() && (activeWorkspaceView === "theatre" || activeWorkspaceView === "motion")) {
+          jumpToEvidence({
+            document_id: ref.document_id,
+            catalog_id: ref.document_id,
+            doc_name: ref.document_name || "",
+            document_sha256: ref.document_sha256 || "",
+            page: ref.page,
+            figure_id: ref.figure_id,
+            figure_box: figureBox,
+            unit_type: "figure",
+            origin_role: "reader",
+            role: "reader",
+            quote: cleanCaption,
+          });
+          return;
+        }
+        jumpToPdfPage(ref.page, ref.document_id, null, {
+          exactDocument: true,
+          sha256: ref.document_sha256,
           figureBox,
         });
       };
 
       const figure = document.createElement("figure");
       figure.className = "answer-figure";
+      figure.dataset.page = String(ref.page);
+      figure.dataset.figureId = String(ref.figure_id);
+
+      const figHeader = document.createElement("div");
+      figHeader.className = "answer-figure-header";
+      const badge = document.createElement("span");
+      badge.className = "answer-figure-badge";
+      const figLabelText = (ref.label || "").trim();
+      badge.textContent = figLabelText
+        ? `✓ ${figLabelText} · Hình gốc đã đối chiếu (Trang ${ref.page})`
+        : `✓ Hình gốc đã đối chiếu · Trang ${ref.page}`;
+      figHeader.append(badge);
+      figure.append(figHeader);
+
       const img = document.createElement("img");
       img.alt = cleanCaption || "Hình trích từ tài liệu";
       img.title = "Nhấn để mở trang PDF gốc và đóng khung vùng ảnh này";
@@ -3736,7 +3818,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
       let mainAnswer = "";
       const sec1Match = reportWithoutNotice.match(
-        /##\s*1\.\s*(?:Nội\s*dung\s*Trả\s*lời(?:\s*&\s*Luận\s*điểm\s*Đã\s*Xác\s*minh)?|Verified\s*Answer(?:\s*&\s*Key\s*Findings)?|Tóm\s*tắt\s*Tổng\s*quan|Executive\s*Summary)[^\n]*\n([\s\S]*?)(?=\n##\s*[2-9]\.|\n#\s+[A-ZÀ-ỸĐ0-9]|\n<!--|$)/i
+        /##\s*1\.\s*(?:Nội\s*dung\s*Trả\s*lời(?:\s*&\s*Luận\s*điểm\s*Đã\s*Xác\s*minh)?|Luận\s*điểm\s*Đã\s*Xác\s*minh|Verified\s*Answer(?:\s*&\s*Key\s*Findings)?|Verified\s*Findings|Tóm\s*tắt\s*Tổng\s*quan|Executive\s*Summary)[^\n]*\n([\s\S]*?)(?=\n##\s*[2-9]\.|\n#\s+[A-ZÀ-ỸĐ0-9]|\n<!--|$)/i
       );
       const directAnsMatch = reportWithoutNotice.match(
         /(?:>\s*\*\*Câu trả lời Trực tiếp:\*\*|###\s*Câu trả lời Trực tiếp)[\s\*]*([\s\S]*?)(?=\n---|##\s*1|$)/i
@@ -3996,9 +4078,9 @@ document.addEventListener("DOMContentLoaded", () => {
                   pre { font-family: "JetBrains Mono", ui-monospace, SFMono-Regular, Consolas, monospace; background: #fafaf9; border: 0.6pt solid #e4e4e7; border-left: 2pt solid #27272a; padding: 10px 12px; font-size: 9pt; line-height: 1.5; overflow-x: auto; page-break-inside: avoid; }
                   .math-block { margin: 11px 0; padding: 8px 12px; text-align: center; page-break-inside: avoid; }
                   .katex { font-size: 1.0em; }
-                  .status-pill { display: inline-block; font-family: "Inter", sans-serif; padding: 1px 7px; border-radius: 999px; font-size: 8.5pt; font-weight: 600; background: #f1f5f9; border: 0.6pt solid #cbd5e1; }
+                  .status-pill { display: inline-block; font-family: inherit; padding: 1px 7px; border-radius: 999px; font-size: 8.5pt; font-weight: 600; background: #f1f5f9; border: 0.6pt solid #cbd5e1; }
                   .status-pill-ok { background: #ecfdf5; color: #047857; border-color: #a7f3d0; }
-                  .inline-citation-badge { display: inline-block; font-family: "Inter", sans-serif; padding: 0.5px 6px; border-radius: 999px; font-size: 8.5pt; background: #f4f4f5; border: 0.6pt solid #d4d4d8; color: #3f3f46; }
+                  .inline-citation-badge { display: inline-block; font-family: inherit; padding: 0.5px 6px; border-radius: 999px; font-size: 8.5pt; background: #f4f4f5; border: 0.6pt solid #d4d4d8; color: #3f3f46; }
                   .answer-figure { margin: 14px 0; text-align: center; page-break-inside: avoid; }
                   .answer-figure img { max-width: 100%; max-height: 420px; border: 0.6pt solid #d4d4d8; border-radius: 4px; }
                   .answer-figure figcaption { margin-top: 6px; font-size: 9.8pt; color: #27272a; }
@@ -4060,7 +4142,9 @@ document.addEventListener("DOMContentLoaded", () => {
       }
       updateLiveStageStrip(messageCard, data, true);
       if (options && options.animateReveal === true && window.ResearchDeskMotion && typeof window.ResearchDeskMotion.animateLiveAnswerReveal === "function") {
-        window.ResearchDeskMotion.animateLiveAnswerReveal(card.querySelector(".chatbot-answer-body"));
+        window.ResearchDeskMotion.animateLiveAnswerReveal(card.querySelector(".chatbot-answer-body"), {
+          charsPerSecond: 118,
+        });
       }
       if (autoScroll) {
         card.scrollIntoView({ behavior: "smooth", block: "nearest" });
@@ -4203,29 +4287,17 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function matchFigureForEvidence(ev, figuresList) {
+    if (ev?.figureBox || ev?.figure_box) return buildFigureBoxPayload(ev);
     const figs = Array.isArray(figuresList) ? figuresList : [];
     if (!figs.length || !ev) return null;
     const chunkId = String(ev.chunk_id || ev.source_unit_id || ev.unit_id || "");
-    if (chunkId.startsWith("fig-")) {
-      const figId = chunkId.split(":")[0];
-      const exact = figs.find(f => f && f.figure_id === figId);
-      if (exact) return buildFigureBoxPayload(exact);
-    }
-    const rawPage = Number(ev.page ?? ev.page_no);
-    const quoteStr = String(ev.quote || ev.text || "").trim();
-    const isFigQuote = /^(?:fig(?:ure)?\.?|hình(?:\s+vẽ)?|biểu\s+đồ|sơ\s+đồ)\s*[A-Z]?\d+/i.test(quoteStr)
-      || /\b(?:illustrated\s+in|shown\s+in)\s+fig(?:ure)?\.?\s*[A-Z]?\d+/i.test(quoteStr);
-    if (isFigQuote && Number.isSafeInteger(rawPage) && rawPage > 0) {
-      const evDocKey = normalizeDocLookupKey(ev.document_id || ev.doc_id || ev.filename || "");
-      const pageMatch = figs.find(f => {
-        if (!f || Number(f.page) !== rawPage) return false;
-        if (!evDocKey) return true;
-        const fDocKey = normalizeDocLookupKey(f.document_id || f.document_name || "");
-        return f.document_id === ev.document_id || !fDocKey || fDocKey === evDocKey || fDocKey.includes(evDocKey) || evDocKey.includes(fDocKey);
-      });
-      if (pageMatch) return buildFigureBoxPayload(pageMatch);
-    }
-    return null;
+    const figId = ev.figure_id || (chunkId.startsWith("fig-") ? chunkId.split(":")[0] : "");
+    const docId = ev.catalog_id || ev.document_id || ev.doc_id;
+    if (!figId || !docId) return null;
+    const exact = figs.filter(f => f?.figure_id === figId && (f.catalog_id || f.document_id || f.doc_id) === docId &&
+      Number(f.page) === Number(ev.page ?? ev.page_no) &&
+      (!ev.document_sha256 || f.document_sha256 === ev.document_sha256));
+    return exact.length === 1 ? buildFigureBoxPayload(exact[0]) : null;
   }
 
   function updateSidecarEvidence(evidence, figures = []) {
@@ -4287,15 +4359,14 @@ document.addEventListener("DOMContentLoaded", () => {
         const idx = Number(card.dataset.idx);
         const ev = safeEvidence[idx];
         if (!ev) return;
-        const parsedPage = parseInt(ev.page ?? ev.page_no, 10);
-        const pageNum = Number.isSafeInteger(parsedPage) && parsedPage > 0 ? parsedPage : 1;
-        const docId = ev.document_id || ev.doc_id || ev.filename || state.selectedDocId || null;
-        const regions = Array.isArray(ev.regions) && ev.regions.length
-          ? ev.regions
-          : (Array.isArray(ev.bbox) && ev.bbox.length >= 4 ? [{ page: pageNum, bbox: ev.bbox }] : []);
+        const pageNum = Number(ev.page ?? ev.page_no);
+        const docId = ev.catalog_id || ev.document_id || ev.doc_id || ev.filename;
+        if (!docId || !Number.isSafeInteger(pageNum) || pageNum < 1) return;
+        const regions = pdfRegionsForEvidence(ev, pageNum);
         const figureBox = matchFigureForEvidence(ev, safeFigures);
         jumpToPdfPage(pageNum, docId, ev.quote || ev.text || "", {
-          exactDocument: false,
+          exactDocument: Boolean(ev.document_id),
+          sha256: ev.document_sha256,
           regions,
           figureBox,
         });
@@ -4324,7 +4395,7 @@ document.addEventListener("DOMContentLoaded", () => {
         pendingSidecarPdfTarget = null;
         viewDocumentInSidecar(docId, { preserveTab: true, openIfCollapsed: false, pageNo });
       } else if (state.selectedDocId) {
-        const expectedUrl = `/api/documents/${encodeURIComponent(state.selectedDocId)}/file`;
+        const expectedUrl = catalogPdfUrl(state.selectedDocId);
         if (currentPdfUrl !== expectedUrl) {
           viewDocumentInSidecar(state.selectedDocId, { preserveTab: true, openIfCollapsed: false, pageNo: 1 });
         }
@@ -4337,6 +4408,7 @@ document.addEventListener("DOMContentLoaded", () => {
   let currentPdfUrl = null;
   let currentPdfDocId = null;
   let currentPdfDocName = null;
+  let currentPdfSha256 = null;
   let renderedPdfUrl = null;
 
   function extractDocIdFromPdfUrl(docFileUrl) {
@@ -4431,21 +4503,17 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function invalidatePdfCacheForDoc(docId) {
     if (!docId) return;
-    const url = `/api/documents/${encodeURIComponent(docId)}/file`;
-    const cached = pdfDocCache.get(url);
-    if (cached) {
-      pdfDocCache.delete(url);
-      try { if (typeof cached.destroy === "function") cached.destroy(); } catch (_) {}
-    }
-    const preloadTask = pdfPreloadTasks.get(url);
-    if (preloadTask) {
-      pdfPreloadTasks.delete(url);
-      try { if (typeof preloadTask.destroy === "function") preloadTask.destroy(); } catch (_) {}
+    for (const cache of [pdfDocCache, pdfPreloadTasks]) {
+      for (const [url, entry] of cache) {
+        if (extractDocIdFromPdfUrl(url) !== docId) continue;
+        cache.delete(url);
+        try { entry?.destroy?.(); } catch (_) {}
+      }
     }
     if (pendingSidecarPdfTarget && pendingSidecarPdfTarget.docId === docId) {
       pendingSidecarPdfTarget = null;
     }
-    if (currentPdfUrl === url || renderedPdfUrl === url) {
+    if (extractDocIdFromPdfUrl(currentPdfUrl) === docId || extractDocIdFromPdfUrl(renderedPdfUrl) === docId) {
       clearStalePdfCanvas();
     }
   }
@@ -4541,50 +4609,15 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function applyCitationOverlayOnSlot(slot, pageNo, highlightText, regions, figureBox) {
-    if (!slot || !slot.highlightLayer || !slot.textLayer || !slot.viewport) {
-      return { matchedCount: 0, scrollTarget: null };
-    }
+    if (!slot?.highlightLayer || !slot.viewport) return { matchedCount: 0, scrollTarget: null };
     slot.highlightLayer.innerHTML = "";
-    slot.textLayer.querySelectorAll(".pdf-highlight-match").forEach(el => el.classList.remove("pdf-highlight-match"));
-
-    const savedPage = currentPdfPage;
-    currentPdfPage = pageNo;
-    let matchedCount = 0;
-    let firstMatchedSpan = null;
-    let firstHighlightEl = null;
-    if (highlightText) {
-      const res = applyYellowHighlightOnTextLayer(
-        slot.textLayer,
-        highlightText,
-        {
-          textContent: slot.textContent,
-          textDivs: slot.textDivs,
-          viewport: slot.viewport,
-          pageWrapper: slot.wrapper,
-          highlightLayer: slot.highlightLayer,
-          regions: Array.isArray(regions) ? regions : [],
-          scale: currentPdfScale,
-        }
-      );
-      matchedCount = res.matchedCount;
-      firstMatchedSpan = res.firstMatchedSpan;
-      firstHighlightEl = res.firstHighlightEl;
-    }
-
-    const primaryOverlayEl = renderPdfRegionOverlays(
-      slot.highlightLayer,
-      slot.viewport,
-      currentPdfScale,
-      (!highlightText || matchedCount) && Array.isArray(regions) ? regions : [],
-      figureBox || null,
-      matchedCount,
-      { clearLayer: false }
-    );
-    currentPdfPage = savedPage;
-    return {
-      matchedCount,
-      scrollTarget: primaryOverlayEl || firstHighlightEl || firstMatchedSpan || null,
-    };
+    slot.textLayer?.querySelectorAll(".pdf-highlight-match").forEach(el => el.classList.remove("pdf-highlight-match"));
+    const match = computeExactHighlightRectsForTheatre({
+      slot, pageNo, quote: highlightText, regions, figureBox, scale: currentPdfScale,
+      document_sha256: getMountedPdfSha256(),
+    });
+    const scrollTarget = renderPdfRegionOverlays(slot.highlightLayer, match, figureBox?.label);
+    return { matchedCount: match.ribbons.length, status: match.status, scrollTarget };
   }
 
   function isCancelSignalAborted(cancelSignal) {
@@ -4631,7 +4664,7 @@ document.addEventListener("DOMContentLoaded", () => {
 
     try {
       const viewport = page.getViewport({ scale });
-      const dpr = Math.min(window.devicePixelRatio || 1, 2.5);
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
       const ctx = canvas.getContext("2d");
       canvas.width = Math.floor(viewport.width * dpr);
       canvas.height = Math.floor(viewport.height * dpr);
@@ -4973,7 +5006,7 @@ document.addEventListener("DOMContentLoaded", () => {
             }
           }
         },
-        { root: pdfjsContainer, rootMargin: "650px 0px", threshold: 0.01 }
+        { root: pdfjsContainer, rootMargin: "220px 0px", threshold: 0.01 }
       );
       for (const slot of pdfPageSlots.values()) {
         if (!slot.rendered) {
@@ -5113,146 +5146,68 @@ document.addEventListener("DOMContentLoaded", () => {
 
   function computeOverlayRectFromDescriptor(desc, viewport, scale) {
     if (!desc || !viewport) return null;
-    const regionObj = desc.pdfjs_region && typeof desc.pdfjs_region === "object" ? desc.pdfjs_region : desc;
-    const vpW = Number(viewport.width) || 0;
-    const vpH = Number(viewport.height) || 0;
+    const region = desc.pdfjs_region || desc;
+    const w = Number(viewport.width);
+    const h = Number(viewport.height);
+    if (!(w > 0 && h > 0)) return null;
+    const validBox = box => Array.isArray(box) && box.length === 4 && box.every(Number.isFinite) &&
+      box[2] > box[0] && box[3] > box[1];
+    const rect = ([x0, y0, x1, y1]) => {
+      if (![x0, y0, x1, y1].every(Number.isFinite) || x0 < -0.5 || y0 < -0.5 || x1 > w + 0.5 || y1 > h + 0.5) return null;
+      const width = x1 - x0;
+      const height = y1 - y0;
+      if (width <= 2 || height <= 2 || (width >= w * 0.94 && height >= h * 0.88)) return null;
+      return { left: x0, top: y0, width, height };
+    };
 
-    function validateViewportRect(rect) {
-      if (!rect) return null;
-      const { left, top, width, height } = rect;
-      if (![left, top, width, height].every(Number.isFinite)) return null;
-      if (width <= 2 || height <= 2) return null;
-      // Reject full-page chunk overlays (D04: never highlight an entire page!)
-      if (vpW > 0 && vpH > 0 && width >= vpW * 0.94 && height >= vpH * 0.88) {
-        return null;
-      }
-      return rect;
+    // Native user-space PDF boxes use the complete viewport transform, including CropBox.
+    if (region.pdf_bbox != null) {
+      if (!validBox(region.pdf_bbox) || typeof viewport.convertToViewportRectangle !== "function") return null;
+      const [ax, ay, bx, by] = viewport.convertToViewportRectangle(region.pdf_bbox);
+      return rect([Math.min(ax, bx), Math.min(ay, by), Math.max(ax, bx), Math.max(ay, by)]);
     }
 
-    // 1. Native PDF user-space box transformed directly through PDF.js viewport (exact on 0/90/180/270 rotation!)
-    if (
-      Array.isArray(regionObj.pdf_bbox) &&
-      regionObj.pdf_bbox.length >= 4 &&
-      typeof viewport.convertToViewportRectangle === "function"
-    ) {
-      const pdfNums = regionObj.pdf_bbox.slice(0, 4).map(Number);
-      if (pdfNums.every(Number.isFinite) && pdfNums[2] > pdfNums[0] && pdfNums[3] > pdfNums[1]) {
-        const vr = viewport.convertToViewportRectangle(pdfNums);
-        if (Array.isArray(vr) && vr.length >= 4 && vr.every(Number.isFinite)) {
-          const x0 = Math.min(vr[0], vr[2]);
-          const y0 = Math.min(vr[1], vr[3]);
-          const x1 = Math.max(vr[0], vr[2]);
-          const y1 = Math.max(vr[1], vr[3]);
-          return validateViewportRect({ left: x0, top: y0, width: x1 - x0, height: y1 - y0 });
-        }
-      }
-    }
-
-    // 2. Normalized [0..1] viewport coordinates
-    const normBox = Array.isArray(regionObj.normalized_bbox) && regionObj.normalized_bbox.length >= 4
-      ? regionObj.normalized_bbox
-      : null;
-    if (normBox) {
-      const [nx0, ny0, nx1, ny1] = normBox.map(Number);
-      if (
-        [nx0, ny0, nx1, ny1].every(Number.isFinite) &&
-        nx0 >= -0.02 && ny0 >= -0.02 && nx1 <= 1.05 && ny1 <= 1.05 &&
-        nx1 > nx0 && ny1 > ny0
-      ) {
-        const cx0 = Math.max(0, nx0);
-        const cy0 = Math.max(0, ny0);
-        const cx1 = Math.min(1, nx1);
-        const cy1 = Math.min(1, ny1);
-        return validateViewportRect({
-          left: cx0 * vpW,
-          top: cy0 * vpH,
-          width: (cx1 - cx0) * vpW,
-          height: (cy1 - cy0) * vpH,
-        });
-      }
-    }
-
-    // 3. Visual/page-space bbox (supports normalized <= 1.05 or point coordinates scaled cleanly)
-    const rawBox = (Array.isArray(regionObj.visual_bbox) && regionObj.visual_bbox.length >= 4)
-      ? regionObj.visual_bbox
-      : ((Array.isArray(regionObj.bbox) && regionObj.bbox.length >= 4) ? regionObj.bbox : null);
-    if (rawBox) {
-      const [x0, y0, x1, y1] = rawBox.map(Number);
-      if ([x0, y0, x1, y1].every(Number.isFinite) && x1 > x0 && y1 > y0) {
-        const isNorm = x0 >= 0 && y0 >= 0 && x1 <= 1.05 && y1 <= 1.05 && vpW > 10 && vpH > 10;
-        if (isNorm) {
-          return validateViewportRect({
-            left: x0 * vpW,
-            top: y0 * vpH,
-            width: (x1 - x0) * vpW,
-            height: (y1 - y0) * vpH,
-          });
-        }
-        const effScale = Number.isFinite(scale) && scale > 0 ? scale : 1.0;
-        const rot = ((Number(viewport.rotation) || 0) % 360 + 360) % 360;
-        if (rot === 90 && regionObj.coord_space === "unrotated" && vpW > 0) {
-          const rx0 = vpW - y1 * effScale;
-          const ry0 = x0 * effScale;
-          const rw = (y1 - y0) * effScale;
-          const rh = (x1 - x0) * effScale;
-          return validateViewportRect({ left: Math.max(0, rx0), top: Math.max(0, ry0), width: rw, height: rh });
-        }
-        return validateViewportRect({
-          left: x0 * effScale,
-          top: y0 * effScale,
-          width: (x1 - x0) * effScale,
-          height: (y1 - y0) * effScale,
-        });
-      }
-    }
-    return null;
+    // Backend normalized/visual boxes are relative to the already cropped, rotated page.
+    // Raw PyMuPDF point boxes are relative to the unrotated page. Rotate exactly once.
+    const { normalized_bbox: norm, visual_bbox: visual, bbox } = region;
+    const box = norm ?? visual ?? bbox;
+    if (!validBox(box)) return null;
+    const nativeAngle = Number(region.page_rotation ?? 0);
+    const viewAngle = Number(viewport.rotation ?? nativeAngle);
+    const isFraction = norm != null || (!visual && box[2] <= 1 && box[3] <= 1);
+    const sourceAngle = (isFraction || visual) ? Number(region.page_rotation ?? viewAngle) : 0;
+    const angle = ((viewAngle - sourceAngle) % 360 + 360) % 360;
+    if (![0, 90, 180, 270].includes(angle)) return null;
+    const factor = Number(viewport.scale || scale || 1);
+    const [sourceW, sourceH] = angle % 180 ? [h, w] : [w, h];
+    const sx = isFraction ? sourceW : factor;
+    const sy = isFraction ? sourceH : factor;
+    const [x0, y0, x1, y1] = [box[0] * sx, box[1] * sy, box[2] * sx, box[3] * sy];
+    if (angle === 90) return rect([w - y1, x0, w - y0, x1]);
+    if (angle === 180) return rect([w - x1, h - y1, w - x0, h - y0]);
+    if (angle === 270) return rect([y0, h - x1, y1, h - x0]);
+    return rect([x0, y0, x1, y1]);
   }
 
-  function renderPdfRegionOverlays(highlightLayer, viewport, scale, regions = [], figureBox = null, textMatchedCount = 0, { clearLayer = true } = {}) {
-    if (!highlightLayer) return null;
-    if (clearLayer) highlightLayer.innerHTML = "";
-    let primaryOverlayEl = null;
-
-    // 1. Prominent framed bounding box for extracted Figures
-    if (figureBox) {
-      const rect = computeOverlayRectFromDescriptor(figureBox, viewport, scale);
-      if (rect) {
-        const pad = 4;
-        const frame = document.createElement("div");
-        frame.className = "pdf-figure-frame";
-        frame.style.left = `${Math.max(0, rect.left - pad)}px`;
-        frame.style.top = `${Math.max(0, rect.top - pad)}px`;
-        frame.style.width = `${Math.min(viewport.width, rect.width + pad * 2)}px`;
-        frame.style.height = `${Math.min(viewport.height, rect.height + pad * 2)}px`;
-
+  function renderPdfRegionOverlays(highlightLayer, match, label) {
+    const isFrame = Boolean(match.figureRect);
+    const className = isFrame ? "pdf-figure-frame" :
+      (match.status === "VERIFIED_REGION" ? "pdf-region-yellow-box" : "pdf-text-highlight-ribbon");
+    let first = null;
+    for (const rect of isFrame ? [match.figureRect] : match.ribbons) {
+      const box = document.createElement("div");
+      box.className = className;
+      for (const key of ["left", "top", "width", "height"]) box.style[key] = rect[key] + "px";
+      if (isFrame) {
         const badge = document.createElement("span");
         badge.className = "pdf-figure-frame-badge";
-        badge.textContent = `Khung ảnh trích xuất · ${figureBox.label || "Figure"}`;
-        frame.appendChild(badge);
-
-        highlightLayer.appendChild(frame);
-        primaryOverlayEl = frame;
+        badge.textContent = "Khung ảnh trích xuất · " + (label || "Figure");
+        box.appendChild(badge);
       }
+      highlightLayer.appendChild(box);
+      if (!first) first = box;
     }
-
-    // 2. Coordinate-backed yellow highlight boxes when text-layer match is absent (e.g., equations/tables with bbox)
-    if (Array.isArray(regions) && regions.length > 0 && textMatchedCount === 0) {
-      for (const reg of regions) {
-        if (!reg || (reg.page && Number(reg.page) !== currentPdfPage)) continue;
-        const rect = computeOverlayRectFromDescriptor(reg, viewport, scale);
-        if (!rect) continue;
-        const box = document.createElement("div");
-        box.className = "pdf-region-yellow-box";
-        box.style.left = `${Math.max(0, rect.left - 2)}px`;
-        box.style.top = `${Math.max(0, rect.top - 2)}px`;
-        box.style.width = `${Math.min(viewport.width, rect.width + 4)}px`;
-        box.style.height = `${Math.min(viewport.height, rect.height + 4)}px`;
-        highlightLayer.appendChild(box);
-        if (!primaryOverlayEl) primaryOverlayEl = box;
-      }
-    }
-
-    return primaryOverlayEl;
+    return first;
   }
 
   async function renderPdfWithHighlight(docFileUrl, pageNo, highlightText = null, { regions = [], figureBox = null, forceRebuild = false, isLiveSync = false, cancelSignal = null, onSwapCommit = null } = {}) {
@@ -5307,7 +5262,7 @@ document.addEventListener("DOMContentLoaded", () => {
       let pdfDocToUse = currentPdfDoc;
       let page1 = null;
       let targetPage = Math.max(1, parseInt(pageNo, 10) || 1);
-      const hasCitationOverlay = Boolean(highlightText || figureBox || (Array.isArray(regions) && regions.length > 0));
+      let hasCitationOverlay = Boolean(highlightText || figureBox || (Array.isArray(regions) && regions.length > 0));
       let needMountStack = false;
       let renderedSlot = null;
 
@@ -5394,6 +5349,8 @@ document.addEventListener("DOMContentLoaded", () => {
         currentPdfDocId = extractDocIdFromPdfUrl(docFileUrl);
         const matchedDocMeta = currentPdfDocId ? resolveTargetDocument(currentPdfDocId) : null;
         currentPdfDocName = (matchedDocMeta && (matchedDocMeta.title || matchedDocMeta.name)) || currentPdfDocId || null;
+        currentPdfSha256 = /[?&]sha256=([a-f0-9]{64})\b/i.exec(docFileUrl)?.[1] ||
+          matchedDocMeta?.document_sha256 || matchedDocMeta?.sha256 || null;
         currentPdfDoc = loadedDoc;
         pdfDocToUse = loadedDoc;
         currentPdfScale = targetScale;
@@ -5440,6 +5397,8 @@ document.addEventListener("DOMContentLoaded", () => {
           currentPdfDocId = extractDocIdFromPdfUrl(docFileUrl);
           const matchedDocMeta = currentPdfDocId ? resolveTargetDocument(currentPdfDocId) : null;
           currentPdfDocName = (matchedDocMeta && (matchedDocMeta.title || matchedDocMeta.name)) || currentPdfDocId || null;
+          currentPdfSha256 = /[?&]sha256=([a-f0-9]{64})\b/i.exec(docFileUrl)?.[1] ||
+            matchedDocMeta?.document_sha256 || matchedDocMeta?.sha256 || null;
           currentPdfDoc = loadedDoc;
           pdfDocToUse = loadedDoc;
         }
@@ -5566,6 +5525,10 @@ document.addEventListener("DOMContentLoaded", () => {
 
       // Clear any previous page's citation highlights cleanly before updating highlight state
       clearActivePdfHighlights();
+      // Navigation may clamp an obsolete page number. Never transfer its quote
+      // or evidence boxes to the nearest page after clamping.
+      if (Number(pageNo) !== targetPage) hasCitationOverlay = false;
+      if (!isLiveSync) pdfAgentOverlay?.clearCursor();
       currentPdfPage = targetPage;
       currentHighlightPhrase = hasCitationOverlay ? highlightText : null;
       currentHighlightRegions = hasCitationOverlay && Array.isArray(regions) ? regions : [];
@@ -5713,210 +5676,6 @@ document.addEventListener("DOMContentLoaded", () => {
     ];
   }
 
-  function normalizeMathUnicode(input) {
-    let s = String(input || "");
-    // Normalize Mathematical Alphanumeric Symbols (𝑍, 𝑋, 𝜇, 𝜎, 𝑥, 𝛼...) via NFKC without stripping Vietnamese diacritics
-    if (/[\uD835]|[\u2100-\u214F]/.test(s)) {
-      s = s.replace(/[\uD835][\uDC00-\uDFFF]|[\u2100-\u214F]/g, (m) => {
-        try { return m.normalize("NFKC"); } catch (_) { return m; }
-      });
-    }
-    // Collapse Cambria Math / Word faux-bold duplicated single math glyphs (e.g. ZZ= (XX-μμ)/σσ -> Z= (X-μ)/σ)
-    s = s
-      .replace(/([αβγδεϵθλμσςφϕψωπδΔΣΩ])\1+/g, "$1")
-      .replace(/(^|[\s(=+\-−*/,])([A-Za-z])\2(?=$|[\s)=+\-−*/,])/g, "$1$2");
-    return s;
-  }
-
-  function canonicalNumberToken(tok) {
-    const s = String(tok || "").trim();
-    if (!/^-?\d[\d.,]*%?$/.test(s)) return s;
-    const hasPct = s.endsWith("%");
-    let core = hasPct ? s.slice(0, -1) : s;
-    // Vietnamese format: 1.010,49 -> 1010.49 ; 88,6 -> 88.6 ; 0,8130 -> 0.8130
-    if (/^-?\d{1,3}(?:\.\d{3})+,\d+$/.test(core)) {
-      core = core.replace(/\./g, "").replace(",", ".");
-    } else if (/^-?\d+,\d+$/.test(core)) {
-      core = core.replace(",", ".");
-    } else if (/^-?\d{1,3}(?:,\d{3})+\.\d+$/.test(core)) {
-      core = core.replace(/,/g, "");
-    }
-    return hasPct ? `${core}%` : core;
-  }
-
-  function normPdfHighlightString(input) {
-    let s = normalizeMathUnicode(input)
-      .replace(/ﬁ/g, "fi")
-      .replace(/ﬂ/g, "fl")
-      .replace(/ﬀ/g, "ff")
-      .replace(/ﬃ/g, "ffi")
-      .replace(/ﬄ/g, "ffl")
-      .replace(/þ/g, "+")
-      .replace(/[−–—]/g, "-")
-      .replace(/[“”«»]/g, '"')
-      .replace(/[‘’]/g, "'");
-    if (typeof removeDiacritics === "function") {
-      s = removeDiacritics(s);
-    }
-    return s
-      .toLowerCase()
-      .replace(/([a-z0-9])-\s+([a-z])/g, "$1$2")
-      .replace(/[\r\n\t]+/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-  }
-
-  const _PDF_LIGATURE_MAP = {
-    "ﬁ": "fi",
-    "ﬂ": "fl",
-    "ﬀ": "ff",
-    "ﬃ": "ffi",
-    "ﬄ": "ffl",
-    "þ": "+",
-    "−": "-",
-    "–": "-",
-    "—": "-",
-    "“": '"',
-    "”": '"',
-    "«": '"',
-    "»": '"',
-    "‘": "'",
-    "’": "'",
-  };
-  const _PDF_MATH_GLYPH_RE = /[αβγδεϵθλμσςφϕψωπδΔΣΩ∇√∑∏←→≤≥≠≈±]/;
-
-  function normalizePdfCharUnit(rawCh) {
-    let mapped = _PDF_LIGATURE_MAP[rawCh] || rawCh;
-    // Handle UTF-16 surrogate Mathematical Alphanumeric chars (e.g. 𝑍 -> Z, 𝜇 -> μ, 𝜎 -> σ)
-    if (mapped.length > 1 || /[\u2100-\u214F]/.test(mapped)) {
-      try { mapped = mapped.normalize("NFKC"); } catch (_) {}
-    }
-    if (typeof removeDiacritics === "function" && !/^[a-zA-Z0-9\s.,;:!?%()[\]{}\-_/+*=<>'"|]+$/.test(mapped) && !_PDF_MATH_GLYPH_RE.test(mapped)) {
-      mapped = removeDiacritics(mapped);
-    }
-    return _PDF_MATH_GLYPH_RE.test(mapped) ? mapped : mapped.toLowerCase();
-  }
-
-  function isPdfTokenCoreChar(ch, prevCh, nextCh) {
-    if (!ch || /\s/.test(ch)) return false;
-    if (/[a-z0-9]/.test(ch)) return true;
-    if (_PDF_MATH_GLYPH_RE.test(ch)) return true;
-    if (ch === "%" && prevCh && /[0-9]/.test(prevCh)) return true;
-    if ((ch === "." || ch === ",") && prevCh && nextCh && /[0-9]/.test(prevCh) && /[0-9]/.test(nextCh)) return true;
-    if (ch === "-" && nextCh && /[0-9]/.test(nextCh) && (!prevCh || !/[a-z0-9]/.test(prevCh))) return true;
-    return false;
-  }
-
-  function isInWordHyphen(ch, prevCh, nextCh) {
-    return ch === "-" && Boolean(prevCh && nextCh && /[a-z]/.test(prevCh) && /[a-z]/.test(nextCh));
-  }
-
-  function tokenizeMappedCharStream(mappedChars) {
-    const tokens = [];
-    let curNorm = "";
-    let curSegments = [];
-    const flush = () => {
-      if (!curNorm) return;
-      // Merge adjacent character ranges on the same item
-      const merged = [];
-      for (const seg of curSegments) {
-        const last = merged[merged.length - 1];
-        if (last && last.itemIdx === seg.itemIdx && seg.charStart <= last.charEnd + 1) {
-          last.charEnd = Math.max(last.charEnd, seg.charEnd);
-        } else {
-          merged.push({ itemIdx: seg.itemIdx, charStart: seg.charStart, charEnd: seg.charEnd });
-        }
-      }
-      tokens.push({ norm: canonicalNumberToken(curNorm), rawNorm: curNorm, segments: merged });
-      curNorm = "";
-      curSegments = [];
-    };
-
-    for (let i = 0; i < mappedChars.length; i++) {
-      const entry = mappedChars[i];
-      if (entry.sep) {
-        flush();
-        continue;
-      }
-      const ch = entry.ch;
-      const prevCh = i > 0 && !mappedChars[i - 1].sep ? mappedChars[i - 1].ch : "";
-      const nextCh = i + 1 < mappedChars.length && !mappedChars[i + 1].sep ? mappedChars[i + 1].ch : "";
-
-      if (isInWordHyphen(ch, prevCh, nextCh)) {
-        // Bridge hyphenated/line-wrapped words into one normalized token while retaining highlight coverage of the hyphen
-        if (curNorm) {
-          curSegments.push({ itemIdx: entry.itemIdx, charStart: entry.charStart, charEnd: entry.charEnd });
-        }
-        continue;
-      }
-      if (isPdfTokenCoreChar(ch, prevCh, nextCh)) {
-        curNorm += ch;
-        curSegments.push({ itemIdx: entry.itemIdx, charStart: entry.charStart, charEnd: entry.charEnd });
-      } else {
-        flush();
-      }
-    }
-    flush();
-    return tokens;
-  }
-
-  function tokenizeHighlightQuote(rawStr) {
-    const cleaned = String(rawStr || "")
-      .replace(/\*\*([^*\n]+?)\*\*/g, "$1")
-      .replace(/__([^_\n]+?)__/g, "$1")
-      .replace(/`([^`\n]+?)`/g, "$1")
-      .replace(/^\s*[-*•]\s+/gm, "")
-      .replace(/([a-zA-Z0-9])-\s+([a-zA-Z])/g, "$1$2");
-    const mapped = [];
-    for (let i = 0; i < cleaned.length; ) {
-      const cp = cleaned.codePointAt(i);
-      const step = cp > 0xffff ? 2 : 1;
-      const rawCh = cleaned.slice(i, i + step);
-      if (/[\r\n\t\s]/.test(rawCh)) {
-        if (mapped.length && !mapped[mapped.length - 1].sep) mapped.push({ sep: true, ch: " " });
-        i += step;
-        continue;
-      }
-      const normUnit = normalizePdfCharUnit(rawCh);
-      for (let k = 0; k < normUnit.length; k++) {
-        mapped.push({ ch: normUnit[k], itemIdx: 0, charStart: i, charEnd: i + step, sep: false });
-      }
-      i += step;
-    }
-    return tokenizeMappedCharStream(mapped).map(t => t.norm);
-  }
-
-  function tokensRoughlyEqual(a, b) {
-    if (!a || !b) return false;
-    if (a === b) return true;
-    const ca = canonicalNumberToken(a);
-    const cb = canonicalNumberToken(b);
-    if (ca === cb) return true;
-    // Never fuzzy-match distinct numbers (but allow Vietnamese comma/dot decimal & optional %)
-    if (/^-?\d/.test(ca) || /^-?\d/.test(cb)) {
-      return ca.replace(/%$/, "") === cb.replace(/%$/, "") && (ca.endsWith("%") || cb.endsWith("%"));
-    }
-    if (a.length >= 4 && b.length >= 4) {
-      if (Math.abs(a.length - b.length) <= 2 && (a.startsWith(b) || b.startsWith(a))) return true;
-      if (a.length >= 5 && b.length >= 5 && Math.abs(a.length - b.length) <= 1) {
-        let diffs = 0;
-        let i = 0;
-        let j = 0;
-        while (i < a.length && j < b.length) {
-          if (a[i] === b[j]) { i++; j++; continue; }
-          diffs++;
-          if (diffs > 1) return false;
-          if (a.length > b.length) i++;
-          else if (b.length > a.length) j++;
-          else { i++; j++; }
-        }
-        diffs += (a.length - i) + (b.length - j);
-        return diffs <= 1;
-      }
-    }
-    return false;
-  }
-
   function buildPdfHighlightItems(textLayerDiv, { textContent = null, textDivs = null, viewport = null, pageWrapper = null, scale = 1.0 } = {}) {
     const allSpans = Array.isArray(textDivs) && textDivs.length
       ? textDivs
@@ -5981,7 +5740,6 @@ document.addEventListener("DOMContentLoaded", () => {
           idx: items.length,
           str: rawItem.str,
           text: rawItem.str.trim(),
-          norm: normPdfHighlightString(rawItem.str),
           span: linkedSpan,
           left,
           top,
@@ -6017,7 +5775,6 @@ document.addEventListener("DOMContentLoaded", () => {
         idx: items.length,
         str,
         text: str.trim(),
-        norm: normPdfHighlightString(str),
         span: sp,
         left,
         top,
@@ -6031,7 +5788,7 @@ document.addEventListener("DOMContentLoaded", () => {
     return items;
   }
 
-  function sortAndTagColumnsForPdfItems(items, viewportWidth = 800, pdfScale = 1.0) {
+  function sortAndTagColumnsForPdfItems(items, viewportWidth = 800, pdfScale = 1.0, { forceSingleColumn = false } = {}) {
     if (!Array.isArray(items) || items.length < 2) {
       if (Array.isArray(items)) items.forEach((it, idx) => { it.colBand = 0; it.idx = idx; });
       return items || [];
@@ -6051,8 +5808,42 @@ document.addEventListener("DOMContentLoaded", () => {
           rows.push({ baseline: it.baseline, items: [it] });
         }
       }
-      for (const r of rows) r.items.sort((a, b) => a.left - b.left);
-      return rows;
+      // Re-attach tiny orphan math subscripts/superscripts (e.g. β1, β2, pt, 10−8) to their host visual row
+      const merged = [];
+      for (let i = 0; i < rows.length; i++) {
+        const r = rows[i];
+        const allSmallScripts = r.items.length > 0 && r.items.every(it => String(it.str || "").trim().length <= 4);
+        let attached = false;
+        if (allSmallScripts) {
+          const maxScriptFh = r.items.reduce((m, it) => Math.max(m, it.fontHeight || 6), 0);
+          const candidates = [];
+          if (merged.length > 0) candidates.push(merged[merged.length - 1]);
+          if (i + 1 < rows.length) candidates.push(rows[i + 1]);
+          let bestHost = null;
+          let bestDy = Infinity;
+          for (const host of candidates) {
+            const hostFh = host.items.reduce((m, it) => Math.max(m, it.fontHeight || 10), 0);
+            if (maxScriptFh > hostFh * 0.84) continue;
+            const dy = r.baseline - host.baseline;
+            if (dy >= -hostFh * 0.62 && dy <= hostFh * 0.52 && Math.abs(dy) < bestDy) {
+              const allHorizNear = r.items.every(sc =>
+                host.items.some(hi => sc.left >= hi.left - hostFh * 0.6 && sc.left <= hi.right + hostFh * 1.4)
+              );
+              if (allHorizNear) {
+                bestDy = Math.abs(dy);
+                bestHost = host;
+              }
+            }
+          }
+          if (bestHost) {
+            bestHost.items.push(...r.items);
+            attached = true;
+          }
+        }
+        if (!attached) merged.push(r);
+      }
+      for (const r of merged) r.items.sort((a, b) => a.left - b.left);
+      return merged;
     };
 
     const sortReadingBlock = (arr) => {
@@ -6063,22 +5854,50 @@ document.addEventListener("DOMContentLoaded", () => {
       return out;
     };
 
+    if (forceSingleColumn) {
+      const ordered = sortReadingBlock(items);
+      ordered.forEach((it, idx) => { it.colBand = 0; it.idx = idx; });
+      return ordered;
+    }
+
     const allRows = groupVisualRows(items);
 
-    // Probe central vertical gutter on visual rows so word-by-word single-column PDFs and
-    // wide tables on single-column pages are NEVER misclassified as 2-column layouts,
-    // while genuine 2-column papers (even with vertically offset baselines around equations/figures!) ARE detected!
+    // Detect tabular rows (numeric multi-column tables or wide multi-cell headers) so tables are NEVER sliced in half!
+    const isTabularRow = (r) => {
+      if (!r || r.items.length < 3) return false;
+      let wideGaps = 0;
+      let numericCells = 0;
+      for (let i = 0; i < r.items.length; i++) {
+        const it = r.items[i];
+        const s = String(it.str || "").trim();
+        if (/(?:^|\s)[+−-]?\d+(?:[.,]\d+)?%?(?:\s|$)/.test(s) && /\d/.test(s)) {
+          numericCells += 1;
+        }
+        if (i > 0) {
+          const prev = r.items[i - 1];
+          const fh = Math.max(prev.fontHeight || 10, it.fontHeight || 10);
+          if (it.left - prev.right > fh * 1.45) wideGaps += 1;
+        }
+      }
+      return (wideGaps >= 3) || (numericCells >= 3 && wideGaps >= 2);
+    };
+    const rowIsTable = allRows.map(isTabularRow);
+
+    // Probe vertical gutter (including asymmetric left metadata sidebars 0.28..0.42 AND standard 2-col 0.42..0.60)
+    // while ignoring tabular rows so wide multi-column tables stay in horizontal row-by-row order!
     let bestGutter = null;
     let bestScore = 0;
     let bestSplitBaselines = [];
-    for (let frac = 0.44; frac <= 0.56; frac += 0.015) {
+    for (let frac = 0.28; frac <= 0.60; frac += 0.015) {
       const gx = W * frac;
+      const isSidebarProbe = frac < 0.42;
       const alignedSplitRows = [];
       const leftOnlyRows = [];
       const rightOnlyRows = [];
-      let crossingRows = 0;
-      let proseBridgeRows = 0;
-      for (const r of allRows) {
+      const nonSplitBaselines = [];
+      for (let ri = 0; ri < allRows.length; ri++) {
+        if (rowIsTable[ri]) continue;
+        const r = allRows[ri];
         let straddles = false;
         let maxLeftRight = -Infinity;
         let minLeftLeft = Infinity;
@@ -6100,7 +5919,7 @@ document.addEventListener("DOMContentLoaded", () => {
           }
         }
         if (straddles) {
-          crossingRows++;
+          nonSplitBaselines.push(r.baseline);
           continue;
         }
         const hasLeft = Number.isFinite(maxLeftRight);
@@ -6110,15 +5929,19 @@ document.addEventListener("DOMContentLoaded", () => {
           const medianFh = fhSum / Math.max(1, r.items.length);
           const leftSpan = maxLeftRight - minLeftLeft;
           const rightSpan = maxRightRight - minRightLeft;
-          const minGutterGap = Math.max(8.5 * pdfScale, medianFh * 0.95);
-          if (gap >= minGutterGap && leftSpan >= W * 0.14 && rightSpan >= W * 0.14) {
+          const minGutterGap = isSidebarProbe
+            ? Math.max(11.0 * pdfScale, medianFh * 1.2)
+            : Math.max(8.5 * pdfScale, medianFh * 0.95);
+          const minLeftW = isSidebarProbe ? W * 0.08 : W * 0.14;
+          const minRightW = isSidebarProbe ? W * 0.26 : W * 0.14;
+          if (gap >= minGutterGap && leftSpan >= minLeftW && rightSpan >= minRightW) {
             alignedSplitRows.push(r);
           } else if (gap < Math.max(7.5 * pdfScale, medianFh * 0.82)) {
-            proseBridgeRows++;
+            nonSplitBaselines.push(r.baseline);
           }
-        } else if (hasLeft && (maxLeftRight - minLeftLeft) >= W * 0.12 && maxLeftRight <= gx - 2.5 * pdfScale) {
+        } else if (hasLeft && (maxLeftRight - minLeftLeft) >= (isSidebarProbe ? W * 0.08 : W * 0.12) && maxLeftRight <= gx - 2.5 * pdfScale) {
           leftOnlyRows.push(r);
-        } else if (hasRight && (maxRightRight - minRightLeft) >= W * 0.12 && minRightLeft >= gx + 2.5 * pdfScale) {
+        } else if (hasRight && (maxRightRight - minRightLeft) >= (isSidebarProbe ? W * 0.24 : W * 0.12) && minRightLeft >= gx + 2.5 * pdfScale) {
           rightOnlyRows.push(r);
         }
       }
@@ -6132,19 +5955,24 @@ document.addEventListener("DOMContentLoaded", () => {
         leftOnlyRows.some(l => Math.abs(l.baseline - r.baseline) <= peerTol) ||
         alignedSplitRows.some(l => Math.abs(l.baseline - r.baseline) <= peerTol)
       );
+      const splitBaselines = [
+        ...alignedSplitRows.map(r => r.baseline),
+        ...pairedLeft.map(r => r.baseline),
+        ...pairedRight.map(r => r.baseline),
+      ];
+      if (!splitBaselines.length) continue;
+      const bandMinY = Math.min(...splitBaselines);
+      const bandMaxY = Math.max(...splitBaselines);
+      const inBandCrossings = nonSplitBaselines.filter(y => y >= bandMinY - 4 * pdfScale && y <= bandMaxY + 4 * pdfScale).length;
       const effectiveSplitCount = alignedSplitRows.length + Math.min(pairedLeft.length, pairedRight.length);
-      const nonSplitCenterRows = crossingRows + proseBridgeRows;
-      const minSplitNeeded = nonSplitCenterRows === 0 ? 5 : 8;
-      if (effectiveSplitCount >= minSplitNeeded && effectiveSplitCount >= nonSplitCenterRows * 1.35) {
-        const score = effectiveSplitCount * 3 - nonSplitCenterRows * 4;
+      const minSplitNeeded = isSidebarProbe ? 6 : (inBandCrossings === 0 ? 5 : 8);
+      if (effectiveSplitCount >= minSplitNeeded && effectiveSplitCount >= inBandCrossings * 2.0) {
+        const centralityBonus = isSidebarProbe ? 0 : 8;
+        const score = effectiveSplitCount * 3 - inBandCrossings * 5 + centralityBonus;
         if (score > bestScore) {
           bestScore = score;
           bestGutter = gx;
-          bestSplitBaselines = [
-            ...alignedSplitRows.map(r => r.baseline),
-            ...pairedLeft.map(r => r.baseline),
-            ...pairedRight.map(r => r.baseline),
-          ];
+          bestSplitBaselines = splitBaselines;
         }
       }
     }
@@ -6174,8 +6002,9 @@ document.addEventListener("DOMContentLoaded", () => {
     const leftCol = [];
     const rightCol = [];
     const bottomZone = [];
-    for (const r of allRows) {
-      const rowStraddles = r.items.some(it => it.left < bestGutter - 4 * pdfScale && it.right > bestGutter + 4 * pdfScale);
+    for (let ri = 0; ri < allRows.length; ri++) {
+      const r = allRows[ri];
+      const rowStraddles = rowIsTable[ri] || r.items.some(it => it.left < bestGutter - 4 * pdfScale && it.right > bestGutter + 4 * pdfScale);
       const rowBridge = !rowStraddles && (() => {
         let maxLR = -Infinity;
         let minRL = Infinity;
@@ -6218,75 +6047,97 @@ document.addEventListener("DOMContentLoaded", () => {
     return ordered;
   }
 
-  function tokenizePdfItems(items, viewportWidth = 800) {
-    const mapped = [];
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      if (i > 0) {
-        const prev = items[i - 1];
-        const sameCol = (it.colBand ?? 0) === (prev.colBand ?? 0);
-        const sameLine = sameCol && Math.abs(it.baseline - prev.baseline) <= Math.max(4.2, prev.fontHeight * 0.45);
-        const gap = it.left - prev.right;
-        const pTrim = prev.str.trimEnd();
-        const cTrim = it.str.trimStart();
-        const tightKerningSplit =
-          sameLine &&
-          gap < Math.max(1.2, prev.fontHeight * 0.14) &&
-          gap > -prev.fontHeight * 0.65 &&
-          !/\s$/.test(prev.str) &&
-          !/^\s/.test(it.str);
-        // LaTeX math mode often splits decimals into separate PDF items: `"0"`, `"."`, `"001"` or `"4"`, `"."`, `"14"`
-        const prevNonSep = mapped.length >= 2 && !mapped[mapped.length - 1].sep && !mapped[mapped.length - 2].sep
-          ? mapped[mapped.length - 2].ch
-          : "";
-        const lastMappedCh = mapped.length >= 1 && !mapped[mapped.length - 1].sep
-          ? mapped[mapped.length - 1].ch
-          : "";
-        const mathDecimalJoin =
-          sameLine &&
-          gap < Math.max(5.5, prev.fontHeight * 0.55) &&
-          gap > -prev.fontHeight * 0.65 &&
-          (
-            (/\d$/.test(pTrim) && /^[.,]\d*$/.test(cTrim)) ||
-            (/\d[.,]$/.test(pTrim) && /^\d/.test(cTrim)) ||
-            ((lastMappedCh === "." || lastMappedCh === ",") && /\d/.test(prevNonSep) && /^\d/.test(cTrim)) ||
-            (/^[−\-+]$/.test(pTrim) && /^\d/.test(cTrim) && gap < Math.max(6.0, prev.fontHeight * 0.62))
-          );
-        const softLineWrapHyphen =
-          sameCol &&
-          !sameLine &&
-          it.baseline > prev.baseline &&
-          (it.baseline - prev.baseline) <= Math.max(22, prev.fontHeight * 2.3) &&
-          Math.abs(it.left - prev.left) < Math.max(180, viewportWidth * 0.46) &&
-          /[a-zA-Z]-$/.test(pTrim) &&
-          /^[a-zA-Z]/.test(cTrim);
-        if (!tightKerningSplit && !mathDecimalJoin && !softLineWrapHyphen) {
-          if (mapped.length && !mapped[mapped.length - 1].sep) {
-            mapped.push({ sep: true, ch: " " });
-          }
-        }
-      }
+  // Keep case, accents, numbers, signs, units, and semantic punctuation. Only
+  // undo typography that does not affect the content of a scientific claim.
+  function normalizePdfPassage(text) {
+    return text
+      .normalize("NFC")
+      .replace(/[\uFB00-\uFB06]/gu, ch => ch.normalize("NFKC"))
+      .replace(/\u00AD/gu, "")
+      .replace(/[\u2018\u2019]/gu, "'")
+      .replace(/[\u201C\u201D]/gu, "\"")
+      .replace(/\u000F/gu, "ϵ")
+      .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/gu, " ")
+      .replace(/\s+/gu, " ")
+      .replace(/(\p{L})-\s+(\p{Ll})/gu, "$1-$2")
+      .replace(/(\d),\s+(\d{3})(?!\d)/gu, "$1,$2")
+      .replace(/\[([+−-]?\d+(?:[.,]\d+)?),\s+([+−-]?\d+(?:[.,]\d+)?)\]/gu, "[$1,$2]");
+  }
 
-      const s = it.str;
-      for (let c = 0; c < s.length; ) {
-        const cp = s.codePointAt(c);
-        const step = cp > 0xffff ? 2 : 1;
-        const rawCh = s.slice(c, c + step);
-        if (/[\r\n\t\s]/.test(rawCh)) {
-          if (mapped.length && !mapped[mapped.length - 1].sep) {
-            mapped.push({ sep: true, ch: " " });
+  function stripSyntheticMdTable(text) {
+    if (!text.startsWith("|") || !/\|\s*:?-{3,}:?\s*\|/u.test(text)) return null;
+    const cleaned = text
+      .replace(/\|(?:\s*:?-{3,}:?\s*\|)+/gu, " ")
+      .split("|")
+      .map(cell => cell.trim())
+      .filter(cell => cell && !/^Col_\d+$/i.test(cell))
+      .join(" ")
+      .replace(/\s+/gu, " ")
+      .trim();
+    return cleaned.length >= 24 ? cleaned : null;
+  }
+
+  function pdfTableQuery(text) {
+    // A Markdown separator distinguishes a header from data, even after an
+    // event flattened the newlines. Never match an arbitrary subset of cells.
+    const separator = /\|(?:\s*:?-{3,}:?\s*\|){2,}/u.exec(text);
+    const body = separator ? text.slice(separator.index + separator[0].length) : text;
+    if (!body.trim().startsWith("|") || !body.trim().endsWith("|")) return null;
+    const cells = body.split("|").map(cell => cell.trim()).filter(Boolean);
+    if (cells.length < 3 || cells.filter(cell => /\d/u.test(cell)).length < 2) return null;
+    return cells.join(" ");
+  }
+
+  function tokenizePdfItems(items, { table = false, preserveHyphen = false } = {}) {
+    const positions = [];
+    let pageText = "";
+    items.forEach((it, index) => {
+      if (!it.str) return;
+      const prev = items[index - 1];
+      if (prev) {
+        const gap = it.left - prev.right;
+        const dy = it.baseline - prev.baseline;
+        const fh = Math.max(prev.fontHeight, it.fontHeight);
+        const inline = Math.abs(dy) < 0.56 * fh;
+        const numericCell = /^(?:[+−-]?\d|[+−-]$)/u.test(it.str.trim()) || /\d/u.test(prev.str);
+        const cellBoundary = table && (numericCell || gap < 10 * fh) && gap < 10 * fh;
+        const hardSeparated = it.colBand !== prev.colBand ||
+          (inline ? gap > 1.6 * fh && !cellBoundary : dy <= 0);
+        const paraSeparated = !hardSeparated && !inline && dy > (table ? 3.5 : 2.3) * fh;
+        const isSmallScript = inline && it.fontHeight < prev.fontHeight * 0.84 && it.str.trim().length <= 3;
+        const mathJoin = inline && gap < 0.45 * fh && (
+          isSmallScript ||
+          (/^[.,]/u.test(it.str) && /\d$/u.test(pageText)) ||
+          (/^\d/u.test(it.str) && /(?:[−+]|[0-9][.,])$/u.test(pageText)) ||
+          (/^[−+]/u.test(it.str) && /[[(]$/u.test(pageText))
+        );
+        // Hard barriers (\0) never bridge across columns or horizontal gutters.
+        // Same-column vertical paragraph/header breaks (\u0001) may be bridged only for long verified quotes.
+        if (hardSeparated) {
+          pageText += "\0";
+          positions.push(null);
+        } else if (paraSeparated) {
+          pageText += "\u0001";
+          positions.push(null);
+        } else if (!inline && /\p{L}-$/u.test(pageText) && /^\p{Ll}/u.test(it.str)) {
+          if (!preserveHyphen) {
+            pageText = pageText.slice(0, -1);
+            positions.pop();
           }
-          c += step;
-          continue;
+        } else if (!mathJoin && !pageText.endsWith(" ") && !/^\s/u.test(it.str) &&
+                   !(inline && gap < fh * 0.13 && gap > -fh * 0.5)) {
+          pageText += " ";
+          positions.push(null);
         }
-        const normUnit = normalizePdfCharUnit(rawCh);
-        for (let k = 0; k < normUnit.length; k++) {
-          mapped.push({ ch: normUnit[k], itemIdx: i, charStart: c, charEnd: c + step, sep: false });
-        }
-        c += step;
       }
-    }
-    return tokenizeMappedCharStream(mapped);
+      for (const group of it.str.matchAll(/\P{M}\p{M}*|\p{M}/gu)) {
+        const char = normalizePdfPassage(group[0]);
+        if (char === " " && pageText.endsWith(" ")) continue;
+        pageText += char;
+        for (let j = 0; j < char.length; j++) positions.push([index, group.index, group.index + group[0].length]);
+      }
+    });
+    return { pageText, positions };
   }
 
   function computeSubItemPdfRect(item, charStart, charEnd) {
@@ -6467,1414 +6318,368 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   function applyYellowHighlightOnTextLayer(textLayerDiv, highlightText, options = {}) {
-    if (!highlightText || !textLayerDiv) return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
-    const rawQuote = String(highlightText).trim().replace(/^[“"']+|[”"']+$/g, "").trim();
-    if (!rawQuote) return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
+    const miss = (location = "page_only") => ({
+      matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null, ribbons: [], location,
+    });
+    if (!highlightText || !textLayerDiv) return miss();
+    const needle = normalizePdfPassage(String(highlightText).trim().replace(/^[“"']+|[”"']+$/g, "")).trim();
+    if (!needle || needle.includes("\0") || needle.includes("\u0001")) return miss();
+    const { viewport, highlightLayer, pageNo = typeof currentPdfPage === "number" ? currentPdfPage : null } = options;
+    const scale = viewport?.scale || options.scale || 1;
+    const rawItems = buildPdfHighlightItems(textLayerDiv, { ...options, scale });
+    if (!rawItems.length) return miss();
+    const pipeQuery = pdfTableQuery(needle);
+    const boxedTableProse = pipeQuery ? null : stripSyntheticMdTable(needle);
+    const query = pipeQuery || boxedTableProse || needle;
+    // Wide spaces are allowed only for complete numeric table rows. A number
+    // alone, or a prose passage with a number in another column, cannot opt in.
+    const table = Boolean(pipeQuery) || (query.match(/(?:^|\s)[+−-]?\d+[.,]\d+/gu) || []).length >= 4;
 
-    const pdfScale = Math.max(
-      0.5,
-      Number(options.scale) ||
-        parseFloat(textLayerDiv.style?.getPropertyValue?.("--scale-factor") || "") ||
-        (typeof currentPdfScale === "number" ? currentPdfScale : 1.0) ||
-        1.0
-    );
-    const viewport = options.viewport || null;
-    const highlightLayer = options.highlightLayer || null;
-    const rawItems = buildPdfHighlightItems(textLayerDiv, { ...options, scale: pdfScale });
-    if (!rawItems.length) return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
+    const hints = Array.isArray(options.regions) ? options.regions : [];
+    const regions = hints
+      .filter(reg => reg && (reg.page == null || Number(reg.page) === pageNo))
+      .map(reg => computeOverlayRectFromDescriptor(reg, viewport, scale))
+      .filter(Boolean);
+    if (hints.length !== regions.length) return miss("outside_region");
+    const insideRegion = rect => regions.some(r => {
+      const x = (rect.left + rect.right) / 2;
+      const y = (rect.top + rect.bottom) / 2;
+      return x >= r.left && x <= r.left + r.width && y >= r.top && y <= r.top + r.height;
+    });
 
-    const sameLineTol = Math.max(3.8, 4.6 * pdfScale);
-    const paraGapLimit = Math.max(16, 22 * pdfScale);
-    const viewportWidth = viewport ? viewport.width : 800;
-    const items = sortAndTagColumnsForPdfItems(rawItems, viewportWidth, pdfScale);
-
-    // Optional backend region bboxes to break ties when a short quote appears twice on the same page
-    const regionRects = [];
-    if (Array.isArray(options.regions) && viewport) {
-      for (const reg of options.regions) {
-        if (!reg || (reg.page && Number(reg.page) !== currentPdfPage)) continue;
-        const rr = computeOverlayRectFromDescriptor(reg, viewport, pdfScale);
-        if (rr) regionRects.push({ left: rr.left, top: rr.top, right: rr.left + rr.width, bottom: rr.top + rr.height });
-      }
-    }
-
-    const rectOverlapsRegion = (r) => {
-      if (!regionRects.length || !r) return false;
-      for (const rr of regionRects) {
-        const pad = 14 * pdfScale;
-        if (r.right >= rr.left - pad && r.left <= rr.right + pad && r.bottom >= rr.top - pad && r.top <= rr.bottom + pad) {
-          return true;
-        }
-      }
-      return false;
+    const isCleanBoundary = (text, start, end, qStr) => {
+      if (/[\p{L}\d]/u.test(text[start - 1] || "") && /^[\p{L}\d]/u.test(qStr)) return false;
+      if (/[\p{L}\d]$/u.test(qStr) && /[\p{L}\d]/u.test(text[end] || "")) return false;
+      if (/^\d/.test(qStr) && /(?:[+\-−]\s*|[.,])$/.test(text.slice(0, start))) return false;
+      if (/\d$/.test(qStr) && /^(?:\s*%|[.,]\d)/.test(text.slice(end))) return false;
+      return true;
     };
 
-    // Helper: group items into visual lines (column-aware by default so 2-column papers never bleed across gutters)
-    const buildVisualLines = ({ splitColumns = true } = {}) => {
-      const valid = items.filter(it => it.norm.length > 0);
-      const sortedItems = [...valid].sort((a, b) => (a.baseline - b.baseline) || (a.left - b.left));
-      const rawLines = [];
-      for (const it of sortedItems) {
-        let bestLine = null;
-        let bestDist = Infinity;
-        for (let li = rawLines.length - 1; li >= Math.max(0, rawLines.length - 5); li--) {
-          const d = Math.abs(rawLines[li].top - it.baseline);
-          if (d <= sameLineTol && d < bestDist) {
-            bestDist = d;
-            bestLine = rawLines[li];
-          }
-        }
-        if (bestLine) {
-          bestLine.items.push(it);
-          if (it.text.length >= 3) {
-            bestLine.anchorTops.push(it.baseline);
-            bestLine.anchorTops.sort((x, y) => x - y);
-            bestLine.top = bestLine.anchorTops[Math.floor(bestLine.anchorTops.length / 2)];
-          }
-        } else {
-          rawLines.push({ top: it.baseline, anchorTops: [it.baseline], items: [it] });
-        }
+    const collectIntervalsForSpan = (itemsList, posList, text, start, end) => {
+      const intervals = new Map();
+      for (let j = start; j < end; j++) {
+        if (!posList[j] || text[j] === " " || text[j] === "\u0001" || text[j] === "\0") continue;
+        const [i, lo, hi] = posList[j];
+        const prev = intervals.get(i);
+        if (prev) prev.end = hi;
+        else intervals.set(i, { start: lo, end: hi });
       }
+      if (!intervals.size) return null;
+      const rects = Array.from(intervals, ([i, range]) => computeSubItemPdfRect(itemsList[i], range.start, range.end));
+      return { intervals, rects };
+    };
 
-      const joinLineNorm = (segItems) => {
-        let out = "";
-        for (let m = 0; m < segItems.length; m++) {
-          const it = segItems[m];
-          if (!it.norm) continue;
-          if (m > 0) {
-            const prev = segItems[m - 1];
-            const gap = it.left - prev.right;
-            const tight = gap < Math.max(1.2, prev.fontHeight * 0.14) && gap > -prev.fontHeight * 0.6 && !/\s$/.test(prev.str) && !/^\s/.test(it.str);
-            const pTrim = prev.str.trimEnd();
-            const cTrim = it.str.trimStart();
-            const decJoin = gap < Math.max(5.5, prev.fontHeight * 0.55) && gap > -prev.fontHeight * 0.65 && (
-              (/\d$/.test(pTrim) && /^[.,]\d*$/.test(cTrim)) ||
-              (/\d[.,]$/.test(pTrim) && /^\d/.test(cTrim)) ||
-              ((out.endsWith(".") || out.endsWith(",")) && /\d[.,]$/.test(out) && /^\d/.test(cTrim))
-            );
-            out += (tight || decJoin) ? it.norm : ` ${it.norm}`;
-          } else {
-            out += it.norm;
-          }
-        }
-        return out.trim();
-      };
-
-      const finalLines = [];
-      for (const ln of rawLines) {
-        ln.items.sort((a, b) => a.left - b.left);
-        if (!splitColumns || ln.items.length <= 1) {
-          ln.text = joinLineNorm(ln.items);
-          finalLines.push(ln);
+    const runExactInOrder = (itemsList, text, posList, qStr) => {
+      const hits = [];
+      let sawOutside = false;
+      if (!qStr) return { hits, sawOutside, ambiguous: false };
+      for (let start = text.indexOf(qStr); start >= 0; start = text.indexOf(qStr, start + 1)) {
+        const end = start + qStr.length;
+        if (!isCleanBoundary(text, start, end, qStr)) continue;
+        const collected = collectIntervalsForSpan(itemsList, posList, text, start, end);
+        if (!collected) continue;
+        if (regions.length && !collected.rects.every(insideRegion)) {
+          sawOutside = true;
           continue;
         }
-        const medianFh = ln.items[Math.floor(ln.items.length / 2)].fontHeight || (10 * pdfScale);
-        const gutterLimit = Math.max(36 * pdfScale, medianFh * 3.8);
-        let seg = [ln.items[0]];
-        for (let k = 1; k < ln.items.length; k++) {
-          const prev = ln.items[k - 1];
-          const cur = ln.items[k];
-          const colChanged = (cur.colBand ?? 0) !== (prev.colBand ?? 0);
-          const wideNonColGap = (cur.colBand ?? 0) === 0 && (cur.left - prev.right > gutterLimit);
-          if (colChanged || wideNonColGap) {
-            finalLines.push({ top: ln.top, items: seg, text: joinLineNorm(seg) });
-            seg = [cur];
-          } else {
-            seg.push(cur);
-          }
-        }
-        finalLines.push({ top: ln.top, items: seg, text: joinLineNorm(seg) });
+        hits.push({ ...collected, itemsList });
+        if (hits.length > 1) return { hits, sawOutside, ambiguous: true };
       }
-      finalLines.sort((a, b) => (a.top - b.top) || (a.items[0].left - b.items[0].left));
-      return finalLines;
+      return { hits, sawOutside, ambiguous: false };
     };
 
-    // Collector: accumulates exact per-item character intervals & emits smooth merged ribbons
-    const itemIntervals = new Map();
-    const addItemRange = (itemIdx, charStart, charEnd) => {
-      const it = items[itemIdx];
-      if (!it) return;
-      const cs = Math.max(0, Math.min(it.str.length, charStart));
-      const ce = Math.max(cs, Math.min(it.str.length, charEnd));
-      if (ce <= cs) return;
-      const existing = itemIntervals.get(itemIdx);
-      if (existing) {
-        existing.charStart = Math.min(existing.charStart, cs);
-        existing.charEnd = Math.max(existing.charEnd, ce);
-      } else {
-        itemIntervals.set(itemIdx, { charStart: cs, charEnd: ce });
-      }
-    };
-    const addFullItem = (it) => {
-      if (!it) return;
-      addItemRange(it.idx, 0, it.str.length);
-    };
-
-    const pageTokens = tokenizePdfItems(items, viewportWidth);
-    const addTokenSpan = (startTok, endTok) => {
-      const lo = Math.max(0, startTok);
-      const hi = Math.min(pageTokens.length - 1, endTok);
-      for (let t = lo; t <= hi; t++) {
-        for (const seg of pageTokens[t].segments) {
-          addItemRange(seg.itemIdx, seg.charStart, seg.charEnd);
-        }
-      }
-      // Include a leading opening symbol (`(`, `[`, `$`) on the first token if present directly before charStart
-      if (hi >= lo && pageTokens[lo]?.segments?.length) {
-        const firstSeg = pageTokens[lo].segments[0];
-        const firstItem = items[firstSeg.itemIdx];
-        if (firstItem && firstSeg.charStart > 0) {
-          const prevCh = firstItem.str[firstSeg.charStart - 1];
-          if (/[([$]/.test(prevCh) && rawQuote.includes(prevCh)) {
-            addItemRange(firstSeg.itemIdx, firstSeg.charStart - 1, firstSeg.charEnd);
-          }
-        }
-      }
-      // Include a single trailing closing punctuation mark (`.`, `%`, `)`, `]`) on the final token so punctuation isn't clipped
-      if (hi >= lo && pageTokens[hi]?.segments?.length) {
-        const lastSeg = pageTokens[hi].segments[pageTokens[hi].segments.length - 1];
-        const lastItem = items[lastSeg.itemIdx];
-        if (lastItem && lastSeg.charEnd < lastItem.str.length) {
-          const nextCh = lastItem.str[lastSeg.charEnd];
-          if (/[.,;:!?%)\]]/.test(nextCh)) {
-            addItemRange(lastSeg.itemIdx, lastSeg.charStart, lastSeg.charEnd + 1);
-          }
-        }
-      }
-    };
-
-    const tokenSpanOverlapsRegion = (startTok, endTok) => {
-      if (!regionRects.length) return false;
-      const lo = Math.max(0, startTok);
-      const hi = Math.min(pageTokens.length - 1, endTok);
-      for (let t = lo; t <= hi; t++) {
-        const seg = pageTokens[t].segments[0];
-        if (seg && items[seg.itemIdx] && rectOverlapsRegion(items[seg.itemIdx])) return true;
-      }
-      return false;
-    };
-
-    const finalizeHighlights = ({ isTable = false } = {}) => {
-      if (itemIntervals.size === 0) {
-        return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
-      }
-
-      const orderedEntries = Array.from(itemIntervals.entries()).sort((a, b) => a[0] - b[0]);
-      let firstMatchedSpan = null;
-      const rawRects = [];
-
-      for (const [itemIdx, range] of orderedEntries) {
-        const it = items[itemIdx];
-        if (!it) continue;
-        if (!firstMatchedSpan && it.span) firstMatchedSpan = it.span;
-        rawRects.push(computeSubItemPdfRect(it, range.charStart, range.charEnd));
-      }
-
-      // Render smooth, pixel-aligned line-merged ribbons onto #pdfHighlightLayer when available
-      if (highlightLayer && viewport) {
-        const ribbons = mergeLineHighlightRects(rawRects, viewport, pdfScale, {
-          maxHorizontalGap: isTable ? Math.max(48 * pdfScale, 4.5 * 11 * pdfScale) : null,
-        });
-        let firstHighlightEl = null;
-        for (const rib of ribbons) {
-          const el = document.createElement("div");
-          el.className = "pdf-text-highlight-ribbon";
-          el.style.left = `${rib.left.toFixed(2)}px`;
-          el.style.top = `${rib.top.toFixed(2)}px`;
-          el.style.width = `${rib.width.toFixed(2)}px`;
-          el.style.height = `${rib.height.toFixed(2)}px`;
-          highlightLayer.appendChild(el);
-          if (!firstHighlightEl) firstHighlightEl = el;
-        }
-        return {
-          matchedCount: ribbons.length || orderedEntries.length,
-          firstMatchedSpan,
-          firstHighlightEl,
-        };
-      }
-
-      // Graceful DOM-span fallback when called without highlightLayer/viewport
-      let count = 0;
-      for (const [itemIdx] of orderedEntries) {
-        const sp = items[itemIdx]?.span;
-        if (sp) {
-          sp.classList.add("pdf-highlight-match");
-          count++;
-        }
-      }
-      return { matchedCount: count, firstMatchedSpan, firstHighlightEl: firstMatchedSpan };
-    };
-
-    // Match the entire source passage before painting. Keep signs, decimals, case and
-    // units intact. A geometry hint may resolve duplicate occurrences, never a mismatch.
-    const normalizePassage = text => text.normalize("NFC").replace(/\s+/gu, " ");
-    const needle = normalizePassage(rawQuote);
-    const positions = [];
-    let pageText = "";
-    items.forEach((it, index) => {
-      if (!it.str) return;
-      if (pageText && !pageText.endsWith(" ") && !/^\s/.test(it.str)) {
-        pageText += " ";
-        positions.push(null);
-      }
-      for (const group of it.str.matchAll(/\P{M}\p{M}*|\p{M}/gu)) {
-        const char = normalizePassage(group[0]);
-        if (char === " " && pageText.endsWith(" ")) continue;
-        pageText += char;
-        for (let j = 0; j < char.length; j++) positions.push([index, group.index, group.index + group[0].length]);
-      }
-    });
-    const occurrences = [];
-    for (let start = pageText.indexOf(needle); start >= 0; start = pageText.indexOf(needle, start + 1)) {
-      const end = start + needle.length;
-      if (/[\p{L}\d]/u.test(pageText[start - 1] || "") && /^[\p{L}\d]/u.test(needle)) continue;
-      if (/[\p{L}\d]$/u.test(needle) && /[\p{L}\d]/u.test(pageText[end] || "")) continue;
-      if (/^\d/.test(needle) && /[+\-−.,]/.test(pageText[start - 1] || "")) continue;
-      if (/\d$/.test(needle) && /^(?:%|[.,]\d)/.test(pageText.slice(end))) continue;
-      const range = positions.slice(start, end).filter(Boolean);
-      if (!regionRects.length || range.some(([i, lo, hi]) => {
-        const it = items[i];
-        const step = (it.right - it.left) / it.str.length;
-        return regionRects.some(r => it.bottom > r.top && it.top < r.bottom &&
-          it.left + hi * step > r.left && it.left + lo * step < r.right);
-      })) occurrences.push(range);
-    }
-    if (occurrences.length === 1) {
-      for (const [i, lo, hi] of occurrences[0]) addItemRange(i, lo, hi);
-      return { ...finalizeHighlights(), location: "exact" };
-    }
-    const noMatch = { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null,
-      location: occurrences.length > 1 ? "ambiguous" : "page_only" };
-    if (occurrences.length || !options.previewCandidates) return noMatch;
-
-    // Below this point only the opt-in OCR/table candidate preview may run.
-    // ==================== MODE B: Multi-row Markdown Pipe Table Matching ====================
-    if (/^\s*\|.+\|\s*$/m.test(rawQuote) || (rawQuote.includes("|") && rawQuote.split("|").length >= 4)) {
-      const parseMarkdownPipeRows = (src) => {
-        const rawLines = src.split(/\r?\n/).map(r => r.trim()).filter(Boolean);
-        // Handle both standard newline-delimited AND flattened single-line pipe tables (`| h1 | h2 | | --- | --- | | v1 | v2 |`)
-        const outRows = [];
-        for (const rl of rawLines) {
-          if (!rl.includes("|")) continue;
-          const firstPipe = rl.indexOf("|");
-          const pipePart = rl.slice(firstPipe);
-          const sepMatch = pipePart.match(/\|(?:\s*:?-{2,}:?\s*\|)+/);
-          if (sepMatch && rawLines.length <= 2) {
-            const colCount = (sepMatch[0].match(/:?-{2,}:?/g) || []).length;
-            if (colCount >= 2) {
-              const allCells = pipePart.split("|").slice(1);
-              if (allCells.length && !allCells[allCells.length - 1].trim()) allCells.pop();
-              let cur = [];
-              let justClosed = false;
-              for (let ci = 0; ci < allCells.length; ci++) {
-                const cell = allCells[ci];
-                // Skip the single empty gap between a row's closing `|` and the next row's opening `|`
-                if (justClosed && cur.length === 0 && !cell.trim()) {
-                  justClosed = false;
-                  continue;
-                }
-                justClosed = false;
-                cur.push(cell);
-                if (cur.length === colCount) {
-                  const rowTxt = `| ${cur.join(" | ")} |`;
-                  if (!/^\|?[\s|:\-]+\|?$/.test(rowTxt)) outRows.push(rowTxt);
-                  cur = [];
-                  justClosed = true;
-                }
-              }
-              if (cur.length >= 2) {
-                const rowTxt = `| ${cur.join(" | ")} |`;
-                if (!/^\|?[\s|:\-]+\|?$/.test(rowTxt)) outRows.push(rowTxt);
-              }
-              continue;
-            }
-          }
-          // Fallback splitter for flattened pipe tables without separator line
-          if (/\|\s+\|/.test(pipePart) && rawLines.length === 1) {
-            for (const piece of pipePart.split(/\|\s+(?=\|)/)) {
-              const clean = piece.trim();
-              if (clean.includes("|") && !/^\|?[\s|:\-]+\|?$/.test(clean)) outRows.push(clean);
-            }
-          } else if (!/^\|?[\s|:\-]+\|?$/.test(pipePart)) {
-            outRows.push(pipePart);
-          }
-        }
-        return outRows;
-      };
-
-      const tableRows = parseMarkdownPipeRows(rawQuote);
-      const compactNumsInText = (s) => String(s || "")
-        .replace(/(\d)\s*\.\s*(\d)/g, "$1.$2")
-        .replace(/(\d)\s*,\s*(\d{3})\b/g, "$1,$2");
-
-      const matchTableOnLines = (candidateLines) => {
-        const usedLineIndices = new Set();
-        const matchedItems = [];
-        let totalCellHits = 0;
-        let matchedRowCount = 0;
-
-        for (const rowStr of tableRows) {
-          const cells = rowStr
-            .split("|")
-            .map(c => normPdfHighlightString(c))
-            .filter(c => c && !/^[:\-\s]+$/.test(c));
-          const numericCells = [];
-          const textCells = [];
-          for (const c of cells) {
-            const nums = c.match(/\d+(?:[.,]\d+)*%?/g) || [];
-            nums.forEach(n => {
-              const cleanN = n.replace(/,(\d{3})\b/g, "$1");
-              if (n.length >= 2 || n.includes("%")) {
-                numericCells.push(n);
-                if (cleanN !== n) numericCells.push(cleanN);
-              }
-            });
-            if (!nums.length && c.length >= 2 && !/^(col_\d+|datasets?|metrics?)$/.test(c)) {
-              textCells.push(c);
-            }
-          }
-          const uniqueNums = Array.from(new Set(numericCells));
-          const uniqueTexts = Array.from(new Set(textCells));
-          if (!(uniqueNums.length >= 2 || (uniqueNums.length >= 1 && uniqueTexts.length >= 1) || uniqueTexts.length >= 3)) continue;
-
-          const scoreLineForRow = (ln, numList, txtList) => {
-            const cmp = compactNumsInText(ln.text);
-            const cmpNoComma = cmp.replace(/(\d),(\d{3})\b/g, "$1$2");
-            let score = 0;
-            let hits = 0;
-            const hitNums = new Set();
-            for (const n of numList) {
-              const esc = n.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-              const numRe = new RegExp(`(?:^|[^0-9.])${esc}(?:$|[^0-9.])`);
-              if (numRe.test(cmp) || numRe.test(cmpNoComma)) {
-                score += n.includes(".") ? 3.2 : 2.2;
-                hits += 1;
-                hitNums.add(n);
-              }
-            }
-            for (const t of txtList) {
-              const esc = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-              const txtRe = new RegExp(`(?:^|[^a-z0-9])${esc}(?:$|[^a-z0-9])`);
-              if (txtRe.test(cmp)) {
-                score += 1.5;
-                hits += 1;
-              }
-            }
-            return { score, hits, hitNums };
-          };
-
-          const totalRowTokens = uniqueNums.length + uniqueTexts.length;
-          const minRowHits = totalRowTokens >= 5 ? Math.max(2, Math.ceil(totalRowTokens * 0.35)) : 2;
-          let bestIdx = -1;
-          let bestRes = null;
-          for (let li = 0; li < candidateLines.length; li++) {
-            if (usedLineIndices.has(li)) continue;
-            const ln = candidateLines[li];
-            const res = scoreLineForRow(ln, uniqueNums, uniqueTexts);
-            if (res.hits >= minRowHits || (res.hitNums.size >= 2 && res.score >= 5.2)) {
-              let effScore = res.score;
-              if (ln.items.some(it => rectOverlapsRegion(it))) effScore *= 1.25;
-              if (!bestRes || effScore > bestRes.effScore) {
-                bestRes = { ...res, effScore };
-                bestIdx = li;
-              }
-            }
-          }
-          if (bestIdx !== -1 && bestRes.effScore >= 3.8) {
-            usedLineIndices.add(bestIdx);
-            matchedItems.push(...candidateLines[bestIdx].items);
-            totalCellHits += bestRes.hits;
-            matchedRowCount += 1;
-
-            // Handle merged multi-subrow PDF table cells (e.g. one pipe row spanning 2 adjacent PDF visual rows)
-            const remainingNums = uniqueNums.filter(n => !bestRes.hitNums.has(n));
-            if (remainingNums.length >= 2) {
-              for (const delta of [-2, -1, 1, 2]) {
-                const adjIdx = bestIdx + delta;
-                if (adjIdx < 0 || adjIdx >= candidateLines.length || usedLineIndices.has(adjIdx)) continue;
-                const yDiff = Math.abs(candidateLines[adjIdx].top - candidateLines[bestIdx].top);
-                if (yDiff > paraGapLimit * 1.9) continue;
-                const adjRes = scoreLineForRow(candidateLines[adjIdx], remainingNums, uniqueTexts);
-                if (adjRes.hitNums.size >= 2 && adjRes.score >= 4.0) {
-                  usedLineIndices.add(adjIdx);
-                  matchedItems.push(...candidateLines[adjIdx].items);
-                  totalCellHits += adjRes.hits;
-                }
-              }
-            }
-          }
-        }
-        return { items: matchedItems, totalCellHits, matchedRowCount };
-      };
-
-      // Score both column-scoped and full-width lines: use full-width ONLY when it matches strictly more table cells
-      // (e.g. full-width spanning tables in 2-column papers like BioBERT Table 8), preserving column safety for narrow tables!
-      const splitRes = matchTableOnLines(buildVisualLines({ splitColumns: true }));
-      const fullRes = matchTableOnLines(buildVisualLines({ splitColumns: false }));
-      const chosenRes = (fullRes.items.length > 0 && (
-        splitRes.items.length === 0 ||
-        fullRes.totalCellHits > splitRes.totalCellHits * 1.18 ||
-        fullRes.matchedRowCount > splitRes.matchedRowCount
-      ))
-        ? fullRes
-        : splitRes;
-
-      if (chosenRes.items.length) {
-        chosenRes.items.forEach(addFullItem);
-        return finalizeHighlights({ isTable: true });
-      }
-    }
-
-    // ==================== MODE C: Precision Vision LaTeX / Equation / Algorithm Line Matching ====================
-    const displayMathBlocks = [];
-    for (const m of rawQuote.matchAll(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/g)) {
-      const body = (m[1] ?? m[2] ?? "").trim();
-      if (body) displayMathBlocks.push(body);
-    }
-    const hasDisplayMath = displayMathBlocks.length > 0;
-    const isMathQuote = hasDisplayMath || /\\[a-z]+/i.test(rawQuote);
-
-    const extractLatexEquationLines = () => {
-      if (!displayMathBlocks.length) return [];
-      const out = [];
-      for (const blk of displayMathBlocks) {
-        const unwrapped = blk
-          .replace(/\\begin\{(?:aligned|align\*?|gather\*?|eqnarray\*?|cases|split)\}/gi, "")
-          .replace(/\\end\{(?:aligned|align\*?|gather\*?|eqnarray\*?|cases|split)\}/gi, "")
-          .trim();
-        for (const piece of unwrapped.split(/\\\\/)) {
-          const clean = piece.trim();
-          if (clean.length >= 2) out.push(clean);
-        }
-      }
-      return out;
-    };
-
-    const _LATEX_TO_GLYPHS = [
-      [/\\alpha\b/i, ["α"]],
-      [/\\beta\b/i, ["β"]],
-      [/\\gamma\b/i, ["γ"]],
-      [/\\delta\b/i, ["δ", "∆", "Δ"]],
-      [/\\(?:var)?epsilon\b/i, ["ϵ", "ε"]],
-      [/\\theta\b/i, ["θ"]],
-      [/\\lambda\b/i, ["λ"]],
-      [/\\mu\b/i, ["μ"]],
-      [/\\sigma\b/i, ["σ", "Σ"]],
-      [/\\eta\b/i, ["η"]],
-      [/\\rho\b/i, ["ρ"]],
-      [/\\tau\b/i, ["τ"]],
-      [/\\(?:var)?phi\b/i, ["φ", "ϕ"]],
-      [/\\psi\b/i, ["ψ"]],
-      [/\\omega\b/i, ["ω", "Ω"]],
-      [/\\pi\b/i, ["π"]],
-      [/\\leftarrow\b/i, ["←"]],
-      [/\\rightarrow\b/i, ["→"]],
-      [/\\sqrt\b/i, ["√"]],
-      [/\\nabla\b/i, ["∇"]],
-      [/\\sum\b/i, ["∑"]],
-      [/\\prod\b/i, ["∏"]],
-      [/\\odot\b/i, ["⊙"]],
-    ];
-
-    const extractLatexLineSignature = (eqRaw) => {
-      const eq = String(eqRaw || "")
-        .replace(/\\(?:left|right|displaystyle|limits|quad|qquad)\b|\\[,;!]/g, " ")
-        .replace(/&/g, " ")
-        .trim();
-      const relMatch = eq.match(/(\\leftarrow|\\rightarrow|\\approx|\\le(?:q)?|\\ge(?:q)?|\\in|=|←|→|≤|≥|≈)/);
-      const relMap = {
-        "\\leftarrow": "←", "←": "←",
-        "\\rightarrow": "→", "→": "→",
-        "\\approx": "≈", "≈": "≈",
-        "\\le": "≤", "\\leq": "≤", "≤": "≤",
-        "\\ge": "≥", "\\geq": "≥", "≥": "≥",
-        "\\in": "∈",
-        "=": "=",
-      };
-      const rel = relMatch ? (relMap[relMatch[0]] || "=") : "";
-      const relIdx = relMatch ? eq.indexOf(relMatch[0]) : -1;
-      const lhsRaw = relIdx >= 0 ? eq.slice(0, relIdx).trim() : "";
-      const rhsRaw = relIdx >= 0 ? eq.slice(relIdx + relMatch[0].length).trim() : eq;
-
-      const lhsHat = /\\(?:wide)?hat\b|\\(?:wide)?tilde\b|\\bar\b|[\u0302\u0303]/.test(lhsRaw);
-      let lhsMapped = lhsRaw
-        .replace(/\\(?:wide)?hat|\\(?:wide)?tilde|\\bar|\\mathbf|\\mathcal|\\mathbb|\\mathrm|\\text/g, "");
-      for (const [rx, glyphs] of _LATEX_TO_GLYPHS) {
-        lhsMapped = lhsMapped.replace(new RegExp(rx.source, "gi"), glyphs[0]);
-      }
-      const lhsCore = lhsMapped
-        .replace(/\\[a-z]+/gi, "")
-        .replace(/[^a-zA-Z0-9αβγδεϵθλμσςφϕψωπδΔΣΩ]/g, "")
-        .split("")
-        .map(ch => (_PDF_MATH_GLYPH_RE.test(ch) ? ch : ch.toLowerCase()))
-        .join("");
-      const lhsBase = lhsCore ? lhsCore[0] : "";
-
-      const glyphGroups = [];
-      for (const [rx, glyphs] of _LATEX_TO_GLYPHS) {
-        if (rx.test(eq)) glyphGroups.push(glyphs);
-      }
-      const nums = Array.from(new Set(eq.match(/\b\d+\.\d+%?|\b\d{2,}%?/g) || []));
-      return {
-        eq,
-        rel,
-        lhsCore,
-        lhsBase,
-        lhsHat,
-        glyphGroups,
-        nums,
-        hasDiv: /\/|\\frac\b/.test(rhsRaw),
-        hasPlus: /\+/.test(rhsRaw),
-        hasDot: /\\cdot\b|·|⋅/.test(rhsRaw),
-        hasBeta1: /\\beta(?:_\{?1\}?(?:\^\{?[a-z0-9]+\}?)?|\^\{?[a-z0-9]+\}?_\{?1\}?)/i.test(eq),
-        hasBeta2: /\\beta(?:_\{?2\}?(?:\^\{?[a-z0-9]+\}?)?|\^\{?[a-z0-9]+\}?_\{?2\}?)/i.test(eq),
-        hasSquare: /\^\{?2\}?|²/.test(rhsRaw),
-        hasTMinus1: /_\{?t\s*-\s*1\}?/.test(rhsRaw),
-        hasPlusOne: /\+\s*1\b/.test(rhsRaw),
-        hasZeroAssign: /^\s*0\s*$/.test(rhsRaw),
-      };
-    };
-
-    const scoreLatexLineAgainstPdfLine = (sig, pdfLine, pdfRawText) => {
-      const raw = normalizeMathUnicode(pdfRawText || "");
-      const norm = pdfLine.text || normPdfHighlightString(raw);
-      const compactNorm = norm.replace(/(\d)\s*\.\s*(\d)/g, "$1.$2");
-      let score = 0;
-      let anchorHits = 0;
-
-      const pdfRelMatch = raw.match(/[←→=≤≥≈∈]/);
-      const pdfRel = pdfRelMatch ? pdfRelMatch[0] : "";
-      const pdfRelIdx = pdfRelMatch ? raw.indexOf(pdfRel) : -1;
-      const pdfLhs = pdfRelIdx >= 0 ? raw.slice(0, pdfRelIdx) : "";
-      const pdfRhs = pdfRelIdx >= 0 ? raw.slice(pdfRelIdx + 1) : raw;
-
-      // Relation operator matching (strongly penalizes non-equation `Require:` prose lines)
-      if (sig.rel === "←") {
-        if (pdfRel === "←") { score += 2.6; anchorHits += 1; }
-        else if (pdfRel === "=") { score += 0.7; }
-        else { score -= 2.2; }
-      } else if (sig.rel === "=") {
-        if (pdfRel === "=") { score += 2.0; anchorHits += 1; }
-        else if (pdfRel === "←") { score += 1.3; anchorHits += 1; }
-        else { score -= 1.2; }
-      } else if (sig.rel) {
-        if (raw.includes(sig.rel)) { score += 1.8; anchorHits += 1; }
-      }
-
-      // LHS variable + Computer Modern hat (`bm` / `mb` / `m̂`) matching
-      if (sig.lhsBase && pdfLhs) {
-        const lhsCompact = pdfLhs
-          .replace(/[^a-zA-Z0-9αβγδεϵθλμσςφϕψωπδΔΣΩ\u0302\u0303]/g, "")
-          .split("")
-          .map(ch => (_PDF_MATH_GLYPH_RE.test(ch) ? ch : ch.toLowerCase()))
-          .join("");
-        const escapedBase = sig.lhsBase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const pdfHasHat = sig.lhsBase !== "b" &&
-          new RegExp(`(?:b${escapedBase}|${escapedBase}b|${escapedBase}[\u0302\u0303])`).test(lhsCompact);
-        const lhsClean = pdfHasHat
-          ? lhsCompact.replace(new RegExp(`b(?=${escapedBase})|(?<=${escapedBase})b|[\u0302\u0303]`, "g"), "")
-          : lhsCompact;
-
-        if (lhsClean === sig.lhsCore || (sig.lhsCore.length >= 2 && lhsClean.endsWith(sig.lhsCore) && lhsClean.length <= sig.lhsCore.length + 2)) {
-          score += 3.2;
-          anchorHits += 1;
-          if (sig.lhsHat && pdfHasHat) { score += 2.4; anchorHits += 1; }
-          else if (sig.lhsHat && !pdfHasHat) { score -= 0.9; }
-          else if (!sig.lhsHat && pdfHasHat) { score -= 1.4; }
-        } else if (lhsClean.includes(sig.lhsBase) && lhsClean.length <= sig.lhsCore.length + 3) {
-          score += 0.9;
-        } else {
-          score -= 1.2;
-        }
-      }
-
-      // RHS structural discriminators
-      if (sig.hasDiv) {
-        if (pdfRhs.includes("/")) { score += 1.8; anchorHits += 1; }
-      } else if (pdfRhs.includes("/") && sig.rel === "←") {
-        score -= 0.6;
-      }
-      if (sig.hasPlusOne) {
-        if (/\+\s*1\b/.test(pdfRhs)) { score += 2.4; anchorHits += 1; }
-        else if (/^\s*0(?:\s|\(|$)/.test(pdfRhs)) { score -= 2.0; }
-      }
-      if (sig.hasZeroAssign) {
-        if (/^\s*0(?:\s|\(|$)/.test(pdfRhs)) { score += 2.4; anchorHits += 1; }
-        else { score -= 1.4; }
-      }
-      if (sig.hasPlus && pdfRhs.includes("+")) score += 0.8;
-      if (sig.hasDot && /[·⋅]/.test(pdfRhs)) { score += 0.9; anchorHits += 1; }
-
-      const pdfHasB1 = /β\s*[a-z]?\s*1\b/i.test(pdfRhs);
-      const pdfHasB2 = /β\s*[a-z]?\s*2\b/i.test(pdfRhs);
-      if (sig.hasBeta1 && !sig.hasBeta2) {
-        if (pdfHasB1) { score += 2.2; anchorHits += 1; }
-        else if (pdfHasB2) { score -= 1.6; }
-      }
-      if (sig.hasBeta2 && !sig.hasBeta1) {
-        if (pdfHasB2) { score += 2.2; anchorHits += 1; }
-        else if (pdfHasB1) { score -= 1.6; }
-      }
-      if (sig.hasSquare && (/g\s*2\b|²|\^\s*2/.test(pdfRhs))) { score += 1.4; anchorHits += 1; }
-      if (sig.hasTMinus1 && /t\s*[−-]\s*1/.test(pdfRhs)) { score += 1.0; anchorHits += 1; }
-
-      for (const glyphs of sig.glyphGroups) {
-        if (glyphs.some(g => raw.includes(g))) {
-          const isRare = glyphs[0] === "√" || glyphs[0] === "∇" || glyphs[0] === "∑" || glyphs[0] === "∏" || glyphs[0] === "ϵ" || glyphs[0] === "α";
-          score += isRare ? 1.8 : 1.05;
-          anchorHits += 1;
-        }
-      }
-      for (const num of sig.nums) {
-        if (compactNorm.includes(num)) {
-          score += num.includes(".") ? 3.2 : 1.5;
-          anchorHits += 1;
-        }
-      }
-      if (pdfLine.items.some(it => rectOverlapsRegion(it))) score *= 1.18;
-      return { score, anchorHits };
-    };
-
-    const runModeCMathHighlight = () => {
-      if (!isMathQuote) return null;
-      const lines = buildVisualLines({ splitColumns: true });
-      if (!lines.length) return null;
-      const rawLineTexts = lines.map(ln => normalizeMathUnicode(ln.items.map(x => x.text).join(" ")));
-      const lineColOf = (ln) => ln?.items?.[0]?.colBand ?? 0;
-      const sameColLine = (lnA, lnB) => {
-        const cA = lineColOf(lnA);
-        const cB = lineColOf(lnB);
-        if (cA > 0 && cB > 0 && cA !== cB) return false;
-        const xA = lnA?.items?.[0]?.left ?? 0;
-        const xB = lnB?.items?.[0]?.left ?? 0;
-        return Math.abs(xA - xB) <= viewportWidth * 0.38;
-      };
-      const eqLines = extractLatexEquationLines();
-
-      // C1: Multi-line aligned / algorithm block sequence matching (matches ALL K lines 1-to-1 monotonically)
-      if (eqLines.length >= 2) {
-        const sigs = eqLines.map(extractLatexLineSignature);
-        const K = sigs.length;
-        const N = lines.length;
-        if (N >= K) {
-          const scores = Array.from({ length: K }, (_, k) =>
-            Array.from({ length: N }, (_, p) => scoreLatexLineAgainstPdfLine(sigs[k], lines[p], rawLineTexts[p]))
-          );
-          const NEG_INF = -1e9;
-          const dp = Array.from({ length: K }, () => new Float64Array(N).fill(NEG_INF));
-          const prev = Array.from({ length: K }, () => new Int32Array(N).fill(-1));
-          for (let p = 0; p < N; p++) {
-            dp[0][p] = scores[0][p].score;
-          }
-          for (let k = 1; k < K; k++) {
-            for (let p = k; p < N; p++) {
-              let bestPrevScore = NEG_INF;
-              let bestPrevIdx = -1;
-              // Allow consecutive step of 1 or 2 lines (in case one equation wraps onto 2 visual lines)
-              for (let step = 1; step <= 2 && p - step >= k - 1; step++) {
-                const pp = p - step;
-                if (dp[k - 1][pp] <= NEG_INF / 2) continue;
-                const yGap = lines[p].top - lines[pp].top;
-                const xJump = Math.abs(lines[p].items[0].left - lines[pp].items[0].left);
-                if (yGap > paraGapLimit * 2.4 || xJump > viewportWidth * 0.42) continue;
-                const gapPenalty = step === 2 ? -0.45 : 0;
-                const cand = dp[k - 1][pp] + scores[k][p].score + gapPenalty;
-                if (cand > bestPrevScore) {
-                  bestPrevScore = cand;
-                  bestPrevIdx = pp;
-                }
-              }
-              dp[k][p] = bestPrevScore;
-              prev[k][p] = bestPrevIdx;
-            }
-          }
-          let bestEnd = -1;
-          let bestTotal = NEG_INF;
-          for (let p = K - 1; p < N; p++) {
-            if (dp[K - 1][p] > bestTotal) {
-              bestTotal = dp[K - 1][p];
-              bestEnd = p;
-            }
-          }
-          if (bestEnd !== -1 && bestTotal >= K * 2.8) {
-            const chain = new Array(K);
-            let cur = bestEnd;
-            for (let k = K - 1; k >= 0; k--) {
-              chain[k] = cur;
-              cur = prev[k][cur];
-            }
-            const positiveCount = chain.filter((pIdx, k) => pIdx >= 0 && scores[k][pIdx].score >= 2.0).length;
-            if (positiveCount >= Math.ceil(K * 0.6)) {
-              const firstIdx = chain[0];
-              const lastIdx = chain[K - 1];
-              for (let p = firstIdx; p <= lastIdx; p++) {
-                lines[p].items.forEach(addFullItem);
-              }
-              return finalizeHighlights();
-            }
-          }
-        }
-      }
-
-      // C2: Single-equation / formula band matching
-      const eqNumMatch = rawQuote.match(/\(\s*(\d{1,2})\s*\)/);
-      const eqNumTok = eqNumMatch ? `(${eqNumMatch[1]})` : null;
-      const rawNums = Array.from(new Set(rawQuote.match(/\b\d+\.\d+%?|\b\d{2,}%?/g) || []));
-      const singleSig = extractLatexLineSignature(eqLines.length === 1 ? eqLines[0] : rawQuote);
-
-      const mathGlyphGroups = singleSig.glyphGroups;
-      const hasSub1 = singleSig.hasBeta1 || /\b(?:first|1st)\b/i.test(rawQuote.split("$$")[0] || "");
-      const hasSub2 = singleSig.hasBeta2 || /\b(?:second|2nd)\b/i.test(rawQuote.split("$$")[0] || "");
-
-      const latexStop = new Set([
-        "text", "mathrm", "frac", "left", "right", "mathcal", "mathbb", "mathbf", "widehat", "widetilde",
-        "leftarrow", "rightarrow", "cdot", "sqrt", "sum", "prod", "begin", "end", "aligned", "quad", "qquad",
-        "the", "and", "for", "with", "from", "that", "this", "rule", "formula", "equation", "function", "steps",
-      ]);
-      // Only take caption prose BEFORE `$$` (strip ANY trailing parenthetical variable legends `(...)` AFTER `$$`
-      // so legend phrases like "(X là giá trị gốc, μ là giá trị trung bình...)" never hijack the equation match!)
-      const legendMatch = rawQuote.match(/(?:\$\$[\s\S]*?\$\$|\\\[[\s\S]*?\\\])\s*\(([^)]+)\)/);
-      const legendRaw = legendMatch ? legendMatch[1] : "";
-      const legendStop = new Set([
-        "cua", "cho", "cac", "khi", "voi", "mot", "nhu", "nay", "trong", "the", "and", "for", "with", "that", "this", "where", "is", "are", "la",
-      ]);
-      const legendKeywords = Array.from(new Set(
-        (normPdfHighlightString(legendRaw.replace(/\\[a-z]+/gi, " ")).match(/[a-z]{3,}/g) || []).filter(w => !legendStop.has(w))
-      ));
-
-      const proseOnly = rawQuote
-        .replace(/\$\$[\s\S]*?\$\$\s*(?:\([^)]*\))?/g, " ")
-        .replace(/\\\[[\s\S]*?\\\]\s*(?:\([^)]*\))?/g, " ");
-      const proseKeywords = Array.from(new Set(
-        (normPdfHighlightString(proseOnly).match(/[a-z]{3,}/g) || []).filter(w => !latexStop.has(w))
-      ));
-
-      // C2-eqnum: When quote cites a numbered equation like `(5)` alongside `$$...$$`, anchor directly on that exact formula block!
-      if (eqNumTok && hasDisplayMath) {
-        const eqNumEsc = eqNumTok.replace(/[()]/g, "\\$&");
-        const eqNumLineRe = new RegExp(`(?:^|\\s)${eqNumEsc}(?:\\s|$)`);
-        const candidateAnchors = [];
-        for (let i = 0; i < lines.length; i++) {
-          if (!eqNumLineRe.test(lines[i].text) && !eqNumLineRe.test(rawLineTexts[i])) continue;
-          const anchorCol = lineColOf(lines[i]);
-          // Walk strictly inside the SAME column (so interleaved opposite-column lines NEVER break neighbor indexing!)
-          const colLineIndices = [];
-          for (let li = 0; li < lines.length; li++) {
-            if (lineColOf(lines[li]) === anchorCol) colLineIndices.push(li);
-          }
-          const posInCol = colLineIndices.indexOf(i);
-          if (posInCol === -1) continue;
-
-          const eqBlockColPos = [posInCol];
-          const anchorTop = lines[i].top;
-          const eqBandTol = Math.max(24 * pdfScale, paraGapLimit * 1.15);
-          for (let cp = posInCol - 1; cp >= Math.max(0, posInCol - 2); cp--) {
-            const li = colLineIndices[cp];
-            if (anchorTop - lines[li].top > eqBandTol) break;
-            const rTxt = rawLineTexts[li].trim();
-            if (rTxt.length <= 42 && !/[.:]$/.test(rTxt) && /[=+\-−*/()αβγδεϵθλμσςφϕψωπ]|^[A-Za-z0-9\s]+$/.test(rTxt)) {
-              eqBlockColPos.unshift(cp);
-            } else {
-              break;
-            }
-          }
-          for (let cp = posInCol + 1; cp <= Math.min(colLineIndices.length - 1, posInCol + 2); cp++) {
-            const li = colLineIndices[cp];
-            if (lines[li].top - anchorTop > eqBandTol) break;
-            const rTxt = rawLineTexts[li].trim();
-            if (rTxt.length <= 36 && !/^(?:trong\s*do|where|hinh|bang|\d+\.\d+)/i.test(lines[li].text) && !/[.:]$/.test(rTxt)) {
-              eqBlockColPos.push(cp);
-            } else {
-              break;
-            }
-          }
-          const eqBlockIndices = eqBlockColPos.map(cp => colLineIndices[cp]);
-          const blockLines = eqBlockIndices.map(idx => lines[idx]);
-          const blockRaw = eqBlockIndices.map(idx => rawLineTexts[idx]).join(" ");
-          const blockNorm = blockLines.map(l => l.text).join(" ");
-          const sigRes = scoreLatexLineAgainstPdfLine(
-            singleSig,
-            { text: blockNorm, items: blockLines.flatMap(l => l.items) },
-            blockRaw
-          );
-          let cScore = sigRes.score + 6.0;
-          // Check immediately preceding line in the SAME column for caption title (e.g. "Công thức Standard Scaler:")
-          let captionIdx = -1;
-          const firstEqColPos = eqBlockColPos[0];
-          for (let cp = firstEqColPos - 1; cp >= Math.max(0, firstEqColPos - 2); cp--) {
-            const li = colLineIndices[cp];
-            if (lines[eqBlockIndices[0]].top - lines[li].top > paraGapLimit * 1.75) break;
-            const hitCount = proseKeywords.filter(kw => lines[li].text.includes(kw)).length;
-            if (hitCount >= 1) {
-              cScore += hitCount * 2.5;
-              if (lines[li].text.length <= 68) captionIdx = li;
-              break;
-            }
-          }
-          candidateAnchors.push({ eqBlockIndices, eqBlockColPos, colLineIndices, captionIdx, anchorCol, score: cScore });
-        }
-
-        candidateAnchors.sort((a, b) => b.score - a.score);
-        const bestEq = candidateAnchors[0];
-        if (bestEq && bestEq.score >= 5.0) {
-          const pickedIndices = new Set(bestEq.eqBlockIndices);
-          if (bestEq.captionIdx >= 0) pickedIndices.add(bestEq.captionIdx);
-
-          // If quote includes a variable legend after `$$...$$`, walk strictly down the SAME column
-          // through "Trong đó:" + ALL consecutive matching legend bullets (stopping strictly at section headers like "2.8.")
-          if (legendKeywords.length >= 2) {
-            const { colLineIndices, eqBlockColPos } = bestEq;
-            const lastEqColPos = eqBlockColPos[eqBlockColPos.length - 1];
-            let prevTop = lines[colLineIndices[lastEqColPos]].top;
-            let legendStarted = false;
-            const pendingIntro = [];
-            for (let cp = lastEqColPos + 1; cp < Math.min(colLineIndices.length, lastEqColPos + 10); cp++) {
-              const li = colLineIndices[cp];
-              const gap = lines[li].top - prevTop;
-              if (gap > paraGapLimit * 1.65) break;
-              const lNorm = lines[li].text.trim();
-              const lRaw = rawLineTexts[li].trim();
-              if (/^\d+\.\d+\.?\s+/.test(lNorm) || /^(?:hinh|bang|table|figure)\s+\d+/i.test(lNorm)) break;
-              if (/^(?:trong\s+do|where|voi)\s*:?$/i.test(lNorm) || /^[●•\-–—*]$/.test(lRaw)) {
-                pendingIntro.push(li);
-                prevTop = lines[li].top;
-                continue;
-              }
-              const kwHits = legendKeywords.filter(kw => lNorm.includes(kw)).length;
-              const glyphHit = mathGlyphGroups.some(gs => gs.some(g => lRaw.includes(g)));
-              const isBulletLegend = /^[●•\-–—*]/.test(lRaw) && (kwHits >= 1 || glyphHit || /\bla\b|\bis\b|:/.test(lNorm));
-              if (isBulletLegend || kwHits >= 2 || (legendStarted && kwHits >= 1 && lRaw.length <= 78)) {
-                pendingIntro.forEach(idx => pickedIndices.add(idx));
-                pendingIntro.length = 0;
-                pickedIndices.add(li);
-                legendStarted = true;
-                prevTop = lines[li].top;
-              } else {
-                break;
-              }
-            }
-          }
-
-          const sortedPicked = Array.from(pickedIndices).sort((a, b) => a - b);
-          for (const idx of sortedPicked) {
-            lines[idx].items.forEach(addFullItem);
-          }
-          return finalizeHighlights();
-        }
-      }
-
-      const scoreWindow = (winLines, winRawTexts) => {
-        const joinedNorm = winLines.map(l => l.text).join(" ");
-        const compactNorm = joinedNorm.replace(/(\d)\s*\.\s*(\d)/g, "$1.$2");
-        const joinedRaw = winRawTexts.join(" ");
-        let score = 0;
-        let anchorHits = 0;
-
-        const sigRes = scoreLatexLineAgainstPdfLine(
-          singleSig,
-          { text: joinedNorm, items: winLines.flatMap(l => l.items) },
-          joinedRaw
-        );
-        score += sigRes.score;
-        anchorHits += sigRes.anchorHits;
-
-        if (eqNumTok && joinedNorm.includes(eqNumTok)) {
-          score += 4.5;
-          anchorHits += 2;
-        }
-        for (const num of rawNums) {
-          if (!singleSig.nums.includes(num) && compactNorm.includes(num)) {
-            score += num.includes(".") ? 3.0 : 1.3;
-            anchorHits += 1;
-          }
-        }
-        for (const kw of proseKeywords) {
-          const stem = kw.length >= 6 ? kw.slice(0, kw.length - 1) : kw;
-          if (joinedNorm.includes(kw) || (stem.length >= 5 && joinedNorm.includes(stem))) {
-            score += 1.4;
-            anchorHits += 1;
-          }
-        }
-        if (hasSub1 && !hasSub2 && /β\s*[a-z]?\s*1\b|first|1st/i.test(joinedRaw)) score += 0.8;
-        if (hasSub2 && !hasSub1 && /β\s*[a-z]?\s*2\b|second|2nd/i.test(joinedRaw)) score += 0.8;
-        return { score, anchorHits };
-      };
-
-      const maxWin = singleSig.hasDiv ? 3 : 2;
-      let bestSingle = null;
-      let bestSingleScore = 0;
-      let bestSingleHits = 0;
-      let bestMulti = null;
-      let bestMultiScore = 0;
-      let bestMultiHits = 0;
-
-      for (let i = 0; i < lines.length; i++) {
-        const r1 = scoreWindow([lines[i]], [rawLineTexts[i]]);
-        if (r1.anchorHits >= 2 && r1.score > bestSingleScore) {
-          bestSingleScore = r1.score;
-          bestSingleHits = r1.anchorHits;
-          bestSingle = [lines[i]];
-        }
-        for (let winLen = 2; winLen <= maxWin && i + winLen <= lines.length; winLen++) {
-          const sliceLines = lines.slice(i, i + winLen);
-          let hasParaGap = false;
-          for (let g = 1; g < sliceLines.length; g++) {
-            if (!sameColLine(sliceLines[g], sliceLines[g - 1]) || sliceLines[g].top - sliceLines[g - 1].top > paraGapLimit) {
-              hasParaGap = true;
-              break;
-            }
-          }
-          if (hasParaGap) break;
-          const rM = scoreWindow(sliceLines, rawLineTexts.slice(i, i + winLen));
-          if (rM.anchorHits >= 2 && rM.score > bestMultiScore) {
-            bestMultiScore = rM.score;
-            bestMultiHits = rM.anchorHits;
-            bestMulti = sliceLines;
-          }
-        }
-      }
-
-      let chosenBand = null;
-      if (bestSingle && bestSingleScore >= 3.0) {
-        if (bestMulti && bestMultiScore > bestSingleScore * 1.30 && bestMultiHits > bestSingleHits) {
-          chosenBand = bestMulti;
-        } else {
-          chosenBand = bestSingle;
-        }
-      } else if (bestMulti && bestMultiScore >= 3.2) {
-        chosenBand = bestMulti;
-      }
-
-      if (chosenBand) {
-        const bandItems = chosenBand.flatMap(ln => ln.items);
-        const isSentenceEndItem = (idx) => {
-          const txt = (bandItems[idx]?.text || "").trim();
-          const nextTxt = (bandItems[idx + 1]?.text || "").trim();
-          if (!txt || !/[.!?]$/.test(txt)) return false;
-          if (/\d\.$/.test(txt) && /^\d/.test(nextTxt)) return false;
-          if (txt === "." && idx > 0 && /^\d+$/.test((bandItems[idx - 1]?.text || "").trim()) && /^\d/.test(nextTxt)) return false;
-          if (/(?:e\.g|i\.e|al|vs|eq|fig|sec|ref|dr|no)\.$/i.test(txt)) return false;
-          return !nextTxt || /^[A-ZÀ-Ỹ]/.test(nextTxt);
-        };
-        const isAnchorItem = (idx) => {
-          const it = bandItems[idx];
-          if (!it) return false;
-          const winCompact = bandItems
-            .slice(Math.max(0, idx - 1), Math.min(bandItems.length, idx + 2))
-            .map(x => x.norm)
-            .join(" ")
-            .replace(/(\d)\s*\.\s*(\d)/g, "$1.$2");
-          if (eqNumTok && it.norm.includes(eqNumTok)) return true;
-          for (const num of rawNums) {
-            if (it.norm.includes(num) || (num.includes(".") && winCompact.includes(num) && /[\d.]/.test(it.text))) return true;
-          }
-          for (const glyphs of mathGlyphGroups) {
-            if (glyphs.some(g => it.text.includes(g))) return true;
-          }
-          for (const kw of proseKeywords) {
-            const stem = kw.length >= 6 ? kw.slice(0, kw.length - 1) : kw;
-            if (it.norm.includes(kw) || (stem.length >= 5 && it.norm.includes(stem))) return true;
-          }
-          return false;
-        };
-
-        let firstAnchor = -1;
-        let lastAnchor = -1;
-        for (let k = 0; k < bandItems.length; k++) {
-          if (isAnchorItem(k)) {
-            if (firstAnchor === -1) firstAnchor = k;
-            lastAnchor = k;
-          }
-        }
-        let trimStart = 0;
-        let trimStartChar = 0;
-        let trimEnd = bandItems.length - 1;
-        let trimEndChar = bandItems[trimEnd]?.str?.length || 0;
-        if (firstAnchor !== -1 && lastAnchor !== -1) {
-          // Walk backward from firstAnchor (including inside firstAnchor itself!) for sentence boundary `. A...`
-          for (let k = firstAnchor; k >= 0; k--) {
-            const rawStr = bandItems[k]?.str || "";
-            if (k < firstAnchor && isSentenceEndItem(k)) {
-              trimStart = k + 1;
-              trimStartChar = 0;
-              break;
-            }
-            // Mid-item sentence boundary, e.g. `. Good default settings...` or `gt. Good default...`
-            const midBoundaryMatches = Array.from(rawStr.matchAll(/[.!?]\s+(?=[A-ZÀ-Ỹ])/g)).filter((m) => {
-              const before = rawStr.slice(Math.max(0, m.index - 5), m.index + 1);
-              return !/(?:e\.g|i\.e|al|vs|eq|fig|sec|ref|dr|no)\.$/i.test(before);
-            });
-            if (midBoundaryMatches.length) {
-              // On firstAnchor, only trim boundaries BEFORE the first anchor glyph/number inside that item
-              const lastBoundary = midBoundaryMatches[midBoundaryMatches.length - 1];
-              const nextCharPos = lastBoundary.index + lastBoundary[0].length;
-              if (k < firstAnchor || nextCharPos < rawStr.length) {
-                trimStart = k;
-                trimStartChar = nextCharPos;
-                break;
-              }
-            }
-          }
-          // Walk forward from lastAnchor for sentence boundary `. A...` or end-of-item `.`
-          for (let k = lastAnchor; k < bandItems.length; k++) {
-            const rawStr = bandItems[k]?.str || "";
-            const midEndMatches = Array.from(rawStr.matchAll(/[.!?](?=\s+[A-ZÀ-Ỹ])/g)).filter((m) => {
-              const before = rawStr.slice(Math.max(0, m.index - 5), m.index + 1);
-              return !/(?:e\.g|i\.e|al|vs|eq|fig|sec|ref|dr|no)\.$/i.test(before);
-            });
-            const midEndMatch = midEndMatches.length ? midEndMatches[0] : null;
-            if (midEndMatch) {
-              const periodEnd = midEndMatch.index + 1;
-              // Ensure we don't chop before an anchor token on lastAnchor itself
-              if (k > lastAnchor || periodEnd >= Math.min(rawStr.length, 3)) {
-                trimEnd = k;
-                trimEndChar = periodEnd;
-                break;
-              }
-            }
-            if (isSentenceEndItem(k)) {
-              trimEnd = k;
-              trimEndChar = rawStr.length;
-              break;
-            }
-          }
-        }
-        for (let k = trimStart; k <= trimEnd; k++) {
-          const it = bandItems[k];
-          if (!it) continue;
-          const cs = k === trimStart ? trimStartChar : 0;
-          const ce = k === trimEnd ? trimEndChar : it.str.length;
-          if (ce > cs) addItemRange(it.idx, cs, ce);
-        }
-        return finalizeHighlights();
-      }
-      return null;
-    };
-
-    // ==================== MODE A1 & A2: Token-Sequence Alignment + Bi-Directional Boundary Expansion ====================
-    const quoteWithoutMath = rawQuote.replace(/\$\$[\s\S]*?\$\$/g, " ").replace(/\\\[[\s\S]*?\\\]/g, " ").replace(/\|/g, " ");
-    const normQuoteFull = normPdfHighlightString(quoteWithoutMath).replace(/^[:;,\s]+|[:;,\s]+$/g, "").trim();
-    const quoteTokens = tokenizeHighlightQuote(quoteWithoutMath);
-
-    // For Display-Math / Vision-Equation quotes (`$$...$$` / `\[...\]`), run MODE C FIRST so synthetic captions
-    // or trailing variable legends `(t: timestep, ..., exponential decay rates)` NEVER hijack onto `Require:` lines!
-    if (hasDisplayMath) {
-      const mathResult = runModeCMathHighlight();
-      if (mathResult && mathResult.matchedCount > 0) return mathResult;
-      itemIntervals.clear();
-    }
-
-    const findExactTokenOccurrences = (needle) => {
+    // Stage 2 helper: Space-insensitive exact match within hard \0 barriers (fixes Vietnamese/PDF.js kerning splits like "đ ộng" vs "động")
+    const runSpaceInsensitiveExact = (itemsList, text, posList, qStr) => {
       const hits = [];
-      if (!needle.length || needle.length > pageTokens.length) return hits;
-      const first = needle[0];
-      for (let i = 0; i <= pageTokens.length - needle.length; i++) {
-        if (pageTokens[i].norm !== first) continue;
-        let ok = true;
-        for (let j = 1; j < needle.length; j++) {
-          if (pageTokens[i + j].norm !== needle[j]) { ok = false; break; }
-        }
-        if (ok) hits.push(i);
+      let sawOutside = false;
+      const compactQ = qStr.replace(/\s+/gu, "");
+      if (compactQ.length < 28 || compactQ.includes("\0")) return { hits, sawOutside, ambiguous: false };
+      const compactChars = [];
+      const origIdxMap = [];
+      for (let j = 0; j < text.length; j++) {
+        const ch = text[j];
+        if (ch === " ") continue;
+        compactChars.push(ch);
+        origIdxMap.push(j);
       }
-      return hits;
+      const compactText = compactChars.join("");
+      for (let cs = compactText.indexOf(compactQ); cs >= 0; cs = compactText.indexOf(compactQ, cs + 1)) {
+        const ce = cs + compactQ.length;
+        const origStart = origIdxMap[cs];
+        const origEnd = origIdxMap[ce - 1] + 1;
+        if (!isCleanBoundary(text, origStart, origEnd, qStr)) continue;
+        const collected = collectIntervalsForSpan(itemsList, posList, text, origStart, origEnd);
+        if (!collected) continue;
+        if (regions.length && !collected.rects.every(insideRegion)) {
+          sawOutside = true;
+          continue;
+        }
+        hits.push({ ...collected, itemsList });
+        if (hits.length > 1) return { hits, sawOutside, ambiguous: true };
+      }
+      return { hits, sawOutside, ambiguous: false };
     };
 
-    const _BOUNDARY_STOP_WORDS = new Set([
-      "a", "an", "the", "of", "to", "in", "on", "at", "by", "for", "with", "as", "is", "are", "was", "were", "be",
-      "and", "or", "it", "its", "this", "that", "from", "we", "our", "cua", "va", "la", "cac", "cho", "voi", "trong",
-    ]);
-    const isSameParagraphJump = (tokIdxA, tokIdxB) => {
-      const segA = pageTokens[tokIdxA]?.segments?.[0];
-      const segB = pageTokens[tokIdxB]?.segments?.[0];
-      if (!segA || !segB) return true;
-      const itA = items[segA.itemIdx];
-      const itB = items[segB.itemIdx];
-      if (!itA || !itB) return true;
-      // Never bridge unrelated left vs right columns in 2-column papers!
-      if ((itA.colBand ?? 0) > 0 && (itB.colBand ?? 0) > 0 && itA.colBand !== itB.colBand) {
-        return false;
+    // Stage 3 helper: Strict verified multi-anchor match for long quotes (>= 56 chars, >= 9 words)
+    // with 1-2 dropped/truncated words, running header prefix, or trailing inline formula.
+    // Enforces ZERO contradicting numbers/signs/units/negations and strict single-cluster uniqueness.
+    const extractNumericSignatures = (s) => (s.match(/[+−-]?\d+(?:[.,]\d+)*%?/gu) || []);
+    const extractNegations = (s) => (s.toLowerCase().match(/(?:^|[^\p{L}\d])(?:not|never|no|none|neither|without|không|chưa)(?=[^\p{L}\d]|$)/gu) || []).map(w => w.replace(/^[^\p{L}\d]+/u, ""));
+
+    const runVerifiedAnchorCluster = (itemsList, text, posList, qStr) => {
+      const qWords = qStr.split(/\s+/).filter(Boolean);
+      if (qStr.length < 56 || qWords.length < 9) return { hit: null, sawOutside: false, ambiguous: false };
+      const pageH = viewport?.height || 800;
+      const isLongMultiPara = qWords.length >= 55;
+      const maxWinH = pageH * (table ? 0.68 : (isLongMultiPara ? 0.74 : 0.36));
+      const maxAnchorGap = isLongMultiPara ? 480 : 260;
+      const anchorMatches = [];
+      const seenSpanKeys = new Set();
+
+      // Slide longest verbatim non-overlapping anchors (>= 5 words & >= 26 chars, or >= 3 numeric table tokens)
+      let wi = 0;
+      while (wi < qWords.length) {
+        let bestMatch = null;
+        const maxLen = Math.min(qWords.length - wi, 14);
+        for (let len = maxLen; len >= 4; len--) {
+          const sliceWords = qWords.slice(wi, wi + len);
+          const phrase = sliceWords.join(" ");
+          const numCount = (phrase.match(/\d+[.,]\d+/gu) || []).length;
+          const okLen = (len >= 5 && phrase.length >= 26) || (table && numCount >= 3 && phrase.length >= 16);
+          if (!okLen) continue;
+          const posHits = [];
+          for (let start = text.indexOf(phrase); start >= 0; start = text.indexOf(phrase, start + 1)) {
+            const end = start + phrase.length;
+            if (!isCleanBoundary(text, start, end, phrase)) continue;
+            posHits.push({ start, end, phrase, wordStart: wi, wordEnd: wi + len, wordCount: len });
+            if (posHits.length > 4) break;
+          }
+          if (posHits.length >= 1 && posHits.length <= 3) {
+            bestMatch = posHits;
+            break;
+          }
+        }
+        if (bestMatch) {
+          for (const h of bestMatch) {
+            const sk = `${h.start}:${h.end}`;
+            if (!seenSpanKeys.has(sk)) {
+              seenSpanKeys.add(sk);
+              anchorMatches.push(h);
+            }
+          }
+          wi = bestMatch[0].wordEnd;
+        } else {
+          wi += 1;
+        }
       }
-      return Math.abs(itA.baseline - itB.baseline) <= paraGapLimit * 1.65;
+
+      if (!anchorMatches.length) return { hit: null, sawOutside: false, ambiguous: false };
+      anchorMatches.sort((a, b) => a.start - b.start);
+
+      // Build spatially compact clusters (no \0 hard barrier between consecutive anchors in same cluster unless table/multi-para math)
+      const clusters = [];
+      for (const m of anchorMatches) {
+        let placed = false;
+        for (const cl of clusters) {
+          const prev = cl.anchors[cl.anchors.length - 1];
+          const gapText = text.slice(prev.end, m.start);
+          if (!table && !isLongMultiPara && gapText.includes("\0")) continue;
+          if (m.start >= prev.start && m.start - prev.end <= maxAnchorGap && m.wordStart >= prev.wordStart) {
+            cl.anchors.push(m);
+            placed = true;
+            break;
+          }
+        }
+        if (!placed) clusters.push({ anchors: [m] });
+      }
+
+      let sawOutside = false;
+      const validClusters = [];
+      for (const cl of clusters) {
+        let anchorsToUse = cl.anchors;
+        if (regions.length) {
+          const inReg = [];
+          for (const a of cl.anchors) {
+            const col = collectIntervalsForSpan(itemsList, posList, text, a.start, a.end);
+            if (col && col.rects.every(insideRegion)) inReg.push(a);
+            else sawOutside = true;
+          }
+          if (!inReg.length) continue;
+          // For standard-length quotes, ALL anchors must sit inside regions; for multi-paragraph chunks whose
+          // region only bounds the opening paragraph, keep only the verified anchors strictly inside regions.
+          if (!isLongMultiPara && inReg.length !== cl.anchors.length) continue;
+          anchorsToUse = inReg;
+        }
+
+        const coveredWordIdx = new Set();
+        const mergedIntervals = new Map();
+        let minStart = Infinity;
+        let maxEnd = -Infinity;
+        let totalChars = 0;
+        let minWordStart = Infinity;
+        let maxWordEnd = -Infinity;
+        for (const a of anchorsToUse) {
+          if (a.start < minStart) minStart = a.start;
+          if (a.end > maxEnd) maxEnd = a.end;
+          if (a.wordStart < minWordStart) minWordStart = a.wordStart;
+          if (a.wordEnd > maxWordEnd) maxWordEnd = a.wordEnd;
+          totalChars += a.phrase.length;
+          for (let k = a.wordStart; k < a.wordEnd; k++) coveredWordIdx.add(k);
+          for (let j = a.start; j < a.end; j++) {
+            if (!posList[j] || text[j] === " " || text[j] === "\u0001" || text[j] === "\0") continue;
+            const [i, lo, hi] = posList[j];
+            const prev = mergedIntervals.get(i);
+            if (prev) {
+              prev.start = Math.min(prev.start, lo);
+              prev.end = Math.max(prev.end, hi);
+            } else {
+              mergedIntervals.set(i, { start: lo, end: hi });
+            }
+          }
+        }
+        const coverage = coveredWordIdx.size / qWords.length;
+        const matchedSpanNums = extractNumericSignatures(text.slice(minStart, maxEnd));
+        const okCoverage = (coverage >= 0.50 && coveredWordIdx.size >= 7 && totalChars >= 42) ||
+          (table && matchedSpanNums.length >= 5 && coverage >= 0.35) ||
+          (isLongMultiPara && coveredWordIdx.size >= 18 && totalChars >= 110);
+        if (!okCoverage || !mergedIntervals.size) continue;
+
+        // Zero-contradiction numeric/unit & negation polarity audit against matched query range
+        const matchedQueryBody = qWords.slice(minWordStart, maxWordEnd).join(" ");
+        const qNums = extractNumericSignatures(matchedQueryBody);
+        const pageSpanText = text.slice(minStart, maxEnd);
+        const pNums = new Set(extractNumericSignatures(pageSpanText));
+        if (qNums.some(n => !pNums.has(n))) continue;
+        const qNegs = extractNegations(matchedQueryBody);
+        const pNegs = extractNegations(pageSpanText);
+        if (qNegs.length !== pNegs.length && (qNegs.length === 0 || pNegs.length === 0)) continue;
+
+        const rects = Array.from(mergedIntervals, ([i, range]) => computeSubItemPdfRect(itemsList[i], range.start, range.end));
+        const top = Math.min(...rects.map(r => r.top));
+        const bottom = Math.max(...rects.map(r => r.bottom));
+        if ((bottom - top) > maxWinH) continue;
+        if (regions.length && !rects.every(insideRegion)) {
+          sawOutside = true;
+          continue;
+        }
+        validClusters.push({ intervals: mergedIntervals, rects, itemsList, coverage, wordCount: coveredWordIdx.size });
+      }
+
+      if (validClusters.length > 1) return { hit: null, sawOutside, ambiguous: true };
+      if (validClusters.length === 1) return { hit: validClusters[0], sawOutside, ambiguous: false };
+      return { hit: null, sawOutside, ambiguous: false };
     };
 
-    const tokenColBand = (tokIdx) => {
-      const seg = pageTokens[tokIdx]?.segments?.[0];
-      return seg && items[seg.itemIdx] ? (items[seg.itemIdx].colBand ?? 0) : 0;
+    const items = sortAndTagColumnsForPdfItems(rawItems, viewport?.width || 800, scale);
+    const tokPrimary = tokenizePdfItems(items, { table, preserveHyphen: query.includes("-") });
+    const strictText = tokPrimary.pageText.replace(/\u0001/gu, "\0");
+    const sameColText = tokPrimary.pageText.replace(/\u0001/gu, " ");
+    const bulletStripped = query.replace(/^[•●▪◦‣∙\uF0B7\-–—*]\s+/u, "").trim();
+
+    let outside = false;
+    let matched = null;
+
+    const tryPass = (res) => {
+      if (res.sawOutside) outside = true;
+      if (res.ambiguous) return "ambiguous";
+      if (res.hits && res.hits.length === 1) {
+        matched = res.hits[0];
+        return "hit";
+      }
+      if (res.hit) {
+        matched = res.hit;
+        return "hit";
+      }
+      return "miss";
     };
 
-    const expandBoundaries = (qStartIdx, qEndIdx, pStartIdx, pEndIdx, qList) => {
-      let qL = qStartIdx;
-      let pL = pStartIdx;
-      while (qL > 0 && pL > 0) {
-        let matched = false;
-        for (let dp = 1; dp <= 3 && pL - dp >= 0 && !matched; dp++) {
-          if (!isSameParagraphJump(pL - dp, pL)) break;
-          for (let dq = 1; dq <= 2 && qL - dq >= 0; dq++) {
-            const pNorm = pageTokens[pL - dp].norm;
-            const qNorm = qList[qL - dq];
-            if (dp > 1 && (_BOUNDARY_STOP_WORDS.has(pNorm) || (pNorm.length < 3 && !/^\d/.test(pNorm)))) {
-              continue;
-            }
-            if (tokensRoughlyEqual(pNorm, qNorm)) {
-              pL -= dp;
-              qL -= dq;
-              matched = true;
-              break;
-            }
-          }
-        }
-        if (!matched) break;
-      }
+    // Stage 1a: Strict exact match (zero barrier crossing)
+    let state1 = tryPass(runExactInOrder(items, strictText, tokPrimary.positions, query));
+    if (state1 === "ambiguous") return miss("ambiguous");
 
-      let qR = qEndIdx;
-      let pR = pEndIdx;
-      while (qR < qList.length - 1 && pR < pageTokens.length - 1) {
-        let matched = false;
-        for (let dp = 1; dp <= 3 && pR + dp < pageTokens.length && !matched; dp++) {
-          if (!isSameParagraphJump(pR, pR + dp)) break;
-          for (let dq = 1; dq <= 2 && qR + dq < qList.length; dq++) {
-            const pNorm = pageTokens[pR + dp].norm;
-            const qNorm = qList[qR + dq];
-            if (dp > 1 && (_BOUNDARY_STOP_WORDS.has(pNorm) || (pNorm.length < 3 && !/^\d/.test(pNorm)))) {
-              continue;
-            }
-            if (tokensRoughlyEqual(pNorm, qNorm)) {
-              pR += dp;
-              qR += dq;
-              matched = true;
-              break;
-            }
-          }
-        }
-        if (!matched) break;
+    // Stage 1b: Bullet-stripped exact match (PDFs often render bullets as vector circles or Wingdings glyphs)
+    if (!matched && bulletStripped && bulletStripped !== query && bulletStripped.length >= 16) {
+      state1 = tryPass(runExactInOrder(items, strictText, tokPrimary.positions, bulletStripped));
+      if (state1 === "ambiguous") return miss("ambiguous");
+    }
+
+    // Stage 1c: Same-column vertical paragraph/header break relaxation (ONLY for quotes >= 36 chars; horizontal \0 remains HARD)
+    if (!matched && query.length >= 36 && tokPrimary.pageText.includes("\u0001")) {
+      state1 = tryPass(runExactInOrder(items, sameColText, tokPrimary.positions, query));
+      if (state1 === "ambiguous") return miss("ambiguous");
+      if (!matched && bulletStripped && bulletStripped !== query && bulletStripped.length >= 36) {
+        state1 = tryPass(runExactInOrder(items, sameColText, tokPrimary.positions, bulletStripped));
+        if (state1 === "ambiguous") return miss("ambiguous");
       }
-      return { pStart: pL, pEnd: pR };
+    }
+
+    // Stage 1d: Horizontal row-order table pass for numeric table queries on mixed-layout pages
+    let rowItems = null;
+    let tokRow = null;
+    if (!matched && table) {
+      rowItems = sortAndTagColumnsForPdfItems(rawItems, viewport?.width || 800, scale, { forceSingleColumn: true });
+      tokRow = tokenizePdfItems(rowItems, { table: true, preserveHyphen: query.includes("-") });
+      const rowText = tokRow.pageText.replace(/\u0001/gu, " ");
+      state1 = tryPass(runExactInOrder(rowItems, rowText, tokRow.positions, query));
+      if (state1 === "ambiguous") return miss("ambiguous");
+    }
+
+    // Stage 2: Space-insensitive exact match within \0 segments (fixes PDF.js kerning splits like "đ ộng" vs "động")
+    if (!matched && query.length >= 32) {
+      const qForCompact = bulletStripped && bulletStripped.length >= 32 ? bulletStripped : query;
+      const textForCompact = qForCompact.length >= 36 ? sameColText : strictText;
+      state1 = tryPass(runSpaceInsensitiveExact(items, textForCompact, tokPrimary.positions, qForCompact));
+      if (state1 === "ambiguous") return miss("ambiguous");
+      if (!matched && table && rowItems && tokRow) {
+        state1 = tryPass(runSpaceInsensitiveExact(rowItems, tokRow.pageText.replace(/\u0001/gu, " "), tokRow.positions, qForCompact));
+        if (state1 === "ambiguous") return miss("ambiguous");
+      }
+    }
+
+    // Stage 3: Strict verified multi-anchor match for long quotes with dropped words / truncated tail / running header
+    if (!matched) {
+      const qForAnchor = bulletStripped || query;
+      state1 = tryPass(runVerifiedAnchorCluster(items, sameColText, tokPrimary.positions, qForAnchor));
+      if (state1 === "ambiguous") return miss("ambiguous");
+      if (!matched && table && rowItems && tokRow) {
+        state1 = tryPass(runVerifiedAnchorCluster(rowItems, tokRow.pageText.replace(/\u0001/gu, " "), tokRow.positions, qForAnchor));
+        if (state1 === "ambiguous") return miss("ambiguous");
+      }
+    }
+
+    if (!matched) {
+      // A readable but contradictory passage must never be hidden by a fallback
+      // to its box, even when the backend tagged that box as OCR or a table.
+      const readable = items.some(it => regions.some(r =>
+        it.right > r.left && it.left < r.left + r.width &&
+        it.bottom > r.top && it.top < r.top + r.height));
+      if (outside || readable) return miss("outside_region");
+      return miss();
+    }
+
+    const { intervals, rects, itemsList } = matched;
+    const spans = Array.from(intervals.keys(), i => itemsList[i].span).filter(Boolean);
+    const ribbons = mergeLineHighlightRects(rects, viewport, scale,
+      { maxHorizontalGap: table ? 48 * scale : null });
+    const result = {
+      matchedCount: ribbons.length, firstMatchedSpan: spans[0] || null,
+      firstHighlightEl: null, ribbons, location: "exact",
     };
-
-    if (quoteTokens.length >= 2 && pageTokens.length > 0) {
-      // A1-full: Exact contiguous match of the entire quote token sequence
-      const fullHits = findExactTokenOccurrences(quoteTokens);
-      if (fullHits.length > 0) {
-        const valid = fullHits.filter(h => !regionRects.length || tokenSpanOverlapsRegion(h, h + quoteTokens.length - 1));
-        if (valid.length !== 1) return noMatch;
-        const chosenStart = valid[0];
-        addTokenSpan(chosenStart, chosenStart + quoteTokens.length - 1);
-        if (isMathQuote) {
-          const lines = buildVisualLines({ splitColumns: true });
-          const matchedLine = lines.find(ln => ln.items.some(it => itemIntervals.has(it.idx)));
-          if (matchedLine) matchedLine.items.forEach(addFullItem);
-        }
-        return finalizeHighlights();
+    if (options.measureOnly) return result;
+    if (highlightLayer && viewport) {
+      for (const rect of ribbons) {
+        const el = document.createElement("div");
+        el.className = "pdf-text-highlight-ribbon";
+        for (const key of ["left", "top", "width", "height"]) el.style[key] = rect[key] + "px";
+        highlightLayer.appendChild(el);
+        if (!result.firstHighlightEl) result.firstHighlightEl = el;
       }
-
-      // A1-clauses: Multi-sentence / ellipsis-separated exact clause matching.
-      // Only split on true sentence boundaries or ellipses (NEVER arbitrary newlines inside cell-per-line tables!),
-      // and ONLY accept early return when ALL substantial clauses match (never drop a middle/final sentence!).
-      const clauses = quoteWithoutMath
-        .split(/(?<=[.!?])\s+|\[\.{2,3}\]|\[\u2026\]|\.{3,}|…/)
-        .map(s => tokenizeHighlightQuote(s))
-        .filter(toks => toks.length >= 3);
-      if (clauses.length >= 2) {
-        let clauseTokCovered = 0;
-        let missedSubstantialClause = false;
-        for (const clToks of clauses) {
-          const cHits = findExactTokenOccurrences(clToks);
-          if (cHits.length > 0) {
-            const best = cHits.find(h => tokenSpanOverlapsRegion(h, h + clToks.length - 1)) ?? cHits[0];
-            addTokenSpan(best, best + clToks.length - 1);
-            clauseTokCovered += clToks.length;
-          } else if (clToks.length >= 4) {
-            missedSubstantialClause = true;
-          }
-        }
-        if (!missedSubstantialClause && clauseTokCovered >= Math.max(4, Math.floor(quoteTokens.length * 0.85))) {
-          return finalizeHighlights();
-        }
-        itemIntervals.clear();
-      }
-
-      // A2: All-occurrence shingle clustering (step=1, zero skipped words) + Bi-Directional Boundary Expansion
-      const kShingle = quoteTokens.length >= 4 ? 3 : 2;
-      if (quoteTokens.length >= kShingle && pageTokens.length >= kShingle) {
-        const pageIndex = new Map();
-        for (let p = 0; p <= pageTokens.length - kShingle; p++) {
-          const key = pageTokens.slice(p, p + kShingle).map(t => t.norm).join(" ");
-          const arr = pageIndex.get(key);
-          if (arr) arr.push(p);
-          else pageIndex.set(key, [p]);
-        }
-
-        const anchors = [];
-        for (let q = 0; q <= quoteTokens.length - kShingle; q++) {
-          const key = quoteTokens.slice(q, q + kShingle).join(" ");
-          const positions = pageIndex.get(key);
-          if (!positions) continue;
-          // Ignore ultra-generic 2-word phrases occurring everywhere on the page
-          if (kShingle === 2 && positions.length > 6) continue;
-          for (const p of positions) {
-            anchors.push({ qStart: q, qEnd: q + kShingle - 1, pStart: p, pEnd: p + kShingle - 1 });
-          }
-        }
-
-        if (anchors.length > 0) {
-          anchors.sort((a, b) => (a.pStart - b.pStart) || (a.qStart - b.qStart));
-          const maxPageSpan = Math.max(Math.ceil(quoteTokens.length * 1.38) + 4, 18);
-          let bestCluster = null;
-          let bestScore = -1;
-
-          for (let i = 0; i < anchors.length; i++) {
-            const seed = anchors[i];
-            const seedCol = tokenColBand(seed.pStart);
-            const coveredQ = new Set();
-            let qMin = seed.qStart;
-            let qMax = seed.qEnd;
-            let pMin = seed.pStart;
-            let pMax = seed.pEnd;
-            let prevQ = seed.qStart;
-            let prevP = seed.pEnd;
-            for (let t = seed.qStart; t <= seed.qEnd; t++) coveredQ.add(t);
-
-            for (let j = i + 1; j < anchors.length; j++) {
-              const cand = anchors[j];
-              if (cand.pEnd - seed.pStart > maxPageSpan) break;
-              const candCol = tokenColBand(cand.pStart);
-              // Keep cluster inside one column unless naturally wrapping bottom of col 1 -> top of col 2
-              if (seedCol > 0 && candCol > 0 && candCol !== seedCol && !(seedCol === 1 && candCol === 2 && cand.pStart - prevP <= 6)) {
-                continue;
-              }
-              // Require monotonic quote progression and prevent stretching across unrelated sentences!
-              const pGap = cand.pStart - prevP;
-              const qGap = Math.max(0, cand.qStart - prevQ);
-              if (cand.qStart >= qMin - 2 && pGap <= Math.max(10, qGap * 2 + 5)) {
-                for (let t = cand.qStart; t <= cand.qEnd; t++) coveredQ.add(t);
-                if (cand.qStart < qMin) qMin = cand.qStart;
-                if (cand.qEnd > qMax) qMax = cand.qEnd;
-                if (cand.pEnd > pMax) pMax = cand.pEnd;
-                if (cand.qStart >= prevQ) prevQ = cand.qStart;
-                if (cand.pEnd > prevP) prevP = cand.pEnd;
-              }
-            }
-
-            const coverageRatio = coveredQ.size / quoteTokens.length;
-            const spanCompactness = coveredQ.size / Math.max(1, pMax - pMin + 1);
-            let score = coveredQ.size * 2.0 + coverageRatio * 6.0 + spanCompactness * 1.5;
-            if (tokenSpanOverlapsRegion(pMin, pMax)) score *= 1.25;
-            if (score > bestScore) {
-              bestScore = score;
-              bestCluster = { qMin, qMax, pMin, pMax, coveredCount: coveredQ.size };
-            }
-          }
-
-          const minA2Coverage = quoteTokens.length <= 8
-            ? Math.max(3, Math.ceil(quoteTokens.length * 0.5))
-            : Math.max(4, Math.min(14, Math.ceil(quoteTokens.length * 0.34)));
-          if (bestCluster && bestCluster.coveredCount >= minA2Coverage) {
-            const expanded = expandBoundaries(
-              bestCluster.qMin,
-              bestCluster.qMax,
-              bestCluster.pMin,
-              bestCluster.pMax,
-              quoteTokens
-            );
-            addTokenSpan(expanded.pStart, expanded.pEnd);
-            if (isMathQuote && bestCluster.coveredCount <= 8) {
-              const lines = buildVisualLines({ splitColumns: true });
-              const matchedLine = lines.find(ln => ln.items.some(it => itemIntervals.has(it.idx)));
-              if (matchedLine) matchedLine.items.forEach(addFullItem);
-            }
-            return finalizeHighlights();
-          }
-        }
-      }
+    } else {
+      for (const span of spans) span.classList.add("pdf-highlight-match");
+      result.matchedCount = spans.length;
+      result.firstHighlightEl = result.firstMatchedSpan;
     }
-
-    // ==================== MODE C (Fallback for inline LaTeX quotes without $$...$$) ====================
-    if (isMathQuote && !hasDisplayMath) {
-      const mathResult = runModeCMathHighlight();
-      if (mathResult && mathResult.matchedCount > 0) return mathResult;
-      itemIntervals.clear();
-    }
-
-    // ==================== MODE D: Column-Safe Precision Token-Cluster Fallback (Anti-False-Positive) ====================
-    const stopWords = new Set([
-      "cua", "cho", "cac", "khi", "voi", "mot", "nhu", "nay", "nhung", "trong", "duoc",
-      "theo", "tren", "duoi", "hoac", "nhieu", "hon", "cung", "can", "the", "and", "for",
-      "with", "that", "this", "from", "are", "was", "were", "have", "has", "had",
-    ]);
-    const targetTokens = new Set(
-      quoteTokens.filter(w => (w.length >= 3 || /^-?\d+(?:\.\d+)?%?$/.test(w)) && !stopWords.has(w))
-    );
-    const numericTargets = new Set(
-      Array.from(targetTokens).filter(w => /\d/.test(w) && (w.length >= 2 || w.includes("%")))
-    );
-    if (!targetTokens.size || !pageTokens.length) {
-      return { matchedCount: 0, firstMatchedSpan: null, firstHighlightEl: null };
-    }
-
-    const adaptiveWinLimit = Math.min(
-      pageTokens.length,
-      Math.max(Math.ceil(quoteTokens.length * 1.35) + 3, 18)
-    );
-    const minNeededHits = targetTokens.size >= 4
-      ? Math.max(3, Math.ceil(targetTokens.size * 0.42))
-      : Math.min(2, targetTokens.size);
-    let bestWin = null;
-    let bestWinScore = 0;
-
-    for (let i = 0; i < pageTokens.length; i++) {
-      if (!targetTokens.has(pageTokens[i].norm)) continue;
-      const startCol = tokenColBand(i);
-      const seen = new Set([pageTokens[i].norm]);
-      let numHits = numericTargets.has(pageTokens[i].norm) ? 1 : 0;
-      let lastHit = i;
-      const endLim = Math.min(pageTokens.length, i + adaptiveWinLimit);
-      for (let j = i + 1; j < endLim; j++) {
-        // Stop cleanly at column change or major paragraph break so we NEVER highlight across unrelated paragraphs!
-        const curCol = tokenColBand(j);
-        if (startCol > 0 && curCol > 0 && curCol !== startCol) break;
-        if (!isSameParagraphJump(j - 1, j)) break;
-
-        if (targetTokens.has(pageTokens[j].norm)) {
-          if (!seen.has(pageTokens[j].norm)) {
-            seen.add(pageTokens[j].norm);
-            if (numericTargets.has(pageTokens[j].norm)) numHits += 1;
-          }
-          lastHit = j;
-        }
-        const shortNumericMatch = targetTokens.size <= 5 && seen.size >= 2 && numHits >= 1;
-        if (seen.size >= minNeededHits || shortNumericMatch) {
-          // If the quote cites >=2 distinct numbers (e.g. 88,6% and 100%) and this paragraph contains NONE, reject it!
-          if (numericTargets.size >= 2 && numHits === 0) continue;
-          // For long quotes with numbers, require at least 1 matching number OR strong lexical coverage (>= 55%)!
-          if (numericTargets.size >= 1 && numHits === 0 && (seen.size / targetTokens.size) < 0.55) continue;
-          const spanLen = lastHit - i + 1;
-          const coverage = seen.size / targetTokens.size;
-          const density = seen.size / Math.max(1, spanLen * 0.6);
-          if (coverage < 0.34 && targetTokens.size >= 6) continue;
-          let score = seen.size * 2.2 + numHits * 4.5 + coverage * 5.0 + density;
-          if (tokenSpanOverlapsRegion(i, lastHit)) score *= 1.25;
-          if (score > bestWinScore) {
-            bestWinScore = score;
-            bestWin = [i, lastHit];
-          }
-        }
-      }
-    }
-
-    if (bestWin) {
-      let [pStart, pEnd] = bestWin;
-      // Align boundary to leading/trailing quote tokens when present right next to the cluster
-      const qFirstIdx = quoteTokens.findIndex(t => t === pageTokens[pStart].norm);
-      const qLastIdx = quoteTokens.lastIndexOf(pageTokens[pEnd].norm);
-      if (qFirstIdx !== -1 && qLastIdx !== -1 && qLastIdx >= qFirstIdx) {
-        const exp = expandBoundaries(qFirstIdx, qLastIdx, pStart, pEnd, quoteTokens);
-        pStart = exp.pStart;
-        pEnd = exp.pEnd;
-      }
-      addTokenSpan(pStart, pEnd);
-    }
-
-    return finalizeHighlights();
+    return result;
   }
 
   // Bind PDF.js Toolbar Controls
@@ -7944,6 +6749,8 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // ==================== JUMP TO EXACT PDF PAGE ====================
   async function jumpToPdfPage(pageNo = 1, docId = null, highlightText = null, { exactDocument = false, regions = [], figureBox = null, sha256 = "" } = {}) {
+    const p = Number(pageNo);
+    if (!Number.isSafeInteger(p) || p < 1) return;
     const resolve = () => exactDocument
       ? state.documents.find(doc => doc.id === docId)
       : (docId ? resolveMotionDocumentStrict(docId, {allowUniqueNameFallback:true}) : resolveTargetDocument(null));
@@ -7953,6 +6760,11 @@ document.addEventListener("DOMContentLoaded", () => {
       targetDoc = resolve();
     }
     if (!targetDoc) return;
+    const knownSha = targetDoc.document_sha256 || targetDoc.sha256;
+    if (sha256 && knownSha && sha256 !== knownSha) {
+      window.showResearchDeskToast?.("Phiên bản tài liệu đã thay đổi.", "warning");
+      return;
+    }
 
     pendingSidecarPdfTarget = null;
     if (activeLiveSidecarSync) {
@@ -7962,8 +6774,6 @@ document.addEventListener("DOMContentLoaded", () => {
     openSidecar();
     switchSidecarTab("pdfViewerTab");
 
-    const p = Math.max(1, parseInt(pageNo, 10) || 1);
-
     // Update sidecar title and pop-out URL
     const sidecarDocTitle = document.getElementById("sidecarDocTitle");
     if (sidecarDocTitle) {
@@ -7972,7 +6782,7 @@ document.addEventListener("DOMContentLoaded", () => {
       sidecarDocTitle.title = `${displayTitle} (Đang xem trang ${p})`;
     }
 
-    const docFileUrl = documentFileUrl(targetDoc.id, sha256);
+    const docFileUrl = documentFileUrl(targetDoc.id, sha256 || knownSha);
     const openExtBtn = document.getElementById("openExternalPdfBtn");
     if (openExtBtn) {
       const externalUrl = exactDocument ? docFileUrl : (targetDoc.source_url || docFileUrl);
@@ -8051,7 +6861,7 @@ document.addEventListener("DOMContentLoaded", () => {
       activeLiveSidecarSync.notifyUserDocSwitch(doc.id);
     }
 
-    const docFileUrl = `/api/documents/${encodeURIComponent(doc.id)}/file`;
+    const docFileUrl = catalogPdfUrl(doc.id);
     const docNameLow = (doc.name || "").toLowerCase();
     const docPathLow = (doc.path || "").toLowerCase();
     const hasPdf = Boolean(doc.has_pdf || doc.doc_type === "pdf" || docNameLow.endsWith(".pdf") || docPathLow.endsWith(".pdf"));
@@ -9513,7 +8323,6 @@ document.addEventListener("DOMContentLoaded", () => {
     const citations = new Map();
     if (!source || typeof source !== "object") return citations;
 
-    const evidenceById = new Map(evidence.filter(span => span?.id).map(span => [span.id, span]));
     const documentsById = new Map(state.documents.map(doc => [doc.id, doc]));
     const listFormat = Array.isArray(source);
     for (const [key, ref] of Object.entries(source)) {
@@ -9527,26 +8336,25 @@ document.addEventListener("DOMContentLoaded", () => {
         continue;
       }
 
-      const span = evidenceById.get(ref.evidence_id);
-      const match = (span?.document_id === documentId || span?.doc_id === documentId) &&
-        Number(span.page ?? span.page_no) === page;
+      const matches = evidence.filter(s => ref.evidence_id && (s?.id || s?.evidence_id) === ref.evidence_id &&
+        (s.catalog_id || s.document_id || s.doc_id) === documentId && Number(s.page ?? s.page_no) === page &&
+        (!s.document_sha256 || !ref.document_sha256 || s.document_sha256 === ref.document_sha256) &&
+        (!s.occurrence_id || !ref.occurrence_id || s.occurrence_id === ref.occurrence_id));
+      const span = matches.length === 1 ? matches[0] : null;
       const doc = documentsById.get(documentId);
       const name = doc?.name || doc?.title || ref.filename || documentId;
-      const regions = [];
-      if (ref.pdfjs_region && typeof ref.pdfjs_region === "object") {
-        regions.push({ page, ...ref.pdfjs_region });
-      } else if (Array.isArray(ref.bbox) && ref.bbox.length >= 4) {
-        regions.push({ page, bbox: ref.bbox });
-      } else if (match && Array.isArray(span?.regions) && span.regions.length) {
-        regions.push(...span.regions);
-      }
-      const figureBox = match ? matchFigureForEvidence(span, figures) : null;
+      const target = { ...span, ...ref };
+      const regions = pdfRegionsForEvidence(target, page);
+      const figureBox = matchFigureForEvidence(target, figures);
       citations.set(refId, {
         documentId,
         page,
         name,
-        quote: ref.quote || (match ? (span.quote || span.text || "") : ""),
-        sha256: ref.document_sha256 || (match ? span.document_sha256 : null),
+        quote: ref.quote || span?.quote || span?.text || "",
+        evidence_id: ref.evidence_id,
+        source_unit_id: target.source_unit_id,
+        occurrence_id: target.occurrence_id,
+        sha256: target.document_sha256,
         regions,
         figureBox,
       });
@@ -10007,7 +8815,7 @@ document.addEventListener("DOMContentLoaded", () => {
     // LaTeX `\\` matrix line-breaks, `\_`, `\|`, and `[1]` inside `<annotation>` are NEVER corrupted.
     let finalHtml = processedLines.join("\n");
     const withCitations = finalHtml.replace(
-      /<code\b[^>]*>[\s\S]*?<\/code>|(\\?)\[(u?\d+(?:[ \t]*,[ \t]*u?\d+)*)\](?:[ \t]*(?:<em>)?\([ \t]*Trang[ \t]*(\d+)[ \t]*\)(?:<\/em>)?)?/gi,
+      /<code\b[^>]*>[\s\S]*?<\/code>|(\\?)\[(u?\d+(?:[ \t]*,[ \t]*u?\d+)*)\](?:[ \t]*(?:<em>)?\([ \t]*(?:Trang|Page)[ \t]*(\d+)[ \t]*\)(?:<\/em>)?)?/gi,
       (match, escaped, markers, statedPage) => {
         if (!markers) return match;
         if (escaped) return renderUnverifiedCitation(match.slice(1));
@@ -10065,125 +8873,6 @@ document.addEventListener("DOMContentLoaded", () => {
 
   // ==================== 11. INITIALIZATION & SESSION RESTORE ====================
   
-  function resolveContextualQuoteForBadge(button, fallbackQuote) {
-    const pageNum = parseInt(button?.dataset?.page || "", 10);
-    const targetDoc = String(button?.dataset?.doc || "").trim();
-
-    // Collect text + KaTeX annotation from the clicked paragraph and its immediately following display formula block
-    const hostBlock = button.closest("p, li, td, div.chat-paragraph") || button.parentElement;
-    let ctxText = hostBlock ? (hostBlock.textContent || "") : "";
-    let singleStepTex = "";
-    const hostAnnotations = hostBlock ? Array.from(hostBlock.querySelectorAll("annotation")).map(a => (a.textContent || "").trim()).filter(Boolean) : [];
-    const nextEl = hostBlock ? hostBlock.nextElementSibling : null;
-    if (nextEl && (nextEl.classList.contains("math-block") || nextEl.classList.contains("math-display-block") || nextEl.querySelector?.("annotation"))) {
-      const nextAnns = Array.from(nextEl.querySelectorAll("annotation"))
-        .map(a => (a.textContent || "").trim())
-        .filter(Boolean);
-      const texAnn = nextAnns.join(" ");
-      ctxText += " " + (texAnn || nextEl.textContent || "");
-      if (nextAnns.length === 1 && !/\\begin\{aligned\}|\\\\/.test(nextAnns[0])) {
-        singleStepTex = nextAnns[0];
-      }
-    }
-    if (!singleStepTex && hostAnnotations.length === 1 && /\\leftarrow|=/.test(hostAnnotations[0]) && !/\\begin\{aligned\}|\\\\/.test(hostAnnotations[0])) {
-      singleStepTex = hostAnnotations[0];
-    }
-
-    // If `fallbackQuote` is a multi-equation `\begin{aligned}` block and the user clicked a badge directly next
-    // to ONE specific step formula (e.g. `m_t \leftarrow ...`), narrow the highlight target to that exact step!
-    const rawFb = String(fallbackQuote || "");
-    if (singleStepTex && /\\begin\{aligned\}|\\\\/.test(rawFb)) {
-      const dispM = rawFb.match(/\$\$([\s\S]+?)\$\$|\\\[([\s\S]+?)\\\]/);
-      if (dispM) {
-        const inner = (dispM[1] ?? dispM[2] ?? "")
-          .replace(/\\begin\{(?:aligned|align\*?|gather\*?|eqnarray\*?|split)\}/gi, "")
-          .replace(/\\end\{(?:aligned|align\*?|gather\*?|eqnarray\*?|split)\}/gi, "")
-          .trim();
-        const subEqs = inner.split(/\\\\/).map(s => s.trim()).filter(s => s.length >= 2);
-        if (subEqs.length >= 2) {
-          const normTex = (s) => String(s || "")
-            .replace(/\\(?:left|right|displaystyle|quad|qquad|hat|widehat|tilde|widetilde|bar)/g, (m) => (m.includes("hat") ? "HAT" : ""))
-            .replace(/[^a-zA-Z0-9\\+\-/*=()^_]/g, "")
-            .toLowerCase();
-          const targetNorm = normTex(singleStepTex);
-          let bestSub = "";
-          let bestOverlap = 0;
-          for (const sub of subEqs) {
-            const subNorm = normTex(sub);
-            if (subNorm === targetNorm || subNorm.includes(targetNorm) || targetNorm.includes(subNorm)) {
-              bestSub = sub;
-              bestOverlap = 1.0;
-              break;
-            }
-            const tToks = new Set(singleStepTex.match(/\\[a-z]+|[a-zA-Z0-9]+/g) || []);
-            const sToks = new Set(sub.match(/\\[a-z]+|[a-zA-Z0-9]+/g) || []);
-            let common = 0;
-            tToks.forEach(tok => { if (sToks.has(tok)) common++; });
-            const ratio = common / Math.max(1, Math.max(tToks.size, sToks.size));
-            if (ratio > bestOverlap) {
-              bestOverlap = ratio;
-              bestSub = sub;
-            }
-          }
-          if (bestSub && bestOverlap >= 0.65) {
-            return `$$${bestSub}$$`;
-          }
-        }
-      }
-    }
-
-    const samePageEv = Array.isArray(state.activeEvidence)
-      ? state.activeEvidence.filter(ev => {
-          if (!ev || Number(ev.page ?? ev.page_no) !== pageNum || !(ev.quote || ev.text)) return false;
-          const evDoc = String(ev.document_id || ev.doc_id || "").trim();
-          return !targetDoc || !evDoc || evDoc === targetDoc;
-        })
-      : [];
-    if (samePageEv.length <= 1) return fallbackQuote;
-
-    const normCtx = normPdfHighlightString(ctxText);
-    const ctxNums = new Set(ctxText.match(/\b\d+\.\d+%?|\b\d{2,}%?/g) || []);
-    const ctxLatex = new Set((ctxText.match(/\\[a-z]+(?:_\{?[0-9a-z]+\}?)?/gi) || []).map(s => s.toLowerCase()));
-
-    const scoreCandidateQuote = (qStr) => {
-      const q = String(qStr || "");
-      if (!q.trim()) return 0;
-      let score = 0;
-      for (const n of (q.match(/\b\d+\.\d+%?|\b\d{2,}%?/g) || [])) {
-        if (ctxNums.has(n)) score += 3.5;
-      }
-      for (const ltx of (q.match(/\\[a-z]+(?:_\{?[0-9a-z]+\}?)?/gi) || [])) {
-        if (ctxLatex.has(ltx.toLowerCase())) score += 2.2;
-      }
-      if (/\\beta_1|first moment/i.test(q) && (/\\beta_1|bậc nhất|bac nhat|first/i.test(ctxText))) score += 4.0;
-      if (/\\beta_2|second moment/i.test(q) && (/\\beta_2|bậc hai|bac hai|second/i.test(ctxText))) score += 4.0;
-      if (/\\theta|parameter update/i.test(q) && (/\\theta|cập nhật tham số|cap nhat tham so|update/i.test(ctxText))) score += 4.0;
-      if (/default|0\.001|0\.999/i.test(q) && (/mặc định|mac dinh|siêu tham số|sieu tham so|0\.001|0\.999/i.test(ctxText))) score += 4.0;
-      for (const w of (normPdfHighlightString(q.replace(/\$\$[\s\S]*?\$\$/g, " ")).match(/[a-z]{4,}/g) || [])) {
-        if (normCtx.includes(w)) score += 1.0;
-      }
-      return score;
-    };
-
-    const hasExplicitQuote = Boolean(String(fallbackQuote || "").trim());
-    const fallbackScore = hasExplicitQuote ? scoreCandidateQuote(fallbackQuote) : 0;
-
-    let bestEv = null;
-    let bestScore = 0;
-    for (const ev of samePageEv) {
-      const s = scoreCandidateQuote(ev.quote || ev.text || "");
-      if (s > bestScore) {
-        bestScore = s;
-        bestEv = ev;
-      }
-    }
-    // Never overwrite a valid, already-bound quote unless another same-document span matches decisively stronger
-    if (bestEv && (!hasExplicitQuote ? bestScore >= 2.5 : bestScore >= fallbackScore + 4.0)) {
-      return bestEv.quote || bestEv.text || fallbackQuote;
-    }
-    return fallbackQuote;
-  }
-
   function handleCitationClick(event) {
     const button = event.target.closest(".inline-citation-badge");
     if (!button) return false;
@@ -10219,6 +8908,7 @@ document.addEventListener("DOMContentLoaded", () => {
   }
 
   document.getElementById("rdmReportBody")?.addEventListener("click", handleCitationClick);
+  document.getElementById("rdmWriterDockBody")?.addEventListener("click", handleCitationClick);
   document.getElementById("sidecarReportPane")?.addEventListener("click", handleCitationClick);
   if (messageFeed) {
     messageFeed.addEventListener("click", (e) => {
@@ -10263,7 +8953,9 @@ document.addEventListener("DOMContentLoaded", () => {
       if (typeof localStorage !== "undefined" && localStorage && typeof localStorage.getItem === "function") {
         const stored = String(localStorage.getItem("researchdesk_motion_ui") || "").trim().toLowerCase();
         if (stored === "v2") return "v2";
-        if (stored === "v1" || stored === "legacy" || stored === "off") return "legacy";
+        if (stored === "v1" || stored === "legacy" || stored === "off") {
+          localStorage.removeItem("researchdesk_motion_ui");
+        }
       }
     } catch (_) {}
     const cfgFlag = String(
@@ -10360,6 +9052,12 @@ document.addEventListener("DOMContentLoaded", () => {
   )
     ? window.ResearchDeskMotionPlayback.createPlaybackController({
         session: sharedMotionSession,
+        isBusy: () => Boolean(
+          activeWorkspaceView === "theatre" &&
+          agentTheatre &&
+          typeof agentTheatre.isBusyMounting === "function" &&
+          agentTheatre.isBusyMounting()
+        ),
         onCancelEffects: () => {
           if (agentTheatre && typeof agentTheatre.cancelPendingEffects === "function") {
             try { agentTheatre.cancelPendingEffects(); } catch (_) {}
@@ -10386,6 +9084,22 @@ document.addEventListener("DOMContentLoaded", () => {
           verification_status: report.verificationStatus, citation_references: report.citations,
           evidence: report.evidence, figures: report.figures, reasoning_trace: report.trace,
         }),
+        mountReportFigures: (container, report, extraFigures = []) => {
+          if (!container) return;
+          const seen = new Set();
+          const merged = [];
+          for (const ref of [...(Array.isArray(report?.figures) ? report.figures : []), ...(Array.isArray(extraFigures) ? extraFigures : [])]) {
+            if (!ref || !ref.document_id || !ref.figure_id) continue;
+            const k = `${ref.document_id}:${ref.figure_id}`;
+            if (seen.has(k)) continue;
+            seen.add(k);
+            merged.push(ref);
+          }
+          if (!merged.length) return;
+          const citations = readCitationReferences(report || {}, report?.evidence || [], merged);
+          const singleDoc = isSingleDocumentMode(report || {}, citations, report?.evidence || []);
+          appendAnswerFigures(container, merged, { singleDoc });
+        },
         onSwitchPane: (pane, mapMode = "orbital") => {
           if (pane === "map") {
             activeWorkspaceView = "motion";
@@ -10426,12 +9140,28 @@ document.addEventListener("DOMContentLoaded", () => {
             agentTheatre.resetManualScroll();
           }
         },
+        onSelectRun: (chosenRunId) => {
+          const runsList = Array.isArray(state.activeSessionRuns) ? state.activeSessionRuns : [];
+          const chosen = runsList.find(r => r && String(r.id) === String(chosenRunId));
+          if (!chosen || !sharedMotionSession) return;
+          const meta = buildMotionSessionMeta(null, chosen);
+          const isLive = chosen.status === "processing" || chosen.status === "running" || chosen.status === "queued";
+          sharedMotionSession.setViewingRun(chosen.id, chosen, meta);
+          if (agentMotionStudio && typeof agentMotionStudio.openRunReplay === "function") {
+            agentMotionStudio.openRunReplay(chosen, meta, { autoPlay: false });
+          }
+          if (agentTheatre && typeof agentTheatre.openRun === "function") {
+            agentTheatre.openRun(chosen, meta);
+          }
+          if (!isLive) {
+            const f = sharedMotionSession.getFrame(chosen.id);
+            if (!f || f.hasHistoryGap || f.hasPrefixEviction || f.historyCoverage === "step_replay") {
+              backfillPersistedMotionEvents(chosen.id).catch(() => {});
+            }
+          }
+        },
         onJumpToEvidence: (item) => jumpToEvidence(item),
         onRequestResearchView: () => switchWorkspaceView("research"),
-        onRollbackLegacy: () => {
-          applyMotionUiMode("legacy", { persist: true, refetchActiveRun: false });
-          switchWorkspaceView(activeWorkspaceView, { pane: activeTheatrePane });
-        },
       })
     : null;
 

@@ -26,9 +26,22 @@
   --sidebar-w: 248px;
   --sidecar-w: clamp(400px, 38vw, 560px);
 
-  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  /* Unified ResearchDesk Design Tokens (shared across Research, Agent Map, PDF Theatre & Report) */
+  --rd-accent: #2563eb;
+  --rd-accent-deep: #1d4ed8;
+  --rd-accent-soft: #eef4ff;
+  --rd-desk: #f8fafc;
+  --rd-surface: #ffffff;
+  --rd-surface-pill: #f1f5f9;
+  --rd-ink: #0f172a;
+  --rd-text: #1e293b;
+  --rd-muted: #64748b;
+  --rd-border: rgba(15, 23, 42, 0.08);
+  --rd-border-strong: rgba(15, 23, 42, 0.14);
+
+  --font-latex: 'STIX Two Text', 'Latin Modern Roman', 'CMU Serif', 'Times New Roman', Cambria, Georgia, serif;
+  --font-sans: var(--font-latex);
   --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
-  --font-latex: 'STIX Two Text', 'Latin Modern Roman', 'CMU Serif', 'Cambria', 'Georgia', 'Times New Roman', serif;
 }
 
 * {
@@ -40,15 +53,26 @@
 }
 
 body {
-  font-family: var(--font-sans);
+  font-family: var(--font-latex);
   background-color: var(--bg-canvas);
-  color: var(--text-primary);
+  color: var(--rd-ink);
   height: 100vh;
   width: 100vw;
   overflow: hidden;
-  font-size: 13px;
-  line-height: 1.6;
-  letter-spacing: -0.012em;
+  font-size: 15px;
+  line-height: 1.56;
+  letter-spacing: 0;
+  font-kerning: normal;
+  font-variant-ligatures: common-ligatures contextual;
+  font-variant-numeric: lining-nums tabular-nums;
+  text-rendering: optimizeLegibility;
+}
+
+button,
+input,
+textarea,
+select {
+  font-family: inherit;
 }
 
 /* Hairline Soft Invisible Scrollbar */
@@ -150,10 +174,10 @@ body.reading-mode #antigravity-bg {
   min-width: var(--sidebar-w);
   max-width: var(--sidebar-w);
   height: 100%;
-  background-color: rgba(255, 255, 255, 0.25);
-  backdrop-filter: blur(4px);
-  -webkit-backdrop-filter: blur(4px);
-  border-right: 1px solid var(--border);
+  background-color: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border-right: 1px solid var(--rd-border);
   display: flex;
   flex-direction: column;
   flex-shrink: 0;
@@ -170,13 +194,13 @@ body.reading-mode #antigravity-bg {
 }
 
 .sidebar-header {
-  height: 52px;
+  height: 54px;
   padding: 0 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  border-bottom: 1px solid var(--border);
+  border-bottom: 1px solid var(--rd-border);
   flex-shrink: 0;
   overflow: hidden;
 }
@@ -229,8 +253,8 @@ body.reading-mode #antigravity-bg {
 }
 
 .brand-title {
-  font-size: 15px;
-  font-weight: 600;
+  font-size: 15.5px;
+  font-weight: 700;
   letter-spacing: -0.025em;
   color: var(--text-primary);
   min-width: 0;
@@ -249,10 +273,10 @@ body.reading-mode #antigravity-bg {
   background: #ffffff;
   border: 1px solid var(--border, #e4e4e7);
   border-radius: 9999px;
-  padding: 4px 10px;
+  padding: 5px 11px;
   font-family: inherit;
-  font-size: 11.5px;
-  font-weight: 500;
+  font-size: 13px;
+  font-weight: 600;
   color: var(--text-secondary);
   cursor: pointer;
   box-shadow: 0 1px 2px rgba(0, 0, 0, 0.03);
@@ -316,16 +340,16 @@ body.reading-mode #antigravity-bg {
 }
 
 .section-title {
-  font-size: 10.5px;
+  font-size: 12px;
   font-weight: 600;
   color: var(--text-faint);
   letter-spacing: 0.3px;
 }
 
 .section-count {
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 500;
-  padding: 0 5px;
+  padding: 0 6px;
   border-radius: 9999px;
   background: var(--bg-surface);
   color: var(--text-muted);
@@ -344,7 +368,7 @@ body.reading-mode #antigravity-bg {
 }
 
 .history-date-group-label {
-  font-size: 10px;
+  font-size: 11.5px;
   font-weight: 600;
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -361,13 +385,13 @@ body.reading-mode #antigravity-bg {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
-  min-height: 32px;
+  height: 34px;
+  min-height: 34px;
   padding: 0 7px 0 9px;
   border-radius: 8px;
   cursor: pointer;
   transition: all 0.15s ease;
-  font-size: 12px;
+  font-size: 14px;
   color: var(--text-secondary);
   border: 1px solid transparent;
   overflow: hidden;
@@ -399,7 +423,7 @@ body.reading-mode #antigravity-bg {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 12px;
+  font-size: 14px;
 }
 
 .history-del-btn {
@@ -446,12 +470,12 @@ body.reading-mode #antigravity-bg {
 
 .doc-search-input {
   width: 100%;
-  height: 28px;
+  height: 31px;
   background: rgba(244, 244, 245, 0.7);
   border: 1px solid transparent;
   border-radius: 8px;
-  padding: 0 8px 0 26px;
-  font-size: 11.5px;
+  padding: 0 8px 0 28px;
+  font-size: 13.5px;
   color: var(--text-primary);
   outline: none;
   transition: all 0.15s ease;
@@ -475,7 +499,7 @@ body.reading-mode #antigravity-bg {
 }
 
 .doc-empty-state {
-  font-size: 11.5px;
+  font-size: 13px;
   color: var(--text-faint);
   padding: 10px 8px;
 }
@@ -484,13 +508,13 @@ body.reading-mode #antigravity-bg {
   display: flex;
   align-items: center;
   gap: 8px;
-  height: 32px;
-  min-height: 32px;
+  height: 34px;
+  min-height: 34px;
   padding: 0 4px 0 9px;
   border-radius: 8px;
   cursor: pointer;
   transition: all 0.15s ease;
-  font-size: 12px;
+  font-size: 14px;
   color: var(--text-secondary);
   border: 1px solid transparent;
   position: relative;
@@ -514,8 +538,8 @@ body.reading-mode #antigravity-bg {
 
 .doc-item input[type="checkbox"] {
   accent-color: var(--bg-dark);
-  width: 12px;
-  height: 12px;
+  width: 13px;
+  height: 13px;
   cursor: pointer;
   flex-shrink: 0;
 }
@@ -526,7 +550,7 @@ body.reading-mode #antigravity-bg {
   text-overflow: ellipsis;
   flex: 1;
   min-width: 0;
-  font-size: 12px;
+  font-size: 14px;
 }
 
 .doc-item .doc-more-dots-wrap {
@@ -638,21 +662,21 @@ body.reading-mode #antigravity-bg {
   transition: background-color 0.2s ease;
 }
 
-/* Unified Top Canvas Header (Zero overlap at any split-pane width, prevents text bleed) */
+/* Unified Top Canvas Header (Zero overlap at any split-pane width, matches Motion Workspace topbar) */
 .canvas-top-bar {
   position: relative;
-  height: 52px;
-  min-height: 52px;
+  height: 54px;
+  min-height: 54px;
   flex-shrink: 0;
-  padding: 0 12px;
+  padding: 0 16px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
-  background: rgba(255, 255, 255, 0.94);
+  gap: 10px;
+  background: rgba(255, 255, 255, 0.96);
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
-  border-bottom: 1px solid rgba(28, 25, 23, 0.065);
+  border-bottom: 1px solid var(--rd-border);
   z-index: 50;
 }
 
@@ -825,12 +849,12 @@ body.reading-mode #antigravity-bg {
   display: inline-flex;
   align-items: center;
   gap: 7px;
-  padding: 4px 12px;
+  padding: 5px 14px;
   border-radius: 999px;
   background: #ffffff;
   border: 1px solid #e2e8f0;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.04);
-  font-size: 11px;
+  font-size: 13px;
   font-weight: 500;
   color: #334155;
   letter-spacing: 0.005em;
@@ -846,11 +870,11 @@ body.reading-mode #antigravity-bg {
 }
 
 .hero-title {
-  font-family: "STIX Two Text", Georgia, "Times New Roman", serif;
-  font-size: clamp(24px, 2.7vw, 30px);
-  font-weight: 600;
-  color: #14171f;
-  letter-spacing: -0.022em;
+  font-family: var(--font-sans);
+  font-size: clamp(28px, 3vw, 34px);
+  font-weight: 700;
+  color: var(--rd-ink);
+  letter-spacing: -0.02em;
   line-height: 1.18;
   margin-bottom: 6px;
   text-wrap: balance;
@@ -863,11 +887,11 @@ body.reading-mode #antigravity-bg {
 }
 
 .hero-desc {
-  font-size: 13px;
+  font-size: 15.5px;
   color: #5b6375;
-  max-width: 500px;
+  max-width: 540px;
   margin-bottom: 18px;
-  line-height: 1.52;
+  line-height: 1.54;
   text-wrap: balance;
 }
 
@@ -1025,7 +1049,7 @@ body.reading-mode #antigravity-bg {
 }
 
 .suggestion-title {
-  font-size: 13.5px;
+  font-size: 15.5px;
   color: #14171f;
   font-weight: 600;
   letter-spacing: -0.01em;
@@ -1033,7 +1057,7 @@ body.reading-mode #antigravity-bg {
 }
 
 .suggestion-sub {
-  font-size: 12px;
+  font-size: 14px;
   color: #475569;
   line-height: 1.48;
 }
@@ -1044,13 +1068,13 @@ body.reading-mode #antigravity-bg {
   align-items: center;
   flex-wrap: wrap;
   justify-content: center;
-  gap: 5px 7px;
-  padding: 5px 13px;
+  gap: 6px 16px;
+  padding: 6px 18px;
   border-radius: 999px;
   background: #ffffff;
   border: 1px solid #e2e8f0;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.03);
-  font-size: 11px;
+  font-size: 13.5px;
   font-weight: 500;
   color: #475569;
 }
@@ -1058,21 +1082,16 @@ body.reading-mode #antigravity-bg {
 .hero-agent-item {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   white-space: nowrap;
 }
 
 .hero-agent-item i {
   display: inline-block;
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: var(--dot, #1d4ed8);
-}
-
-.hero-pipe-sep {
-  color: #94a3b8;
-  font-size: 10.5px;
 }
 
 @media (max-width: 640px) {
@@ -1099,7 +1118,7 @@ body.reading-mode #antigravity-bg {
   border: 1px solid var(--border-subtle);
   padding: 10px 16px;
   border-radius: 18px 18px 4px 18px;
-  font-size: 13.5px;
+  font-size: 15.5px;
   font-weight: 500;
   max-width: 82%;
   line-height: 1.5;
@@ -1601,7 +1620,7 @@ body.winter-frost-off .winter-level-badge {
   outline: none;
   resize: none;
   font-family: inherit;
-  font-size: 13.5px;
+  font-size: 15.5px;
   color: var(--text-primary);
   background: transparent;
   max-height: 140px;
@@ -3156,11 +3175,11 @@ body.is-resizing .sidecar-panel {
 }
 
 .chatbot-answer-body {
-  font-size: 15px;
+  font-size: 16px;
   line-height: 1.72;
   color: #18181b;
-  font-family: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
-  letter-spacing: -0.008em;
+  font-family: var(--font-latex);
+  letter-spacing: 0;
 }
 
 .chatbot-answer-body > :first-child {
@@ -5177,19 +5196,18 @@ body.dark .slash-command-footer kbd {
 }
 
 /* ==========================================================================
-   LATEX ACADEMIC PAPER TYPOGRAPHY FOR OUTPUT REPORTS (.chatbot-answer-body)
-   Font: STIX Two Text (AMS/IEEE/Elsevier scientific serif, full Vietnamese)
-   Harmony: Matches KaTeX Computer Modern x-height + Booktabs tables
+   UNIFIED ACADEMIC LATEX TYPOGRAPHY FOR OUTPUT REPORTS (.chatbot-answer-body)
+   Font: STIX Two Text (AMS/arXiv LaTeX serif with native Vietnamese) + KaTeX math
    ========================================================================== */
 .chatbot-answer-body {
   font-family: var(--font-latex);
-  font-size: 16.5px;
-  line-height: 1.72;
-  color: #111111;
-  letter-spacing: 0.003em;
+  font-size: 17.5px;
+  line-height: 1.74;
+  color: var(--rd-ink);
+  letter-spacing: 0;
   font-kerning: normal;
   font-variant-ligatures: common-ligatures contextual;
-  font-feature-settings: "kern" 1, "liga" 1, "clig" 1;
+  font-variant-numeric: lining-nums tabular-nums;
   text-rendering: optimizeLegibility;
 }
 
@@ -5214,7 +5232,7 @@ body.dark .slash-command-footer kbd {
 /* LaTeX \section, \subsection, \subsubsection hierarchy */
 .chatbot-answer-body .chat-h1 {
   font-family: var(--font-latex);
-  font-size: 21px;
+  font-size: 23px;
   font-weight: 700;
   color: #09090b;
   letter-spacing: -0.01em;
@@ -5227,7 +5245,7 @@ body.dark .slash-command-footer kbd {
 
 .chatbot-answer-body .chat-h2 {
   font-family: var(--font-latex);
-  font-size: 18px;
+  font-size: 20px;
   font-weight: 700;
   color: #09090b;
   letter-spacing: -0.005em;
@@ -5240,7 +5258,7 @@ body.dark .slash-command-footer kbd {
 
 .chatbot-answer-body .chat-h3 {
   font-family: var(--font-latex);
-  font-size: 16.5px;
+  font-size: 18px;
   font-weight: 700;
   color: #18181b;
   margin: 16px 0 7px 0;
@@ -5250,7 +5268,7 @@ body.dark .slash-command-footer kbd {
 
 .chatbot-answer-body .chat-h4 {
   font-family: var(--font-latex);
-  font-size: 15.5px;
+  font-size: 17px;
   font-weight: 700;
   font-style: italic;
   color: #27272a;
@@ -5354,44 +5372,58 @@ body.dark .slash-command-footer kbd {
 
 /* Authentic LaTeX \usepackage{booktabs} tables (\toprule, \midrule, \bottomrule) */
 .chatbot-answer-body .chat-table-wrapper {
-  margin: 18px 0;
-  border: none;
-  border-radius: 0;
-  box-shadow: none;
+  margin: 16px 0 18px 0;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  box-shadow: 0 1px 3px rgba(15, 23, 42, 0.04);
   background-color: #ffffff;
+  overflow-x: auto;
+  -webkit-overflow-scrolling: touch;
 }
 
 .chatbot-answer-body .chat-table {
+  width: 100%;
+  border-collapse: collapse;
   font-family: var(--font-latex);
   font-size: 14.5px;
   line-height: 1.54;
   font-variant-numeric: lining-nums tabular-nums;
-  border-top: 1.8px solid #18181b;
-  border-bottom: 1.8px solid #18181b;
+  border-top: 2px solid #1e293b;
+  border-bottom: 1.8px solid #1e293b;
 }
 
 .chatbot-answer-body .chat-table th {
-  background-color: #ffffff;
-  color: #09090b;
+  background-color: #f8fafc;
+  color: #0f172a;
   font-weight: 700;
   font-size: 14px;
-  padding: 9px 12px;
-  border-bottom: 1px solid #3f3f46;
+  padding: 10px 13px;
+  border-bottom: 1.2px solid #cbd5e1;
+  white-space: nowrap;
 }
 
 .chatbot-answer-body .chat-table td {
-  padding: 8px 12px;
-  color: #18181b;
+  padding: 9px 13px;
+  color: #1e293b;
   border-bottom: 1px solid #f1f5f9;
   vertical-align: top;
 }
 
+.chatbot-answer-body .chat-table td:first-child {
+  font-weight: 600;
+  color: #0f172a;
+}
+
+.chatbot-answer-body .chat-table td:last-child {
+  white-space: nowrap;
+}
+
 .chatbot-answer-body .chat-table tbody tr:nth-child(even) td {
-  background-color: #fafaf9;
+  background-color: #fafbfc;
 }
 
 .chatbot-answer-body .chat-table tbody tr:hover td {
-  background-color: #f4f4f5;
+  background-color: #f1f5f9;
 }
 
 .chatbot-answer-body .chat-table tr:last-child td {
@@ -5433,10 +5465,32 @@ body.dark .slash-command-footer kbd {
 
 /* LaTeX academic figure block & caption */
 .chatbot-answer-body .answer-figure {
-  border: 1px solid #e4e4e7;
-  border-radius: 6px;
-  padding: 14px 16px;
-  box-shadow: none;
+  border: 1px solid #e2e8f0;
+  border-radius: 10px;
+  padding: 12px 15px 14px;
+  box-shadow: 0 1px 4px rgba(15, 23, 42, 0.04);
+  background: #ffffff;
+}
+
+.answer-figure-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+
+.answer-figure-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-family: var(--font-latex);
+  font-size: 12px;
+  font-weight: 600;
+  color: #047857;
+  background: #ecfdf5;
+  border: 1px solid #a7f3d0;
+  border-radius: 999px;
+  padding: 2px 10px;
 }
 
 .chatbot-answer-body .answer-figure figcaption {
@@ -5446,12 +5500,12 @@ body.dark .slash-command-footer kbd {
   color: #27272a;
 }
 
-/* Keep interactive UI pills/badges crisp in sans-serif inside LaTeX prose */
+/* Keep interactive UI pills/badges harmonized in LaTeX serif */
 .chatbot-answer-body .inline-citation-badge,
 .chatbot-answer-body .status-pill,
 .chatbot-answer-body .answer-figure figcaption a.figure-locate-link,
 .chatbot-answer-body .answer-figure figcaption a.figure-ext-link {
-  font-family: var(--font-sans);
+  font-family: var(--font-latex);
   letter-spacing: 0;
 }
 

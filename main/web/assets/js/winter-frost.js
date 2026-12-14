@@ -564,7 +564,11 @@
     }
 
     ctx.restore();
-    rafId = requestAnimationFrame(animateSnow);
+    if (!document.hidden && !document.body.classList.contains("rdm-v2-active")) {
+      rafId = requestAnimationFrame(animateSnow);
+    } else {
+      rafId = null;
+    }
   }
 
   function applyState() {
@@ -626,6 +630,25 @@
     }
   });
 
+  function syncSnowVisibility() {
+    if (level === 0 || prefersReduced) return;
+    const paused = document.hidden || document.body.classList.contains("rdm-v2-active");
+    if (paused) {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      const ctx = snowCanvas.getContext("2d");
+      if (ctx) ctx.clearRect(0, 0, vw, vh);
+    } else if (!rafId) {
+      lastTs = performance.now();
+      rafId = requestAnimationFrame(animateSnow);
+    }
+  }
+  document.addEventListener("visibilitychange", syncSnowVisibility);
+  if (typeof MutationObserver !== "undefined" && document.body) {
+    new MutationObserver(syncSnowVisibility).observe(document.body, { attributes: true, attributeFilter: ["class"] });
+  }
   resizeSnowCanvas();
   applyState();
 })();

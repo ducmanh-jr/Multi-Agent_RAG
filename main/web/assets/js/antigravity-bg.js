@@ -200,7 +200,19 @@
     mouseY = -1000;
   });
 
+  let rafId = 0;
+  function shouldAnimateBg() {
+    if (document.hidden) return false;
+    const cls = document.body && document.body.classList;
+    if (cls && (cls.contains('rdm-v2-active') || cls.contains('reading-mode') || cls.contains('view-theatre') || cls.contains('view-motion'))) {
+      return false;
+    }
+    return true;
+  }
+
   function animate() {
+    rafId = 0;
+    if (!shouldAnimateBg()) return;
     ctx.clearRect(0, 0, width, height);
 
     for (let i = 0; i < particles.length; i++) {
@@ -208,9 +220,23 @@
       particles[i].draw();
     }
 
-    requestAnimationFrame(animate);
+    rafId = requestAnimationFrame(animate);
   }
 
-  animate();
+  function syncBgLoop() {
+    if (shouldAnimateBg()) {
+      if (!rafId) rafId = requestAnimationFrame(animate);
+    } else if (rafId) {
+      cancelAnimationFrame(rafId);
+      rafId = 0;
+      ctx.clearRect(0, 0, width, height);
+    }
+  }
+
+  document.addEventListener('visibilitychange', syncBgLoop);
+  if (typeof MutationObserver !== 'undefined' && document.body) {
+    new MutationObserver(syncBgLoop).observe(document.body, { attributes: true, attributeFilter: ['class'] });
+  }
+  syncBgLoop();
 })();
 

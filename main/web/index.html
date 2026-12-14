@@ -7,12 +7,12 @@
   <link rel="icon" type="image/svg+xml" href="assets/icons/medicine-icon-svgrepo-com.svg?v=20261106_flat_sticker_v3">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&family=STIX+Two+Text:ital,wght@0,400..700;1,400..700&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=STIX+Two+Text:ital,wght@0,400;0,500;0,600;0,700;1,400;1,500;1,600;1,700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" crossorigin="anonymous">
   <link rel="stylesheet" href="assets/vendor/pdf_viewer.min.css">
-  <link rel="stylesheet" href="assets/css/style.css?v=20261206_v34">
-  <link rel="stylesheet" href="assets/css/agent-motion.css?v=20261213_wave39_rd48">
-  <link rel="stylesheet" href="assets/css/motion-workspace.css?v=20261213_wave39_rd48">
+  <link rel="stylesheet" href="assets/css/style.css?v=20261214_wave60_bilingual_fix">
+  <link rel="stylesheet" href="assets/css/agent-motion.css?v=20261214_wave60_bilingual_fix">
+  <link rel="stylesheet" href="assets/css/motion-workspace.css?v=20261214_wave60_bilingual_fix">
 </head>
 <body>
   <!-- Antigravity Interactive Background Canvas -->
@@ -158,21 +158,25 @@
 
       <!-- Unified Top Canvas Header (Zero overlap at any pane width, prevents text bleed behind tabs) -->
       <header class="canvas-top-bar" id="canvasTopBar">
-        <!-- Segmented Workspace Switcher (Nghiên cứu | Sơ đồ Agent | Diễn hoạt PDF) -->
+        <!-- Segmented Workspace Switcher (Nghiên cứu | Sơ đồ Agent | Diễn hoạt PDF | Báo cáo) -->
         <nav class="workspace-view-switcher" id="researchViewSwitcher" aria-label="Chuyển màn hình làm việc">
           <button type="button" class="view-switch-btn active" data-workspace-view="research" aria-pressed="true">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
             <span>Nghiên cứu</span>
           </button>
           <button type="button" class="view-switch-btn" data-workspace-view="motion" aria-pressed="false" title="Mở Sơ đồ điều phối đa tác tử (Agent Motion Studio)">
             <span class="view-switch-live-dot" id="motionNavLiveDot"></span>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><circle cx="4" cy="6" r="2"/><circle cx="20" cy="6" r="2"/><circle cx="4" cy="18" r="2"/><circle cx="20" cy="18" r="2"/><line x1="6" y1="7" x2="9.5" y2="10"/><line x1="18" y1="7" x2="14.5" y2="10"/><line x1="6" y1="17" x2="9.5" y2="14"/><line x1="18" y1="17" x2="14.5" y2="14"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><circle cx="4" cy="6" r="2"/><circle cx="20" cy="6" r="2"/><circle cx="4" cy="18" r="2"/><circle cx="20" cy="18" r="2"/><line x1="6" y1="7" x2="9.5" y2="10"/><line x1="18" y1="7" x2="14.5" y2="10"/><line x1="6" y1="17" x2="9.5" y2="14"/><line x1="18" y1="17" x2="14.5" y2="14"/></svg>
             <span>Sơ đồ Agent</span>
             <span class="view-switch-step-badge" id="motionNavStepBadge"></span>
           </button>
-          <button type="button" class="view-switch-btn" data-workspace-view="theatre" aria-pressed="false" title="Xem các con trỏ Agent cuộn dọc PDF, trích xuất chứng cứ và in báo cáo từng chữ">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+          <button type="button" class="view-switch-btn" data-workspace-view="theatre" data-workspace-pane="pdf" aria-pressed="false" title="Xem các con trỏ Agent cuộn dọc PDF, trích xuất chứng cứ và in báo cáo từng chữ">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="5 3 19 12 5 21 5 3"/></svg>
             <span>Diễn hoạt PDF</span>
+          </button>
+          <button type="button" class="view-switch-btn rdm-v2-tab" data-workspace-view="theatre" data-workspace-pane="report" aria-pressed="false" title="Xem báo cáo nghiên cứu hoàn chỉnh gắn theo dòng thời gian">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            <span>Báo cáo</span>
           </button>
           <button type="button" class="view-switch-btn" id="rdmEnableBtn" title="Mở giao diện ResearchDesk mới với luồng Agent và bằng chứng">Giao diện mới</button>
         </nav>
@@ -305,16 +309,12 @@
             </button>
           </div>
 
-          <div class="hero-pipeline-strip" aria-label="Quy trình 5 tác tử">
-            <span class="hero-agent-item"><i style="--dot:#0284c7"></i>Scout</span>
-            <span class="hero-pipe-sep">→</span>
-            <span class="hero-agent-item"><i style="--dot:#0f766e"></i>Retrieval</span>
-            <span class="hero-pipe-sep">→</span>
-            <span class="hero-agent-item"><i style="--dot:#d97706"></i>Reader OCR</span>
-            <span class="hero-pipe-sep">→</span>
-            <span class="hero-agent-item"><i style="--dot:#15803d"></i>Fact-Checker NLI</span>
-            <span class="hero-pipe-sep">→</span>
-            <span class="hero-agent-item"><i style="--dot:#1d4ed8"></i>Writer</span>
+          <div class="hero-pipeline-strip" aria-label="Đội ngũ tác tử chuyên môn">
+            <span class="hero-agent-item"><i style="--dot:#7c3aed"></i>Scout</span>
+            <span class="hero-agent-item"><i style="--dot:#0891b2"></i>Retrieval</span>
+            <span class="hero-agent-item"><i style="--dot:#ea580c"></i>Reader OCR</span>
+            <span class="hero-agent-item"><i style="--dot:#16a34a"></i>Fact-Checker NLI</span>
+            <span class="hero-agent-item"><i style="--dot:#ca8a04"></i>Writer</span>
           </div>
         </div>
 
@@ -767,15 +767,16 @@
               </button>
             </div>
 
-            <!-- Live / Replay Interactive S-Curve Hub-and-Spoke Stage -->
-            <div class="ams-stage" id="amsStage" style="display: none;">
+            <!-- Live / Replay Interactive S-Curve Hub-and-Spoke Stage (Auto-Fit + Zoom/Pan Host) -->
+            <div class="ams-stage-zoom-host" id="amsStageZoomHost" style="display: none;">
+              <div class="ams-stage" id="amsStage" style="display: none;">
               <svg class="ams-svg-layer" id="amsSvgLayer" aria-hidden="true"></svg>
               <div class="ams-handoff-pills-layer" id="amsHandoffPillsLayer"></div>
 
               <div class="ams-grid">
-                <!-- Row 1 (Left -> Right): Agent Planner -> Supervisor Hub -> Agent 0 & 1 -> Agent 2 -->
+                <!-- Row 1 (Left -> Right): Agent Planner -> Supervisor Hub -> Agent 0 (Scout) -> Agent 1 (Retrieval) -->
                 <div class="ams-row-top">
-                  <div class="ams-station" id="amsStation0" data-station="0" data-accent="blue">
+                  <div class="ams-station" id="amsStation0" data-station="0" data-accent="supervisor">
                     <div class="ams-station-head">
                       <span class="ams-station-tag">Agent Điều Phối • Planner</span>
                       <span class="ams-station-state" id="amsSt0State">Chờ</span>
@@ -795,28 +796,28 @@
                     </div>
                   </div>
 
-                  <div class="ams-station" id="amsStation1" data-station="1" data-accent="teal">
+                  <div class="ams-station" id="amsStationScout" data-station="scout" data-accent="scout">
                     <div class="ams-station-head">
-                      <span class="ams-station-tag">Agent 0 &amp; 1 • Scout &amp; Retrieval</span>
+                      <span class="ams-station-tag">Agent 0 • Scout</span>
+                      <span class="ams-station-state" id="amsStScoutState">Chờ</span>
+                    </div>
+                    <div class="ams-station-title">Khảo Sát &amp; Tuyển Chọn Nguồn</div>
+                    <div class="ams-station-body" id="amsStScoutBody"></div>
+                  </div>
+
+                  <div class="ams-station" id="amsStation1" data-station="1" data-accent="retrieval">
+                    <div class="ams-station-head">
+                      <span class="ams-station-tag">Agent 1 • Retrieval</span>
                       <span class="ams-station-state" id="amsSt1State">Chờ</span>
                     </div>
                     <div class="ams-station-title">Kho Tài Liệu &amp; Truy Hồi</div>
                     <div class="ams-station-body" id="amsSt1Body"></div>
                   </div>
-
-                  <div class="ams-station" id="amsStation2" data-station="2" data-accent="amber">
-                    <div class="ams-station-head">
-                      <span class="ams-station-tag">Agent 2 • Reader &amp; Vision</span>
-                      <span class="ams-station-state" id="amsSt2State">Chờ</span>
-                    </div>
-                    <div class="ams-station-title">Đọc Hiểu PDF, Bảng &amp; Công Thức</div>
-                    <div class="ams-station-body" id="amsSt2Body"></div>
-                  </div>
                 </div>
 
-                <!-- Row 2 (Visual S-curve Right -> Left): Agent 5 <- Agent 4 <- Agent 3 -->
+                <!-- Row 2 (Visual S-curve Right -> Left): Agent 5 <- Agent 4 <- Agent 3 <- Agent 2 -->
                 <div class="ams-row-bottom">
-                  <div class="ams-station" id="amsStation5" data-station="5" data-accent="blue">
+                  <div class="ams-station" id="amsStation5" data-station="5" data-accent="writer">
                     <div class="ams-station-head">
                       <span class="ams-station-tag">Agent 5 • Writer &amp; Audit</span>
                       <span class="ams-station-state" id="amsSt5State">Chờ</span>
@@ -825,7 +826,7 @@
                     <div class="ams-station-body" id="amsSt5Body"></div>
                   </div>
 
-                  <div class="ams-station" id="amsStation4" data-station="4" data-accent="teal">
+                  <div class="ams-station" id="amsStation4" data-station="4" data-accent="fact_checker">
                     <div class="ams-station-head">
                       <span class="ams-station-tag">Agent 4 • Fact-Checker</span>
                       <span class="ams-station-state" id="amsSt4State">Chờ</span>
@@ -834,7 +835,7 @@
                     <div class="ams-station-body" id="amsSt4Body"></div>
                   </div>
 
-                  <div class="ams-station" id="amsStation3" data-station="3" data-accent="violet">
+                  <div class="ams-station" id="amsStation3" data-station="3" data-accent="summarizer">
                     <div class="ams-station-head">
                       <span class="ams-station-tag">Agent 3 • Summarizer</span>
                       <span class="ams-station-state" id="amsSt3State">Chờ</span>
@@ -842,12 +843,38 @@
                     <div class="ams-station-title">Tổng Hợp &amp; Inner Critic</div>
                     <div class="ams-station-body" id="amsSt3Body"></div>
                   </div>
+
+                  <div class="ams-station" id="amsStation2" data-station="2" data-accent="reader">
+                    <div class="ams-station-head">
+                      <span class="ams-station-tag">Agent 2 • Reader &amp; Vision</span>
+                      <span class="ams-station-state" id="amsSt2State">Chờ</span>
+                    </div>
+                    <div class="ams-station-title">Đọc Hiểu PDF, Bảng &amp; Công Thức</div>
+                    <div class="ams-station-body" id="amsSt2Body"></div>
+                  </div>
                 </div>
               </div>
 
               <!-- Multiplayer Dynamic Cursors Layer -->
               <div class="ams-cursors-layer" id="amsCursorsLayer" aria-hidden="true"></div>
+              </div>
             </div>
+          </div>
+
+          <!-- Floating Auto-Fit & Zoom Toolbar for S-Curve Diagram -->
+          <div class="ams-zoom-bar" id="amsZoomBar" role="toolbar" aria-label="Thu phóng Sơ đồ S-Curve" style="display: none;">
+            <button type="button" class="ams-zoom-btn" id="amsZoomOutBtn" title="Thu nhỏ (−)" aria-label="Thu nhỏ sơ đồ">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            <button type="button" class="ams-zoom-readout" id="amsZoomResetBtn" title="Nhấn để chuyển 100% / Vừa khung">100%</button>
+            <button type="button" class="ams-zoom-btn" id="amsZoomInBtn" title="Phóng to (+)" aria-label="Phóng to sơ đồ">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>
+            </button>
+            <span class="ams-zoom-sep" aria-hidden="true"></span>
+            <button type="button" class="ams-zoom-fit-btn active" id="amsZoomFitBtn" title="Tự động vừa khung hình" aria-pressed="true">
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>
+              <span>Vừa khung</span>
+            </button>
           </div>
 
           <!-- Bottom Floating Playback Controls -->
@@ -1018,32 +1045,32 @@
               <span class="theatre-chip-name">Tự động</span>
             </button>
             <button type="button" class="theatre-agent-chip" data-follow-agent="scout" title="Theo dõi Agent 0 • Scout">
-              <span class="theatre-chip-dot" style="background:#0284c7"></span>
+              <span class="theatre-chip-dot" style="background:#7c3aed"></span>
               <span class="theatre-chip-name">A0 Scout</span>
               <span class="theatre-chip-page" data-agent-page="scout">—</span>
             </button>
             <button type="button" class="theatre-agent-chip" data-follow-agent="retrieval" title="Theo dõi Agent 1 • Retrieval">
-              <span class="theatre-chip-dot" style="background:#0f766e"></span>
+              <span class="theatre-chip-dot" style="background:#0891b2"></span>
               <span class="theatre-chip-name">A1 Retrieval</span>
               <span class="theatre-chip-page" data-agent-page="retrieval">—</span>
             </button>
             <button type="button" class="theatre-agent-chip" data-follow-agent="reader" title="Theo dõi Agent 2 • Reader">
-              <span class="theatre-chip-dot" style="background:#d97706"></span>
+              <span class="theatre-chip-dot" style="background:#ea580c"></span>
               <span class="theatre-chip-name">A2 Reader</span>
               <span class="theatre-chip-page" data-agent-page="reader">—</span>
             </button>
             <button type="button" class="theatre-agent-chip" data-follow-agent="summarizer" title="Theo dõi Agent 3 • Summarizer">
-              <span class="theatre-chip-dot" style="background:#6d28d9"></span>
+              <span class="theatre-chip-dot" style="background:#db2777"></span>
               <span class="theatre-chip-name">A3 Summary</span>
               <span class="theatre-chip-page" data-agent-page="summarizer">—</span>
             </button>
             <button type="button" class="theatre-agent-chip" data-follow-agent="fact_checker" title="Theo dõi Agent 4 • Fact-Checker NLI">
-              <span class="theatre-chip-dot" style="background:#059669"></span>
+              <span class="theatre-chip-dot" style="background:#16a34a"></span>
               <span class="theatre-chip-name">A4 NLI</span>
               <span class="theatre-chip-page" data-agent-page="fact_checker">—</span>
             </button>
             <button type="button" class="theatre-agent-chip" data-follow-agent="writer" title="Theo dõi Agent 5 • Writer">
-              <span class="theatre-chip-dot" style="background:#1d4ed8"></span>
+              <span class="theatre-chip-dot" style="background:#ca8a04"></span>
               <span class="theatre-chip-name">A5 Writer</span>
               <span class="theatre-chip-page" data-agent-page="writer">—</span>
             </button>
@@ -1127,31 +1154,38 @@
         </div>
         <nav class="rdm-center-tabs" aria-label="Chế độ màn hình làm việc">
           <button type="button" class="rdm-tab-btn rdm-tab-research" data-rdm-back-research="1" title="Quay lại màn hình Nghiên cứu">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/></svg>
             <span>Nghiên cứu</span>
           </button>
           <button type="button" class="rdm-tab-btn" data-rdm-pane="map" aria-pressed="false">
             <span class="rdm-tab-live-dot" id="rdmNavLiveDot"></span>
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="4" cy="6" r="2"/><circle cx="20" cy="6" r="2"/><circle cx="4" cy="18" r="2"/><circle cx="20" cy="18" r="2"/><line x1="6" y1="7" x2="9.5" y2="10"/><line x1="18" y1="7" x2="14.5" y2="10"/><line x1="6" y1="17" x2="9.5" y2="14"/><line x1="18" y1="17" x2="14.5" y2="14"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><circle cx="4" cy="6" r="2"/><circle cx="20" cy="6" r="2"/><circle cx="4" cy="18" r="2"/><circle cx="20" cy="18" r="2"/><line x1="6" y1="7" x2="9.5" y2="10"/><line x1="18" y1="7" x2="14.5" y2="10"/><line x1="6" y1="17" x2="9.5" y2="14"/><line x1="18" y1="17" x2="14.5" y2="14"/></svg>
             <span>Sơ đồ Agent</span>
             <span class="rdm-tab-step-badge" id="rdmNavStepBadge"></span>
           </button>
           <button type="button" class="rdm-tab-btn active" data-rdm-pane="pdf" aria-pressed="true">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="5 3 19 12 5 21 5 3"/></svg>
             <span>Diễn hoạt PDF</span>
           </button>
           <button type="button" class="rdm-tab-btn" data-rdm-pane="report" aria-pressed="false">
-            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/><line x1="16" y1="13" x2="8" y2="13"/><line x1="16" y1="17" x2="8" y2="17"/></svg>
             <span>Báo cáo</span>
           </button>
         </nav>
         <div class="rdm-topbar-right">
           <span class="rdm-status-chip" id="rdMotionStatusChip">Sẵn sàng</span>
+          <a class="rdm-tool-btn" href="/log/" target="_blank" rel="noopener noreferrer" title="Mở Terminal Log Hệ Thống (/log/)" aria-label="Mở Terminal Log Hệ Thống">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <polyline points="4 17 10 11 4 5"></polyline>
+              <line x1="12" y1="19" x2="20" y2="19"></line>
+            </svg>
+          </a>
         </div>
       </header>
       <div class="rdm-question">
         <i data-icon="question"></i>
         <h1 id="rdmQuestion">Phiên nghiên cứu</h1>
+        <select id="rdmRunSelect" class="rdm-run-select" aria-label="Chọn lượt hỏi trong phiên" title="Chuyển giữa các câu hỏi trong cùng phiên trò chuyện" hidden></select>
         <details id="rdmDisplay">
           <summary><i data-icon="sliders"></i>Hiển thị<i data-icon="down"></i></summary>
           <div class="rdm-options">
@@ -1159,7 +1193,6 @@
             <label>Con trỏ Agent<input type="checkbox" role="switch" data-rdm-opt="cursors" checked></label>
             <label>Tô sáng bằng chứng<input type="checkbox" role="switch" data-rdm-opt="markers" checked></label>
             <label>Giảm chuyển động<input type="checkbox" role="switch" data-rdm-opt="reduced"></label>
-            <button type="button" id="rdmRollbackLegacyBtn" data-rdm-rollback="1"><i data-icon="back"></i>Giao diện cũ</button>
           </div>
         </details>
       </div>
@@ -1177,8 +1210,8 @@
             <button type="button" class="rdm-info" id="rdmInfo" aria-label="Chi tiết Agent" title="Chọn một Agent để lọc hoạt động và xem chi tiết"><i data-icon="detail"></i></button>
           </div>
           <div class="rdm-rail-list" id="rdMotionAgentRail"></div>
-          <div class="rdm-rail-footer" id="rdMotionParallelFooter">
-            <i data-icon="parallel"></i>
+          <div class="rdm-rail-footer is-idle" id="rdMotionParallelFooter">
+            <span class="rdm-footer-icon" id="rdMotionFooterIcon" aria-hidden="true"><i data-icon="history"></i></span>
             <span id="rdMotionConcurrencyBadge">Chờ khởi chạy</span>
           </div>
         </aside>
@@ -1186,8 +1219,25 @@
         <!-- Column 2: Unified Center Stage (PDF | 7-Role Map | Report) -->
         <div class="rdm-center">
           <div class="rdm-center-host" id="rdMotionCenterHost">
-            <section id="rdmReport" hidden aria-label="Báo cáo theo bước">
-              <div class="rdm-panel-head">Báo cáo nghiên cứu<span id="rdmReportState"></span></div>
+            <section id="rdmReport" hidden aria-label="Phòng Biên Soạn Agent 5 • Writer">
+              <div class="rdm-panel-head rdm-report-head" id="rdmReportHead">
+                <span class="rdm-report-head-brand">
+                  <span class="rdm-report-writer-av" id="rdmReportWriterAv" aria-hidden="true"></span>
+                  <span class="rdm-report-head-titles">
+                    <strong>Agent 5 • Writer</strong>
+                    <span id="rdmReportState">Chờ biên soạn</span>
+                  </span>
+                </span>
+                <div class="rdm-report-controls">
+                  <span class="rdm-report-progress-pill" id="rdmReportProgressPill" hidden>0%</span>
+                  <button type="button" class="rdm-report-ctrl-btn" id="rdmWriterPauseBtn" hidden title="Tạm dừng / Tiếp tục viết">Tạm dừng</button>
+                  <button type="button" class="rdm-report-ctrl-btn" id="rdmWriterSkipBtn" hidden title="Hiển thị ngay toàn bộ báo cáo">Hiện toàn bộ</button>
+                  <button type="button" class="rdm-report-ctrl-btn is-primary" id="rdmWriterReplayBtn" hidden title="Xem Agent 5 viết nổi từng chữ và trích xuất ảnh">Phát lại viết</button>
+                </div>
+              </div>
+              <div class="rdm-report-progress-track" id="rdmReportProgressTrack" hidden>
+                <div class="rdm-report-progress-fill" id="rdmReportProgressFill"></div>
+              </div>
               <article id="rdmReportBody"></article>
             </section>
             <div class="rdm-map-v2" id="rdMotionMapV2" hidden></div>
@@ -1195,15 +1245,42 @@
           </div>
         </div>
 
-        <!-- Column 3: Activity / Evidence / Agent Detail Inspector -->
-        <aside class="rdm-inspector" aria-label="Nhật ký, bằng chứng và chi tiết Agent">
-          <div class="rdm-inspector-tabs" role="tablist" aria-label="Chọn bảng bên phải">
+        <!-- Column 3: Activity (with inline Agent 5 Live Writer Card) / Evidence / Agent Detail Inspector -->
+        <aside class="rdm-inspector" aria-label="Nhật ký hoạt động và bằng chứng">
+          <div class="rdm-inspector-tabs" role="tablist">
             <button type="button" class="rdm-insp-tab active" data-rdm-insp="activity" role="tab" aria-selected="true"><i data-icon="history"></i>Hoạt động</button>
             <button type="button" class="rdm-insp-tab" data-rdm-insp="evidence" role="tab" aria-selected="false"><i data-icon="evidence"></i>Bằng chứng <span id="rdmEvidenceCount" class="rdm-count">0</span></button>
             <button type="button" class="rdm-insp-tab" data-rdm-insp="detail" hidden role="tab" aria-selected="false">Chi tiết</button>
           </div>
           <div id="rdmFilter" hidden><button type="button" id="rdmFilterClear"></button><button type="button" id="rdmAgentDetails">Chi tiết</button></div>
-          <div class="rdm-inspector-body" id="rdMotionInspectorBody"></div>
+          <div class="rdm-inspector-scroll" id="rdMotionInspectorScroll">
+            <div class="rdm-inspector-body" id="rdMotionInspectorBody"></div>
+            <section class="rdm-activity-writer-card" id="rdmWriterLiveDock" hidden aria-label="Agent 5 đang viết báo cáo">
+              <div class="rdm-writer-dock-head" id="rdmWriterDockHead">
+                <div class="rdm-writer-dock-toprow">
+                  <span class="rdm-writer-dock-brand">
+                    <span class="rdm-writer-dock-av" id="rdmWriterDockAv" aria-hidden="true"></span>
+                    <span class="rdm-writer-dock-titles">
+                      <strong>Agent 5 • Writer</strong>
+                      <span id="rdmWriterDockState">Đang tổng hợp &amp; viết báo cáo...</span>
+                    </span>
+                  </span>
+                </div>
+                <div class="rdm-writer-dock-actions">
+                  <span class="rdm-report-progress-pill" id="rdmWriterDockPct" hidden>0%</span>
+                  <button type="button" class="rdm-report-ctrl-btn" id="rdmWriterDockPauseBtn" hidden>Tạm dừng</button>
+                  <button type="button" class="rdm-report-ctrl-btn" id="rdmWriterDockSkipBtn" hidden>Hiện hết</button>
+                  <button type="button" class="rdm-report-ctrl-btn is-primary" id="rdmWriterDockReplayBtn" hidden>Phát lại</button>
+                  <button type="button" class="rdm-report-ctrl-btn" id="rdmWriterDockExpandBtn" title="Mở toàn màn hình ở tab Báo cáo">Mở lớn</button>
+                  <button type="button" class="rdm-report-ctrl-btn rdm-writer-toggle-btn" id="rdmWriterDockToggleBtn" title="Thu gọn / Mở rộng báo cáo" aria-expanded="true">Thu gọn</button>
+                </div>
+              </div>
+              <div class="rdm-report-progress-track" id="rdmWriterDockTrack" hidden>
+                <div class="rdm-report-progress-fill" id="rdmWriterDockFill"></div>
+              </div>
+              <div class="rdm-writer-dock-body" id="rdmWriterDockBody"></div>
+            </section>
+          </div>
         </aside>
       </div>
 
@@ -1238,15 +1315,15 @@
 
   <div class="toast-container" id="toastContainer" aria-live="polite" aria-atomic="true"></div>
 
-  <script src="assets/js/antigravity-bg.js?v=20261202_wave21"></script>
-  <script src="assets/js/winter-frost.js?v=20261204_v28"></script>
+  <script src="assets/js/antigravity-bg.js?v=20261214_wave60_bilingual_fix"></script>
+  <script src="assets/js/winter-frost.js?v=20261214_wave60_bilingual_fix"></script>
   <script src="assets/vendor/pdf.min.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" crossorigin="anonymous"></script>
-  <script src="assets/js/agent-motion.js?v=20261213_wave39_rd48"></script>
-  <script src="assets/js/motion-art.js?v=20261213_wave39_rd48"></script>
-  <script src="assets/js/motion-session.js?v=20261213_wave39_rd48"></script>
-  <script src="assets/js/motion-playback.js?v=20261213_wave39_rd48"></script>
-  <script src="assets/js/motion-workspace.js?v=20261213_wave39_rd48"></script>
-  <script src="assets/js/app.js?v=20261213_wave39_rd48"></script>
+  <script src="assets/js/agent-motion.js?v=20261214_wave60_bilingual_fix"></script>
+  <script src="assets/js/motion-art.js?v=20261214_wave60_bilingual_fix"></script>
+  <script src="assets/js/motion-session.js?v=20261214_wave60_bilingual_fix"></script>
+  <script src="assets/js/motion-playback.js?v=20261214_wave60_bilingual_fix"></script>
+  <script src="assets/js/motion-workspace.js?v=20261214_wave60_bilingual_fix"></script>
+  <script src="assets/js/app.js?v=20261214_wave60_bilingual_fix"></script>
 </body>
 </html>
