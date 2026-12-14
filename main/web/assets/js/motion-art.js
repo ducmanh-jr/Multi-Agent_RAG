@@ -25,7 +25,7 @@
     "writer",
   ];
 
-  // Exact per-agent color palette (--ink, --tint, --light) matching ResearchDesk Motion Lab
+  // Exact per-agent color palette — 7 maximally-separated hues across all views
   const ROLE_THEMES = {
     supervisor: {
       key: "supervisor",
@@ -35,11 +35,11 @@
       subtitle: "Điều phối",
       runningSubtitle: "Đang điều phối",
       bio: "Phân rã truy vấn, điều phối 6 tác tử chuyên môn và tổng hợp quyết định giữa các vòng.",
-      color: "#315ff3",
-      light: "#6f9fff",
-      softBg: "#eef3ff",
-      border: "#c7d8ff",
-      ink: "#2349c9",
+      color: "#2563eb",
+      light: "#60a5fa",
+      softBg: "#eff6ff",
+      border: "#93c5fd",
+      ink: "#1d4ed8",
     },
     scout: {
       key: "scout",
@@ -49,11 +49,11 @@
       subtitle: "Khảo sát nguồn",
       runningSubtitle: "Đang khảo sát",
       bio: "Khảo sát phạm vi tài liệu, đối chiếu nguồn học thuật và kiểm tra tính sẵn sàng PDF.",
-      color: "#9355df",
-      light: "#bf8cfc",
-      softBg: "#f6efff",
-      border: "#dfc9fb",
-      ink: "#6d31b8",
+      color: "#7c3aed",
+      light: "#a78bfa",
+      softBg: "#f5f3ff",
+      border: "#c4b5fd",
+      ink: "#5b21b6",
     },
     retrieval: {
       key: "retrieval",
@@ -63,11 +63,11 @@
       subtitle: "Truy hồi",
       runningSubtitle: "Đang truy hồi",
       bio: "Truy hồi đoạn văn và vị trí trang tiềm năng từ toàn bộ kho tài liệu đã chọn.",
-      color: "#009886",
-      light: "#2fd3bd",
-      softBg: "#e7faf6",
-      border: "#a7ebe0",
-      ink: "#007567",
+      color: "#0891b2",
+      light: "#22d3ee",
+      softBg: "#ecfeff",
+      border: "#67e8f9",
+      ink: "#0e7490",
     },
     reader: {
       key: "reader",
@@ -77,11 +77,11 @@
       subtitle: "Đọc hiểu",
       runningSubtitle: "Đang trích xuất",
       bio: "Đọc sâu văn bản PDF, trích xuất đoạn chứng cứ, bảng biểu, công thức và hình minh họa.",
-      color: "#e87713",
-      light: "#ffae45",
-      softBg: "#fff5e8",
-      border: "#fed9ab",
-      ink: "#b85806",
+      color: "#ea580c",
+      light: "#fb923c",
+      softBg: "#fff7ed",
+      border: "#fdba74",
+      ink: "#c2410c",
     },
     summarizer: {
       key: "summarizer",
@@ -91,11 +91,11 @@
       subtitle: "Tổng hợp",
       runningSubtitle: "Đang tổng hợp",
       bio: "Tổng hợp và đối chiếu bằng chứng đa tài liệu thành các luận điểm có cấu trúc.",
-      color: "#c84c9c",
-      light: "#fc8aca",
-      softBg: "#fff0f9",
-      border: "#f7c2e4",
-      ink: "#9e3177",
+      color: "#db2777",
+      light: "#f472b6",
+      softBg: "#fdf2f8",
+      border: "#f9a8d4",
+      ink: "#be185d",
     },
     fact_checker: {
       key: "fact_checker",
@@ -105,11 +105,11 @@
       subtitle: "Kiểm chứng",
       runningSubtitle: "Đang kiểm chứng",
       bio: "Thẩm định chéo NLI từng nhận định với bằng chứng gốc (Ủng hộ / Mâu thuẫn / Chưa đủ dữ kiện).",
-      color: "#169756",
-      light: "#53d283",
-      softBg: "#e9f9ef",
-      border: "#aae8c2",
-      ink: "#0e7540",
+      color: "#16a34a",
+      light: "#4ade80",
+      softBg: "#f0fdf4",
+      border: "#86efac",
+      ink: "#15803d",
     },
     writer: {
       key: "writer",
@@ -119,11 +119,11 @@
       subtitle: "Viết báo cáo",
       runningSubtitle: "Đang viết báo cáo",
       bio: "Biên soạn báo cáo nghiên cứu kèm trích dẫn đối chiếu và kiểm toán xuất bản.",
-      color: "#4a69d9",
-      light: "#8caaff",
-      softBg: "#edf1ff",
-      border: "#c8d4fc",
-      ink: "#324db3",
+      color: "#ca8a04",
+      light: "#facc15",
+      softBg: "#fefce8",
+      border: "#fde047",
+      ink: "#854d0e",
     },
   };
 
@@ -161,19 +161,19 @@
         return `<line x1="30" y1="14" x2="30" y2="7" stroke="${theme.color}" stroke-width="2.4" stroke-linecap="round"/><circle cx="30" cy="6" r="3" fill="${theme.light}" stroke="#ffffff" stroke-width="1.2"/><rect x="9.5" y="22" width="4.5" height="10" rx="2.2" fill="${theme.light}" stroke="#ffffff" stroke-width="1"/><rect x="46" y="22" width="4.5" height="10" rx="2.2" fill="${theme.light}" stroke="#ffffff" stroke-width="1"/>`;
       case "retrieval":
         // Magnifying glass held at bottom right
-        return `<g transform="translate(36, 30)"><circle cx="7" cy="7" r="6" fill="#e7faf6" stroke="#101934" stroke-width="2"/><circle cx="7" cy="7" r="3.5" fill="#ffffff" opacity="0.65"/><line x1="11.5" y1="11.5" x2="16.5" y2="16.5" stroke="#101934" stroke-width="2.6" stroke-linecap="round"/></g>`;
+        return `<g transform="translate(36, 30)"><circle cx="7" cy="7" r="6" fill="#ecfeff" stroke="#101934" stroke-width="2"/><circle cx="7" cy="7" r="3.5" fill="#ffffff" opacity="0.7"/><line x1="11.5" y1="11.5" x2="16.5" y2="16.5" stroke="#101934" stroke-width="2.6" stroke-linecap="round"/></g>`;
       case "reader":
         // Open book held in front at bottom
         return `<g transform="translate(15, 37)"><path d="M2 2.5 C6 0.8 11 1 15 3.5 C19 1 24 0.8 28 2.5 L28 12.5 C24 10.8 19 11 15 13.5 C11 11 6 10.8 2 12.5 Z" fill="#ffffff" stroke="${theme.color}" stroke-width="1.8" stroke-linejoin="round"/><line x1="15" y1="3.5" x2="15" y2="13.5" stroke="${theme.color}" stroke-width="1.4"/></g>`;
       case "summarizer":
         // Sparkle star wand on top-right
-        return `<line x1="44" y1="31" x2="51" y2="16" stroke="#c84c9c" stroke-width="2.2" stroke-linecap="round"/><path d="M51 9.5 L52.6 13.8 L57 15.2 L52.6 16.6 L51 21 L49.4 16.6 L45 15.2 L49.4 13.8 Z" fill="#ffd466" stroke="#ffffff" stroke-width="1"/>`;
+        return `<line x1="44" y1="31" x2="51" y2="16" stroke="#db2777" stroke-width="2.2" stroke-linecap="round"/><path d="M51 9.5 L52.6 13.8 L57 15.2 L52.6 16.6 L51 21 L49.4 16.6 L45 15.2 L49.4 13.8 Z" fill="#ffd466" stroke="#ffffff" stroke-width="1"/>`;
       case "fact_checker":
         // Green verification shield with white checkmark at bottom-right
-        return `<g transform="translate(36, 31)"><path d="M8 1 L15 3.6 V8.8 C15 13.4 11.8 16.4 8 18 C4.2 16.4 1 13.4 1 8.8 V3.6 Z" fill="#169756" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"/><polyline points="5 9.2 7.3 11.6 11.4 7" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></g>`;
+        return `<g transform="translate(36, 31)"><path d="M8 1 L15 3.6 V8.8 C15 13.4 11.8 16.4 8 18 C4.2 16.4 1 13.4 1 8.8 V3.6 Z" fill="#16a34a" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"/><polyline points="5 9.2 7.3 11.6 11.4 7" fill="none" stroke="#ffffff" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/></g>`;
       case "writer":
-        // Crisp pencil tilted at right
-        return `<g transform="translate(41, 25) rotate(26)"><rect x="0" y="0" width="5.2" height="16" rx="1.2" fill="#ffd046" stroke="#ffffff" stroke-width="1.1"/><polygon points="0,16 5.2,16 2.6,21" fill="#1e293b"/><rect x="0" y="0" width="5.2" height="3.2" rx="1" fill="#f472b6"/></g>`;
+        // Sleek dark obsidian fountain pen with gold band contrasting against gold body
+        return `<g transform="translate(41, 25) rotate(26)"><rect x="0" y="0" width="5.4" height="16" rx="1.4" fill="#1e293b" stroke="#ffffff" stroke-width="1.2"/><polygon points="0,16 5.4,16 2.7,21.5" fill="#f8fafc" stroke="#1e293b" stroke-width="0.9"/><rect x="0" y="11.5" width="5.4" height="2.6" fill="#facc15"/><rect x="0" y="0" width="5.4" height="3.2" rx="1" fill="#94a3b8"/></g>`;
       default:
         return "";
     }
@@ -183,14 +183,14 @@
    * Renders a cute 60x58 ResearchDesk robot avatar SVG with unique gradient IDs per `uid`.
    * Preserves `rdAvGrad_${uid}` ID convention for automated uniqueness checks.
    */
-  function renderAvatar(role, uid = "0", size = 44) {
+  function renderAvatar(role, uid = "0", size = 52) {
     const key = normalizeRole(role);
     const t = ROLE_THEMES[key];
     const safeUid = sanitizeId(uid);
     const gradId = `rdAvGrad_${safeUid}`;
     const visorId = `rdAvVisor_${safeUid}`;
     const bodyGradId = `rdAvBody_${safeUid}`;
-    const px = Number(size) || 44;
+    const px = Number(size) || 52;
     const accessory = renderBotAccessory(key, t);
 
     return (
@@ -282,6 +282,7 @@
       expand: `<svg ${base}><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="13" y="12" width="5" height="5" rx="1" fill="currentColor" stroke="none"/></svg>`,
       focus: `<svg ${base}><rect x="3" y="4" width="18" height="16" rx="2"/><rect x="13" y="12" width="5" height="5" rx="1" fill="currentColor" stroke="none"/></svg>`,
       check: `<svg ${base}><polyline points="20 6 9 17 4 12"/></svg>`,
+      checkCircle: `<svg ${base}><path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/></svg>`,
       quote: `<svg ${base}><path d="M3 21c3 0 7-1 7-8V5c0-1.25-.756-2.017-2-2H4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2 1 0 1 0 1 1v1c0 1-1 2-2 2s-1 .008-1 1.031V20c0 1 0 1 1 1z"/><path d="M15 21c3 0 7-1 7-8V5c0-1.25-.757-2.017-2-2h-4c-1.25 0-2 .75-2 1.972V11c0 1.25.75 2 2 2h.75c0 2.25.25 4-2.75 4v3c0 1 0 1 1 1z"/></svg>`,
       handoff: `<svg ${base}><path d="M5 12h14"/><polyline points="13 6 19 12 13 18"/></svg>`,
       verified: `<svg ${base}><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><polyline points="9 12 11 14 15 10"/></svg>`,

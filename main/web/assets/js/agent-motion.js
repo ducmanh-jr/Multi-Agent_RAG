@@ -18,13 +18,13 @@
 
   /* ==================== CONSTANTS & AGENT PALETTE ==================== */
   const AGENT_PROFILES = {
-    supervisor: { key: "supervisor", label: "Supervisor", color: "#004ac6", homeStation: "hub" },
-    scout: { key: "scout", label: "Scout", color: "#0284c7", homeStation: "1" },
-    retrieval: { key: "retrieval", label: "Retrieval", color: "#0d9488", homeStation: "1" },
-    reader: { key: "reader", label: "Reader", color: "#d97706", homeStation: "2" },
-    summarizer: { key: "summarizer", label: "Summarizer", color: "#6a1edb", homeStation: "3" },
-    fact_checker: { key: "fact_checker", label: "Fact-Checker", color: "#059669", homeStation: "4" },
-    writer: { key: "writer", label: "Writer", color: "#2563eb", homeStation: "5" },
+    supervisor: { key: "supervisor", label: "Supervisor", color: "#2563eb", homeStation: "hub" },
+    scout: { key: "scout", label: "Scout", color: "#7c3aed", homeStation: "scout" },
+    retrieval: { key: "retrieval", label: "Retrieval", color: "#0891b2", homeStation: "1" },
+    reader: { key: "reader", label: "Reader", color: "#ea580c", homeStation: "2" },
+    summarizer: { key: "summarizer", label: "Summarizer", color: "#db2777", homeStation: "3" },
+    fact_checker: { key: "fact_checker", label: "Fact-Checker", color: "#16a34a", homeStation: "4" },
+    writer: { key: "writer", label: "Writer", color: "#ca8a04", homeStation: "5" },
   };
 
   const SPEED_INTERVAL_MS = {
@@ -71,6 +71,10 @@
     return s.length > maxLen ? s.slice(0, maxLen - 1) + "…" : s;
   }
 
+  // Path apex in the shared 18-unit viewBox, rendered at 16 CSS px.
+  const PDF_CURSOR_TIP_X = 2.2 * 16 / 18;
+  const PDF_CURSOR_TIP_Y = 1.8 * 16 / 18;
+
   function buildPrecisionCursorSvg(color = "#1d3b8b", extraClass = "") {
     const cls = extraClass ? ` class="${extraClass}"` : "";
     return `<svg${cls} width="16" height="16" viewBox="0 0 18 18" fill="none" aria-hidden="true"><path d="M2.2 1.8L15.4 7.6C16.1 7.9 16.05 8.9 15.32 9.13L9.85 10.85L7.82 15.96C7.54 16.66 6.54 16.62 6.32 15.9L2.2 1.8Z" fill="${color}" stroke="#ffffff" stroke-width="1.5" stroke-linejoin="round"/></svg>`;
@@ -90,7 +94,8 @@
     const map = {
       "0": "Agent Điều Phối",
       hub: "Supervisor Hub",
-      "1": "Agent 0 & 1",
+      scout: "Agent 0",
+      "1": "Agent 1",
       "2": "Agent 2",
       "3": "Agent 3",
       "4": "Agent 4",
@@ -115,7 +120,7 @@
   function roleToStation(roleKey) {
     switch (roleKey) {
       case "supervisor": return "hub";
-      case "scout": return "1";
+      case "scout": return "scout";
       case "retrieval": return "1";
       case "reader": return "2";
       case "summarizer": return "3";
@@ -567,9 +572,74 @@
     const pool = [];
     const seen = new Set();
 
-    // Build evidence lookup maps FIRST using exact evidence_id, source_unit_id, and (docKey, page) — NEVER bare page across multi-PDF!
-    const rawEvidence = runData?.evidence_spans || runData?.evidence || runData?.result?.evidence || [];
-    const evidenceList = Array.isArray(rawEvidence) ? rawEvidence : [];
+    // Build evidence lookup maps FIRST merging verified backend enrichments from runData.evidence,
+    // runData.citation_references, and runData.figures into raw evidence_spans — NEVER bare page across multi-PDF!
+    const rawSpans = Array.isArray(runData?.evidence_spans) ? runData.evidence_spans : [];
+    const formattedEv = Array.isArray(runData?.evidence)
+      ? runData.evidence
+      : (Array.isArray(runData?.result?.evidence) ? runData.result.evidence : []);
+    const topCitations = Array.isArray(runData?.citation_references)
+      ? runData.citation_references
+      : (Array.isArray(runData?.result?.citation_references) ? runData.result.citation_references : []);
+    const topFigures = Array.isArray(runData?.figures)
+      ? runData.figures
+      : (Array.isArray(runData?.result?.figures) ? runData.result.figures : []);
+
+    const figureById = new Map();
+    for (const f of topFigures) {
+      if (f && typeof f === "object" && f.figure_id) {
+        figureById.set(String(f.figure_id).trim(), f);
+      }
+    }
+    const enrichedById = new Map();
+    for (const src of [...formattedEv, ...topCitations]) {
+      if (!src || typeof src !== "object") continue;
+      const sid = String(src.evidence_id || src.id || "").trim();
+      if (!sid) continue;
+      const prev = enrichedById.get(sid);
+      enrichedById.set(sid, prev ? { ...prev, ...src } : src);
+    }
+    const baseEvidence = rawSpans.length > 0 ? rawSpans : formattedEv;
+    const evidenceList = baseEvidence.map((sp) => {
+      if (!sp || typeof sp !== "object") return sp;
+      const sid = String(sp.id || sp.evidence_id || "").trim();
+      const enrich = sid ? enrichedById.get(sid) : null;
+      const spPage = parseInt(sp.page ?? sp.page_no ?? sp.page_number, 10);
+      const enPage = enrich ? parseInt(enrich.page ?? enrich.page_no ?? enrich.page_number, 10) : NaN;
+      const merged = (enrich && (!Number.isSafeInteger(spPage) || !Number.isSafeInteger(enPage) || spPage === enPage))
+        ? {
+            ...sp,
+            ...(enrich.document_id ? { document_id: enrich.document_id, catalog_id: enrich.catalog_id || enrich.document_id } : {}),
+            ...(enrich.document_sha256 ? { document_sha256: enrich.document_sha256 } : {}),
+            ...(enrich.occurrence_id ? { occurrence_id: enrich.occurrence_id } : {}),
+            ...(enrich.region_verified === true ? { region_verified: true } : {}),
+            ...(enrich.pdfjs_region ? { pdfjs_region: enrich.pdfjs_region } : {}),
+            ...(enrich.figure_box ? { figure_box: enrich.figure_box } : {}),
+            ...(enrich.figure_id ? { figure_id: enrich.figure_id } : {}),
+            ...(enrich.normalized_bbox ? { normalized_bbox: enrich.normalized_bbox } : {}),
+            ...(enrich.visual_bbox ? { visual_bbox: enrich.visual_bbox } : {}),
+            ...(enrich.bbox ? { bbox: enrich.bbox } : {}),
+            ...(Array.isArray(enrich.regions) && enrich.regions.length ? { regions: enrich.regions } : {}),
+          }
+        : { ...sp };
+      const uidStr = String(merged.source_unit_id || merged.unit_id || "").trim();
+      const embMatch = !merged.figure_box && uidStr ? uidStr.match(/^(fig-[0-9a-f]{24}-p([1-9]\d*)-f[1-9]\d*):embedded_text$/) : null;
+      const figKey = String(merged.figure_id || (embMatch ? embMatch[1] : "")).trim();
+      const figMeta = figKey ? figureById.get(figKey) : null;
+      if (figMeta && (!Number.isSafeInteger(spPage) || Number(figMeta.page) === spPage)) {
+        if (!merged.figure_id) merged.figure_id = figKey;
+        if (figMeta.figure_box && !merged.figure_box) merged.figure_box = figMeta.figure_box;
+        if (figMeta.pdfjs_region && !merged.pdfjs_region) merged.pdfjs_region = figMeta.pdfjs_region;
+        if (figMeta.document_sha256 && !merged.document_sha256) merged.document_sha256 = figMeta.document_sha256;
+        if (figMeta.occurrence_id && !merged.occurrence_id) merged.occurrence_id = figMeta.occurrence_id;
+        if (figMeta.region_verified === true) merged.region_verified = true;
+        if (figMeta.document_id && !merged.catalog_id) {
+          merged.document_id = figMeta.document_id;
+          merged.catalog_id = figMeta.document_id;
+        }
+      }
+      return merged;
+    });
     const verifiedSets = collectClaimEvidenceSets(runData?.verified_claims || runData?.result?.verified_claims);
     const rejectedSets = collectClaimEvidenceSets(runData?.rejected_claims || runData?.result?.rejected_claims);
     const claimVerifications = [
@@ -583,7 +653,6 @@
     }
     const perClaimVerdictMap = resolveEvidenceVerdictMapFromClaims(claimVerifications);
     const citedEvIds = new Set();
-    const citedDocPages = new Set();
     for (const ev of (Array.isArray(traces) ? traces : [])) {
       const refs = (ev && ev.action === "citation_audit")
         ? (ev.citation_audit?.references || ev.references || [])
@@ -591,34 +660,18 @@
       for (const r of refs) {
         if (!r || typeof r !== "object") continue;
         if (r.evidence_id) citedEvIds.add(String(r.evidence_id).trim());
-        const rp = parseInt(r.page ?? r.page_no ?? r.page_number, 10);
-        const rdk = canonicalMotionDocKey(r);
-        if (Number.isSafeInteger(rp) && rp >= 1 && rdk) {
-          citedDocPages.add(`${rdk}:${rp}`);
-        }
       }
     }
 
     const evidenceById = new Map();
     const evidenceByUnitId = new Map();
-    const evidenceByDocPage = new Map();
-    const distinctDocKeys = new Set();
     for (const sp of evidenceList) {
       if (!sp || typeof sp !== "object") continue;
       const spId = String(sp.id || sp.evidence_id || "").trim();
       const spUnitId = String(sp.source_unit_id || sp.unit_id || "").trim();
-      const spDocKey = canonicalMotionDocKey(sp);
-      if (spDocKey) distinctDocKeys.add(spDocKey);
-      if (spId) evidenceById.set(spId, sp);
-      if (spUnitId && !evidenceByUnitId.has(spUnitId)) evidenceByUnitId.set(spUnitId, sp);
-      const spPage = parseInt(sp.page ?? sp.page_no ?? sp.page_number, 10);
-      const spQuote = String(sp.quote || sp.text || sp.snippet || sp.excerpt || "").trim();
-      if (Number.isSafeInteger(spPage) && spPage >= 1 && spQuote) {
-        const dpKey = `${spDocKey || "unknown"}:${spPage}`;
-        if (!evidenceByDocPage.has(dpKey)) evidenceByDocPage.set(dpKey, sp);
-      }
+      indexUnique(evidenceById, spId, sp);
+      indexUnique(evidenceByUnitId, spUnitId, sp);
     }
-    const isSingleDocCorpus = distinctDocKeys.size <= 1;
 
     function resolveVerificationState(evId, unitId, docKey, page, item) {
       const explicit = String(item?.verification_state || "").trim().toLowerCase();
@@ -633,7 +686,7 @@
       if ((evId && verifiedSets.evIds.has(evId)) || (unitId && verifiedSets.unitIds.has(unitId))) {
         return "verified";
       }
-      if ((evId && citedEvIds.has(evId)) || (docKey && citedDocPages.has(`${docKey}:${page}`))) {
+      if (evId && citedEvIds.has(evId)) {
         return "cited";
       }
       return "retrieved";
@@ -646,35 +699,41 @@
       const itemEvId = String(item.evidence_id || item.id || "").trim();
       const itemUnitId = String(item.source_unit_id || item.unit_id || "").trim();
       const itemDocKey = canonicalMotionDocKey(item);
+      const figRefId = String(item.figure_id || "").trim();
+      const linkedFig = (figRefId && figureById.get(figRefId) && Number(figureById.get(figRefId).page) === page)
+        ? figureById.get(figRefId)
+        : null;
       let linkedSpan =
         (itemEvId && evidenceById.get(itemEvId)) ||
         (itemUnitId && evidenceByUnitId.get(itemUnitId)) ||
+        linkedFig ||
         null;
-      if (!linkedSpan && !item.quote && !item.text && !item.caption) {
-        if (itemDocKey) {
-          linkedSpan = evidenceByDocPage.get(`${itemDocKey}:${page}`) || null;
-        }
-        if (!linkedSpan && isSingleDocCorpus) {
-          const singleKey = Array.from(distinctDocKeys)[0] || "unknown";
-          linkedSpan = evidenceByDocPage.get(`${singleKey}:${page}`) || evidenceByDocPage.get(`unknown:${page}`) || null;
-        }
-      }
-      const docId = item.catalog_id || item.document_id || item.documentId || item.doc_id || linkedSpan?.catalog_id || linkedSpan?.document_id || linkedSpan?.doc_id || item.source_id || null;
+      if (linkedSpan && linkedSpan !== linkedFig && (
+        Number(linkedSpan.page ?? linkedSpan.page_no ?? linkedSpan.page_number) !== page ||
+        (itemDocKey && canonicalMotionDocKey(linkedSpan) && itemDocKey !== canonicalMotionDocKey(linkedSpan) &&
+          !(linkedSpan.filename && canonicalMotionDocKey({ doc_name: linkedSpan.filename }) === itemDocKey) &&
+          !(linkedSpan.doc_id && canonicalMotionDocKey({ doc_id: linkedSpan.doc_id }) === itemDocKey)) ||
+        (item.document_sha256 && linkedSpan.document_sha256 && item.document_sha256 !== linkedSpan.document_sha256) ||
+        (item.occurrence_id && linkedSpan.occurrence_id && item.occurrence_id !== linkedSpan.occurrence_id)
+      )) linkedSpan = null;
+      const docId = item.catalog_id || linkedSpan?.catalog_id || linkedSpan?.document_id || item.document_id || item.documentId || item.doc_id || linkedSpan?.doc_id || item.source_id || null;
       const docName = item.doc_name || item.source_name || item.document_name || item.title || item.source || linkedSpan?.doc_name || linkedSpan?.title || item.document_id || item.doc_id || linkedSpan?.document_id || linkedSpan?.doc_id || docId || null;
       const docKey = canonicalMotionDocKey({ catalog_id: docId, doc_id: docId, doc_name: docName });
       const rawQuote = String(
         item.quote || item.text || item.snippet || item.excerpt || item.caption ||
         linkedSpan?.quote || linkedSpan?.text || ""
       ).replace(/\s+/g, " ").trim();
-      const isFigure = Boolean(item.figure_id || item.label || item.image_url);
+      const isFigure = Boolean(item.figure_id || linkedSpan?.figure_id || item.label || item.image_url);
       if (!rawQuote && !isFigure && !allowEmptyQuote) return;
       const bbox = item.normalized_bbox || item.visual_bbox || item.bbox || linkedSpan?.bbox || null;
       const resolvedUnitId = itemUnitId || String(linkedSpan?.source_unit_id || linkedSpan?.unit_id || "").trim();
       const resolvedEvId = itemEvId || String(linkedSpan?.id || linkedSpan?.evidence_id || "").trim();
       const idPart = resolvedEvId || resolvedUnitId;
-      const key = idPart
-        ? `${docKey || "unknown"}:${page}:id:${idPart}:${isFigure ? "fig" : "txt"}`
-        : `${docKey || "unknown"}:${page}:${rawQuote.slice(0, 64)}:${rawQuote.length}:${Array.isArray(bbox) ? bbox.join(",") : ""}:${isFigure ? "fig" : "txt"}`;
+      // An audit ref and its unique source span are one occurrence, even if only
+      // the audit carried a display box. Never collapse distinct source spans.
+      const key = JSON.stringify([docKey, item.document_sha256 || linkedSpan?.document_sha256,
+        page, idPart, item.occurrence_id || linkedSpan?.occurrence_id ||
+          [rawQuote, linkedSpan ? linkedSpan.bbox : bbox], isFigure]);
       if (seen.has(key)) return;
       seen.add(key);
       const perClaimInfo = (resolvedEvId && perClaimVerdictMap.get(resolvedEvId)) || (resolvedUnitId && perClaimVerdictMap.get(resolvedUnitId)) || null;
@@ -688,12 +747,16 @@
       pool.push({
         evidenceId: resolvedEvId || null,
         sourceUnitId: resolvedUnitId || null,
+        document_sha256: item.document_sha256 || linkedSpan?.document_sha256 || null,
+        occurrence_id: item.occurrence_id || linkedSpan?.occurrence_id || null,
+        region_verified: (item.region_verified ?? linkedSpan?.region_verified) === true,
+        figureBox: item.figure_box || linkedSpan?.figure_box || null,
         chunkId: String(item.chunk_id || linkedSpan?.chunk_id || "").trim() || null,
         page,
         docId: docId ? String(docId) : null,
         docKey: docKey || "unknown",
         docName: docName ? String(docName) : null,
-        quote: rawQuote.slice(0, 320),
+        quote: rawQuote,
         bbox,
         normalizedBbox: Array.isArray(item.normalized_bbox) ? item.normalized_bbox : (Array.isArray(linkedSpan?.normalized_bbox) ? linkedSpan.normalized_bbox : null),
         visualBbox: Array.isArray(item.visual_bbox) ? item.visual_bbox : (Array.isArray(linkedSpan?.visual_bbox) ? linkedSpan.visual_bbox : null),
@@ -718,7 +781,14 @@
       });
     }
 
-    // 1. citation_audit references enriched with verbatim quotes via exact evidence_id / (docKey, page)
+    // 1. Push verified run-level evidence & hydrated figures FIRST so poolById/poolByFigureId always retain
+    //    complete canonical document IDs, quotes, pdfjs_region, and figure_box before trace references merge in.
+    evidenceList.forEach(sp => pushItem(sp));
+
+    const rawFigures = runData?.figures || runData?.result?.figures || [];
+    if (Array.isArray(rawFigures)) rawFigures.forEach(f => pushItem(f, { allowEmptyQuote: true }));
+
+    // 2. Enrich citation audit references and trace figures by unique ID with compatible document and page.
     for (const ev of traces) {
       if (!ev || typeof ev !== "object") continue;
       const auditRefs = (ev.action === "citation_audit")
@@ -734,12 +804,6 @@
         ev.figures.forEach(f => pushItem(f, { allowEmptyQuote: true }));
       }
     }
-
-    // 2. evidence_spans / evidence / figures directly on runData
-    evidenceList.forEach(sp => pushItem(sp));
-
-    const rawFigures = runData?.figures || runData?.result?.figures || [];
-    if (Array.isArray(rawFigures)) rawFigures.forEach(f => pushItem(f, { allowEmptyQuote: true }));
 
     return pool;
   }
@@ -896,9 +960,94 @@
     };
   }
 
+  // Resolve against the whole frame before filtering by mounted PDF. An unscoped
+  // verdict ID shared between documents (or occurrences) is not a unique target.
+  function rankEventEvidence(event, evidence) {
+    const ranks = new Map();
+    if (!event || event.accepted === false) return ranks;
+    const rawEvRefs = Array.isArray(event.evidence_refs) ? event.evidence_refs : [];
+    const directEvRefs = rawEvRefs.filter(r => r?.source_origin !== "state" || r.is_cited === true);
+    const isLegacySpecialist = String(event.event_id || "").startsWith("legacy_evt_") && event.role && event.role !== "supervisor";
+    const refs = directEvRefs.length > 0 ? directEvRefs : (isLegacySpecialist ? rawEvRefs.slice() : []);
+    for (const claim of Array.isArray(event.claim_verifications) ? event.claim_verifications : []) {
+      if (Array.isArray(claim?.evidence_results)) refs.push(...claim.evidence_results);
+    }
+    for (const key of ["evidence_ids", "verified_evidence_ids", "rejected_evidence_ids", "source_unit_ids", "verified_unit_ids", "rejected_unit_ids"]) {
+      const field = key.includes("unit") ? "source_unit_id" : "evidence_id";
+      for (const id of Array.isArray(event[key]) ? event[key] : []) refs.push({ [field]: id });
+    }
+    refs.forEach((ref, rank) => {
+      if (!ref || typeof ref !== "object") return;
+      const identity = {
+        occurrence_id: ref.occurrence_id,
+        evidence_id: ref.evidence_id || ref.id,
+        source_unit_id: ref.source_unit_id,
+        figure_id: ref.figure_id,
+      };
+      const identified = Object.values(identity).some(Boolean);
+      const quote = String(ref.quote || ref.text || "").trim();
+      if (!identified && !quote && !sanitizeBox4(ref.bbox)) return;
+      const doc = ref.catalog_id || ref.document_id || ref.doc_id || event.document_id;
+      const matches = evidence.filter(item => {
+        if (doc && (item.catalog_id || item.document_id) !== doc) return false;
+        if (ref.document_sha256 && item.document_sha256 !== ref.document_sha256) return false;
+        if ((ref.page ?? ref.page_no) != null && Number(ref.page ?? ref.page_no) !== Number(item.page)) return false;
+        if (Object.entries(identity).some(([k, v]) => v && String(item[k] || "") !== String(v))) return false;
+        if (!ref.occurrence_id) {
+          if (quote && String(item.quote || "").trim() !== quote) return false;
+          if (ref.bbox && JSON.stringify(ref.bbox) !== JSON.stringify(item.bbox)) return false;
+        }
+        return true;
+      });
+      if (matches.length === 1 && !ranks.has(matches[0])) ranks.set(matches[0], rank);
+    });
+    return ranks;
+  }
+
+  function indexUnique(index, id, item) {
+    if (id) index.set(id, index.has(id) ? null : item);
+  }
+
+  function anchorMetadata(ref) {
+    return {
+      document_sha256: ref.document_sha256 || null,
+      occurrence_id: ref.occurrence_id || null,
+      region_verified: ref.region_verified === true,
+      unit_type: ref.unit_type || ref.unitType || null,
+      extraction_method: ref.extraction_method || ref.extractionMethod || null,
+    };
+  }
+
+  function evidenceRegions(ref, page) {
+    const descriptor = ref.pdfjs_region || ref.pdfjsRegion;
+    if (ref.region_verified && descriptor) return [{ page, ...descriptor }];
+    if (ref.regions?.length) return ref.regions;
+    if (descriptor) return [{ page, ...descriptor }];
+    const normalized = ref.normalized_bbox || ref.normalizedBbox;
+    const visual = ref.visual_bbox || ref.visualBbox;
+    return normalized || visual || ref.bbox
+      ? [{ page, normalized_bbox: normalized, visual_bbox: visual, bbox: ref.bbox }]
+      : [];
+  }
+
+  // No caption/size heuristic may promote a text box to a figure.
+  function resolvePdfAnchor(compute, slot, pageNo, target, scale) {
+    const meta = anchorMetadata(target);
+    const figureBox = target.figureBox || target.figure_box || null;
+    const figure = (target.isFigure || ["figure", "chart", "diagram"].includes(meta.unit_type)) &&
+      !["figure_caption", "figure_reference"].includes(meta.extraction_method);
+    if (figure && !figureBox) return { ribbons: [], figureRect: null, clusterBounds: null };
+    return compute({
+      ...meta,
+      slot, pageNo, scale, figureBox,
+      quote: figureBox ? null : target.quote || target.text || null,
+      regions: figureBox ? [] : evidenceRegions(target, pageNo),
+    });
+  }
+
   function isUsableEvidenceRef(ref) {
     if (!ref || typeof ref !== "object") return false;
-    const p = parseInt(ref.page ?? ref.page_no, 10);
+    const p = Number(ref.page ?? ref.page_no);
     if (!Number.isSafeInteger(p) || p < 1) return false;
     const hasEvId = Boolean(String(ref.evidence_id || ref.evidenceId || ref.id || "").trim());
     const hasUnitId = Boolean(String(ref.source_unit_id || ref.sourceUnitId || ref.unit_id || "").trim());
@@ -916,7 +1065,16 @@
 
   function normalizeEvidenceRef(raw, fromPool = null, eventCtx = null) {
     if (!raw || typeof raw !== "object") return null;
-    const p = parseInt(raw.page ?? raw.page_no ?? fromPool?.page, 10);
+    // A pooled span must describe the same occurrence before it can supply missing fields.
+    if (fromPool && [
+      [raw.page ?? raw.page_no, fromPool.page],
+      [raw.catalog_id || raw.document_id || raw.docId, fromPool.docId],
+      [raw.document_sha256, fromPool.document_sha256],
+      [raw.occurrence_id, fromPool.occurrence_id],
+      [raw.evidence_id || raw.evidenceId, fromPool.evidenceId],
+      [raw.source_unit_id || raw.sourceUnitId, fromPool.sourceUnitId],
+    ].some(([a, b]) => a && b && String(a) !== String(b))) fromPool = null;
+    const p = Number(raw.page ?? raw.page_no ?? fromPool?.page);
     if (!Number.isSafeInteger(p) || p < 1) return null;
     const eid = String(raw.evidence_id || raw.evidenceId || raw.id || fromPool?.evidenceId || "").trim() || null;
     const uid = String(raw.source_unit_id || raw.sourceUnitId || raw.unit_id || fromPool?.sourceUnitId || "").trim() || null;
@@ -983,6 +1141,11 @@
       verdict,
       rationale,
     };
+    const occurrence = raw.occurrence_id || fromPool?.occurrence_id;
+    if (occurrence) out.occurrence_id = String(occurrence);
+    if ((raw.region_verified ?? fromPool?.region_verified) === true) out.region_verified = true;
+    const figureBox = raw.figure_box || raw.figureBox || fromPool?.figureBox;
+    if (figureBox && typeof figureBox === "object") out.figure_box = figureBox;
     if (catalogId) out.catalog_id = String(catalogId);
     if (chunkId) out.chunk_id = chunkId;
     if (regions) out.regions = regions;
@@ -1156,9 +1319,16 @@
     const evidencePool = extractRealEvidencePool(runData, rawTraces);
     const poolById = new Map();
     const poolByUnitId = new Map();
+    const poolByFigureId = new Map();
     for (const item of evidencePool) {
-      if (item.evidenceId && !poolById.has(item.evidenceId)) poolById.set(item.evidenceId, item);
-      if (item.sourceUnitId && !poolByUnitId.has(item.sourceUnitId)) poolByUnitId.set(item.sourceUnitId, item);
+      indexUnique(poolById, item.evidenceId, item);
+      indexUnique(poolByUnitId, item.sourceUnitId, item);
+      if (item.figureId && (!item.evidenceId || item.evidenceId === item.figureId)) {
+        const prevFig = poolByFigureId.get(item.figureId);
+        if (!prevFig || (item.figureBox && !prevFig.figureBox)) {
+          poolByFigureId.set(item.figureId, item);
+        }
+      }
     }
 
     const outById = new Map();
@@ -1179,6 +1349,8 @@
     let sourceEvents = [];
     let isHistoricalTraceSource = false;
     let hasAnyExplicitSequence = false;
+    let hasAnyOwnOrderNum = false;
+    let hasAnyImplicitSequence = false;
     let hasAnyTraceSnapshot = false;
     if (explicitMotion.length > 0) {
       sourceEvents = explicitMotion;
@@ -1227,6 +1399,8 @@
       const lowAction = rawAction.toLowerCase();
       if (!rawAction || IGNORED_TELEMETRY_ACTIONS.has(lowAction)) return;
       if (Number.isInteger(mergedEv.sequence)) hasAnyExplicitSequence = true;
+      if (Number.isInteger(mergedEv.sequence) || Number.isInteger(mergedEv.step)) hasAnyOwnOrderNum = true;
+      else hasAnyImplicitSequence = true;
       const roundIdx = Number.isInteger(mergedEv.round_index)
         ? mergedEv.round_index
         : (Number.isInteger(mergedEv.retry_count) ? mergedEv.retry_count : 0);
@@ -1265,15 +1439,24 @@
         if (isUsableEvidenceRef(t)) {
           const eid = String(t.evidence_id || t.evidenceId || t.id || "").trim() || null;
           const uid = String(t.source_unit_id || t.sourceUnitId || t.unit_id || "").trim() || null;
-          const fromPool = (eid && poolById.get(eid)) || (uid && poolByUnitId.get(uid)) || null;
-          const normRef = normalizeEvidenceRef(t, fromPool);
+          const fid = String(t.figure_id || t.figureId || "").trim() || null;
+          const fromPool = (eid && poolById.get(eid)) || (uid && poolByUnitId.get(uid)) || (fid && poolByFigureId.get(fid)) || null;
+          let inputRef = t;
+          if (isHistoricalTraceSource) {
+            const canon = resolveCanonicalDocInfo(
+              t.document_id || t.doc_id || fromPool?.docId,
+              t.doc_name || t.source_name || fromPool?.docName,
+              t.catalog_id
+            );
+            inputRef = {
+              ...t,
+              ...(canon.document_id ? { document_id: canon.document_id } : {}),
+              ...(canon.catalog_id ? { catalog_id: canon.catalog_id } : {}),
+              ...(canon.doc_name ? { doc_name: canon.doc_name } : {}),
+            };
+          }
+          const normRef = normalizeEvidenceRef(inputRef, fromPool);
           if (normRef) {
-            if (isHistoricalTraceSource) {
-              const canon = resolveCanonicalDocInfo(normRef.document_id, normRef.doc_name, normRef.catalog_id);
-              if (canon.document_id) normRef.document_id = canon.document_id;
-              if (canon.catalog_id) normRef.catalog_id = canon.catalog_id;
-              if (canon.doc_name) normRef.doc_name = canon.doc_name;
-            }
             refs.push(normRef);
           }
         } else {
@@ -1294,23 +1477,30 @@
           if (!fig || typeof fig !== "object") continue;
           const fp = parseInt(fig.page ?? fig.page_no, 10);
           if (!Number.isSafeInteger(fp) || fp < 1) continue;
-          const canon = resolveCanonicalDocInfo(fig.document_id || fig.doc_id, fig.doc_name, fig.catalog_id);
+          const figId = fig.figure_id ? String(fig.figure_id).trim() : null;
+          const fromFig = (figId && poolByFigureId.get(figId)) || null;
+          const canon = resolveCanonicalDocInfo(
+            fig.document_id || fig.doc_id || fromFig?.docId,
+            fig.doc_name || fromFig?.docName,
+            fig.catalog_id || fromFig?.docId
+          );
           const normFig = normalizeEvidenceRef({
-            evidence_id: fig.figure_id || `fig_p${fp}`,
-            figure_id: fig.figure_id || null,
-            document_id: canon.document_id,
-            catalog_id: canon.catalog_id,
-            doc_name: canon.doc_name,
+            ...fig,
+            evidence_id: figId || `fig_p${fp}`,
+            figure_id: figId,
+            document_id: canon.document_id || fromFig?.docId || null,
+            catalog_id: canon.catalog_id || fromFig?.docId || null,
+            doc_name: canon.doc_name || fromFig?.docName || null,
             page: fp,
-            quote: fig.caption || fig.label || `Hình minh họa trang ${fp}`,
+            quote: fig.caption || fig.label || fromFig?.quote || `Hình minh họa trang ${fp}`,
             unit_type: "figure",
             extraction_method: fig.method || "vision",
             role: "reader",
             origin_role: "reader",
             is_cited: false,
             verification_state: "retrieved",
-            bbox: fig.bbox || fig.visual_bbox || null,
-          });
+            bbox: fig.bbox || fig.visual_bbox || fromFig?.bbox || null,
+          }, fromFig);
           if (normFig) refs.push(normFig);
         }
       }
@@ -1322,17 +1512,20 @@
           if (!Number.isSafeInteger(ap) || ap < 1) continue;
           const eid = String(ar.evidence_id || ar.id || "").trim() || null;
           const fromPool = (eid && poolById.get(eid)) || null;
-          const canon = resolveCanonicalDocInfo(ar.document_id || ar.doc_id || fromPool?.docId, ar.doc_name || fromPool?.docName, ar.catalog_id);
+          const canon = resolveCanonicalDocInfo(
+            ar.catalog_id || fromPool?.docId || ar.document_id || ar.doc_id,
+            ar.doc_name || fromPool?.docName,
+            ar.catalog_id
+          );
+          const resolvedDocId = canon.document_id || fromPool?.docId || ar.document_id || ar.doc_id || null;
           const normAr = normalizeEvidenceRef({
             ...ar,
             evidence_id: eid || fromPool?.evidenceId || null,
             source_unit_id: ar.source_unit_id || fromPool?.sourceUnitId || null,
-            document_id: canon.document_id,
-            catalog_id: canon.catalog_id,
-            doc_name: canon.doc_name,
+            document_id: resolvedDocId,
+            catalog_id: canon.catalog_id || fromPool?.docId || ar.catalog_id || null,
+            doc_name: canon.doc_name || fromPool?.docName || null,
             page: ap,
-            quote: ar.quote || fromPool?.quote || "",
-            bbox: ar.bbox || fromPool?.bbox || null,
             role: "writer",
             origin_role: fromPool?.originRole || "reader",
             is_cited: true,
@@ -1359,6 +1552,8 @@
               normalized_bbox: hit.normalizedBbox,
               visual_bbox: hit.visualBbox,
               regions: hit.regions,
+              ...anchorMetadata(hit),
+              figure_box: hit.figureBox,
               pdfjs_region: hit.pdfjsRegion,
               figure_id: hit.figureId,
               quote: hit.quote,
@@ -1396,6 +1591,8 @@
               normalized_bbox: hit.normalizedBbox,
               visual_bbox: hit.visualBbox,
               regions: hit.regions,
+              ...anchorMetadata(hit),
+              figure_box: hit.figureBox,
               pdfjs_region: hit.pdfjsRegion,
               figure_id: hit.figureId,
               quote: hit.quote,
@@ -1421,20 +1618,22 @@
             ? Math.round(Number(mergedEv.duration_sec) * 1000)
             : null);
 
+      const isSkippedAction = lowAction === "bypass_discovery" || lowAction === "task_skipped" || inferredEventType === "task_skipped";
       const inferredStatus = String(
-        mergedEv.status ||
-        (inferredEventType === "run_started" ? "running"
-          : (inferredEventType === "run_completed" ? "completed"
-            : (inferredEventType === "run_failed" ? "failed"
-              : (inferredEventType === "run_cancelled" ? "cancelled"
-                : (inferredEventType === "task_created" ? "queued"
-                  : (inferredEventType === "task_started" ? "running"
-                    : (inferredEventType === "task_retried" ? "retrying"
-                      : (inferredEventType === "task_failed" ? "failed"
-                        : (inferredEventType === "task_timed_out" ? "timed_out"
-                          : (inferredEventType === "task_cancelled" ? "cancelled"
-                            : (inferredEventType === "task_skipped" ? "skipped"
-                              : (runData.status === "failed" ? "failed" : (runData.status === "cancelled" ? "cancelled" : "completed")))))))))))))
+        isSkippedAction
+          ? "skipped"
+          : (mergedEv.status ||
+              (inferredEventType === "run_started" ? "running"
+                : (inferredEventType === "run_completed" ? "completed"
+                  : (inferredEventType === "run_failed" ? "failed"
+                    : (inferredEventType === "run_cancelled" ? "cancelled"
+                      : (inferredEventType === "task_created" ? "queued"
+                        : (inferredEventType === "task_started" ? "running"
+                          : (inferredEventType === "task_retried" ? "retrying"
+                            : (inferredEventType === "task_failed" ? "failed"
+                              : (inferredEventType === "task_timed_out" ? "timed_out"
+                                : (inferredEventType === "task_cancelled" ? "cancelled"
+                                  : (runData.status === "failed" ? "failed" : (runData.status === "cancelled" ? "cancelled" : "completed")))))))))))))
       ).toLowerCase();
 
       let resolvedAttempt = 1;
@@ -1510,6 +1709,31 @@
             ? [nextRole]
             : []);
 
+      const executedRolesRaw = Array.isArray(mergedEv.executed_roles) ? mergedEv.executed_roles : [];
+      const taskRolesRaw = Array.isArray(mergedEv.tasks)
+        ? mergedEv.tasks.map(t => t && (t.role || t.agent || t.target_agent)).filter(Boolean)
+        : [];
+      const executedRoles = Array.from(new Set(
+        [...executedRolesRaw, ...taskRolesRaw]
+          .map(r => normalizeRoleKey(r))
+          .filter(r => r && r !== "supervisor")
+      ));
+      const rawParallelCount = Math.max(
+        Number.isInteger(mergedEv.parallel_task_count) ? mergedEv.parallel_task_count : 0,
+        Number.isInteger(mergedEv.branch_count) ? mergedEv.branch_count : 0,
+        Number.isInteger(mergedEv.total_tasks) ? mergedEv.total_tasks : 0,
+        Array.isArray(mergedEv.tasks) ? mergedEv.tasks.length : 0,
+        Array.isArray(mergedEv.branches) ? mergedEv.branches.length : 0
+      );
+      const isExplicitParallelEvent = Boolean(
+        lowAction === "research_dag_executed" ||
+        lowAction === "supervisor_parallel_batch_completed" ||
+        inferredEventType === "parallel_dispatch" ||
+        executedRoles.length >= 2 ||
+        rawParallelCount >= 2
+      );
+      const parallelTaskCount = isExplicitParallelEvent && rawParallelCount >= 2 ? rawParallelCount : null;
+
       outById.set(eventId, {
         event_id: eventId,
         sequence: seq,
@@ -1531,6 +1755,8 @@
         activity_source: String(mergedEv.activity_source || (inferredStatus === "queued" ? "queued" : "actual")),
         next_activity_source: mergedEv.next_activity_source ? String(mergedEv.next_activity_source) : null,
         next_active_roles: nextActiveRoles,
+        executed_roles: executedRoles,
+        parallel_task_count: parallelTaskCount,
         dispatched_tasks: Array.isArray(mergedEv.dispatched_tasks) ? mergedEv.dispatched_tasks.slice() : [],
         attempt: resolvedAttempt,
         document_id: refs[0]?.document_id || locationRef?.document_id || evCanonDoc.document_id || null,
@@ -1572,7 +1798,16 @@
       });
     });
 
-    const sorted = Array.from(outById.values()).sort((a, b) => (a.sequence - b.sequence) || (a._orderHint - b._orderHint));
+    const hasMixedTraceSequences = Boolean(isHistoricalTraceSource && hasAnyOwnOrderNum && hasAnyImplicitSequence);
+    const sorted = hasMixedTraceSequences
+      ? Array.from(outById.values()).sort((a, b) => a._orderHint - b._orderHint)
+      : Array.from(outById.values()).sort((a, b) => (a.sequence - b.sequence) || (a._orderHint - b._orderHint));
+
+    if (hasMixedTraceSequences && sorted.length > 0) {
+      sorted.forEach((item, i) => {
+        item.sequence = i + 1;
+      });
+    }
 
     // For historical trace-only DB runs that predate PR 1 per-step snapshots, bind the run's REAL
     // `evidence_spans`, `verified_claims`, and `rejected_claims` onto the exact specialist step that produced them
@@ -1584,7 +1819,7 @@
         item.sequence = i + 1;
       });
 
-      // 2. Attach real `evidence_spans` onto the earliest Reader completion step (or Retrieval step if none)
+      // 2. Attach real `evidence_spans` (enriched from verified pool) onto the earliest Reader completion step
       const rawSpans = runData.evidence_spans || runData.evidence || runData.result?.evidence || [];
       if (Array.isArray(rawSpans) && rawSpans.length > 0) {
         const normalizedSpans = [];
@@ -1592,28 +1827,45 @@
           if (!sp || typeof sp !== "object") continue;
           const p = parseInt(sp.page ?? sp.page_no ?? sp.page_number, 10);
           if (!Number.isSafeInteger(p) || p < 1) continue;
-          const canon = resolveCanonicalDocInfo(sp.document_id || sp.doc_id, sp.doc_name || sp.source_name, sp.catalog_id);
+          const spId = String(sp.id || sp.evidence_id || "").trim() || null;
+          const spUid = String(sp.source_unit_id || sp.unit_id || "").trim() || null;
+          const fromPool = (spId && poolById.get(spId)) || (spUid && poolByUnitId.get(spUid)) || null;
+          const canon = resolveCanonicalDocInfo(
+            sp.catalog_id || fromPool?.docId || sp.document_id || sp.doc_id,
+            sp.doc_name || sp.source_name || fromPool?.docName,
+            sp.catalog_id
+          );
+          const resolvedDocId = canon.document_id || fromPool?.docId || sp.document_id || sp.doc_id || null;
           const ref = normalizeEvidenceRef({
-            evidence_id: sp.id || sp.evidence_id || null,
-            source_unit_id: sp.source_unit_id || sp.unit_id || null,
-            chunk_id: sp.chunk_id || null,
-            document_id: canon.document_id,
-            catalog_id: canon.catalog_id,
-            doc_name: canon.doc_name,
+            evidence_id: spId,
+            source_unit_id: spUid || fromPool?.sourceUnitId || null,
+            chunk_id: sp.chunk_id || fromPool?.chunkId || null,
+            document_id: resolvedDocId,
+            catalog_id: canon.catalog_id || fromPool?.docId || sp.catalog_id || null,
+            doc_name: canon.doc_name || fromPool?.docName || null,
             page: p,
-            quote: sp.quote || sp.text || "",
-            bbox: sp.bbox || null,
-            normalized_bbox: sp.normalized_bbox || null,
-            visual_bbox: sp.visual_bbox || null,
-            regions: sp.regions || null,
-            pdfjs_region: sp.pdfjs_region || null,
-            unit_type: sp.unit_type || "text",
-            extraction_method: sp.extraction_method || "text_layer",
+            quote: sp.quote || sp.text || fromPool?.quote || "",
+            bbox: sp.bbox || fromPool?.bbox || null,
+            normalized_bbox: sp.normalized_bbox || fromPool?.normalizedBbox || null,
+            visual_bbox: sp.visual_bbox || fromPool?.visualBbox || null,
+            regions: sp.regions || fromPool?.regions || null,
+            ...anchorMetadata({
+              document_sha256: sp.document_sha256 || fromPool?.document_sha256 || null,
+              occurrence_id: sp.occurrence_id || fromPool?.occurrence_id || null,
+              region_verified: (sp.region_verified ?? fromPool?.region_verified) === true,
+              unit_type: sp.unit_type || fromPool?.unitType || null,
+              extraction_method: sp.extraction_method || fromPool?.extractionMethod || null,
+            }),
+            figure_id: sp.figure_id || fromPool?.figureId || null,
+            figure_box: sp.figure_box || fromPool?.figureBox || null,
+            pdfjs_region: sp.pdfjs_region || fromPool?.pdfjsRegion || null,
+            unit_type: sp.unit_type || fromPool?.unitType || "text",
+            extraction_method: sp.extraction_method || fromPool?.extractionMethod || "text_layer",
             role: "reader",
             origin_role: "reader",
             is_cited: false,
             verification_state: "retrieved",
-          });
+          }, fromPool);
           if (ref) normalizedSpans.push(ref);
         }
 
@@ -1623,7 +1875,10 @@
             sorted.find(e => e.role === "retrieval" && e.evidence_refs.length === 0) ||
             null;
           if (readerTarget) {
-            readerTarget.evidence_refs = normalizedSpans.map(r => ({ ...r, role: readerTarget.role, origin_role: readerTarget.role }));
+            // Historical spans remain discoverable, but do not imply a pointer on a particular step.
+            readerTarget.evidence_refs = normalizedSpans.map(r => ({
+              ...r, source_origin: "state", role: readerTarget.role, origin_role: readerTarget.role,
+            }));
             readerTarget.has_direct_evidence = true;
             readerTarget.document_id = readerTarget.document_id || normalizedSpans[0].document_id;
             readerTarget.document_name = readerTarget.document_name || normalizedSpans[0].doc_name;
@@ -2040,6 +2295,7 @@
     const waitingRetryByTask = new Map();
     const taskStates = new Map();
     const completedRolesSet = new Set();
+    const skippedRolesSet = new Set();
     const acceptedEventIds = new Set();
     const acceptedEvents = [];
     const rejectedDiagnostics = [];
@@ -2047,6 +2303,43 @@
     let latestAcceptedEvent = null;
     let terminalEvent = null;
     let sawNonSupervisor = false;
+    let highestSpecialistRound = 0;
+
+    const SPECIALIST_PIPELINE_ORDER = ["retrieval", "reader", "summarizer", "fact_checker", "writer"];
+    const NON_COMPLETION_TYPES = new Set([
+      "agent_handoff",
+      "peer_handoff",
+      "parallel_dispatch",
+      "task_skipped",
+      "task_created",
+      "task_started",
+      "task_retried",
+      "task_failed",
+      "task_timed_out",
+      "task_cancelled",
+    ]);
+    const NON_COMPLETION_ACTIONS = new Set([
+      "bypass_discovery",
+      "task_skipped",
+      "agent_handoff",
+      "agent_handoff_received",
+      "peer_handoff_executed",
+      "peer_offer_sent",
+      "peer_offer_accepted",
+      "peer_offer_rejected",
+      "peer_negotiation_escalated",
+      "task_proposal_evaluated",
+      "supervisor_decision_evaluated",
+      "supervisor_hub_dispatched",
+      "workflow_plan_selected",
+    ]);
+    const invalidatePipelineFrom = (startRole) => {
+      const idx = SPECIALIST_PIPELINE_ORDER.indexOf(startRole);
+      if (idx < 0) return;
+      for (let i = idx; i < SPECIALIST_PIPELINE_ORDER.length; i++) {
+        completedRolesSet.delete(SPECIALIST_PIPELINE_ORDER[i]);
+      }
+    };
 
     for (const ev of events) {
       if (!ev || typeof ev !== "object") continue;
@@ -2187,7 +2480,12 @@
               document_id: ev.document_id || null,
             });
           } else if (tStatus === "completed") {
-            completedRolesSet.add(role);
+            skippedRolesSet.delete(role);
+            if (role !== "supervisor") completedRolesSet.add(role);
+          } else if (tStatus === "skipped") {
+            if (!completedRolesSet.has(role)) skippedRolesSet.add(role);
+          } else if (tStatus === "failed" || tStatus === "cancelled") {
+            completedRolesSet.delete(role);
           }
         }
       } else if (!pres.isTaskLifecycle && !pres.isRunLifecycle) {
@@ -2196,7 +2494,45 @@
         if (!terminalEvent && !backendRejected) {
           latestAcceptedEvent = ev;
           eventAccepted = true;
-          if (ev.status === "completed") {
+          const actLow = String(ev.action || "").trim().toLowerCase();
+          const stLow = String(ev.status || "").trim().toLowerCase();
+          const isSkipped = stLow === "skipped" || actLow === "bypass_discovery" || actLow === "task_skipped";
+          const isFailure = stLow === "failed" || stLow === "cancelled" || stLow === "timed_out";
+          const nextRoleLow = String(ev.next_role || ev.next_node || "").trim().toLowerCase();
+
+          if (isSkipped) {
+            if (!completedRolesSet.has(role)) skippedRolesSet.add(role);
+          } else if (isFailure) {
+            completedRolesSet.delete(role);
+          } else if (actLow === "supervisor_hub_dispatched") {
+            if (nextRoleLow === "__end__" || nextRoleLow === "end") {
+              completedRolesSet.add("supervisor");
+            } else {
+              const targetRole = normalizeRoleKey(nextRoleLow);
+              if (targetRole && completedRolesSet.has(targetRole)) {
+                invalidatePipelineFrom(targetRole);
+              }
+            }
+          } else if (ev.handoff && typeof ev.handoff === "object" && ev.handoff.recipient) {
+            const hSender = normalizeRoleKey(ev.handoff.sender || role);
+            const hRecip = normalizeRoleKey(ev.handoff.recipient);
+            const sIdx = SPECIALIST_PIPELINE_ORDER.indexOf(hSender);
+            const rIdx = SPECIALIST_PIPELINE_ORDER.indexOf(hRecip);
+            if (rIdx >= 0 && (sIdx < 0 || rIdx <= sIdx)) {
+              invalidatePipelineFrom(hRecip);
+              if (hSender) completedRolesSet.delete(hSender);
+            }
+          } else if (
+            stLow === "completed" &&
+            role !== "supervisor" &&
+            !NON_COMPLETION_TYPES.has(evType) &&
+            !NON_COMPLETION_ACTIONS.has(actLow)
+          ) {
+            if (roundIdx > highestSpecialistRound && SPECIALIST_PIPELINE_ORDER.includes(role)) {
+              highestSpecialistRound = roundIdx;
+              invalidatePipelineFrom(role);
+            }
+            skippedRolesSet.delete(role);
             completedRolesSet.add(role);
           }
         }
@@ -2255,16 +2591,18 @@
       }
     }
 
-    if (sawNonSupervisor) {
-      completedRolesSet.add("supervisor");
-    }
-
     const lowStatus = String(runStatus || liveProgress?.status || "").toLowerCase();
     const isTerminalRun =
       lowStatus === "completed" ||
       lowStatus === "failed" ||
       lowStatus === "cancelled" ||
       Boolean(terminalEvent);
+
+    // Supervisor orchestrates the full run and is only completed when the run itself completes
+    // (or dispatches __end__), never prematurely while specialists are still running mid-run.
+    if (lowStatus === "completed" || terminalEvent?.event_type === "run_completed") {
+      completedRolesSet.add("supervisor");
+    }
 
     let runningTasks = [];
     let queuedTasks = [];
@@ -2333,6 +2671,7 @@
       activeRoles,
       activeSource,
       completedRoles: Array.from(completedRolesSet),
+      skippedRoles: Array.from(skippedRolesSet),
       acceptedEventIds,
       acceptedEvents,
       rejectedDiagnostics,
@@ -2354,7 +2693,7 @@
   function selectPrimaryEvidenceTarget(ev) {
     if (!ev || typeof ev !== "object") return null;
     const rawRefs = Array.isArray(ev.evidence_refs)
-      ? ev.evidence_refs.filter(r => r && typeof r === "object")
+      ? ev.evidence_refs.filter(r => r && typeof r === "object" && (r.source_origin !== "state" || r.is_cited === true))
       : [];
     if (rawRefs.length === 0) return null;
     const nonHeader = rawRefs.filter(r => !isRunningHeaderText(r.quote || r.text));
@@ -3011,8 +3350,8 @@
     const poolByUnitId = new Map();
     const distinctDocKeys = new Set();
     for (const item of evidencePool) {
-      if (item.evidenceId && !poolById.has(item.evidenceId)) poolById.set(item.evidenceId, item);
-      if (item.sourceUnitId && !poolByUnitId.has(item.sourceUnitId)) poolByUnitId.set(item.sourceUnitId, item);
+      indexUnique(poolById, item.evidenceId, item);
+      indexUnique(poolByUnitId, item.sourceUnitId, item);
       if (item.docKey && item.docKey !== "unknown") distinctDocKeys.add(item.docKey);
     }
     const isSingleDocRun = distinctDocKeys.size <= 1;
@@ -3036,22 +3375,27 @@
       const eid = String(t.evidence_id || t.id || "").trim();
       const uid = String(t.source_unit_id || t.unit_id || "").trim();
       const fromPool = (eid && poolById.get(eid)) || (uid && poolByUnitId.get(uid)) || null;
+      const normalized = normalizeEvidenceRef({ ...t, page: p }, fromPool);
+      if (!normalized) return null;
       const docId = t.catalog_id || t.document_id || t.documentId || t.doc_id || fromPool?.docId || null;
       const rawDocName = t.doc_name || t.source_name || t.document_name || fromPool?.docName || null;
       const docName = resolveDisplayDocName(rawDocName, docId);
-      const quote = String(t.quote || t.text || t.caption || fromPool?.quote || "").replace(/\s+/g, " ").trim();
-      const bbox = t.normalized_bbox || t.visual_bbox || t.bbox || fromPool?.bbox || null;
+      const quote = String(t.quote || t.text || t.caption || normalized?.quote || "").replace(/\s+/g, " ").trim();
+      const bbox = normalized?.normalized_bbox || normalized?.visual_bbox || normalized?.bbox || null;
       const hasValidBbox = Array.isArray(bbox) && bbox.length >= 4;
-      const isFig = Boolean(t.figure_id || t.label || t.image_url || fromPool?.isFigure);
+      const isFig = Boolean(t.figure_id || t.image_url || normalized.figure_box || fromPool?.isFigure);
       if (!quote && !isFig && !hasValidBbox && !eid && !uid) return null;
       return {
-        evidenceId: eid || fromPool?.evidenceId || null,
-        sourceUnitId: uid || fromPool?.sourceUnitId || null,
+        ...anchorMetadata(normalized),
+        regions: evidenceRegions(normalized, p),
+        figureBox: normalized.figure_box || null,
+        evidenceId: normalized.evidence_id,
+        sourceUnitId: normalized.source_unit_id,
         page: p,
         docId: docId ? String(docId) : null,
         docKey: canonicalMotionDocKey({ catalog_id: docId, doc_id: docId, doc_name: docName }) || fromPool?.docKey || "unknown",
         docName: docName ? String(docName) : null,
-        quote: quote.slice(0, 320),
+        quote,
         bbox: hasValidBbox ? bbox : null,
         isFigure: isFig,
         hasDirectEvidence: true,
@@ -3079,6 +3423,7 @@
       let firstLocationCandidate = null;
       if (directTargets.length > 0) {
         for (const t of directTargets) {
+          if (t?.source_origin === "state" && !t.is_cited) continue;
           const hit = normalizeTargetCandidate(t);
           if (hit) return hit;
           if (!firstLocationCandidate && t && typeof t === "object") {
@@ -3353,7 +3698,7 @@
             ? (Array.from(docNameById.keys())[0] || null)
             : null;
           const singleDocFallbackName = (!explicitDocId && !explicitDocName && isSingleDocRun)
-            ? (docsSet.size === 1 ? Array.from(docsSet)[0] : null)
+            ? (documents.length === 1 ? documents[0] : null)
             : null;
           const uniqueDocId = explicitDocId || singleDocFallbackId;
           const uniqueDocName = explicitDocName || singleDocFallbackName;
@@ -3457,7 +3802,11 @@
           (
             (normHandoff.offerId && prevStep.handoff.offerId === normHandoff.offerId) ||
             (normHandoff.signature && prevStep.handoff.signature === normHandoff.signature) ||
-            (prevStep.isP2P && normHandoff.isP2P)
+            (prevStep.isP2P && normHandoff.isP2P && prevStep.handoff.dedupeKey === normHandoff.dedupeKey) ||
+            (lowAction === "agent_handoff_received" && prevStep.handoff.action === "agent_handoff" &&
+              prevStep.handoff.dedupeKey === normHandoff.dedupeKey &&
+              prevStep.handoff.reason === normHandoff.reason &&
+              prevStep.handoff.taskId === normHandoff.taskId)
           )
         ) {
           if (lowAction === "peer_handoff_executed" || prevStep.handoff.status !== "executed") {
@@ -3535,8 +3884,8 @@
         continue;
       }
 
-      // Skip redundant handoff_received / outcome if immediately preceded by same handoff (keep timeline crisp)
-      if (lowAction === "agent_handoff_received" || lowAction === "handoff_outcome_recorded") {
+      // A receipt is handled by normalizeP2PEvent above. An outcome only annotates the handoff.
+      if (lowAction === "handoff_outcome_recorded") {
         const last = steps[steps.length - 1];
         if (last && last.handoffKind) {
           if (ev.outcome_status) {
@@ -3634,7 +3983,7 @@
 
         steps.push({
           step: steps.length + 1,
-          station: "1",
+          station: roleToStation(detectedRole),
           agentKey: detectedRole,
           agentLabel: detectedRole === "scout" ? "Scout" : (isParallel ? `Retrieval ×${branches}` : "Retrieval"),
           action: rawAction,
@@ -3719,12 +4068,14 @@
           hasDirectEvidence: hasDirectEv,
           locationOnly: isLocOnly,
           sourceChips: stepSources,
-          figureBox: (hasDirectEv && evHit?.isFigure && (isFig || evFigures.length > 0)) ? evHit.raw : null,
           pdfPage: evHit?.page || null,
           pdfDocId: evHit?.docId || null,
           pdfDocName: evHit?.docName || null,
           evidenceId: hasDirectEv ? (evHit?.evidenceId || null) : null,
           quote: hasDirectEv ? (evHit?.quote || null) : null,
+          ...(hasDirectEv && evHit ? anchorMetadata(evHit) : {}),
+          regions: hasDirectEv && evHit ? evidenceRegions(evHit, evHit.page) : [],
+          figureBox: hasDirectEv && evHit?.isFigure ? evHit.figureBox : null,
           evidenceBbox: hasDirectEv ? (evHit?.bbox || null) : null,
           verificationState: hasDirectEv ? (evHit?.verificationState || "retrieved") : "retrieved",
           handoff: null,
@@ -3820,6 +4171,9 @@
           pdfDocName: evHit?.docName || stepSources[0]?.docName || null,
           evidenceId: hasDirectEv ? (evHit?.evidenceId || null) : null,
           quote: hasDirectEv ? (evHit?.quote || null) : null,
+          ...(hasDirectEv && evHit ? anchorMetadata(evHit) : {}),
+          regions: hasDirectEv && evHit ? evidenceRegions(evHit, evHit.page) : [],
+          figureBox: hasDirectEv && evHit?.isFigure ? evHit.figureBox : null,
           evidenceBbox: hasDirectEv ? (evHit?.bbox || null) : null,
           verificationState: hasDirectEv ? (evHit?.verificationState || "retrieved") : "retrieved",
           handoff: null,
@@ -3957,6 +4311,9 @@
           pdfDocName: evHit?.docName || null,
           evidenceId: hasDirectEv ? (evHit?.evidenceId || null) : null,
           quote: hasDirectEv ? (evHit?.quote || null) : null,
+          ...(hasDirectEv && evHit ? anchorMetadata(evHit) : {}),
+          regions: hasDirectEv && evHit ? evidenceRegions(evHit, evHit.page) : [],
+          figureBox: hasDirectEv && evHit?.isFigure ? evHit.figureBox : null,
           evidenceBbox: hasDirectEv ? (evHit?.bbox || null) : null,
           verificationState: evHitState,
           verifiedEvidenceIds: stepVerIds,
@@ -4048,6 +4405,9 @@
           pdfDocName: evHit?.docName || null,
           evidenceId: hasDirectEv ? (evHit?.evidenceId || null) : null,
           quote: resolvedQuote,
+          ...(hasDirectEv && evHit ? anchorMetadata(evHit) : {}),
+          regions: hasDirectEv && evHit ? evidenceRegions(evHit, evHit.page) : [],
+          figureBox: hasDirectEv && evHit?.isFigure ? evHit.figureBox : null,
           evidenceBbox: hasDirectEv ? (evHit?.bbox || null) : null,
           verificationState: hasDirectEv ? (evHit?.verificationState || "cited") : "cited",
           handoff: null,
@@ -4410,6 +4770,13 @@
       kpiStrip: document.getElementById("amsKpiStrip"),
       emptyState: document.getElementById("amsEmptyState"),
       backToResearchBtn: document.getElementById("amsBackToResearchBtn"),
+      stageScroll: document.getElementById("amsStageScroll"),
+      zoomHost: document.getElementById("amsStageZoomHost"),
+      zoomBar: document.getElementById("amsZoomBar"),
+      zoomOutBtn: document.getElementById("amsZoomOutBtn"),
+      zoomResetBtn: document.getElementById("amsZoomResetBtn"),
+      zoomInBtn: document.getElementById("amsZoomInBtn"),
+      zoomFitBtn: document.getElementById("amsZoomFitBtn"),
       stage: document.getElementById("amsStage"),
       svgLayer: document.getElementById("amsSvgLayer"),
       handoffPillsLayer: document.getElementById("amsHandoffPillsLayer"),
@@ -4441,6 +4808,7 @@
     const stationEls = {
       "0": document.getElementById("amsStation0"),
       hub: document.getElementById("amsHub"),
+      scout: document.getElementById("amsStationScout"),
       "1": document.getElementById("amsStation1"),
       "2": document.getElementById("amsStation2"),
       "3": document.getElementById("amsStation3"),
@@ -4467,7 +4835,99 @@
       cursorMicroTimers: [],
       arcGeometry: {},
       resizeObserver: null,
+      zoom: 1,
+      autoFit: true,
     };
+
+    const AMS_MIN_ZOOM = 0.36;
+    const AMS_MAX_ZOOM = 2.2;
+
+    function getStageNaturalSize() {
+      if (!els.stage) return { w: 1120, h: 560 };
+      // offsetHeight rounds fractional layout pixels before zoom. Keep the same
+      // local coordinate system for the CSS layer and the SVG viewBox.
+      const rect = els.stage.getBoundingClientRect();
+      return { w: rect.width / state.zoom || 1120, h: rect.height / state.zoom || 560 };
+    }
+
+    function computeAutoFitScale() {
+      if (!els.stageScroll || !els.stage) return 1;
+      const scrollW = els.stageScroll.clientWidth;
+      const scrollH = els.stageScroll.clientHeight;
+      if (scrollW < 80 || scrollH < 80) return state.zoom || 1;
+      const { w: natW, h: natH } = getStageNaturalSize();
+      const style = getComputedStyle(els.stageScroll);
+      const px = value => parseFloat(value) || 0;
+      const padX = px(style.paddingLeft) + px(style.paddingRight);
+      const toolbarTop = els.zoomBar?.getBoundingClientRect().top;
+      const toolbarSpace = toolbarTop ? els.stageScroll.getBoundingClientRect().bottom - toolbarTop : 0;
+      const padY = px(style.paddingTop) + Math.max(px(style.paddingBottom), toolbarSpace);
+      const availW = Math.max(1, scrollW - padX - 2);
+      const availH = Math.max(1, scrollH - padY - 2);
+      const fit = Math.min(availW / natW, availH / natH);
+      return Math.min(1.06, fit);
+    }
+
+    function updateZoomControlsUi() {
+      if (els.zoomResetBtn) {
+        els.zoomResetBtn.textContent = `${Math.round((state.zoom || 1) * 100)}%`;
+      }
+      if (els.zoomFitBtn) {
+        els.zoomFitBtn.classList.toggle("active", Boolean(state.autoFit));
+        els.zoomFitBtn.setAttribute("aria-pressed", state.autoFit ? "true" : "false");
+      }
+      if (els.zoomOutBtn) els.zoomOutBtn.disabled = state.zoom <= AMS_MIN_ZOOM + 0.01;
+      if (els.zoomInBtn) els.zoomInBtn.disabled = state.zoom >= AMS_MAX_ZOOM - 0.01;
+    }
+
+    function applyStageZoom(nextZoom, { autoFit = false, anchorClientX = null, anchorClientY = null } = {}) {
+      if (!els.stage) return;
+      const prevZoom = state.zoom || 1;
+      const { w: natW, h: natH } = getStageNaturalSize();
+      // The manual zoom floor must not crop an auto-fit on a narrow pane, while keeping zoom strictly positive.
+      const clamped = Math.max(autoFit ? 0.1 : AMS_MIN_ZOOM, Math.min(AMS_MAX_ZOOM, Number(nextZoom) || 1));
+      state.autoFit = Boolean(autoFit);
+      state.zoom = clamped;
+
+      const scrollEl = els.stageScroll;
+      let focusStageX = null;
+      let focusStageY = null;
+      let viewOffsetX = 0;
+      let viewOffsetY = 0;
+      if (scrollEl && anchorClientX !== null && anchorClientY !== null) {
+        const sRect = scrollEl.getBoundingClientRect();
+        const stRect = els.stage.getBoundingClientRect();
+        viewOffsetX = anchorClientX - sRect.left;
+        viewOffsetY = anchorClientY - sRect.top;
+        focusStageX = (anchorClientX - stRect.left) / prevZoom;
+        focusStageY = (anchorClientY - stRect.top) / prevZoom;
+      }
+
+      els.stage.style.transform = `scale(${clamped})`;
+      if (els.zoomHost) {
+        els.zoomHost.style.width = `${Math.ceil(natW * clamped)}px`;
+        els.zoomHost.style.height = `${Math.ceil(natH * clamped)}px`;
+      }
+      updateZoomControlsUi();
+
+      if (scrollEl && focusStageX !== null && focusStageY !== null) {
+        const newStRect = els.stage.getBoundingClientRect();
+        const sRect = scrollEl.getBoundingClientRect();
+        const curStageLeftInScroll = (newStRect.left - sRect.left) + scrollEl.scrollLeft;
+        const curStageTopInScroll = (newStRect.top - sRect.top) + scrollEl.scrollTop;
+        scrollEl.scrollLeft = Math.max(0, curStageLeftInScroll + focusStageX * clamped - viewOffsetX);
+        scrollEl.scrollTop = Math.max(0, curStageTopInScroll + focusStageY * clamped - viewOffsetY);
+      } else if (scrollEl && state.autoFit) {
+        scrollEl.scrollLeft = 0;
+        scrollEl.scrollTop = 0;
+      }
+    }
+
+    function fitStageToViewport() {
+      if (!els.stage || els.stage.style.display === "none") return;
+      const fit = computeAutoFitScale();
+      applyStageZoom(fit, { autoFit: true });
+    }
 
     function createCursorElement(id, label, color) {
       const el = document.createElement("div");
@@ -4509,15 +4969,19 @@
       const stageRect = els.stage.getBoundingClientRect();
       if (stageRect.width < 10 || stageRect.height < 10) return null;
       const r = el.getBoundingClientRect();
+      const left = (r.left - stageRect.left) / state.zoom;
+      const top = (r.top - stageRect.top) / state.zoom;
+      const width = r.width / state.zoom;
+      const height = r.height / state.zoom;
       return {
-        left: r.left - stageRect.left,
-        top: r.top - stageRect.top,
-        right: r.right - stageRect.left,
-        bottom: r.bottom - stageRect.top,
-        width: r.width,
-        height: r.height,
-        cx: r.left - stageRect.left + r.width / 2,
-        cy: r.top - stageRect.top + r.height / 2,
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+        width,
+        height,
+        cx: left + width / 2,
+        cy: top + height / 2,
       };
     }
 
@@ -4534,11 +4998,7 @@
       const node = state.cursorNodes.get(cursorId);
       if (!node) return;
       state.cursorPositions.set(cursorId, { x, y });
-      node.style.transform = `translate3d(${Math.round(x)}px, ${Math.round(y)}px, 0)`;
-      if (els.stage) {
-        const sw = els.stage.clientWidth || 860;
-        node.classList.toggle("flip-left", x > sw - 220);
-      }
+      node.style.transform = `translate3d(${x - PDF_CURSOR_TIP_X}px, ${y - PDF_CURSOR_TIP_Y}px, 0)`;
     }
 
     function cancelCursorAnim(cursorId) {
@@ -4553,6 +5013,12 @@
       const node = state.cursorNodes.get(cursorId);
       if (!node) return;
       cancelCursorAnim(cursorId);
+      // Choose the label side once, using the destination card rather than
+      // the edge of the entire diagram. The arrow itself never moves to fit a label.
+      const step = state.storyboard?.steps[state.currentIndex];
+      const stationKey = step?.handoffKind ? step.handoffTo : step?.station;
+      const station = node.classList.contains("is-active") && getElementRelativeRect(stationEls[stationKey]);
+      node.classList.toggle("flip-left", Boolean(station && targetX > station.cx));
 
       const start = state.cursorPositions.get(cursorId) || { x: targetX, y: targetY };
       const dx = targetX - start.x;
@@ -4613,18 +5079,18 @@
       }, 760);
     }
 
+    const homeAnchors = {
+      supervisor: ["hub", 0.22, 0.92],
+      scout: ["scout", 0.14, 0.96],
+      retrieval: ["1", 0.14, 0.96],
+      reader: ["2", 0.14, 0.96],
+      summarizer: ["3", 0.14, 0.96],
+      fact_checker: ["4", 0.14, 0.96],
+      writer: ["5", 0.14, 0.96],
+    };
+
     function positionAllCursorsAtHome(immediate = false) {
       ensureCursorsMounted();
-      // Park idle cursors neatly at outer bottom/top corners so they never cover station body text
-      const homeAnchors = {
-        supervisor: ["hub", 0.52, -0.08],
-        scout: ["1", 0.08, -0.1],
-        retrieval: ["1", 0.92, 0.96],
-        reader: ["2", 0.9, 0.96],
-        summarizer: ["3", 0.92, 0.96],
-        fact_checker: ["4", 0.9, 0.96],
-        writer: ["5", 0.08, 0.96],
-      };
       Object.entries(homeAnchors).forEach(([key, [st, fx, fy]]) => {
         const pt = getAnchorPoint(st, fx, fy);
         if (immediate) {
@@ -4643,40 +5109,46 @@
 
       const r0 = getElementRelativeRect(stationEls["0"]);
       const rh = getElementRelativeRect(stationEls.hub);
+      const rScout = getElementRelativeRect(stationEls.scout);
       const r1 = getElementRelativeRect(stationEls["1"]);
       const r2 = getElementRelativeRect(stationEls["2"]);
       const r3 = getElementRelativeRect(stationEls["3"]);
       const r4 = getElementRelativeRect(stationEls["4"]);
       const r5 = getElementRelativeRect(stationEls["5"]);
-      if (!r0 || !rh || !r1 || !r2 || !r3 || !r4 || !r5) return;
+      if (!r0 || !rh || !rScout || !r1 || !r2 || !r3 || !r4 || !r5) return;
 
-      els.svgLayer.setAttribute("viewBox", `0 0 ${stageRect.width} ${stageRect.height}`);
+      const { w: natW, h: natH } = getStageNaturalSize();
+      els.svgLayer.setAttribute("viewBox", `0 0 ${natW} ${natH}`);
 
-      // Main S-curve flow path geometry
+      // Main 8-node S-curve flow path geometry:
+      // Top row (L -> R): Planner(0) -> Hub -> Agent 0(scout) -> Agent 1(1)
+      // Right bend (down): Agent 1(1) -> Agent 2(2)
+      // Bottom row (R -> L): Agent 2(2) -> Agent 3(3) -> Agent 4(4) -> Agent 5(5)
       const edges = [
         { id: "e_0_hub", from: "0", to: "hub", d: `M ${r0.right} ${r0.cy} L ${rh.left} ${rh.cy}` },
-        { id: "e_hub_1", from: "hub", to: "1", d: `M ${rh.right} ${rh.cy} L ${r1.left} ${r1.cy}` },
-        { id: "e_1_2", from: "1", to: "2", d: `M ${r1.right} ${r1.cy} L ${r2.left} ${r2.cy}` },
+        { id: "e_hub_scout", from: "hub", to: "scout", d: `M ${rh.right} ${rh.cy} L ${rScout.left} ${rScout.cy}` },
+        { id: "e_scout_1", from: "scout", to: "1", d: `M ${rScout.right} ${rScout.cy} L ${r1.left} ${r1.cy}` },
         {
-          id: "e_2_3",
-          from: "2",
-          to: "3",
-          d: `M ${r2.cx} ${r2.bottom} C ${r2.cx} ${(r2.bottom + r3.top) / 2}, ${r3.cx} ${(r2.bottom + r3.top) / 2}, ${r3.cx} ${r3.top}`,
+          id: "e_1_2",
+          from: "1",
+          to: "2",
+          d: `M ${r1.cx} ${r1.bottom} C ${r1.cx} ${(r1.bottom + r2.top) / 2}, ${r2.cx} ${(r1.bottom + r2.top) / 2}, ${r2.cx} ${r2.top}`,
         },
+        { id: "e_2_3", from: "2", to: "3", d: `M ${r2.left} ${r2.cy} L ${r3.right} ${r3.cy}` },
         { id: "e_3_4", from: "3", to: "4", d: `M ${r3.left} ${r3.cy} L ${r4.right} ${r4.cy}` },
         { id: "e_4_5", from: "4", to: "5", d: `M ${r4.left} ${r4.cy} L ${r5.right} ${r5.cy}` },
       ];
 
       // 3 Real Handoff Quadratic Bézier Arcs
-      const gapMidY = (Math.max(r1.bottom, r2.bottom) + r3.top) / 2;
+      const gapMidY = (Math.max(rScout.bottom, r1.bottom) + Math.min(r2.top, r3.top, r4.top)) / 2;
       const arc43 = {
         kind: "revise_rejected_claims",
         colorClass: "arc-amber",
         pillClass: "pill-amber",
         label: "Handoff: revise_rejected_claims",
-        p0: { x: r4.cx + 18, y: r4.top },
-        cp: { x: (r4.cx + r3.cx) / 2, y: gapMidY - 26 },
-        p2: { x: r3.cx - 18, y: r3.top },
+        p0: { x: r4.cx + 16, y: r4.top },
+        cp: { x: (r4.cx + r3.cx) / 2, y: gapMidY - 22 },
+        p2: { x: r3.cx - 16, y: r3.top },
       };
       const arc53 = {
         kind: "revise_draft",
@@ -4684,7 +5156,7 @@
         pillClass: "pill-violet",
         label: "Handoff: revise_draft",
         p0: { x: r5.cx, y: r5.bottom },
-        cp: { x: (r5.cx + r3.cx) / 2, y: Math.max(r5.bottom, r3.bottom) + 52 },
+        cp: { x: (r5.cx + r3.cx) / 2, y: Math.max(r5.bottom, r3.bottom) + 48 },
         p2: { x: r3.cx, y: r3.bottom },
       };
       const arc41 = {
@@ -4692,9 +5164,9 @@
         colorClass: "arc-teal",
         pillClass: "pill-teal",
         label: "Handoff: expand_retrieval",
-        p0: { x: r4.cx - 14, y: r4.top },
-        cp: { x: (r4.cx + r1.cx) / 2 - 22, y: gapMidY + 4 },
-        p2: { x: r1.cx, y: r1.bottom },
+        p0: { x: r4.cx + 10, y: r4.top },
+        cp: { x: (r4.cx + r1.cx) / 2 - 10, y: gapMidY + 6 },
+        p2: { x: r1.cx - 18, y: r1.bottom },
       };
 
       state.arcGeometry = {
@@ -4712,6 +5184,16 @@
         }
       }
 
+      const STATION_EDGE_THEME = {
+        hub: { cls: "edge-supervisor", marker: "url(#amsArrowBlue)" },
+        scout: { cls: "edge-scout", marker: "url(#amsArrowPurple)" },
+        "1": { cls: "edge-retrieval", marker: "url(#amsArrowCyan)" },
+        "2": { cls: "edge-reader", marker: "url(#amsArrowOrange)" },
+        "3": { cls: "edge-summarizer", marker: "url(#amsArrowPink)" },
+        "4": { cls: "edge-fact_checker", marker: "url(#amsArrowGreen)" },
+        "5": { cls: "edge-writer", marker: "url(#amsArrowGold)" },
+      };
+
       let svgHtml = `
         <defs>
           <marker id="amsArrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
@@ -4720,36 +5202,55 @@
           <marker id="amsArrowBlue" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#2563eb"/>
           </marker>
-          <marker id="amsArrowAmber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#f59e0b"/>
-          </marker>
-          <marker id="amsArrowViolet" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+          <marker id="amsArrowPurple" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
             <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#7c3aed"/>
           </marker>
-          <marker id="amsArrowTeal" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#0d9488"/>
+          <marker id="amsArrowCyan" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#0891b2"/>
+          </marker>
+          <marker id="amsArrowOrange" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#ea580c"/>
+          </marker>
+          <marker id="amsArrowPink" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#db2777"/>
+          </marker>
+          <marker id="amsArrowGreen" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#16a34a"/>
+          </marker>
+          <marker id="amsArrowGold" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+            <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#ca8a04"/>
           </marker>
         </defs>
       `;
 
-      // Draw main S-curve edges
+      // Draw main S-curve edges with per-agent distinct colors
       edges.forEach((edge) => {
         const isActive = curStep && (curStep.station === edge.to || (curStep.station === "hub" && curStep.dispatchTarget === edge.to));
-        const isTraversed = visitedStations.has(edge.from) && visitedStations.has(edge.to);
-        const cls = isActive ? "ams-edge-base active" : (isTraversed ? "ams-edge-base traversed" : "ams-edge-base");
-        const marker = isActive ? "url(#amsArrowBlue)" : "url(#amsArrow)";
+        const fromVisited = edge.id === "e_scout_1"
+          ? (visitedStations.has("scout") || visitedStations.has("hub"))
+          : visitedStations.has(edge.from);
+        const isTraversed = fromVisited && visitedStations.has(edge.to);
+        const edgeTheme = STATION_EDGE_THEME[edge.to] || { cls: "edge-supervisor", marker: "url(#amsArrowBlue)" };
+        const cls = isActive
+          ? `ams-edge-base ${edgeTheme.cls} active`
+          : (isTraversed ? `ams-edge-base ${edgeTheme.cls} traversed` : `ams-edge-base ${edgeTheme.cls}`);
+        const marker = (isActive || isTraversed) ? edgeTheme.marker : "url(#amsArrow)";
         svgHtml += `<path class="${cls}" d="${edge.d}" marker-end="${marker}"/>`;
       });
 
-      // If Hub is actively dispatching directly to a lower station (e.g. Hub -> Trạm 3/4/5), draw live dispatch ray!
-      if (curStep && curStep.station === "hub" && curStep.dispatchTarget && !["1", "0", "hub"].includes(curStep.dispatchTarget)) {
+      // If Hub is actively dispatching directly to a non-adjacent station, draw live dispatch ray!
+      if (curStep && curStep.station === "hub" && curStep.dispatchTarget && !["scout", "0", "hub"].includes(curStep.dispatchTarget)) {
         const tr = getElementRelativeRect(stationEls[curStep.dispatchTarget]);
         if (tr) {
-          svgHtml += `<path class="ams-edge-base active" d="M ${rh.cx} ${rh.bottom} Q ${(rh.cx + tr.cx) / 2} ${gapMidY}, ${tr.cx} ${tr.top}" marker-end="url(#amsArrowBlue)"/>`;
+          const rayTheme = STATION_EDGE_THEME[curStep.dispatchTarget] || { cls: "edge-supervisor", marker: "url(#amsArrowBlue)" };
+          const rayD = curStep.dispatchTarget === "1"
+            ? `M ${rh.cx} ${rh.bottom} Q ${(rh.cx + tr.cx) / 2} ${gapMidY - 10}, ${tr.cx - 12} ${tr.bottom}`
+            : `M ${rh.cx} ${rh.bottom} Q ${(rh.cx + tr.cx) / 2} ${gapMidY}, ${tr.cx} ${tr.top}`;
+          svgHtml += `<path class="ams-edge-base ${rayTheme.cls} active" d="${rayD}" marker-end="${rayTheme.marker}"/>`;
         }
       }
 
-      // Draw Handoff Arcs (show faint architecture guides for 4->3 & 5->3, plus teal 4->1 if it occurred in this run)
+      // Draw Handoff Arcs (show faint architecture guides for 4->3 & 5->3, plus cyan 4->1 if it occurred in this run)
       const arcsToRender = [arc43, arc53];
       if (sb && sb.handoffCounts && sb.handoffCounts.expand_retrieval > 0) {
         arcsToRender.push(arc41);
@@ -4761,8 +5262,8 @@
         const isActive = Boolean(curStep && curStep.handoffKind === arc.kind);
         const cls = `ams-handoff-arc ${arc.colorClass}${count > 0 ? " has-occurred" : ""}${isActive ? " active" : ""}`;
         const marker = arc.colorClass === "arc-amber"
-          ? "url(#amsArrowAmber)"
-          : (arc.colorClass === "arc-violet" ? "url(#amsArrowViolet)" : "url(#amsArrowTeal)");
+          ? "url(#amsArrowOrange)"
+          : (arc.colorClass === "arc-violet" ? "url(#amsArrowPurple)" : "url(#amsArrowCyan)");
         const d = `M ${arc.p0.x} ${arc.p0.y} Q ${arc.cp.x} ${arc.cp.y} ${arc.p2.x} ${arc.p2.y}`;
         svgHtml += `<path class="${cls}" d="${d}" marker-end="${marker}"/>`;
 
@@ -4836,13 +5337,13 @@
       const st0 = document.getElementById("amsSt0Body");
       if (st0) {
         const sqHtml = (sb.subQueries || []).slice(0, 3).map((q, idx) =>
-          `<span class="ams-mini-pill${curStep?.station === "0" ? " highlight" : ""}" title="${escapeHtml(q)}">Q${idx + 1}: ${escapeHtml(truncate(q, 32))}</span>`
+          `<span class="ams-mini-pill${curStep?.station === "0" ? " highlight" : ""}" data-target-id="query:${idx + 1}" title="${escapeHtml(q)}">Q${idx + 1}: ${escapeHtml(truncate(q, 32))}</span>`
         ).join("");
         st0.innerHTML = `
           <div style="font-weight:500;color:#1b1b1e;line-height:1.35;">${escapeHtml(truncate(sb.query || "Truy vấn nghiên cứu", 78))}</div>
           <div class="ams-pill-group">
             ${sb.complexity ? `<span class="ams-mini-pill highlight">${escapeHtml(sb.complexity)}</span>` : ""}
-            ${sqHtml || `<span class="ams-mini-pill">Direct Query</span>`}
+              ${sqHtml || `<span class="ams-mini-pill" data-target-id="query:1">Direct Query</span>`}
           </div>
         `;
       }
@@ -4852,21 +5353,50 @@
         els.hubRound.textContent = curStep?.roundIndex ? `Vòng ${curStep.roundIndex}` : "Hub";
       }
 
-      // Trạm 1: Real Documents + Retrieval
+      // Agent 0 (Scout): Source Discovery / Local Library Scope
+      const stScout = document.getElementById("amsStScoutBody");
+      if (stScout) {
+        const scoutSteps = (sb.steps || []).filter(s => s && s.agentKey === "scout");
+        const scoutBypassed = scoutSteps.length > 0
+          && scoutSteps.every(s => String(s.action || "").toLowerCase() === "bypass_discovery");
+        const scoutDocsHtml = (sb.documents || []).slice(0, 2).map(d =>
+          `<span class="ams-mini-pill" title="${escapeHtml(d)}">PDF: ${escapeHtml(truncate(d, 22))}</span>`
+        ).join("");
+        stScout.innerHTML = `
+          <div class="ams-pill-group">
+            <span class="ams-mini-pill ${scoutBypassed ? "scout-muted" : "highlight"}" data-target-id="scout:mode">
+              ${scoutBypassed ? "Bỏ qua Auto-Scout" : "ArXiv • OpenAlex"}
+            </span>
+          </div>
+          <div class="ams-pill-group" data-target-id="scout:documents">${scoutDocsHtml || `<span class="ams-mini-pill">Kho tài liệu phiên</span>`}</div>
+          <div style="font-size:11px;color:#52525b;">
+            ${scoutBypassed ? "Dùng trực tiếp tài liệu cục bộ đã chọn" : "Tìm kiếm & xác thực nguồn học thuật"}
+          </div>
+        `;
+      }
+
+      // Agent 1 (Retrieval): Hybrid Retrieval & Parallel DAG Branches
       const st1 = document.getElementById("amsSt1Body");
       if (st1) {
         const docsHtml = (sb.documents || []).slice(0, 2).map(d =>
-          `<span class="ams-mini-pill" title="${escapeHtml(d)}">PDF: ${escapeHtml(truncate(d, 26))}</span>`
+          `<span class="ams-mini-pill" title="${escapeHtml(d)}">PDF: ${escapeHtml(truncate(d, 24))}</span>`
         ).join("");
-        const parBranches = curStep?.station === "1" && curStep?.parallelBranches > 1 ? curStep.parallelBranches : 0;
+        const parBranches = curStep?.agentKey === "retrieval" && curStep.parallelBranches > 1
+          ? Math.min(3, curStep.parallelBranches) : 0;
+        const branches = Array.from({ length: parBranches }, (_, i) => {
+          const query = (curStep.subQueries || sb.subQueries)?.[i];
+          const label = query ? `Q${i + 1}` : `#${i + 1}`;
+          return `<span class="ams-mini-pill highlight" data-target-id="retrieval:branch:${i + 1}"
+            title="${escapeHtml(query || `Nhánh ${i + 1}`)}">${label}</span>`;
+        }).join("");
         st1.innerHTML = `
           <div class="ams-pill-group">${docsHtml || `<span class="ams-mini-pill">Tài liệu phiên</span>`}</div>
           <div class="ams-pill-group">
-            <span class="ams-mini-pill${curStep?.station === "1" ? " highlight" : ""}">BM25</span>
-            <span class="ams-mini-pill${curStep?.station === "1" ? " highlight" : ""}">Dense</span>
-            <span class="ams-mini-pill${curStep?.station === "1" ? " highlight" : ""}">RRF</span>
-            ${parBranches > 1 ? `<span class="ams-mini-pill support">×${parBranches} Song song</span>` : ""}
+            <span class="ams-mini-pill${curStep?.agentKey === "retrieval" ? " highlight" : ""}" data-target-id="retrieval:bm25">BM25</span>
+            <span class="ams-mini-pill${curStep?.agentKey === "retrieval" ? " highlight" : ""}" data-target-id="retrieval:dense">Dense</span>
+            <span class="ams-mini-pill${curStep?.agentKey === "retrieval" ? " highlight" : ""}" data-target-id="retrieval:rrf">RRF</span>
           </div>
+          ${branches ? `<div class="ams-pill-group ams-branches">${branches}<span class="ams-mini-pill support" data-target-id="retrieval:parallel">×${parBranches}</span></div>` : ""}
         `;
       }
 
@@ -4874,7 +5404,8 @@
       const st2 = document.getElementById("amsSt2Body");
       if (st2) {
         const activePage = curStep?.pdfPage || sb.evidencePool?.[0]?.page || 1;
-        const activeDoc = sb.documents?.[0] ? truncate(sb.documents[0], 22) : "PDF gốc";
+        const docName = curStep?.pdfDocName || (sb.documents?.length === 1 ? sb.documents[0] : null);
+        const activeDoc = docName ? truncate(docName, 22) : "PDF gốc";
         const ocrLabel = curStep?.isEquationOcr
           ? "Equation OCR active"
           : (sb.figureCount > 0 ? `${sb.figureCount} Figure trích xuất` : `Trang ${activePage} • Layout`);
@@ -4916,7 +5447,7 @@
         st3.innerHTML = `
           <div class="ams-pill-group">
             <span class="ams-mini-pill violet">${escapeHtml(truncate(sumModel, 26))}</span>
-            ${stepClaims !== null ? `<span class="ams-mini-pill">${stepClaims} luận điểm • Vòng ${stepRound}</span>` : `<span class="ams-mini-pill">Vòng ${stepRound}</span>`}
+            <span class="ams-mini-pill" data-target-id="summarizer:claims">${stepClaims !== null ? `${stepClaims} luận điểm • ` : ""}Vòng ${stepRound}</span>
           </div>
           ${sumChipsHtml ? `<div class="ams-pill-group">${sumChipsHtml}</div>` : ""}
           <div style="font-size:11px;color:#52525b;">
@@ -4933,8 +5464,8 @@
         const fcModel = sb.servedModels?.fact_checker || "NLI Verifier";
         st4.innerHTML = `
           <div class="ams-pill-group">
-            <span class="ams-mini-pill support">✓ SUPPORT (${sb.supportCount})</span>
-            <span class="ams-mini-pill${sb.rejectCount > 0 ? " reject" : ""}">✕ REJECT (${sb.rejectCount})</span>
+            <span class="ams-mini-pill support" data-target-id="fact_checker:support">✓ SUPPORT (${sb.supportCount})</span>
+            <span class="ams-mini-pill${sb.rejectCount > 0 ? " reject" : ""}" data-target-id="fact_checker:reject">✕ REJECT (${sb.rejectCount})</span>
           </div>
           <div class="ams-pill-group">
             <span class="ams-mini-pill">${escapeHtml(truncate(fcModel, 28))}</span>
@@ -4952,7 +5483,7 @@
         st5.innerHTML = `
           <div class="ams-pill-group">
             <span class="ams-mini-pill ${verdictCls}">Xuất bản: ${escapeHtml(verdictLabel)}</span>
-            <span class="ams-mini-pill highlight">Kiểm toán: ${sb.citationCount} nguồn</span>
+            <span class="ams-mini-pill highlight" data-target-id="writer:audit">Kiểm toán: ${sb.citationCount} nguồn</span>
           </div>
           <div style="font-size:11px;color:#52525b;">
             ${sb.totalTokens > 0 ? `Tổng token thực tế: ${sb.totalTokens.toLocaleString("vi-VN")}` : "Kiểm toán trích dẫn & xuất báo cáo"}
@@ -5074,6 +5605,8 @@
             page: latestEv.pdfPage,
             docId: latestEv.pdfDocId || null,
             quote: latestEv.quote || null,
+            ...anchorMetadata(latestEv),
+            regions: latestEv.regions,
             figureBox: latestEv.figureBox || null,
             agentLabel: `${prof.label} • Đối chiếu`,
             color: prof.color,
@@ -5152,6 +5685,8 @@
               page: step.pdfPage,
               docId: step.pdfDocId || null,
               quote: step.quote || null,
+              ...anchorMetadata(step),
+              regions: step.regions,
               figureBox: step.figureBox || null,
               agentLabel: `${profile.label} • Đối chiếu`,
               color: profile.color,
@@ -5165,21 +5700,31 @@
     }
 
     function updateNavBadges() {
+      // When V2 Motion Workspace is active, sharedMotionSession owns #motionNavStepBadge & #motionNavLiveDot
+      // so the Research topbar and Motion Workspace topbar never diverge (e.g. 1/39 vs 41/41).
+      const isV2 = Boolean(
+        typeof window !== "undefined" &&
+        window.ResearchDeskMotionUI &&
+        typeof window.ResearchDeskMotionUI.isV2 === "function" &&
+        window.ResearchDeskMotionUI.isV2()
+      );
       const sb = state.storyboard;
       const total = sb?.steps?.length || 0;
       const curNum = total > 0 ? Math.min(total, state.currentIndex + 1) : 0;
 
-      if (els.navLiveDot) {
-        els.navLiveDot.classList.toggle("is-live", Boolean(sb?.isLive));
-        els.navLiveDot.classList.toggle("has-run", Boolean(!sb?.isLive && total > 0));
-      }
-      if (els.navStepBadge) {
-        if (total > 0) {
-          els.navStepBadge.textContent = sb.isLive ? `Live • ${curNum}/${total}` : `${curNum}/${total}`;
-          els.navStepBadge.classList.add("visible");
-        } else {
-          els.navStepBadge.textContent = "";
-          els.navStepBadge.classList.remove("visible");
+      if (!isV2) {
+        if (els.navLiveDot) {
+          els.navLiveDot.classList.toggle("is-live", Boolean(sb?.isLive));
+          els.navLiveDot.classList.toggle("has-run", Boolean(!sb?.isLive && total > 0));
+        }
+        if (els.navStepBadge) {
+          if (total > 0) {
+            els.navStepBadge.textContent = sb.isLive ? `Live • ${curNum}/${total}` : `${curNum}/${total}`;
+            els.navStepBadge.classList.add("visible");
+          } else {
+            els.navStepBadge.textContent = "";
+            els.navStepBadge.classList.remove("visible");
+          }
         }
       }
       if (els.statusPill && els.statusText) {
@@ -5239,7 +5784,8 @@
       if (!step) return "";
       const st = step.station;
       if (st === "0") return step.subQueries?.length ? `Phân rã ${step.subQueries.length} ý` : "Phân tích truy vấn";
-      if (st === "hub") return step.dispatchTarget ? `Điều phối → Trạm ${step.dispatchTarget}` : "Điều phối Hub";
+      if (st === "hub") return step.dispatchTarget ? `Điều phối → ${stationDisplayLabel(step.dispatchTarget)}` : "Điều phối Hub";
+      if (st === "scout") return String(step.action || "").toLowerCase() === "bypass_discovery" ? "Bỏ qua Auto-Scout" : "Khảo sát nguồn PDF";
       if (st === "1") return step.pdfPage ? `Truy hồi Tr.${step.pdfPage}` : (step.parallelBranches > 1 ? `Song song ×${step.parallelBranches}` : "Truy hồi BM25 + RRF");
       if (st === "2") return step.isEquationOcr ? "Quét Equation OCR" : (step.pdfPage ? `Trích xuất Tr.${step.pdfPage}` : "Đọc PDF & Vision");
       if (st === "3") return "Tổng hợp luận điểm";
@@ -5271,17 +5817,6 @@
       const activeKey = AGENT_PROFILES[step.agentKey] ? step.agentKey : "supervisor";
       const activeProf = AGENT_PROFILES[activeKey] || AGENT_PROFILES.supervisor;
 
-      // Park participated teammates subtly on outer rim of their own station; hide parallel sub-cursors cleanly
-      const homeAnchors = {
-        supervisor: ["hub", 0.5, -0.14],
-        scout: ["1", 0.08, -0.12],
-        retrieval: ["1", 0.94, 0.06],
-        reader: ["2", 0.94, 0.06],
-        summarizer: ["3", 0.94, 0.96],
-        fact_checker: ["4", 0.94, 0.96],
-        writer: ["5", 0.08, 0.96],
-      };
-
       state.cursorNodes.forEach((node, key) => {
         if (key.startsWith("retrieval_p")) {
           const pRaf = state.cursorAnimations.get(key);
@@ -5292,7 +5827,7 @@
           node.classList.add("is-hidden");
           node.classList.remove("is-parallel", "is-active", "is-present", "is-clicking");
         } else if (key !== activeKey) {
-          node.classList.remove("is-active", "is-clicking");
+          node.classList.remove("is-active", "is-clicking", "flip-left");
           const isPresent = participatedRoles.has(key);
           node.classList.toggle("is-present", isPresent);
           if (isPresent && homeAnchors[key]) {
@@ -5324,7 +5859,7 @@
           controlPoint: arc.cp,
           clickOnArrive: true,
         });
-        const colorHex = arc.colorClass === "arc-amber" ? "#f59e0b" : (arc.colorClass === "arc-violet" ? "#7c3aed" : "#0d9488");
+        const colorHex = arc.colorClass === "arc-amber" ? "#ea580c" : (arc.colorClass === "arc-violet" ? "#7c3aed" : "#0891b2");
         animateHandoffParticle(arc, colorHex);
 
         // Recipient cursor rises to receive the baton!
@@ -5348,9 +5883,10 @@
       const pEl = document.getElementById("amsHandoffParticle");
       if (pEl) pEl.setAttribute("opacity", "0");
 
-      // 2. Hub Dispatch: Supervisor flies to Hub, clicks dispatch, then points directly toward target station!
+      // 2. Hub Dispatch: Supervisor lands right on the Hub rim facing the target station (never floating in empty whitespace)
       if (step.station === "hub") {
-        const hubPt = getAnchorPoint("hub", 0.56, 0.52);
+        const hubRect = getElementRelativeRect(stationEls.hub);
+        const hubPt = hubRect ? { x: hubRect.cx, y: hubRect.cy } : getAnchorPoint("hub", 0.5, 0.5);
         let aimX = hubPt.x;
         let aimY = hubPt.y;
         if (step.dispatchTarget && stationEls[step.dispatchTarget]) {
@@ -5358,8 +5894,9 @@
           const dx = targetPt.x - hubPt.x;
           const dy = targetPt.y - hubPt.y;
           const dist = Math.hypot(dx, dy) || 1;
-          aimX = hubPt.x + (dx / dist) * 44;
-          aimY = hubPt.y + (dy / dist) * 44;
+          const rimRadius = hubRect ? Math.min(hubRect.width, hubRect.height) * 0.34 : 32;
+          aimX = hubPt.x + (dx / dist) * rimRadius;
+          aimY = hubPt.y + (dy / dist) * rimRadius;
         }
         animateCursorBezier("supervisor", aimX, aimY, { durationMs: 480, clickOnArrive: true });
         return;
@@ -5368,42 +5905,28 @@
       // 3. Parallel Retrieval Burst on Trạm 1: spawn multiple Retrieval cursors scanning pills simultaneously!
       if (step.station === "1" && step.agentKey === "retrieval" && step.parallelBranches > 1) {
         const st1El = stationEls["1"];
-        const st1Pills = st1El ? Array.from(st1El.querySelectorAll(".ams-mini-pill")) : [];
-        const mainTargetEl = st1Pills[0] || null;
+        const mainTargetEl = st1El?.querySelector('[data-target-id="retrieval:parallel"]');
         const mainRect = mainTargetEl ? getElementRelativeRect(mainTargetEl) : null;
-        const mainPt = mainRect ? { x: mainRect.cx, y: mainRect.cy } : getAnchorPoint("1", 0.28, 0.55);
-        animateCursorBezier("retrieval", mainPt.x, mainPt.y, { durationMs: 460, clickOnArrive: true });
-        if (mainTargetEl) {
+        if (mainRect) {
+          animateCursorBezier("retrieval", mainRect.cx, mainRect.cy, { durationMs: 460, clickOnArrive: true });
           state.cursorMicroTimers.push(setTimeout(() => hitPillWithCursor(mainTargetEl, activeProf.color, `+ ${step.parallelBranches} nhánh`), 480));
         }
 
-        const fanTargets = [
-          [0.36, 0.76],
-          [0.62, 0.76],
-          [0.84, 0.76],
-        ];
         const count = Math.min(3, step.parallelBranches);
         for (let i = 1; i <= count; i++) {
           const pid = `retrieval_p${i}`;
           const pNode = state.cursorNodes.get(pid);
-          if (!pNode) continue;
+          const pillEl = st1El?.querySelector(`[data-target-id="retrieval:branch:${i}"]`);
+          const pRect = getElementRelativeRect(pillEl);
+          if (!pNode || !pRect) continue;
           pNode.classList.remove("is-hidden");
           pNode.classList.add("is-parallel");
-          const pBubble = pNode.querySelector(".ams-cursor-bubble");
-          const sq = state.storyboard?.subQueries?.[i - 1];
-          if (pBubble) pBubble.textContent = sq ? truncate(sq, 22) : `Nhánh #${i}`;
           const startPt = getAnchorPoint("hub", 0.5, 0.5);
           if (!state.cursorPositions.has(pid)) {
             setCursorPositionImmediate(pid, startPt.x, startPt.y);
           }
-          const pillEl = st1Pills[i] || null;
-          const pRect = pillEl ? getElementRelativeRect(pillEl) : null;
-          const [fx, fy] = fanTargets[i - 1];
-          const pt = pRect ? { x: pRect.cx, y: pRect.cy } : getAnchorPoint("1", fx, fy);
-          animateCursorBezier(pid, pt.x, pt.y, { durationMs: 500 + i * 95, clickOnArrive: true });
-          if (pillEl) {
-            state.cursorMicroTimers.push(setTimeout(() => hitPillWithCursor(pillEl, activeProf.color), 520 + i * 95));
-          }
+          animateCursorBezier(pid, pRect.cx, pRect.cy, { durationMs: 500 + i * 95, clickOnArrive: true });
+          state.cursorMicroTimers.push(setTimeout(() => hitPillWithCursor(pillEl, activeProf.color), 520 + i * 95));
         }
         return;
       }
@@ -5438,24 +5961,27 @@
           }
         }
 
-        // Stations 0, 1, 3, 4, 5: inspect & click real pills inside the station card!
-        const pills = Array.from(stEl.querySelectorAll(".ams-mini-pill"));
-        const primaryEl =
-          (step.station === "4" && stEl.querySelector(".ams-mini-pill.support")) ||
-          (step.station === "5" && stEl.querySelector(".ams-mini-pill.highlight")) ||
-          pills[0] ||
-          null;
-        const secondaryEl =
-          (step.station === "4" && stEl.querySelector(".ams-mini-pill.reject")) ||
-          (pills.length > 1 ? pills[Math.min(pills.length - 1, 2)] : null);
-
-        const r1 = primaryEl ? getElementRelativeRect(primaryEl) : null;
+        // Stations 0, scout, 1, 3, 4, 5: inspect & click real pills inside the station card!
+        const targets = {
+          "0": ["query:1", "query:2"],
+          scout: ["scout:documents", "scout:mode"],
+          "1": ["retrieval:bm25", "retrieval:rrf"],
+          "3": ["summarizer:claims"],
+          "4": step.verificationState === "rejected" || (!sb.supportCount && sb.rejectCount)
+            ? ["fact_checker:reject"] : ["fact_checker:support", sb.rejectCount ? "fact_checker:reject" : null],
+          "5": ["writer:audit"],
+        };
+        const [first, second] = targets[step.station] || [];
+        const primaryEl = first && stEl.querySelector(`[data-target-id="${first}"]`);
+        const secondaryEl = second && stEl.querySelector(`[data-target-id="${second}"]`);
+        const r1 = getElementRelativeRect(primaryEl);
         if (r1) {
           const popByStation = {
             "0": "+ Phân rã truy vấn",
-            "1": step.pdfPage ? `+ Truy hồi Tr.${step.pdfPage}` : "+ Truy hồi RRF",
+            scout: String(step.action || "").toLowerCase() === "bypass_discovery" ? "Dùng kho cục bộ" : "+ Khảo sát nguồn",
+            "1": step.pdfPage ? `+ Truy hồi Tr.${step.pdfPage}` : "+ Truy hồi BM25",
             "3": "+ Tổng hợp luận điểm",
-            "4": `✓ NLI (${sb?.supportCount || 0})`,
+            "4": first === "fact_checker:reject" ? `✕ NLI (${sb.rejectCount})` : `✓ NLI (${sb.supportCount})`,
             "5": `✓ Kiểm toán (${sb?.citationCount || 0})`,
           };
           animateCursorBezier(activeKey, r1.cx, r1.cy, { durationMs: 460, clickOnArrive: true });
@@ -5478,7 +6004,7 @@
       }
 
       // Fallback anchor if station has no pills yet
-      const pt = getAnchorPoint(step.station, 0.72, 0.72);
+      const pt = getAnchorPoint(step.station, 0.26, 0.62);
       animateCursorBezier(activeKey, pt.x, pt.y, { durationMs: 500, clickOnArrive: true });
     }
 
@@ -5489,20 +6015,38 @@
       state.currentIndex = clamped;
       const step = sb.steps[clamped];
 
-      // Update station active/visited states
+      // Update station active/visited/skipped states
       const visited = new Set();
-      for (let i = 0; i < clamped; i++) visited.add(sb.steps[i].station);
+      const stationActions = new Map();
+      for (let i = 0; i <= clamped; i++) {
+        const s = sb.steps[i];
+        if (!s) continue;
+        if (i < clamped) visited.add(s.station);
+        if (!stationActions.has(s.station)) stationActions.set(s.station, []);
+        stationActions.get(s.station).push(String(s.action || "").toLowerCase());
+      }
 
+      const isTerminalLastStep = !sb.isLive && clamped === sb.steps.length - 1;
       Object.entries(stationEls).forEach(([key, el]) => {
         if (!el) return;
         const isActive = step.station === key;
+        const acts = stationActions.get(key) || [];
+        const isSkippedStation = key === "scout" && acts.length > 0 && acts.every(a => a === "bypass_discovery" || a === "task_skipped");
         el.classList.toggle("active", isActive);
-        el.classList.toggle("visited", !isActive && visited.has(key));
+        el.classList.toggle("skipped", isSkippedStation);
+        el.classList.toggle("visited", !isSkippedStation && ((!isActive && visited.has(key)) || (isActive && isTerminalLastStep)));
         el.classList.toggle("is-handoff-target", Boolean(step.handoffKind && step.handoffTo === key));
 
-        const stateEl = document.getElementById(`amsSt${key}State`);
+        const stateId = key === "scout" ? "amsStScoutState" : `amsSt${key}State`;
+        const stateEl = document.getElementById(stateId);
         if (stateEl) {
-          stateEl.textContent = isActive ? "Đang chạy" : (visited.has(key) ? "Hoàn tất" : "Chờ");
+          if (isSkippedStation) {
+            stateEl.textContent = isActive && !isTerminalLastStep ? "Bỏ qua" : "Đã bỏ qua";
+          } else {
+            stateEl.textContent = isActive
+              ? (isTerminalLastStep ? "Hoàn tất" : "Đang chạy")
+              : (visited.has(key) ? "Hoàn tất" : "Chờ");
+          }
         }
       });
 
@@ -5534,6 +6078,7 @@
       updateNavBadges();
 
       if (state.isVisible) {
+        if (state.autoFit) fitStageToViewport();
         redrawSvgConnectors();
         animateCursorsForStep(step);
       }
@@ -5585,7 +6130,9 @@
       state.storyboard = null;
       state.currentIndex = 0;
       if (els.emptyState) els.emptyState.style.display = "flex";
+      if (els.zoomHost) els.zoomHost.style.display = "none";
       if (els.stage) els.stage.style.display = "none";
+      if (els.zoomBar) els.zoomBar.style.display = "none";
       if (els.playbackBar) els.playbackBar.style.display = "none";
       if (els.queryPill) els.queryPill.style.display = "none";
       if (els.timelineList) els.timelineList.innerHTML = "";
@@ -5614,7 +6161,9 @@
       state.storyboard = sb;
 
       if (els.emptyState) els.emptyState.style.display = "none";
+      if (els.zoomHost) els.zoomHost.style.display = "block";
       if (els.stage) els.stage.style.display = "block";
+      if (els.zoomBar) els.zoomBar.style.display = "inline-flex";
       if (els.playbackBar) els.playbackBar.style.display = "flex";
       if (els.queryPill && els.queryText) {
         if (sb.query) {
@@ -5640,15 +6189,34 @@
         targetIdx = sb.isLive ? sb.steps.length - 1 : 0;
       }
 
+      if (state.loadRafId) {
+        cancelAnimationFrame(state.loadRafId);
+        state.loadRafId = 0;
+      }
+
       if (state.isVisible && prevRunId !== sb.runId) {
-        requestAnimationFrame(() => {
+        state.currentIndex = targetIdx;
+        state.loadRafId = requestAnimationFrame(() => {
+          state.loadRafId = 0;
+          if (!state.storyboard || state.storyboard.runId !== sb.runId) return;
+          if (state.autoFit) fitStageToViewport();
+          else applyStageZoom(state.zoom, { autoFit: false });
           redrawSvgConnectors();
           positionAllCursorsAtHome(true);
-          goToStep(targetIdx);
+          goToStep(state.currentIndex);
           if (autoPlay && !sb.isLive) startPlayback();
         });
       } else {
         goToStep(targetIdx);
+        if (state.isVisible) {
+          state.loadRafId = requestAnimationFrame(() => {
+            state.loadRafId = 0;
+            if (!state.storyboard || state.storyboard.runId !== sb.runId) return;
+            if (state.autoFit) fitStageToViewport();
+            else applyStageZoom(state.zoom, { autoFit: false });
+            redrawSvgConnectors();
+          });
+        }
         if (autoPlay && state.isVisible && !sb.isLive) startPlayback();
       }
     }
@@ -5744,12 +6312,19 @@
       }
       if (visible) {
         if (state.storyboard && state.storyboard.steps.length > 0) {
+          if (state.autoFit && els.stageScroll && els.stageScroll.clientWidth >= 80) {
+            fitStageToViewport();
+          }
           requestAnimationFrame(() => {
+            goToStep(state.currentIndex);
+            if (state.autoFit) fitStageToViewport();
+            else applyStageZoom(state.zoom, { autoFit: false });
             redrawSvgConnectors();
             if (state.cursorPositions.size === 0) {
               positionAllCursorsAtHome(true);
             }
-            goToStep(state.currentIndex);
+            const curStep = state.storyboard?.steps?.[state.currentIndex];
+            if (curStep) animateCursorsForStep(curStep);
             if (autoPlayIfReplay && !state.storyboard.isLive && !state.isPlaying) {
               startPlayback();
             }
@@ -5893,29 +6468,149 @@
         stopPlayback();
         state.followLive = false;
         goToStep(state.currentIndex + 1);
+      } else if (e.key === "+" || e.key === "=") {
+        e.preventDefault();
+        applyStageZoom(Math.round((state.zoom + 0.15) * 20) / 20, { autoFit: false });
+      } else if (e.key === "-" || e.key === "_") {
+        e.preventDefault();
+        applyStageZoom(Math.round((state.zoom - 0.15) * 20) / 20, { autoFit: false });
+      } else if (e.key === "0") {
+        e.preventDefault();
+        fitStageToViewport();
       }
     });
 
-    // Dynamic ResizeObserver so SVG connectors & cursor anchors NEVER misalign on resize!
-    if (typeof ResizeObserver !== "undefined" && els.stage) {
+    // Auto-Fit, Zoom (+ / − / 100% / Wheel), and Drag-Pan Controls for S-Curve Stage
+    if (els.zoomInBtn) {
+      els.zoomInBtn.addEventListener("click", () => {
+        applyStageZoom(Math.round((state.zoom + 0.15) * 20) / 20, { autoFit: false });
+      });
+    }
+    if (els.zoomOutBtn) {
+      els.zoomOutBtn.addEventListener("click", () => {
+        applyStageZoom(Math.round((state.zoom - 0.15) * 20) / 20, { autoFit: false });
+      });
+    }
+    if (els.zoomResetBtn) {
+      els.zoomResetBtn.addEventListener("click", () => {
+        if (Math.abs(state.zoom - 1) < 0.03) fitStageToViewport();
+        else applyStageZoom(1, { autoFit: false });
+      });
+    }
+    if (els.zoomFitBtn) {
+      els.zoomFitBtn.addEventListener("click", () => fitStageToViewport());
+    }
+    if (els.stageScroll) {
+      els.stageScroll.addEventListener("wheel", (e) => {
+        if (!state.isVisible || !els.stage || els.stage.style.display === "none") return;
+        e.preventDefault();
+        const factor = e.deltaY < 0 ? 1.12 : (1 / 1.12);
+        applyStageZoom(state.zoom * factor, {
+          autoFit: false,
+          anchorClientX: e.clientX,
+          anchorClientY: e.clientY,
+        });
+      }, { passive: false });
+
+      let panActive = false;
+      let panMoved = false;
+      let suppressNextClick = false;
+      let panStartX = 0;
+      let panStartY = 0;
+      let panScrollLeft = 0;
+      let panScrollTop = 0;
+      els.stageScroll.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        if (e.target && e.target.closest && e.target.closest("button, a, select, input")) return;
+        panActive = true;
+        panMoved = false;
+        panStartX = e.clientX;
+        panStartY = e.clientY;
+        panScrollLeft = els.stageScroll.scrollLeft;
+        panScrollTop = els.stageScroll.scrollTop;
+      });
+      els.stageScroll.addEventListener("pointermove", (e) => {
+        if (!panActive) return;
+        const dx = e.clientX - panStartX;
+        const dy = e.clientY - panStartY;
+        if (!panMoved && Math.hypot(dx, dy) > 5) {
+          panMoved = true;
+          els.stageScroll.classList.add("is-panning");
+          try { els.stageScroll.setPointerCapture(e.pointerId); } catch (_) {}
+        }
+        if (panMoved) {
+          els.stageScroll.scrollLeft = panScrollLeft - dx;
+          els.stageScroll.scrollTop = panScrollTop - dy;
+        }
+      });
+      const endPan = (e) => {
+        if (!panActive) return;
+        panActive = false;
+        if (panMoved) {
+          suppressNextClick = true;
+          setTimeout(() => { suppressNextClick = false; }, 120);
+        }
+        panMoved = false;
+        els.stageScroll.classList.remove("is-panning");
+        try { if (e && e.pointerId !== undefined) els.stageScroll.releasePointerCapture(e.pointerId); } catch (_) {}
+      };
+      els.stageScroll.addEventListener("click", (e) => {
+        if (suppressNextClick) {
+          suppressNextClick = false;
+          e.preventDefault();
+          e.stopPropagation();
+        }
+      }, true);
+      els.stageScroll.addEventListener("pointerup", endPan);
+      els.stageScroll.addEventListener("pointercancel", endPan);
+    }
+
+    // Dynamic ResizeObserver so Auto-Fit, SVG connectors & cursor anchors NEVER misalign on resize!
+    if (typeof ResizeObserver !== "undefined" && (els.stage || els.stageScroll)) {
+      let resizeRaf = 0;
+      let lastObsKey = "";
       state.resizeObserver = new ResizeObserver(() => {
         if (!state.isVisible || !state.storyboard) return;
-        redrawSvgConnectors();
-        const curStep = state.storyboard.steps[state.currentIndex];
-        if (curStep) animateCursorsForStep(curStep);
+        const stW = els.stage ? els.stage.offsetWidth : 0;
+        const stH = els.stage ? els.stage.offsetHeight : 0;
+        const scW = els.stageScroll ? els.stageScroll.clientWidth : 0;
+        const scH = els.stageScroll ? els.stageScroll.clientHeight : 0;
+        const obsKey = `${Math.round(stW / 2)}x${Math.round(stH / 2)}@${Math.round(scW / 2)}x${Math.round(scH / 2)}`;
+        if (obsKey === lastObsKey) return;
+        lastObsKey = obsKey;
+        if (resizeRaf) cancelAnimationFrame(resizeRaf);
+        resizeRaf = requestAnimationFrame(() => {
+          resizeRaf = 0;
+          if (!state.isVisible || !state.storyboard) return;
+          if (state.autoFit) fitStageToViewport();
+          else applyStageZoom(state.zoom, { autoFit: false });
+          redrawSvgConnectors();
+          const curStep = state.storyboard.steps[state.currentIndex];
+          if (curStep) animateCursorsForStep(curStep);
+        });
       });
-      state.resizeObserver.observe(els.stage);
+      if (els.stage) state.resizeObserver.observe(els.stage);
+      if (els.stageScroll) state.resizeObserver.observe(els.stageScroll);
     }
 
     function syncToFrame(frame) {
-      if (!frame || !state.storyboard || !Array.isArray(state.storyboard.steps) || state.storyboard.steps.length === 0) return;
+      if (!frame) return;
+      if (frame.runId && (!state.storyboard || state.storyboard.runId !== frame.runId)) {
+        const matchedRun = state.sessionRuns.find(r => r && r.id === frame.runId);
+        if (matchedRun) {
+          openRunReplay(matchedRun, state.sessionMeta, { autoPlay: false });
+        }
+      }
+      if (!state.storyboard || !Array.isArray(state.storyboard.steps) || state.storyboard.steps.length === 0) return;
       const steps = state.storyboard.steps;
       const curEv = frame.currentEvent || frame.latestAcceptedEvent || null;
       const totalV2 = Math.max(1, Number(frame.allEventCount || frame.stepCount || 1));
       const idxV2 = Math.max(0, Number(frame.playhead ?? frame.stepIndex ?? 0));
 
       let targetIdx = Math.min(steps.length - 1, Math.round((idxV2 / Math.max(1, totalV2 - 1)) * (steps.length - 1)));
-      if (curEv && curEv.action) {
+      if (frame.isTerminal && !state.storyboard.isLive && idxV2 >= Number(frame.liveHead ?? totalV2 - 1)) {
+        targetIdx = steps.length - 1;
+      } else if (curEv && curEv.action) {
         const curRole = normalizeRoleKey(curEv.role || "");
         const curAct = String(curEv.action || "").toLowerCase();
         // Find the closest step index whose action/role matches `curEv` around the proportional position
@@ -6008,9 +6703,9 @@
       patrolPage: 1,
       patrolAction: "",
       paintToken: 0,
-      lastEvidenceAnchor: null,
       cursorEl: null,
       secondaryCursorEl: null,
+      secondaryGroup: null,
       scanBeamEl: null,
       currentPage: null,
       lastLiveSignature: "",
@@ -6023,7 +6718,9 @@
 
     const normOverlayDocToken = (v) => String(v || "").trim().toLowerCase().replace(/\.pdf$/i, "");
     function targetMatchesOverlayMountedDoc(target, mountedDocId, mountedDocName) {
-      if (!target || typeof target !== "object") return true;
+      if (!target || typeof target !== "object") return false;
+      const mountedSha = callbacks.getMountedDocSha256?.();
+      if (target.document_sha256 && mountedSha && target.document_sha256 !== mountedSha) return false;
       const tId = normOverlayDocToken(target.catalog_id || target.document_id || target.docId || target.doc_id);
       const tName = normOverlayDocToken(target.doc_name || target.docName || target.document_name);
       const mId = normOverlayDocToken(mountedDocId);
@@ -6150,7 +6847,6 @@
         state.overlayClearTimer = null;
       }
       state.renderedBoxes = [];
-      state.lastEvidenceAnchor = null;
       if (pagesStack) {
         pagesStack.querySelectorAll(".pdf-live-theatre-layer").forEach((el) => el.remove());
       }
@@ -6167,11 +6863,8 @@
       if (state.cursorEl && state.cursorEl.parentNode) {
         state.cursorEl.remove();
       }
-      if (state.secondaryCursorEl && state.secondaryCursorEl.parentNode) {
-        state.secondaryCursorEl.remove();
-      }
+      clearParallelPointer();
       state.cursorEl = null;
-      state.secondaryCursorEl = null;
       state.currentPage = null;
       if (!keepOverlays) {
         clearLiveOverlays();
@@ -6246,9 +6939,10 @@
       return el;
     }
 
-    function renderCursorOnPage(pageNo, { xPx = null, yPx = null, xPercent = 48, yPercent = 34, agentLabel = "Agent", actionText = "", color = "#004ac6", autoHideMs = 0, autoScroll = true, secondary = false } = {}) {
+    function renderCursorOnPage(pageNo, { xPx, yPx, agentLabel = "Agent", actionText = "", color = "#004ac6", autoHideMs = 0, autoScroll = true, secondary = false } = {}) {
       if (!state.enabled || !pagesStack) return;
-      const p = Math.max(1, parseInt(pageNo, 10) || 1);
+      const p = Number(pageNo);
+      if (!Number.isSafeInteger(p) || p < 1) return;
       const wrapper = pagesStack.querySelector(`.pdf-page-wrapper[data-page="${p}"]`);
       if (!wrapper) return;
 
@@ -6259,15 +6953,21 @@
 
       const w = wrapper.clientWidth || parseFloat(wrapper.style.width) || 460;
       const h = wrapper.clientHeight || parseFloat(wrapper.style.height) || 640;
-      const clampedX = Math.max(14, Math.min(w - 22, xPx !== null ? xPx : (w * xPercent) / 100));
-      const clampedY = Math.max(14, Math.min(h - 38, yPx !== null ? yPx : (h * yPercent) / 100));
-      const flipLeft = clampedX > w * 0.62;
+      if (!Number.isFinite(xPx) || !Number.isFinite(yPx) ||
+          xPx < 0 || yPx < 0 || xPx > w || yPx > h) {
+        if (secondary) clearParallelPointer();
+        else clearCursor({ keepOverlays: true });
+        return;
+      }
+      const flipLeft = xPx > w - 160;
+      const tipX = xPx - PDF_CURSOR_TIP_X;
+      const tipY = yPx - PDF_CURSOR_TIP_Y;
 
       const prop = secondary ? "secondaryCursorEl" : "cursorEl";
       if (!state[prop] || state[prop].parentNode !== wrapper) {
         if (state[prop] && state[prop].parentNode) state[prop].remove();
         const el = buildCursorDom(secondary);
-        el.style.transform = `translate3d(${Math.max(8, Math.round(clampedX - 24))}px, ${Math.max(8, Math.round(clampedY - 14))}px, 0)`;
+        el.style.transform = `translate3d(${Math.max(4, tipX - 20)}px, ${Math.max(4, tipY - 12)}px, 0)`;
         wrapper.appendChild(el);
         state[prop] = el;
         if (!secondary) state.currentPage = p;
@@ -6293,10 +6993,10 @@
       }
 
       targetEl.classList.remove("fading");
-      targetEl.style.transform = `translate3d(${Math.round(clampedX)}px, ${Math.round(clampedY)}px, 0)`;
+      targetEl.style.transform = `translate3d(${tipX}px, ${tipY}px, 0)`;
 
       if (!secondary && autoScroll && pdfjsContainer && !state.userTookScrollControl) {
-        const targetTop = Math.max(0, wrapper.offsetTop + clampedY - pdfjsContainer.clientHeight * 0.36);
+        const targetTop = Math.max(0, wrapper.offsetTop + yPx - pdfjsContainer.clientHeight * 0.36);
         if (state.cancelScroll) state.cancelScroll();
         state.cancelScroll = smoothScrollTo(pdfjsContainer, targetTop, 680);
       }
@@ -6316,11 +7016,11 @@
     async function paintEvidenceOnPdf(target, { roleKey = "reader", actionText = "", tagText = "", ensurePageRendered = null, autoScroll = true, renderJobId = null, onSuccess = null } = {}) {
       if (!state.enabled || !pagesStack || !target) return false;
       if (pdfjsContainer && pdfjsContainer.style.display === "none") return false;
-      const myToken = ++state.paintToken;
-      cancelSweepTimer();
+      clearCursor({ keepOverlays: true });
+      const myToken = state.paintToken;
 
-      const totalPages = pagesStack.querySelectorAll(".pdf-page-wrapper").length || 1;
-      const pageNo = Math.min(totalPages, Math.max(1, parseInt(target.page || target.page_no, 10) || 1));
+      const pageNo = Number(target.page ?? target.page_no);
+      if (!Number.isSafeInteger(pageNo) || pageNo < 1) return false;
       const wrapper = pagesStack.querySelector(`.pdf-page-wrapper[data-page="${pageNo}"]`);
       if (!wrapper) return false;
       const initialWrapPage = wrapper.dataset.page || "";
@@ -6369,17 +7069,7 @@
 
       let match = { ribbons: [], figureRect: null, clusterBounds: null };
       if (computeExactHighlightRects && slot && slot.viewport) {
-        const regions = Array.isArray(target.regions) ? target.regions : (
-          Array.isArray(target.bbox) && target.bbox.length >= 4 ? [{ page: pageNo, bbox: target.bbox }] : []
-        );
-        match = computeExactHighlightRects({
-          slot,
-          pageNo,
-          quote: target.quote || target.text || null,
-          regions,
-          figureBox: target.figureBox || target.figure_box || null,
-          scale: getPdfScale ? getPdfScale() : (slot.viewport.scale || 1.0),
-        });
+        match = resolvePdfAnchor(computeExactHighlightRects, slot, pageNo, target, getPdfScale() || slot.viewport.scale || 1);
       }
 
       const ribbons = Array.isArray(match.ribbons) ? match.ribbons : [];
@@ -6388,32 +7078,6 @@
       const vpH = slot?.viewport?.height || wrapper.clientHeight || 660;
       let cursorX = null;
       let cursorY = null;
-
-      // If this step yielded ZERO match (e.g. an empty figure/metadata step), preserve valid existing highlights
-      // on the SAME page instead of wiping the PDF blank!
-      const hasExistingSamePage = Boolean(
-        state.lastEvidenceAnchor &&
-        state.lastEvidenceAnchor.pageNo === pageNo &&
-        state.renderedBoxes.length > 0 &&
-        state.renderedBoxes.some(el => el && el.isConnected)
-      );
-      if (ribbons.length === 0 && !figureRect && hasExistingSamePage) {
-        if (state.scanBeamEl && state.scanBeamEl.parentNode) {
-          state.scanBeamEl.remove();
-          state.scanBeamEl = null;
-        }
-        renderCursorOnPage(pageNo, {
-          xPx: state.lastEvidenceAnchor.endX,
-          yPx: state.lastEvidenceAnchor.endY,
-          agentLabel: `${prof.label} · Tr.${pageNo}`,
-          actionText: actionText || `Đọc chứng cứ Trang ${pageNo}`,
-          color: prof.color,
-          autoHideMs: 0,
-          autoScroll: false,
-        });
-        if (typeof onSuccess === "function") onSuccess();
-        return true;
-      }
 
       // Always clear previous step's live overlays so layers NEVER stack into a muddy tint!
       clearLiveOverlays();
@@ -6440,7 +7104,7 @@
           box.style.left = `${figureRect.left}px`;
           box.style.top = `${figureRect.top}px`;
           box.style.width = `${figureRect.width}px`;
-          box.style.height = `${Math.min(figureRect.height, vpH * 0.45)}px`;
+          box.style.height = `${figureRect.height}px`;
           groupEl.appendChild(box);
         }
 
@@ -6462,42 +7126,31 @@
           });
           const firstLn = lineRibbons[0];
           const lastLn = lineRibbons[Math.min(lineRibbons.length - 1, maxRibs - 1)];
-          sweepStartX = Math.max(12, firstLn.left);
-          sweepStartY = Math.max(12, firstLn.top + firstLn.height * 0.52);
-          cursorX = Math.min(vpW - 22, lastLn.left + lastLn.width + 2);
-          cursorY = Math.min(vpH - 36, lastLn.top + lastLn.height * 0.55);
+          sweepStartX = firstLn.left + Math.min(2, firstLn.width / 2);
+          sweepStartY = firstLn.top + firstLn.height * 0.52;
+          cursorX = lastLn.left + lastLn.width * 0.85;
+          cursorY = lastLn.top + lastLn.height * 0.52;
         } else if (compactBlocks.length > 0) {
           const b = compactBlocks[0];
           const rib = document.createElement("div");
           rib.className = "pdf-live-extract-ribbon is-block";
-          rib.style.left = `${Math.max(10, b.left)}px`;
-          rib.style.top = `${Math.max(10, b.top)}px`;
-          rib.style.width = `${Math.min(b.width, vpW - b.left - 10)}px`;
+          rib.style.left = `${b.left}px`;
+          rib.style.top = `${b.top}px`;
+          rib.style.width = `${b.width}px`;
           rib.style.height = `${b.height}px`;
           groupEl.appendChild(rib);
-          sweepStartX = Math.max(12, b.left);
-          sweepStartY = Math.max(12, b.top + Math.min(b.height * 0.45, 22));
-          cursorX = Math.min(vpW - 22, b.left + Math.min(b.width, vpW - b.left - 24));
-          cursorY = Math.min(vpH - 36, b.top + Math.min(b.height * 0.45, 22));
+          sweepStartX = b.left + b.width * 0.1;
+          cursorX = b.left + b.width * 0.85;
+          sweepStartY = cursorY = b.top + Math.min(b.height * 0.45, 22);
         } else if (figureRect) {
-          sweepStartX = Math.max(12, figureRect.left);
-          sweepStartY = Math.max(12, figureRect.top + 14);
-          cursorX = Math.min(vpW - 22, figureRect.left + figureRect.width);
-          cursorY = Math.min(vpH - 36, figureRect.top + 14);
+          sweepStartX = figureRect.left + figureRect.width * 0.1;
+          cursorX = figureRect.left + figureRect.width * 0.9;
+          sweepStartY = cursorY = figureRect.top + Math.min(14, figureRect.height / 2);
         }
 
         if (groupEl.children.length > 0) {
           freshLayer.appendChild(groupEl);
           state.renderedBoxes.push(groupEl);
-          if (cursorX !== null && cursorY !== null) {
-            state.lastEvidenceAnchor = {
-              pageNo,
-              startX: sweepStartX !== null ? sweepStartX : cursorX,
-              startY: sweepStartY !== null ? sweepStartY : cursorY,
-              endX: cursorX,
-              endY: cursorY,
-            };
-          }
         }
       }
 
@@ -6532,17 +7185,12 @@
           });
         }, 120);
       } else {
-        renderCursorOnPage(pageNo, {
-          xPx: cursorX,
-          yPx: cursorY,
-          xPercent: 46,
-          yPercent: 34,
-          agentLabel: `${prof.label} · Tr.${pageNo}`,
-          actionText: actionText || `Đọc chứng cứ Trang ${pageNo}`,
-          color: prof.color,
-          autoHideMs: 0,
-          autoScroll,
-        });
+        clearCursor();
+        if (autoScroll && pdfjsContainer && !state.userTookScrollControl) {
+          state.cancelScroll?.();
+          state.cancelScroll = smoothScrollTo(pdfjsContainer, wrapper.offsetTop, 520);
+        }
+        return false;
       }
       if (typeof onSuccess === "function") onSuccess();
       return true;
@@ -6585,10 +7233,9 @@
 
     function pointAtCitation({ pageNo, scrollTarget = null, agentLabel = "Reader • Trích dẫn", actionText = "", color = "#004ac6" } = {}) {
       if (!state.enabled || !pagesStack) return;
-      state.paintToken += 1;
-      cancelSweepTimer();
-      stopPatrol();
-      const p = Math.max(1, parseInt(pageNo, 10) || 1);
+      clearCursor();
+      const p = Number(pageNo);
+      if (!Number.isSafeInteger(p) || p < 1) return;
       const wrapper = pagesStack.querySelector(`.pdf-page-wrapper[data-page="${p}"]`);
       if (!wrapper) return;
 
@@ -6606,24 +7253,74 @@
 
       let xPx = null;
       let yPx = null;
-      if (scrollTarget && wrapper.contains(scrollTarget)) {
+      if (scrollTarget && wrapper.contains(scrollTarget) && scrollTarget.matches?.(
+        ".pdf-text-highlight-ribbon, .pdf-highlight-ribbon, .pdf-region-yellow-box, .pdf-figure-frame"
+      )) {
         const wr = wrapper.getBoundingClientRect();
         const tr = scrollTarget.getBoundingClientRect();
-        if (wr.width > 10 && tr.width > 2) {
-          xPx = Math.max(10, tr.left - wr.left + Math.min(tr.width * 0.35, 80));
-          yPx = Math.max(10, tr.top - wr.top + tr.height * 0.45);
+        if (wr.width > 10 && tr.width > 2 && tr.height > 0) {
+          xPx = tr.left - wr.left - (wrapper.clientLeft || 0) + Math.min(tr.width * 0.16, 18);
+          yPx = tr.top - wr.top - (wrapper.clientTop || 0) + tr.height * 0.52;
         }
+      }
+      // Never place a deceptive fallback cursor in the middle of the page when no highlight rect was located!
+      if (xPx === null || yPx === null) {
+        clearCursor({ keepOverlays: true });
+        return;
       }
       renderCursorOnPage(p, {
         xPx,
         yPx,
-        xPercent: 46,
-        yPercent: 42,
         agentLabel,
         actionText: actionText || `Đối chiếu Trang ${p}`,
         color,
         autoHideMs: 2400,
         autoScroll: false,
+      });
+    }
+
+    function clearParallelPointer() {
+      state.secondaryCursorEl?.remove();
+      state.secondaryGroup?.remove();
+      state.secondaryCursorEl = state.secondaryGroup = null;
+    }
+
+    function syncParallelPointer(refs, primary, role, tasks) {
+      // Never pair running tasks with refs by display order. Both targets need
+      // independent bindings on the same mounted version and rendered page.
+      const page = state.currentPage;
+      const slot = page && getPageSlot?.(page);
+      if (!computeExactHighlightRects || !primary?.document_sha256 || !primary.occurrence_id ||
+          page !== primary.page || !slot?.rendered || !slot.wrapper?.isConnected ||
+          state.cursorEl?.parentNode !== slot.wrapper || !Array.isArray(tasks) || tasks.length < 2 ||
+          !primary.origin_task_id || !tasks.some(t => t.task_id === primary.origin_task_id && t.role === role)) {
+        return clearParallelPointer();
+      }
+      const docId = getMountedDocId?.() || slot.docId;
+      const ref = refs.find(r => r.origin_task_id && r.origin_task_id !== primary.origin_task_id &&
+        r.occurrence_id && r.occurrence_id !== primary.occurrence_id && r.page === page &&
+        docId && (r.catalog_id || r.document_id) === docId && r.document_sha256 === primary.document_sha256 &&
+        tasks.some(t => t.task_id === r.origin_task_id && t.role !== role && t.role === r.origin_role));
+      const profile = ref && AGENT_PROFILES[ref.origin_role];
+      if (!profile) return clearParallelPointer();
+      const key = JSON.stringify([ref.origin_task_id, ref.occurrence_id, slot.viewport.scale]);
+      if (state.secondaryGroup?.isConnected && state.secondaryGroup.dataset.key === key) return;
+      clearParallelPointer();
+      const hit = resolvePdfAnchor(computeExactHighlightRects, slot, page, ref, slot.viewport.scale);
+      const rect = hit.figureRect || hit.ribbons?.[0];
+      if (!rect) return;
+      const group = document.createElement("div");
+      group.className = "pdf-live-extract-group tone-" + (ROLE_TONE[ref.origin_role] || "blue");
+      group.dataset.key = key;
+      const box = document.createElement("div");
+      box.className = "pdf-live-extract-ribbon " + (hit.figureRect ? "is-figure" : "is-line");
+      for (const prop of ["left", "top", "width", "height"]) box.style[prop] = rect[prop] + "px";
+      group.appendChild(box);
+      getOrCreateTheatreLayer(slot.wrapper).appendChild(group);
+      state.secondaryGroup = group;
+      renderCursorOnPage(page, {
+        xPx: rect.left + rect.width * 0.14, yPx: rect.top + rect.height * 0.52,
+        agentLabel: profile.label, color: profile.color, secondary: true, autoScroll: false,
       });
     }
 
@@ -6654,10 +7351,7 @@
       if (isTerminal) {
         state.isLiveRunning = false;
         stopPatrol();
-        if (state.secondaryCursorEl && state.secondaryCursorEl.parentNode) {
-          state.secondaryCursorEl.remove();
-          state.secondaryCursorEl = null;
-        }
+        clearParallelPointer();
         if (status === "completed") {
           const sb = compileRunToStoryboard(runData);
           const ok = isRunVerificationPositive(sb);
@@ -6675,7 +7369,7 @@
               );
             }
           }
-          const firstEv = sb.evidencePool?.[0];
+          const firstEv = sb.evidencePool?.find(e => e.isCited === true);
           const evPages = (sb.evidencePool || []).map(e => e.page).filter(Boolean);
           const baseDoneLabel = ok
             ? `Hoàn tất xác minh (${sb.citationCount || 0} trích dẫn)`
@@ -6700,32 +7394,18 @@
             targetMatchesOverlayMountedDoc(firstEv, mountedDocIdNow, mountedDocNameNow) &&
             pagesStack.querySelector(`.pdf-page-wrapper[data-page="${firstEv.page}"]`)
           ) {
-            if (state.renderedBoxes.length === 0) {
-              paintEvidenceOnPdf(firstEv, {
-                roleKey: "writer",
-                actionText: ok ? `Đã xác minh trích dẫn Trang ${firstEv.page}` : `Trích dẫn nguồn Trang ${firstEv.page}`,
-                tagText: `${ok ? "✓ " : ""}Writer • Tr.${firstEv.page}`,
-                ensurePageRendered,
-                autoScroll: false,
-              }).then((painted) => {
-                if (!painted || state.isLiveRunning) return;
-                if (state.fadeTimer) clearTimeout(state.fadeTimer);
-                state.fadeTimer = setTimeout(() => {
-                  if (state.cursorEl) state.cursorEl.classList.add("fading");
-                  state.fadeTimer = setTimeout(() => clearCursor({ keepOverlays: true }), 320);
-                }, 2800);
-              });
-            } else {
-              renderCursorOnPage(firstEv.page, {
-                xPercent: 44,
-                yPercent: 40,
-                agentLabel: "Writer • Hoàn tất",
-                actionText: ok ? `Đã xác minh trích dẫn Trang ${firstEv.page}` : `Trích dẫn nguồn Trang ${firstEv.page}`,
-                color: ok ? "#059669" : "#1d4ed8",
-                autoHideMs: 2800,
-                autoScroll: false,
-              });
-            }
+            // Re-resolve the cited occurrence against the currently mounted viewport.
+            clearCursor({ keepOverlays: true });
+            paintEvidenceOnPdf(firstEv, {
+              roleKey: "writer",
+              actionText: firstEv.verificationState === "verified" ? "Đã xác minh trích dẫn" : "Trích dẫn nguồn",
+              ensurePageRendered,
+              autoScroll: false,
+            }).then((painted) => {
+              if (!painted || state.isLiveRunning) return;
+              if (state.fadeTimer) clearTimeout(state.fadeTimer);
+              state.fadeTimer = setTimeout(() => clearCursor({ keepOverlays: true }), 2800);
+            });
           } else {
             clearCursor({ keepOverlays: true });
           }
@@ -6818,7 +7498,9 @@
                 page: parseInt(primaryTargetRaw.page ?? primaryTargetRaw.page_no ?? (useSyncedRef ? syncedTarget.page : sharedSel?.page), 10) || 1,
               }
             : null;
-          const orderedTargets = sharedSel?.orderedRefs || (primaryTarget ? [primaryTarget] : []);
+          const syncParallel = () => syncParallelPointer(sharedSel?.orderedRefs || [], primaryTarget, roleKey, motionState.runningTasks);
+          if (!primaryTarget) clearCursor({ keepOverlays: true });
+          else if (alreadyPainted) syncParallel();
           const ownStats = ev.stats && typeof ev.stats === "object" ? ev.stats : {};
 
           if (!alreadyPainted) {
@@ -6853,6 +7535,7 @@
                   onSuccess: () => {
                     state.appliedSteps.add(evKey);
                     state.paintedSteps.add(evKey);
+                    syncParallel();
                   },
                 });
               } else {
@@ -6870,34 +7553,13 @@
                 onSuccess: () => {
                   state.appliedSteps.add(evKey);
                   state.paintedSteps.add(evKey);
+                  syncParallel();
                 },
               });
-              if (motionState.runningTasks.length > 1) {
-                const secTask = motionState.runningTasks[1];
-                const secRole = normalizeRoleKey(secTask.role) || roleKey;
-                const secProf = AGENT_PROFILES[secRole] || AGENT_PROFILES.reader;
-                const secRef = orderedTargets[1] || null;
-                const secPage = (secRef && targetMatchesOverlayMountedDoc(secRef, getMountedDocId ? getMountedDocId() : null, getMountedDocName ? getMountedDocName() : null))
-                  ? (secRef.page || primaryTarget.page || 1)
-                  : (primaryTarget.page || 1);
-                renderCursorOnPage(secPage, {
-                  xPercent: 64,
-                  yPercent: 58,
-                  agentLabel: `${secProf.label} • Song song`,
-                  actionText: `Xử lý nhánh #2 (Tr.${secPage})`,
-                  color: secProf.color,
-                  autoHideMs: 0,
-                  autoScroll: false,
-                  secondary: true,
-                });
-              }
             }
           }
-        }
-
-        if (motionState.runningTasks.length <= 1 && state.secondaryCursorEl && state.secondaryCursorEl.parentNode) {
-          state.secondaryCursorEl.remove();
-          state.secondaryCursorEl = null;
+        } else if (latestValidLocationSeq > 0) {
+          clearCursor({ keepOverlays: true });
         }
 
         const roundIdx = Number(lp?.round_index || 0);
@@ -7008,7 +7670,8 @@
       });
 
       if (keepCurrentView || (roleKey === "supervisor" && !step.pdfPage && !quote && !bbox && !figureBox && hasRenderedEvidence)) {
-        // Keep current highlighted evidence intact instead of yanking PDF back to Page 1!
+        // Preserve context, but a status-only step has no active pointer.
+        clearCursor({ keepOverlays: true });
         return;
       }
 
@@ -7032,10 +7695,13 @@
         }
       }
 
-      const hasRenderableEvidence = !step.locationOnly && Boolean(quote || bbox || figureBox);
+      const hasRenderableEvidence = !step.locationOnly && Number.isSafeInteger(Number(step.pdfPage)) && Number(step.pdfPage) > 0 &&
+        Boolean(quote || bbox || figureBox || step.regions?.length);
       if (hasRenderableEvidence) {
         await paintEvidenceOnPdf(
           {
+            ...anchorMetadata(step),
+            regions: step.regions,
             page: targetPage,
             quote,
             bbox,
@@ -7043,7 +7709,6 @@
             docId: step.pdfDocId || null,
             evidenceId: step.evidenceId || null,
             verificationState: step.verificationState || (roleKey === "writer" ? "cited" : "retrieved"),
-            regions: bbox ? [{ page: targetPage, bbox }] : [],
           },
           {
             roleKey,
@@ -7054,20 +7719,18 @@
           }
         );
       } else {
-        if (step.pdfPage && typeof renderer === "function") {
-          try { await renderer(targetPage); } catch (_) {}
+        clearCursor();
+        const token = state.paintToken;
+        if (!Number.isSafeInteger(Number(step.pdfPage)) || Number(step.pdfPage) < 1 || !targetMatchesOverlayMountedDoc({ docId: step.pdfDocId }, getMountedDocId?.(), getMountedDocName?.())) return;
+        if (typeof renderer === "function") {
+          try { await renderer(targetPage); } catch (_) { return; }
         }
-        state.paintToken += 1;
-        cancelSweepTimer();
-        renderCursorOnPage(targetPage, {
-          xPercent: 42,
-          yPercent: 24,
-          agentLabel: prof.label,
-          actionText: truncate(step.title, 44),
-          color: prof.color,
-          autoHideMs: 0,
-          autoScroll: !state.userTookScrollControl,
-        });
+        if (token !== state.paintToken || state.userTookScrollControl || !pdfjsContainer) return;
+        const wrapper = pagesStack.querySelector('.pdf-page-wrapper[data-page="' + targetPage + '"]');
+        if (wrapper) {
+          state.cancelScroll?.();
+          state.cancelScroll = smoothScrollTo(pdfjsContainer, wrapper.offsetTop, 520);
+        }
       }
     }
 
@@ -7078,9 +7741,8 @@
       const sb = runData ? compileRunToStoryboard(runData) : null;
       const ok = sb ? isRunVerificationPositive(sb) : false;
       const evPages = (sb?.evidencePool || []).map(e => e.page).filter(Boolean);
-      const firstEv = sb?.evidencePool?.find(e => e && e.quote) || sb?.evidencePool?.[0] || null;
+      const firstEv = sb?.evidencePool?.find(e => e.isCited === true) || null;
       const pageNo = state.currentPage || finalStep?.pdfPage || firstEv?.page || evPages[0] || 1;
-      const writerProf = AGENT_PROFILES.writer || AGENT_PROFILES.supervisor;
       updateLiveTheatreBar({
         visible: true,
         roleKey: "writer",
@@ -7092,25 +7754,11 @@
           : (sb?.verificationStatus || null),
         nliOk: ok,
       });
-      const hasBoxes = state.renderedBoxes.length > 0 && state.renderedBoxes.some(el => el && el.isConnected);
-      if (!hasBoxes && firstEv && firstEv.quote && pagesStack?.querySelector(`.pdf-page-wrapper[data-page="${firstEv.page || pageNo}"]`)) {
-        const isEvVer = firstEv.verificationState === "verified";
-        const isEvRej = firstEv.verificationState === "rejected";
+      clearCursor({ keepOverlays: true });
+      if (firstEv) {
         paintEvidenceOnPdf(firstEv, {
           roleKey: "writer",
-          actionText: finalStep?.title || (isEvVer ? `Đã xác minh trích dẫn Trang ${firstEv.page || pageNo}` : `Trích dẫn nguồn Trang ${firstEv.page || pageNo}`),
-          tagText: `${isEvVer ? "✓ " : (isEvRej ? "✕ " : "")}Writer · Tr.${firstEv.page || pageNo}`,
-          autoScroll: false,
-        });
-      } else if (state.lastEvidenceAnchor && state.lastEvidenceAnchor.pageNo === pageNo) {
-        // Ensure PDF cursor reflects Writer (never stranded as blue Supervisor after closing hub dispatch!)
-        renderCursorOnPage(pageNo, {
-          xPx: state.lastEvidenceAnchor.endX,
-          yPx: state.lastEvidenceAnchor.endY,
-          agentLabel: `${writerProf.label} · Tr.${pageNo}`,
-          actionText: finalStep?.title || `Hoàn tất đối chiếu Trang ${pageNo}`,
-          color: writerProf.color,
-          autoHideMs: 0,
+          actionText: finalStep?.title || "Trích dẫn nguồn",
           autoScroll: false,
         });
       }
@@ -7132,70 +7780,178 @@
   }
 
   /* ==================== SAFE PROGRESSIVE REVEAL FOR LIVE KATEX/BOOKTABS ANSWERS ==================== */
-  function animateLiveAnswerReveal(answerBodyEl) {
-    if (!answerBodyEl) return;
-    const blocks = Array.from(answerBodyEl.children).filter(el => el && el.nodeType === 1);
-    if (blocks.length <= 1) return;
+  function prefersReducedMotionNow() {
+    try {
+      if (typeof document !== "undefined" && document.body?.dataset?.reducedMotion === "true") return true;
+      if (typeof localStorage !== "undefined" && localStorage.getItem("rdm.reducedMotion") === "true") return true;
+      if (typeof window !== "undefined" && typeof window.matchMedia === "function" && window.matchMedia("(prefers-reduced-motion: reduce)").matches) return true;
+    } catch (_) {}
+    return false;
+  }
 
+  function animateLiveAnswerReveal(answerBodyEl, options = {}) {
+    if (!answerBodyEl) return null;
+    if (typeof answerBodyEl._writerRevealCleanup === "function") {
+      try { answerBodyEl._writerRevealCleanup(); } catch (_) {}
+      answerBodyEl._writerRevealCleanup = null;
+    }
+
+    const forceAnimate = Boolean(options && options.forceAnimate);
+    if (!forceAnimate && prefersReducedMotionNow()) {
+      return null;
+    }
+    if (typeof requestAnimationFrame !== "function") {
+      return null;
+    }
+
+    const totalFigures = answerBodyEl.querySelectorAll("figure.answer-figure, .answer-figure-card").length;
     const bar = document.createElement("div");
     bar.className = "writer-live-reveal-bar";
     bar.innerHTML = `
       <span class="writer-caret-pill">
         <span class="writer-caret-bar" aria-hidden="true"></span>
-        <span>Writer đang trình bày báo cáo đã kiểm chứng...</span>
+        <span class="writer-live-status-text">Agent 5 • Writer đang viết nổi từng chữ...</span>
+        <span class="writer-live-pct">0%</span>
+        ${totalFigures > 0 ? `<span class="writer-live-figs">Ảnh: 0/${totalFigures}</span>` : ""}
       </span>
-      <button type="button" class="writer-skip-reveal-btn">Hiện toàn bộ</button>
+      <span class="writer-live-actions">
+        <button type="button" class="writer-pause-reveal-btn">Tạm dừng</button>
+        <button type="button" class="writer-skip-reveal-btn">Hiện toàn bộ</button>
+        ${typeof options.onOpenWriterStudio === "function" ? `<button type="button" class="writer-studio-jump-btn">Phòng Writer</button>` : ""}
+      </span>
     `;
-    answerBodyEl.parentNode.insertBefore(bar, answerBodyEl);
+    if (answerBodyEl.parentNode) {
+      answerBodyEl.parentNode.insertBefore(bar, answerBodyEl);
+    }
 
-    blocks.forEach(b => b.classList.add("answer-reveal-block"));
+    const pctEl = bar.querySelector(".writer-live-pct");
+    const figsEl = bar.querySelector(".writer-live-figs");
+    const statusTextEl = bar.querySelector(".writer-live-status-text");
+    const pauseBtn = bar.querySelector(".writer-pause-reveal-btn");
+    const skipBtn = bar.querySelector(".writer-skip-reveal-btn");
+    const studioBtn = bar.querySelector(".writer-studio-jump-btn");
 
-    let idx = 0;
+    let revealedFigures = 0;
     let finished = false;
-    let timer = null;
+    let userScrolled = false;
+    const scrollHost = answerBodyEl.closest(".chat-history, .chat-scroll, #chatMessages, main") || null;
+    const onManualScroll = () => { userScrolled = true; };
+    if (scrollHost) scrollHost.addEventListener("wheel", onManualScroll, { passive: true });
+    if (scrollHost) scrollHost.addEventListener("pointerdown", onManualScroll, { passive: true });
 
-    function finishAll() {
+    let lastScrollTs = 0;
+    const tw = createDomTypewriter(answerBodyEl, {
+      charsPerSecond: Number(options.charsPerSecond) || 115,
+      getSpeed: typeof options.getSpeed === "function" ? options.getSpeed : () => 1,
+      onPercentProgress: (pct) => {
+        if (pctEl) pctEl.textContent = `${pct}%`;
+      },
+      onFigureRevealed: (figEl) => {
+        revealedFigures += 1;
+        if (figsEl) figsEl.textContent = `Ảnh: ${revealedFigures}/${totalFigures}`;
+        if (statusTextEl) {
+          const pg = figEl?.dataset?.page ? ` (Trang ${figEl.dataset.page})` : "";
+          statusTextEl.textContent = `Agent 5 • Đang trích xuất hình minh họa${pg}...`;
+        }
+      },
+      onProgress: (caretEl) => {
+        if (userScrolled || !caretEl || !scrollHost) return;
+        const now = performance.now();
+        if (now - lastScrollTs < 180) return;
+        lastScrollTs = now;
+        try {
+          const cr = caretEl.getBoundingClientRect();
+          const hr = scrollHost.getBoundingClientRect();
+          if (cr.bottom > hr.bottom - 36) {
+            scrollHost.scrollTop += Math.min(120, cr.bottom - hr.bottom + 72);
+          }
+        } catch (_) {}
+      },
+      onComplete: () => cleanup(false),
+    });
+
+    function cleanup(destroyTw = true) {
       if (finished) return;
       finished = true;
-      if (timer) clearTimeout(timer);
-      blocks.forEach(b => {
-        b.classList.remove("answer-reveal-block", "revealed");
-      });
-      if (bar.parentNode) bar.remove();
-    }
-
-    const skipBtn = bar.querySelector(".writer-skip-reveal-btn");
-    if (skipBtn) skipBtn.addEventListener("click", finishAll);
-
-    function revealNext() {
-      if (finished) return;
-      if (idx >= blocks.length) {
-        finishAll();
-        return;
+      if (scrollHost) {
+        scrollHost.removeEventListener("wheel", onManualScroll);
+        scrollHost.removeEventListener("pointerdown", onManualScroll);
       }
-      blocks[idx].classList.add("revealed");
-      idx += 1;
-      timer = setTimeout(revealNext, idx <= 2 ? 120 : 85);
+      if (destroyTw) {
+        try { tw.skip(); } catch (_) {}
+      }
+      if (bar.parentNode) bar.remove();
+      if (answerBodyEl._writerRevealCleanup === controller.destroy) {
+        answerBodyEl._writerRevealCleanup = null;
+      }
+      if (typeof options.onComplete === "function") {
+        try { options.onComplete(); } catch (_) {}
+      }
     }
-    requestAnimationFrame(revealNext);
+
+    if (pauseBtn) {
+      pauseBtn.addEventListener("click", () => {
+        if (finished) return;
+        if (tw.isPaused()) {
+          tw.resume();
+          pauseBtn.textContent = "Tạm dừng";
+          if (statusTextEl) statusTextEl.textContent = "Agent 5 • Writer đang viết nổi từng chữ...";
+        } else {
+          tw.pause();
+          pauseBtn.textContent = "Tiếp tục";
+          if (statusTextEl) statusTextEl.textContent = "Agent 5 • Đã tạm dừng viết";
+        }
+      });
+    }
+    if (skipBtn) {
+      skipBtn.addEventListener("click", () => cleanup(true));
+    }
+    if (studioBtn && typeof options.onOpenWriterStudio === "function") {
+      studioBtn.addEventListener("click", () => {
+        cleanup(true);
+        options.onOpenWriterStudio();
+      });
+    }
+
+    const controller = {
+      skip: () => cleanup(true),
+      pause: () => tw.pause(),
+      resume: () => tw.resume(),
+      destroy: () => cleanup(true),
+    };
+    answerBodyEl._writerRevealCleanup = controller.destroy;
+    tw.start();
+    return controller;
   }
 
-  /* ==================== 60FPS DOM-TREE CHARACTER TYPEWRITER (LATEX & KATEX SAFE!) ==================== */
+  /* ==================== 60FPS DOM-TREE CHARACTER TYPEWRITER (LATEX, KATEX & FIGURE SAFE!) ==================== */
   function createDomTypewriter(rootEl, options = {}) {
     const getSpeed = typeof options.getSpeed === "function" ? options.getSpeed : () => 1;
     const onCitationTyped = typeof options.onCitationTyped === "function" ? options.onCitationTyped : () => {};
+    const onFigureRevealed = typeof options.onFigureRevealed === "function" ? options.onFigureRevealed : () => {};
+    const onPercentProgress = typeof options.onPercentProgress === "function" ? options.onPercentProgress : () => {};
     const onProgress = typeof options.onProgress === "function" ? options.onProgress : () => {};
     const onComplete = typeof options.onComplete === "function" ? options.onComplete : () => {};
-    const baseCharsPerSec = Number(options.charsPerSecond) || 78;
+    const baseCharsPerSec = Number(options.charsPerSecond) || 88;
 
-    const ops = []; // { type: 'text', node, fullText, shown } | { type: 'element', el, citePage, citeQuote }
+    const ops = []; // { type: 'text', node, fullText, shown } | { type: 'element', el, isFigure, citePage, citeQuote }
     const hiddenEls = [];
+    let totalCharWeight = 0;
+    let typedCharWeight = 0;
+
+    function isFigureElement(el) {
+      if (!el || el.nodeType !== 1) return false;
+      const cls = el.classList;
+      const tag = el.tagName.toLowerCase();
+      return tag === "figure" || cls.contains("answer-figure") || cls.contains("answer-figure-card") || cls.contains("rdm-writer-fig-card");
+    }
 
     function isAtomicElement(el) {
       if (!el || el.nodeType !== 1) return false;
       const cls = el.classList;
       const tag = el.tagName.toLowerCase();
       return (
+        isFigureElement(el) ||
         cls.contains("katex") ||
         cls.contains("katex-display") ||
         cls.contains("math-block") ||
@@ -7204,7 +7960,6 @@
         cls.contains("pdf-cite-chip") ||
         cls.contains("inline-citation") ||
         cls.contains("citation-link") ||
-        cls.contains("answer-figure-card") ||
         tag === "svg" ||
         tag === "img" ||
         tag === "hr" ||
@@ -7243,6 +7998,7 @@
         const txt = node.nodeValue || "";
         if (txt.length > 0 && /\S/.test(txt)) {
           node.nodeValue = "";
+          totalCharWeight += txt.length;
           ops.push({ type: "text", node, fullText: txt, shown: 0 });
         }
         return;
@@ -7250,12 +8006,15 @@
       if (node.nodeType !== 1) return;
 
       if (isAtomicElement(node)) {
+        const fig = isFigureElement(node);
         node.classList.add("tw-hidden");
         hiddenEls.push(node);
         const cite = extractCiteInfo(node);
+        totalCharWeight += fig ? 24 : 4;
         ops.push({
           type: "element",
           el: node,
+          isFigure: fig,
           citePage: cite.page,
           citeQuote: cite.quote,
           citeDocId: cite.docId,
@@ -7267,7 +8026,7 @@
 
       // Hide block/row wrappers until their first child starts printing so empty bullets/rows never show early
       const tag = node.tagName.toLowerCase();
-      if (node !== rootEl && ["p", "li", "h1", "h2", "h3", "h4", "blockquote", "tr", "pre", "table", "div"].includes(tag)) {
+      if (node !== rootEl && ["p", "li", "h1", "h2", "h3", "h4", "blockquote", "tr", "pre", "table", "div", "section"].includes(tag)) {
         node.classList.add("tw-hidden");
         hiddenEls.push(node);
         ops.push({ type: "showContainer", el: node });
@@ -7278,6 +8037,10 @@
     }
 
     if (rootEl) walk(rootEl);
+
+    const liveWord = document.createElement("span");
+    liveWord.className = "tw-live-word";
+    liveWord.setAttribute("aria-hidden", "true");
 
     const caret = document.createElement("span");
     caret.className = "theatre-typing-caret";
@@ -7290,6 +8053,7 @@
     let pauseUntil = 0;
     let paused = false;
     let done = false;
+    let activeTextOp = null;
 
     function revealParents(el) {
       let cur = el;
@@ -7301,12 +8065,40 @@
       }
     }
 
-    function placeCaretAfter(node) {
+    function flushLiveWord() {
+      if (activeTextOp) {
+        activeTextOp.node.nodeValue = activeTextOp.fullText.slice(0, activeTextOp.shown);
+        activeTextOp = null;
+      }
+      liveWord.textContent = "";
+      if (liveWord.parentNode) liveWord.remove();
+    }
+
+    function placeCaretAfter(node, withLiveWord = false) {
       if (!node || !node.parentNode) return;
       try {
-        if (node.nextSibling) node.parentNode.insertBefore(caret, node.nextSibling);
-        else node.parentNode.appendChild(caret);
+        if (withLiveWord && liveWord.textContent) {
+          if (node.nextSibling !== liveWord) {
+            if (node.nextSibling) node.parentNode.insertBefore(liveWord, node.nextSibling);
+            else node.parentNode.appendChild(liveWord);
+          }
+          if (liveWord.nextSibling !== caret) {
+            if (liveWord.nextSibling) node.parentNode.insertBefore(caret, liveWord.nextSibling);
+            else node.parentNode.appendChild(caret);
+          }
+        } else {
+          if (liveWord.parentNode) liveWord.remove();
+          if (node.nextSibling !== caret) {
+            if (node.nextSibling) node.parentNode.insertBefore(caret, node.nextSibling);
+            else node.parentNode.appendChild(caret);
+          }
+        }
       } catch (_) {}
+    }
+
+    function reportPct() {
+      const pct = totalCharWeight > 0 ? Math.min(100, Math.round((typedCharWeight / totalCharWeight) * 100)) : 100;
+      onPercentProgress(pct, typedCharWeight, totalCharWeight);
     }
 
     function finishImmediately() {
@@ -7314,16 +8106,19 @@
       done = true;
       if (rafId) cancelAnimationFrame(rafId);
       rafId = 0;
+      flushLiveWord();
       for (const op of ops) {
         if (op.type === "text") {
           op.node.nodeValue = op.fullText;
           op.shown = op.fullText.length;
         } else if (op.type === "element" || op.type === "showContainer") {
-          op.el.classList.remove("tw-hidden", "tw-reveal-pop");
+          op.el.classList.remove("tw-hidden", "tw-reveal-pop", "tw-figure-reveal");
         }
       }
       hiddenEls.forEach(el => el.classList.remove("tw-hidden"));
       if (caret.parentNode) caret.remove();
+      typedCharWeight = totalCharWeight;
+      reportPct();
       onComplete();
     }
 
@@ -7353,11 +8148,32 @@
         }
 
         if (op.type === "element") {
+          flushLiveWord();
           revealParents(op.el);
           op.el.classList.remove("tw-hidden");
+          if (op.isFigure) {
+            op.el.classList.add("tw-figure-reveal");
+            if (!op.el.querySelector(".tw-figure-extract-pill")) {
+              const badge = document.createElement("span");
+              badge.className = "tw-figure-extract-pill";
+              const pg = op.el.dataset?.page || op.citePage;
+              badge.textContent = pg ? `Agent 5 • Trích xuất hình (Trang ${pg})` : "Agent 5 • Đính kèm hình trích xuất";
+              op.el.prepend(badge);
+            }
+            typedCharWeight += 24;
+            onFigureRevealed(op.el);
+            placeCaretAfter(op.el, false);
+            onProgress(caret);
+            reportPct();
+            charBudget = 0;
+            opIdx++;
+            pauseUntil = now + Math.round(340 / speed);
+            break;
+          }
           op.el.classList.add("tw-reveal-pop");
-          placeCaretAfter(op.el);
+          placeCaretAfter(op.el, false);
           charBudget -= 4;
+          typedCharWeight += 4;
           if (op.citePage) {
             onCitationTyped({
               page: op.citePage,
@@ -7368,34 +8184,57 @@
             });
           }
           onProgress(caret);
+          reportPct();
           opIdx++;
-          pauseUntil = now + Math.round(90 / speed);
+          pauseUntil = now + Math.round(80 / speed);
           break;
         }
 
         if (op.type === "text") {
+          if (activeTextOp && activeTextOp !== op) flushLiveWord();
           revealParents(op.node.parentNode);
           const remaining = op.fullText.length - op.shown;
           const take = Math.max(1, Math.min(remaining, Math.floor(charBudget)));
           const prevShown = op.shown;
           op.shown += take;
-          op.node.nodeValue = op.fullText.slice(0, op.shown);
+          typedCharWeight += take;
           charBudget -= take;
-          placeCaretAfter(op.node);
+
+          // Luminous trailing active-word highlight ("hiển thị nổi từng chữ")
+          const typedSlice = op.fullText.slice(0, op.shown);
+          const lastSpaceIdx = Math.max(typedSlice.lastIndexOf(" "), typedSlice.lastIndexOf("\n"), typedSlice.lastIndexOf("\t"));
+          const wordStart = Math.max(lastSpaceIdx + 1, Math.max(0, typedSlice.length - 28));
+          const trailingWord = typedSlice.slice(wordStart);
+
+          if (trailingWord && /\S/.test(trailingWord) && op.shown < op.fullText.length) {
+            activeTextOp = op;
+            op.node.nodeValue = typedSlice.slice(0, wordStart);
+            liveWord.textContent = trailingWord;
+            placeCaretAfter(op.node, true);
+          } else {
+            flushLiveWord();
+            op.node.nodeValue = typedSlice;
+            placeCaretAfter(op.node, false);
+          }
           onProgress(caret);
+          reportPct();
 
           const newlyPrinted = op.fullText.slice(prevShown, op.shown);
           if (/[.!?…]\s*$/.test(newlyPrinted)) {
-            pauseUntil = now + Math.round(135 / speed);
+            flushLiveWord();
+            op.node.nodeValue = op.fullText.slice(0, op.shown);
+            pauseUntil = now + Math.round(125 / speed);
             if (op.shown >= op.fullText.length) opIdx++;
             break;
           } else if (/[,;:]\s*$/.test(newlyPrinted)) {
-            pauseUntil = now + Math.round(55 / speed);
+            pauseUntil = now + Math.round(50 / speed);
             if (op.shown >= op.fullText.length) opIdx++;
             break;
           }
 
           if (op.shown >= op.fullText.length) {
+            flushLiveWord();
+            op.node.nodeValue = op.fullText;
             opIdx++;
           }
         }
@@ -7417,6 +8256,7 @@
           finishImmediately();
           return;
         }
+        reportPct();
         rafId = requestAnimationFrame(step);
       },
       pause() {
@@ -7435,6 +8275,7 @@
         done = true;
         if (rafId) cancelAnimationFrame(rafId);
         rafId = 0;
+        flushLiveWord();
         if (caret.parentNode) caret.remove();
       },
       isPaused: () => paused,
@@ -7453,14 +8294,14 @@
     const onRequestResearchView = typeof callbacks.onRequestResearchView === "function" ? callbacks.onRequestResearchView : () => {};
 
     const THEATRE_CURSORS = {
-      scout: { label: "Agent 0 • Scout", short: "A0", color: "#9355df" },
-      retrieval: { label: "Agent 1 • Retrieval", short: "A1", color: "#009886" },
-      reader: { label: "Agent 2 • Reader", short: "A2", color: "#e87713" },
-      summarizer: { label: "Agent 3 • Summarizer", short: "A3", color: "#c84c9c" },
-      fact_checker: { label: "Agent 4 • Fact-Checker", short: "A4", color: "#169756" },
-      writer: { label: "Agent 5 • Writer", short: "A5", color: "#4a69d9" },
+      scout: { label: "Agent 0 • Scout", short: "A0", color: "#7c3aed" },
+      retrieval: { label: "Agent 1 • Retrieval", short: "A1", color: "#0891b2" },
+      reader: { label: "Agent 2 • Reader", short: "A2", color: "#ea580c" },
+      summarizer: { label: "Agent 3 • Summarizer", short: "A3", color: "#db2777" },
+      fact_checker: { label: "Agent 4 • Fact-Checker", short: "A4", color: "#16a34a" },
+      writer: { label: "Agent 5 • Writer", short: "A5", color: "#ca8a04" },
     };
-    const SUPERVISOR_HUB_META = { label: "Supervisor Hub", short: "Hub", color: "#315ff3" };
+    const SUPERVISOR_HUB_META = { label: "Supervisor Hub", short: "Hub", color: "#2563eb" };
 
     function resolveTheatreRoleMeta(roleKey) {
       const norm = String(roleKey || "").trim().toLowerCase();
@@ -7534,6 +8375,9 @@
       currentPage: 1,
       pageSlots: new Map(),
       pageObserver: null,
+      anchorMatchCache: new Map(),
+      bgRenderQueue: [],
+      bgRenderActive: 0,
       pdfJobId: 0,
       pdfMountSeq: 0,
       pendingPdfMount: null,
@@ -7923,21 +8767,25 @@
     function pageLocalToStackCoords(pageNo, localX, localY) {
       const slot = state.pageSlots.get(pageNo);
       if (!slot || !slot.wrapper) return { x: localX, y: localY, pageRight: 520 };
+      // offsetLeft/Top are rounded to integer pixels. The extract layer and
+      // cursor layer share a viewport, so retain subpixel layout through zoom.
+      const pageRect = slot.extractLayer?.getBoundingClientRect?.();
+      const stackRect = state.cursorsLayer?.getBoundingClientRect?.();
+      if (pageRect?.width > 0 && stackRect?.width > 0) {
+        return { x: pageRect.left - stackRect.left + localX, y: pageRect.top - stackRect.top + localY,
+          pageRight: pageRect.right - stackRect.left };
+      }
       const x = slot.wrapper.offsetLeft + localX;
       const y = slot.wrapper.offsetTop + localY;
       const pageRight = slot.wrapper.offsetLeft + (slot.wrapper.clientWidth || parseFloat(slot.wrapper.style.width) || 480);
       return { x, y, pageRight };
     }
 
-    // Exact SVG needle-tip hotspot inside buildPrecisionCursorSvg (16x16 viewBox 0..18, path apex at M2.2 1.8)
-    const CURSOR_TIP_OFFSET_X = 2;
-    const CURSOR_TIP_OFFSET_Y = 2;
-
     function setTheatreCursorPos(agentKey, x, y, pageRight = 560) {
       const node = state.cursorNodes.get(agentKey);
       if (!node) return;
       state.cursorPos.set(agentKey, { x, y });
-      node.style.transform = `translate3d(${Math.round(x - CURSOR_TIP_OFFSET_X)}px, ${Math.round(y - CURSOR_TIP_OFFSET_Y)}px, 0)`;
+      node.style.transform = `translate3d(${x - PDF_CURSOR_TIP_X}px, ${y - PDF_CURSOR_TIP_Y}px, 0)`;
       const flipThreshold = state.pdfLayout === "overview" ? 105 : 148;
       node.classList.toggle("flip-left", x > pageRight - flipThreshold);
     }
@@ -7967,6 +8815,19 @@
         });
 
         const placedTagRects = [];
+        if (slot && slot.extractLayer && slot.wrapper) {
+          const baseX = slot.wrapper.offsetLeft || 0;
+          const baseY = slot.wrapper.offsetTop || 0;
+          slot.extractLayer.querySelectorAll(".theatre-margin-note").forEach((noteEl) => {
+            const nw = noteEl.offsetWidth || 158;
+            const nh = noteEl.offsetHeight || 48;
+            const nLeft = baseX + (noteEl.offsetLeft || 0);
+            const nTop = baseY + (noteEl.offsetTop || 0);
+            if (nw > 4 && nh > 4) {
+              placedTagRects.push({ left: nLeft, top: nTop, right: nLeft + nw, bottom: nTop + nh });
+            }
+          });
+        }
         for (const item of items) {
           // Pointer tip ALWAYS stays pinned at the exact target border coordinate!
           const pt = pageLocalToStackCoords(pNo, item.anchor.localX, item.anchor.localY);
@@ -8040,6 +8901,11 @@
       rebalancePageCursors(null);
     }
 
+    function getEffectiveSpeed() {
+      const pbSpeed = callbacks.getPlayback?.()?.getState?.()?.speed;
+      return Math.max(0.5, Number(pbSpeed || state.speed || 1) || 1);
+    }
+
     function staticProjection() {
       if (!callbacks.isV2?.()) return false;
       if (document.getElementById("rdMotionWorkspace")?.dataset.reduced === "true") return true;
@@ -8059,6 +8925,7 @@
       ensureTheatreCursorsLayer();
       const node = state.cursorNodes.get(agentKey);
       if (!node) return;
+      const wasHidden = node.classList.contains("is-hidden");
       if (callbacks.isV2?.() && globalScope.ResearchDeskMotionArt) {
         const theme = globalScope.ResearchDeskMotionArt.roleTheme(agentKey);
         node.style.color = theme.color;
@@ -8097,21 +8964,33 @@
       else node.classList.add("is-active");
 
       const currentPos = state.cursorPos.get(agentKey);
-      const start = currentPos || {
-        x: Math.max(12, initialTarget.x + (arcSide >= 0 ? -84 : 84)),
-        y: Math.max(12, initialTarget.y - 36),
-      };
+      const curDist = currentPos ? Math.hypot(initialTarget.x - currentPos.x, initialTarget.y - currentPos.y) : Infinity;
+      const useEntranceStart = !straight && (wasHidden || !currentPos || curDist > 580 || curDist < 4);
+      const entranceX = Math.max(
+        16,
+        Math.min(Math.max(32, (initialTarget.pageRight || 520) - 24), initialTarget.x + (arcSide >= 0 ? -136 : 136))
+      );
+      const start = useEntranceStart
+        ? { x: entranceX, y: Math.max(16, initialTarget.y - 54) }
+        : currentPos;
       const initDist = Math.hypot(initialTarget.x - start.x, initialTarget.y - start.y);
-      const effDur = staticProjection() ? 0 : Math.max(120, Math.round(durationMs / Math.max(0.6, state.speed)));
+      const isInstant = staticProjection() || durationMs <= 0 || initDist < 2;
 
-      if (initDist < 3 || effDur <= 120) {
+      if (isInstant) {
         setTheatreCursorPos(agentKey, initialTarget.x, initialTarget.y, initialTarget.pageRight);
+        rebalancePageCursors(pageNo);
         if (typeof onArrive === "function") onArrive();
         return;
       }
 
+      const effDur = Math.max(70, Math.round(durationMs / getEffectiveSpeed()));
+
+      const cursorColor = (callbacks.isV2?.() && globalScope.ResearchDeskMotionArt)
+        ? globalScope.ResearchDeskMotionArt.roleTheme(agentKey).color
+        : (THEATRE_CURSORS[agentKey]?.color || "#2563eb");
       const startTime = performance.now();
       const gen = state.choreoGen;
+      let lastTrailTime = 0;
       function frame(now) {
         if (gen !== state.choreoGen) return;
         // Recompute live page-local destination every frame so lazy-rendered pages above NEVER drift the cursor!
@@ -8123,7 +9002,7 @@
         let cx = (start.x + liveTarget.x) / 2;
         let cy = (start.y + liveTarget.y) / 2;
         if (!straight) {
-          const arcMag = Math.min(68, Math.max(16, dist * 0.2)) * (arcSide >= 0 ? 1 : -1);
+          const arcMag = Math.min(72, Math.max(18, dist * 0.22)) * (arcSide >= 0 ? 1 : -1);
           cx += (-dy / dist) * arcMag;
           cy += (dx / dist) * arcMag;
         }
@@ -8134,6 +9013,10 @@
         const x = inv * inv * start.x + 2 * inv * u * cx + u * u * liveTarget.x;
         const y = inv * inv * start.y + 2 * inv * u * cy + u * u * liveTarget.y;
         setTheatreCursorPos(agentKey, x, y, liveTarget.pageRight);
+        if (now - lastTrailTime >= 20 && t > 0.03 && t < 0.97) {
+          lastTrailTime = now;
+          spawnCursorTrailDot(x, y, cursorColor, roleMode === "sweeping");
+        }
         if (t < 1) {
           state.cursorAnims.set(agentKey, { rafId: requestAnimationFrame(frame), onCancel });
         } else {
@@ -8175,7 +9058,7 @@
         container.scrollTop = Math.max(0, slot.wrapper.offsetTop + anchorOffset - container.clientHeight * viewportRatio);
         return Promise.resolve();
       }
-      const effDur = Math.max(180, Math.round(durationMs / Math.max(0.6, state.speed)));
+      const effDur = Math.max(160, Math.round(durationMs / getEffectiveSpeed()));
       const startTime = performance.now();
       const gen = state.choreoGen;
 
@@ -8224,7 +9107,8 @@
           const page = preloadedPage || await state.pdfDoc.getPage(pageNo);
           if (jobId !== state.pdfJobId) return null;
           const viewport = page.getViewport({ scale: state.pdfScale });
-          const dpr = Math.min(window.devicePixelRatio || 1, 2);
+          const maxDpr = state.pdfLayout === "overview" ? 1.35 : 2;
+          const dpr = Math.min(window.devicePixelRatio || 1, maxDpr);
           slot.wrapper.style.width = `${viewport.width}px`;
           slot.wrapper.style.height = `${viewport.height}px`;
           slot.canvas.width = Math.floor(viewport.width * dpr);
@@ -8244,6 +9128,7 @@
           } catch (_) {
             slot.textContent = null;
           }
+          if (jobId !== state.pdfJobId) return null;
           slot.rendered = true;
           resyncAllTheatreCursors();
           return slot;
@@ -8256,7 +9141,186 @@
       return slot.renderPromise;
     }
 
+    // Build a PDF.js text layer only on pages queried for text. DOM Range can
+    // then measure partial spans (including proportional fonts) in both viewers.
+    async function ensureMeasurementLayer(slot) {
+      if (!slot.textContent || !globalScope.pdfjsLib?.renderTextLayer || slot.textLayer) return;
+      if (slot.measurement) return slot.measurement;
+      slot.measurement = (async () => {
+        const layer = document.createElement("div");
+        layer.className = "textLayer pdf-text-layer";
+        layer.setAttribute("aria-hidden", "true");
+        layer.style.cssText = "visibility:hidden;pointer-events:none";
+        layer.style.setProperty("--scale-factor", String(slot.viewport.scale));
+        const spans = [];
+        try {
+          await globalScope.pdfjsLib.renderTextLayer({
+            textContentSource: slot.textContent, container: layer, viewport: slot.viewport, textDivs: spans,
+          }).promise;
+          if (state.pageSlots.get(slot.pageNo) !== slot) return;
+          slot.wrapper.appendChild(layer);
+          slot.textLayer = layer;
+          slot.textDivs = spans;
+        } catch (_) {
+          // Full-item bounds are still available from PDF.js textContent.
+        }
+      })();
+      return slot.measurement;
+    }
+
+    function isVipFxAllowed() {
+      const ws = typeof document !== "undefined" ? document.getElementById("rdMotionWorkspace") : null;
+      if (ws && (ws.dataset?.reduced === "true" || ws.dataset?.cursors === "false")) return false;
+      return Boolean(state.isVisible && !staticProjection());
+    }
+
+    function clearVipFx() {
+      if (state.cursorsLayer && typeof state.cursorsLayer.querySelectorAll === "function") {
+        state.cursorsLayer.querySelectorAll(".theatre-cursor-trail-dot, .theatre-lock-ripple").forEach(el => {
+          if (typeof el.remove === "function") el.remove();
+        });
+      }
+    }
+
+    function spawnCursorTrailDot(stackX, stackY, color, isSweeping = false) {
+      if (!isVipFxAllowed() || !state.cursorsLayer || typeof state.cursorsLayer.appendChild !== "function") return;
+      if (typeof state.cursorsLayer.querySelectorAll === "function") {
+        const active = state.cursorsLayer.querySelectorAll(".theatre-cursor-trail-dot");
+        if (active.length >= 22 && active[0] && typeof active[0].remove === "function") {
+          active[0].remove();
+        }
+      }
+      const dot = document.createElement("span");
+      dot.className = isSweeping ? "theatre-cursor-trail-dot is-sweeping" : "theatre-cursor-trail-dot";
+      if (dot.style) {
+        dot.style.left = `${stackX}px`;
+        dot.style.top = `${stackY}px`;
+        dot.style.background = color || "#2563eb";
+        if (typeof dot.style.setProperty === "function") {
+          dot.style.setProperty("--trail-color", color || "#2563eb");
+        }
+      }
+      state.cursorsLayer.appendChild(dot);
+      const tid = setTimeout(() => {
+        if (typeof dot.remove === "function") dot.remove();
+      }, 460);
+      state.timers.push(tid);
+    }
+
+    function spawnTargetLockBurst(pageNo, localX, localY, color) {
+      if (!isVipFxAllowed() || !state.cursorsLayer || typeof state.cursorsLayer.appendChild !== "function") return;
+      const pt = pageLocalToStackCoords(pageNo, localX, localY);
+      if (!pt || !Number.isFinite(pt.x) || !Number.isFinite(pt.y)) return;
+      const burst = document.createElement("div");
+      burst.className = "theatre-lock-ripple";
+      if (burst.style) {
+        burst.style.left = `${pt.x}px`;
+        burst.style.top = `${pt.y}px`;
+        if (typeof burst.style.setProperty === "function") {
+          burst.style.setProperty("--lock-color", color || "#2563eb");
+        }
+      }
+      burst.innerHTML = `<span class="theatre-lock-ring r1"></span><span class="theatre-lock-ring r2"></span><span class="theatre-lock-core"></span>`;
+      state.cursorsLayer.appendChild(burst);
+      const tid = setTimeout(() => {
+        if (typeof burst.remove === "function") burst.remove();
+      }, 620);
+      state.timers.push(tid);
+    }
+
+    function attachHudReticle(slot, bounds, color, createdEls = null) {
+      if (!slot || !slot.extractLayer || !bounds || typeof slot.extractLayer.appendChild !== "function") return null;
+      const ret = document.createElement("div");
+      ret.className = "theatre-hud-reticle";
+      if (ret.style) {
+        ret.style.left = `${Math.max(1, Math.round(bounds.left - 5))}px`;
+        ret.style.top = `${Math.max(1, Math.round(bounds.top - 4))}px`;
+        ret.style.width = `${Math.round(bounds.width + 10)}px`;
+        ret.style.height = `${Math.round(bounds.height + 8)}px`;
+        if (typeof ret.style.setProperty === "function") {
+          ret.style.setProperty("--reticle-color", color || "#2563eb");
+        }
+      }
+      ret.innerHTML = `<i class="c tl"></i><i class="c tr"></i><i class="c bl"></i><i class="c br"></i>`;
+      slot.extractLayer.appendChild(ret);
+      if (Array.isArray(createdEls)) createdEls.push(ret);
+      return ret;
+    }
+
+    function clearPageScanOverlays() {
+      state.pageSlots.forEach(slot => {
+        if (!slot || !slot.wrapper) return;
+        slot.wrapper.classList?.remove?.("is-page-scanning");
+        if (slot.wrapper.style && typeof slot.wrapper.style.removeProperty === "function") {
+          slot.wrapper.style.removeProperty("--scan-color");
+        }
+        const existing = typeof slot.wrapper.querySelector === "function"
+          ? slot.wrapper.querySelector(".theatre-page-scan-overlay")
+          : null;
+        if (existing && typeof existing.remove === "function") existing.remove();
+        else if (slot._scanOverlayEl && typeof slot._scanOverlayEl.remove === "function") {
+          slot._scanOverlayEl.remove();
+        }
+        slot._scanOverlayEl = null;
+      });
+    }
+
+    function showPageScanOverlay(slot, pageNo, roleKey, actionText = "") {
+      clearPageScanOverlays();
+      if (!slot || !slot.wrapper) return;
+      const roleMeta = resolveTheatreRoleMeta(roleKey);
+      const theme = (callbacks.isV2?.() && globalScope.ResearchDeskMotionArt)
+        ? globalScope.ResearchDeskMotionArt.roleTheme(roleKey)
+        : null;
+      const color = theme?.color || roleMeta.color || "#0f766e";
+      const label = theme?.label || roleMeta.short || "Agent";
+      const roleActionDefaults = {
+        scout: `Khảo sát nguồn · Trang ${pageNo}`,
+        retrieval: `Đang rà soát phạm vi Trang ${pageNo}`,
+        reader: `Đọc tổng quan Trang ${pageNo}`,
+        summarizer: `Tổng hợp ngữ cảnh Trang ${pageNo}`,
+        fact_checker: `Đối chiếu ngữ cảnh Trang ${pageNo}`,
+        writer: `Kiểm tra phạm vi Trang ${pageNo}`,
+      };
+      const caption = (actionText && !/^Chỉ xác định được trang /i.test(actionText))
+        ? actionText
+        : (roleActionDefaults[roleKey] || `Đang rà soát Trang ${pageNo}`);
+
+      slot.wrapper.classList?.add?.("is-page-scanning");
+      if (slot.wrapper.style && typeof slot.wrapper.style.setProperty === "function") {
+        slot.wrapper.style.setProperty("--scan-color", color);
+      }
+      const overlay = document.createElement("div");
+      overlay.className = "theatre-page-scan-overlay";
+      if (overlay.dataset) {
+        overlay.dataset.role = String(roleKey || "retrieval");
+        overlay.dataset.page = String(pageNo);
+      }
+      if (overlay.style && typeof overlay.style.setProperty === "function") {
+        overlay.style.setProperty("--scan-color", color);
+      }
+      overlay.innerHTML = `
+        <div class="theatre-page-scan-grid" aria-hidden="true"></div>
+        <div class="theatre-page-scan-corners" aria-hidden="true">
+          <i class="sc tl"></i><i class="sc tr"></i><i class="sc bl"></i><i class="sc br"></i>
+        </div>
+        <div class="theatre-page-scan-beam" aria-hidden="true"></div>
+        <div class="theatre-page-scan-badge">
+          <span class="theatre-page-scan-dot" style="background:${escapeHtml(color)}"></span>
+          <span class="theatre-page-scan-role" style="color:${escapeHtml(color)}">${escapeHtml(label)}</span>
+          <span class="theatre-page-scan-sep">·</span>
+          <span class="theatre-page-scan-text">${escapeHtml(truncate(caption, 44))}</span>
+        </div>
+      `;
+      if (typeof slot.wrapper.appendChild === "function") {
+        slot.wrapper.appendChild(overlay);
+        slot._scanOverlayEl = overlay;
+      }
+    }
+
     function clearExtractionFrames() {
+      clearPageScanOverlays();
+      clearVipFx();
       state.pageSlots.forEach(slot => {
         if (slot.extractLayer) slot.extractLayer.innerHTML = "";
       });
@@ -8280,6 +9344,7 @@
       gen,
       targetEls = null,
       getVerificationState = null,
+      onComplete = null,
     }) {
       const createdEls = Array.isArray(targetEls) ? targetEls : [];
       if (!slot || !slot.extractLayer || !ribbonsSlice || ribbonsSlice.length === 0) return createdEls;
@@ -8306,10 +9371,10 @@
           if (curVState === "verified") el.classList.add("is-verified");
           if (curVState === "rejected") el.classList.add("is-rejected");
         }
-        el.style.left = `${Math.round(r.left)}px`;
-        el.style.top = `${Math.round(r.top)}px`;
-        el.style.width = `${Math.round(r.width)}px`;
-        el.style.height = `${Math.round(r.height)}px`;
+        el.style.left = `${r.left}px`;
+        el.style.top = `${r.top}px`;
+        el.style.width = `${r.width}px`;
+        el.style.height = `${r.height}px`;
         if (delayMs > 0) el.style.animationDelay = `${delayMs}ms`;
         slot.extractLayer.appendChild(el);
         createdEls.push(el);
@@ -8330,13 +9395,17 @@
       };
 
       const r0 = ribbonsSlice[0];
-      moveTheatreCursor(agentKey, pageNo, r0.left, r0.top + r0.height * 0.52, {
+      const effColor = (callbacks.isV2?.() && globalScope.ResearchDeskMotionArt)
+        ? globalScope.ResearchDeskMotionArt.roleTheme(agentKey).color
+        : color;
+      moveTheatreCursor(agentKey, pageNo, r0.left + 2, r0.top + r0.height * 0.52, {
         actionText,
-        durationMs: 240,
+        durationMs: 300,
         arcSide,
         onCancel: flushRemainingRibbons,
         onArrive: () => {
           if (gen !== state.choreoGen) return;
+          spawnTargetLockBurst(pageNo, r0.left + 2, r0.top + r0.height * 0.52, effColor);
           const sweepNextLine = () => {
             if (gen !== state.choreoGen) return;
             if (lineIdx >= ribbonsSlice.length) {
@@ -8344,13 +9413,35 @@
                 extrasPainted = true;
                 extraRibbons.forEach((r, idx) => paintRibbonAt(r, idx * 25));
               }
+              if (typeof onComplete === "function") {
+                try { onComplete(); } catch (_) {}
+              } else {
+                const settlePt = pickInstantRibbonAnchor([...ribbonsSlice, ...extraRibbons], agentKey);
+                if (settlePt) {
+                  moveTheatreCursor(agentKey, pageNo, settlePt.x, settlePt.y, {
+                    actionText,
+                    durationMs: 190,
+                    arcSide: -1,
+                    roleMode: "active",
+                  });
+                }
+              }
               return;
             }
             const ln = ribbonsSlice[lineIdx];
+            const isLastSweep = (lineIdx + 1) >= ribbonsSlice.length;
+            const sweepEndX = ln.left + (isLastSweep ? Math.max(ln.width * 0.82, Math.min(ln.width - 2, 24)) : Math.max(ln.width / 2, ln.width - 3));
+            const sweepMs = Math.min(340, Math.max(200, Math.round(ln.width * 0.92)));
             paintRibbonAt(ln, 0);
+            const newestRibbon = createdEls[createdEls.length - 1];
+            if (newestRibbon && newestRibbon.classList?.contains?.("theatre-hl-ribbon")) {
+              newestRibbon.classList.add("is-live-wipe");
+              if (newestRibbon.style && typeof newestRibbon.style.setProperty === "function") {
+                newestRibbon.style.setProperty("--wipe-ms", `${Math.max(100, Math.round(sweepMs / getEffectiveSpeed()))}ms`);
+              }
+            }
             lineIdx++;
-            const sweepMs = Math.min(230, Math.max(125, Math.round(ln.width * 0.62)));
-            moveTheatreCursor(agentKey, pageNo, ln.left + ln.width, ln.top + ln.height * 0.52, {
+            moveTheatreCursor(agentKey, pageNo, sweepEndX, ln.top + ln.height * 0.52, {
               actionText,
               durationMs: sweepMs,
               straight: true,
@@ -8359,9 +9450,9 @@
               onArrive: () => {
                 if (lineIdx < ribbonsSlice.length) {
                   const nextLn = ribbonsSlice[lineIdx];
-                  moveTheatreCursor(agentKey, pageNo, nextLn.left, nextLn.top + nextLn.height * 0.52, {
+                  moveTheatreCursor(agentKey, pageNo, nextLn.left + 2, nextLn.top + nextLn.height * 0.52, {
                     actionText,
-                    durationMs: 85,
+                    durationMs: 115,
                     arcSide: -1,
                     onCancel: flushRemainingRibbons,
                     onArrive: sweepNextLine,
@@ -8601,115 +9692,13 @@
       }
     }
 
-    // Locate the best REAL visual text line on a rendered PDF page for page-only steps (ZERO fake highlight box — D06!)
-    function findBestTextAnchorOnPage(slot, { roleKey = "reader", isFigure = false, queryText = "" } = {}) {
-      const vp = slot?.viewport;
-      const vpW = vp?.width || 480;
-      const vpH = vp?.height || 660;
-      const fallback = {
-        startX: Math.round(vpW * 0.18),
-        startY: Math.round(vpH * 0.20),
-        endX: Math.round(vpW * 0.62),
-        endY: Math.round(vpH * 0.24),
-        scrollY: Math.round(vpH * 0.16),
-      };
-      const tcItems = slot?.textContent?.items;
-      if (!Array.isArray(tcItems) || tcItems.length === 0 || !vp || !Array.isArray(vp.transform)) {
-        return fallback;
-      }
-      const [m0, m1, m2, m3, m4, m5] = vp.transform;
-      const lines = [];
-      for (const raw of tcItems) {
-        const str = String(raw?.str || "").trim();
-        if (!str || !Array.isArray(raw?.transform) || raw.transform.length < 6) continue;
-        const [a, b, c, d, e, f] = raw.transform;
-        const vx = m0 * e + m2 * f + m4;
-        const vy = m1 * e + m3 * f + m5;
-        const fh = Math.max(6, Math.hypot(m0 * c + m2 * d, m1 * c + m3 * d) || (Number(raw.height) || 10) * (vp.scale || 1));
-        const w = Math.max(10, (Number(raw.width) || str.length * 4.5) * (vp.scale || 1));
-        if (!Number.isFinite(vx) || !Number.isFinite(vy) || vy < 24 || vy > vpH - 22 || vx < 0 || vx > vpW - 8) continue;
-        let line = lines.find(ln => Math.abs(ln.y - vy) <= Math.max(5, fh * 0.55) && Math.abs(vx - ln.right) <= vpW * 0.26);
-        if (line) {
-          line.left = Math.min(line.left, vx);
-          line.right = Math.max(line.right, vx + w);
-          line.fh = Math.max(line.fh, fh);
-          line.text += " " + str;
-        } else {
-          lines.push({ left: vx, right: Math.min(vpW - 12, vx + w), y: vy, fh, text: str });
-        }
-      }
-      if (lines.length === 0) return fallback;
-      lines.sort((a, b) => a.y - b.y || a.left - b.left);
-
-      let best = null;
-      if (isFigure) {
-        best = lines.find(ln => /\b(figure|fig\.|hình|table|bảng|algorithm)\s*\d+/i.test(ln.text)) || null;
-        if (best) {
-          // Point cleanly at the figure caption (and sweep gently along it)
-          const yMid = Math.max(18, best.y - best.fh * 0.32);
-          return {
-            startX: Math.round(best.left),
-            startY: Math.round(yMid),
-            endX: Math.round(Math.min(best.right, best.left + vpW * 0.55)),
-            endY: Math.round(yMid),
-            scrollY: Math.max(12, Math.round(yMid - vpH * 0.22)),
-          };
-        }
-      }
-
-      if (roleKey === "scout") {
-        // Point along the real document title or Abstract heading in the top half of Page 1
-        const upper = lines.filter(ln => ln.y <= vpH * 0.48 && ln.text.length >= 6);
-        best = upper.find(ln => /^abstract\b|^tóm tắt\b/i.test(ln.text))
-          || upper.sort((a, b) => (b.fh - a.fh) || (a.y - b.y))[0]
-          || lines[0];
-      } else {
-        // Match real lines containing significant keywords from the user's question / step detail
-        const stop = new Set(["the", "and", "for", "with", "that", "this", "from", "are", "was", "của", "các", "cho", "với", "như", "nào", "trong", "trên", "khi", "cần", "bước", "những"]);
-        const tokens = String(queryText || "")
-          .toLowerCase()
-          .split(/[^a-z0-9à-ỹ]+/i)
-          .filter(t => t.length >= 3 && !stop.has(t));
-        if (tokens.length > 0) {
-          let topScore = 0;
-          for (const ln of lines) {
-            if (ln.text.length < 10) continue;
-            const low = ln.text.toLowerCase();
-            let sc = 0;
-            for (const tok of tokens) {
-              if (low.includes(tok)) sc += tok.length >= 5 ? 2 : 1;
-            }
-            if (sc > topScore) {
-              topScore = sc;
-              best = ln;
-            }
-          }
-        }
-        if (!best) {
-          best = lines.find(ln => ln.text.length >= 24 && ln.y >= vpH * 0.10 && ln.y <= vpH * 0.72) || lines[0];
-        }
-      }
-
-      const yMid = Math.max(16, best.y - best.fh * 0.32);
-      const startX = Math.max(14, Math.round(best.left));
-      const endX = Math.min(vpW - 18, Math.max(startX + 44, Math.round(best.right)));
-      return {
-        startX,
-        startY: Math.round(yMid),
-        endX,
-        endY: Math.round(yMid),
-        scrollY: Math.max(12, Math.round(yMid)),
-      };
-    }
-
+    // Navigation is independent of evidence. Never infer a point from a title or arbitrary caption.
     async function openLocationWithoutHighlight({
       docId = null,
       docName = null,
       page = null,
       roleKey = "reader",
       actionText = "",
-      isFigure = false,
-      queryText = "",
       autoScroll = true,
       navToken = null,
     } = {}) {
@@ -8738,33 +9727,50 @@
       if (!slot || !isRenderContextValid(renderCtx)) return false;
       updatePageIndicator(p);
       markActivePdfPage(p);
-      const anchor = findBestTextAnchorOnPage(slot, { roleKey, isFigure, queryText });
-      if (autoScroll && shouldCameraFollow(roleKey, true)) {
-        scrollPdfToTarget(p, anchor.scrollY, 520);
-      }
-      // Show live specialist scanning cursor gliding along a REAL text/caption line WITHOUT drawing any fake box (D06)!
-      if (THEATRE_CURSORS[roleKey]) {
-        demoteActiveCursorsToCopilot(roleKey);
-        const label = actionText || `${THEATRE_CURSORS[roleKey].short} · Trang ${p}`;
-        moveTheatreCursor(roleKey, p, anchor.startX, anchor.startY, {
-          actionText: label,
-          durationMs: 320,
-          arcSide: 1,
-          roleMode: "active",
-          onArrive: () => {
-            if (gen !== state.choreoGen || staticProjection()) return;
-            moveTheatreCursor(roleKey, p, anchor.endX, anchor.endY, {
-              actionText: label,
-              durationMs: 420,
-              straight: true,
-              roleMode: "sweeping",
-            });
-          },
-        });
-      }
+      hideAllTheatreCursors();
+      showPageScanOverlay(slot, p, roleKey, actionText);
+      updateAgentPresence(roleKey, p, actionText, true);
+      if (autoScroll && shouldCameraFollow(roleKey, true)) scrollPdfToTarget(p, 0, 520);
       refreshSpatialAwareness();
       return true;
     }
+
+    // Pick a distinct real highlighted ribbon anchor per specialist role so the pointer needle tip
+    // ALWAYS lands directly on actual highlighted text (never off in blank margins or empty gaps!).
+    const pickInstantRibbonAnchor = (rList, role, figRect = null) => {
+      if (Array.isArray(rList) && rList.length > 0) {
+        const n = rList.length;
+        const idxByRole = {
+          retrieval: 0,
+          reader: Math.min(1, n - 1),
+          summarizer: Math.min(Math.floor(n * 0.45), n - 1),
+          fact_checker: Math.min(Math.max(0, Math.floor(n * 0.72)), n - 1),
+          writer: n - 1,
+        };
+        const idx = idxByRole[role] ?? 0;
+        const ln = rList[idx] || rList[0];
+        const insetFracByRole = {
+          retrieval: 0.04,
+          reader: 0.12,
+          summarizer: 0.18,
+          fact_checker: 0.24,
+          writer: 0.14,
+        };
+        const frac = insetFracByRole[role] ?? 0.08;
+        const maxInset = Math.max(2, ln.width - 4);
+        return {
+          x: ln.left + Math.min(maxInset, Math.max(2, ln.width * frac)),
+          y: ln.top + ln.height * 0.52,
+        };
+      }
+      if (figRect) {
+        return {
+          x: figRect.left + Math.min(12, figRect.width * 0.12),
+          y: figRect.top + Math.min(12, figRect.height * 0.12),
+        };
+      }
+      return null;
+    };
 
     async function extractAndSweepTarget({
       agentKey = "retrieval",
@@ -8840,21 +9846,33 @@
       if (!slot || !isRenderContextValid(renderCtx)) return null;
       if (autoScroll) updatePageIndicator(p);
 
-      // Exact Wave 21 line-level & bbox matcher from app.js!
-      const match = computeExactHighlightRects({
-        slot,
-        pageNo: p,
-        quote: target.quote || null,
-        regions: target.regions || [],
-        figureBox: target.figureBox || null,
-        scale: state.pdfScale,
-      });
+      const mounted = state.sessionMeta.documents?.find(d => d.id === state.mountedDocId);
+      const mountedSha = mounted?.document_sha256 || mounted?.sha256;
+      if (target.document_sha256 && mountedSha && target.document_sha256 !== mountedSha) return null;
+      if (target.quote && !target.figureBox) await ensureMeasurementLayer(slot);
+      if (!isRenderContextValid(renderCtx)) return null;
+      const cacheDocSha = target.document_sha256 || mountedSha || "";
+      const anchorCacheKey = JSON.stringify([
+        state.mountedDocId || "",
+        cacheDocSha,
+        p,
+        state.pdfScale,
+        target.occurrence_id || target.key || target.evidenceId || target.sourceUnitId || "",
+        target.figureBox ? "fig" : (target.quote || ""),
+        target.region_verified === true ? 1 : 0,
+      ]);
+      let match = state.anchorMatchCache.get(anchorCacheKey);
+      if (!match) {
+        match = resolvePdfAnchor(computeExactHighlightRects, slot, p, target, state.pdfScale);
+        if (state.anchorMatchCache.size > 400) state.anchorMatchCache.clear();
+        state.anchorMatchCache.set(anchorCacheKey, match);
+      }
 
       const vpW = slot.viewport?.width || 480;
       const vpH = slot.viewport?.height || 660;
       // Guard: ONLY highlight & sweep genuine per-line text ribbons (NEVER oversized full-page chunk boxes!)
       const rawRibbons = Array.isArray(match.ribbons) ? match.ribbons : [];
-      const ribbons = rawRibbons.filter(r => r && r.height > 2 && r.height <= Math.max(48, vpH * 0.24));
+      const ribbons = rawRibbons.filter(r => r && r.height > 2 && r.height <= Math.max(48, vpH * 0.30));
       const figureRect = match.figureRect || null;
       const clusterBounds = (ribbons.length > 0 || figureRect) ? match.clusterBounds : null;
 
@@ -8880,6 +9898,9 @@
           const overlapRatio = inter / Math.min(newArea, oldArea);
           const sameOrigin = Math.abs(bNew.top - bOld.top) <= 16 && Math.abs(bNew.left - bOld.left) <= 32;
           if (overlapRatio >= 0.55 || sameOrigin) {
+            // Never let a secondary non-pointer item overwrite or erase the active primary agent's highlighted cluster!
+            // Skipping a duplicate must not attach its NLI verdict to the primary record.
+            if (!showPointer && oldRec.isPrimary) return null;
             (oldRec.els || []).forEach(el => { if (el && el.parentNode) el.remove(); });
             state.renderedClusters.delete(oldKey);
             state.activeExtractions.delete(oldKey);
@@ -8928,13 +9949,27 @@
           tag.textContent = tagText;
           frame.appendChild(tag);
         }
+        const effFigColor = (callbacks.isV2?.() && globalScope.ResearchDeskMotionArt)
+          ? globalScope.ResearchDeskMotionArt.roleTheme(agentKey).color
+          : color;
+        if (showPointer && !instant && !staticProjection()) {
+          const scanBeam = document.createElement("div");
+          scanBeam.className = "theatre-figure-scanbeam";
+          if (scanBeam.style && typeof scanBeam.style.setProperty === "function") {
+            scanBeam.style.setProperty("--scan-color", effFigColor);
+          }
+          frame.appendChild(scanBeam);
+        }
         slot.extractLayer.appendChild(frame);
         createdEls.push(frame);
+        if (showPointer) {
+          attachHudReticle(slot, figureRect, effFigColor, createdEls);
+        }
 
         if (showPointer) {
           cursorPlacedByFigure = true;
-          const figStartX = figureRect.left + 4;
-          const figStartY = figureRect.top + 6;
+          const figStartX = figureRect.left + Math.min(4, figureRect.width / 2);
+          const figStartY = figureRect.top + Math.min(6, figureRect.height / 2);
           if (instant) {
             moveTheatreCursor(agentKey, p, figStartX, figStartY, {
               actionText,
@@ -8943,17 +9978,42 @@
               roleMode: "active",
             });
           } else {
+            const figPinX = figureRect.left + Math.min(12, figureRect.width * 0.12);
+            const figPinY = figureRect.top + Math.min(12, figureRect.height * 0.12);
+            const figMidX = figureRect.left + Math.max(14, Math.min(figureRect.width - 14, figureRect.width * 0.64));
+            const figMidY = figureRect.top + Math.max(14, Math.min(figureRect.height - 14, figureRect.height * 0.28));
+            const figLowX = figureRect.left + Math.max(14, Math.min(figureRect.width - 14, figureRect.width * 0.34));
+            const figLowY = figureRect.top + Math.max(14, Math.min(figureRect.height - 14, figureRect.height * 0.66));
             moveTheatreCursor(agentKey, p, figStartX, figStartY, {
               actionText,
-              durationMs: 320,
+              durationMs: 260,
               arcSide,
               onArrive: () => {
                 if (gen !== state.choreoGen) return;
-                moveTheatreCursor(agentKey, p, figureRect.left + Math.min(figureRect.width - 10, 190), figureRect.top + Math.min(figureRect.height * 0.55, 86), {
+                spawnTargetLockBurst(p, figStartX, figStartY, effFigColor);
+                moveTheatreCursor(agentKey, p, figMidX, figMidY, {
                   actionText,
-                  durationMs: 480,
+                  durationMs: 340,
                   straight: true,
                   roleMode: "sweeping",
+                  onArrive: () => {
+                    if (gen !== state.choreoGen) return;
+                    moveTheatreCursor(agentKey, p, figLowX, figLowY, {
+                      actionText,
+                      durationMs: 290,
+                      arcSide: 1,
+                      roleMode: "sweeping",
+                      onArrive: () => {
+                        if (gen !== state.choreoGen) return;
+                        moveTheatreCursor(agentKey, p, figPinX, figPinY, {
+                          actionText,
+                          durationMs: 210,
+                          arcSide: -1,
+                          roleMode: "active",
+                        });
+                      },
+                    });
+                  },
                 });
               },
             });
@@ -8967,6 +10027,8 @@
       const record = {
         pageNo: p,
         agentKey,
+        isPrimary: Boolean(showPointer),
+        evidenceKey: target.key || null,
         tagText: tagText || "",
         docId: target.docId || target.catalog_id || state.mountedDocId || null,
         evidenceId: target.evidenceId || target.evidence_id || null,
@@ -8979,27 +10041,6 @@
         noteEl: null,
       };
       const getRecordVState = () => record.verificationState;
-
-      // Pick a distinct real ribbon line per specialist role when landing on the same multi-line passage,
-      // so Retrieval / Reader / Summarizer / Fact-Checker / Writer never stack on the exact same pixel!
-      const pickInstantRibbonAnchor = (rList, role) => {
-        if (!Array.isArray(rList) || rList.length === 0) return null;
-        const n = rList.length;
-        const idxByRole = {
-          retrieval: 0,
-          reader: Math.min(1, n - 1),
-          summarizer: Math.min(Math.floor(n * 0.45), n - 1),
-          fact_checker: Math.min(Math.max(1, Math.floor(n * 0.72)), n - 1),
-          writer: n - 1,
-        };
-        const idx = idxByRole[role] ?? 0;
-        const ln = rList[idx] || rList[0];
-        const useLeftEdge = role === "retrieval" && n > 1;
-        return {
-          x: useLeftEdge ? ln.left : (ln.left + ln.width),
-          y: ln.top + ln.height * 0.52,
-        };
-      };
 
       if (ribbons.length > 0 && slot.extractLayer) {
         if (instant || cursorPlacedByFigure || !showPointer) {
@@ -9017,14 +10058,20 @@
           ribbons.forEach((r) => {
             const el = document.createElement("div");
             el.className = `theatre-hl-ribbon tone-${tone}`;
-            el.style.left = `${Math.round(r.left)}px`;
-            el.style.top = `${Math.round(r.top)}px`;
-            el.style.width = `${Math.round(r.width)}px`;
-            el.style.height = `${Math.round(r.height)}px`;
+            el.style.left = `${r.left}px`;
+            el.style.top = `${r.top}px`;
+            el.style.width = `${r.width}px`;
+            el.style.height = `${r.height}px`;
             slot.extractLayer.appendChild(el);
             createdEls.push(el);
           });
           if (showPointer && !cursorPlacedByFigure) {
+            if (clusterBounds) {
+              const retColor = (callbacks.isV2?.() && globalScope.ResearchDeskMotionArt)
+                ? globalScope.ResearchDeskMotionArt.roleTheme(agentKey).color
+                : color;
+              attachHudReticle(slot, clusterBounds, retColor, createdEls);
+            }
             const anchorPt = pickInstantRibbonAnchor(ribbons, agentKey);
             if (anchorPt) {
               moveTheatreCursor(agentKey, p, anchorPt.x, anchorPt.y, {
@@ -9057,8 +10104,15 @@
           }, coDelay);
           state.timers.push(tid);
         } else {
-          const sweepLines = ribbons.slice(0, 3);
-          const remainder = ribbons.slice(3);
+          if (showPointer && clusterBounds && !staticProjection()) {
+            const retColor = (callbacks.isV2?.() && globalScope.ResearchDeskMotionArt)
+              ? globalScope.ResearchDeskMotionArt.roleTheme(agentKey).color
+              : color;
+            attachHudReticle(slot, clusterBounds, retColor, createdEls);
+          }
+          const sweepLimit = Math.min(ribbons.length, 5);
+          const sweepLines = ribbons.slice(0, sweepLimit);
+          const remainder = ribbons.slice(sweepLimit);
           paintAndSweepRibbonSlice({
             slot, pageNo: p, ribbonsSlice: sweepLines, extraRibbons: remainder,
             agentKey, tone, actionText, tagText: figureRect ? "" : tagText, arcSide, gen,
@@ -9070,8 +10124,17 @@
       createdEls.forEach((el) => {
         if (el.classList.contains("theatre-hl-ribbon") || el.classList.contains("theatre-figure-frame")) {
           el.classList.add(`state-${vState}`);
-          if (vState === "verified") el.classList.add("is-verified");
-          if (vState === "rejected") el.classList.add("is-rejected");
+          if (vState === "verified") {
+            el.classList.add("is-verified");
+            if (showPointer && !instant && !staticProjection()) el.classList.add("is-nli-verified-pop");
+          }
+          if (vState === "rejected") {
+            el.classList.add("is-rejected");
+            if (showPointer && !instant && !staticProjection()) el.classList.add("is-nli-rejected-pulse");
+          }
+          if (vState === "cited" && showPointer && !instant && !staticProjection()) {
+            el.classList.add("is-cited-sheen");
+          }
         }
       });
       if (clusterKey) {
@@ -9079,6 +10142,7 @@
         state.activeExtractions.set(clusterKey, {
           agentKey,
           target,
+          isPrimary: Boolean(showPointer),
           tone,
           tagText,
           verified: vState === "verified",
@@ -9169,6 +10233,15 @@
           topPx = Math.round(exTop + exH + 6);
         }
       }
+      // If vertical stacking pushed the note right back onto the highlighted region, hop cleanly below it
+      if (overlapsRight && leftPx === null && topPx < cb.top + cb.height + 4 && topPx + estH > cb.top - 4) {
+        if (cb.top + cb.height + estH + 10 <= vpH) {
+          topPx = Math.round(cb.top + cb.height + 6);
+        } else if (cb.left >= estW + 14) {
+          leftPx = 8;
+          rightPx = null;
+        }
+      }
       topPx = Math.min(Math.max(6, vpH - estH - 6), Math.max(6, topPx));
       const note = document.createElement("div");
       note.className = `theatre-margin-note state-${verificationState}`;
@@ -9214,7 +10287,16 @@
       attachMarginNoteToCluster(rec, vState, statusNote);
       const b = rec.clusterBounds;
       if (vState === "verified" || vState === "rejected") {
-        moveTheatreCursor(agentKey, rec.pageNo, b.left + Math.min(b.width * 0.65, 165), b.top + b.height * 0.45, {
+        const targetLn = (Array.isArray(rec.ribbons) && rec.ribbons.length > 0)
+          ? (rec.ribbons[Math.min(1, rec.ribbons.length - 1)] || rec.ribbons[0])
+          : null;
+        const anchorX = targetLn
+          ? (targetLn.left + Math.min(Math.max(2, targetLn.width - 4), Math.max(4, targetLn.width * 0.22)))
+          : (rec.figureRect ? rec.figureRect.left + 10 : b.left + Math.min(b.width * 0.2, 24));
+        const anchorY = targetLn
+          ? (targetLn.top + targetLn.height * 0.52)
+          : (rec.figureRect ? rec.figureRect.top + 10 : b.top + Math.min(b.height * 0.4, 18));
+        moveTheatreCursor(agentKey, rec.pageNo, anchorX, anchorY, {
           actionText: statusNote || (vState === "verified" ? "✓ NLI Verified" : "✕ NLI Rejected"),
           durationMs: 580,
           arcSide: -1,
@@ -9233,18 +10315,20 @@
     async function repaintActiveExtractionsAtCurrentScale() {
       if (!state.pdfDoc || state.activeExtractions.size === 0) return;
       const entries = Array.from(state.activeExtractions.entries());
+      const job = state.pdfJobId;
+      const gen = state.choreoGen;
+      const active = new Map(state.agentPresence);
+      hideAllTheatreCursors();
+      state.renderedClusters.clear();
       for (const [key, item] of entries) {
-        const p = Math.min(state.pdfDoc.numPages, Math.max(1, parseInt(item.target.page, 10) || 1));
-        const slot = await ensureTheatrePageRendered(p, state.pdfJobId);
-        if (!slot || !slot.extractLayer) continue;
-        const match = computeExactHighlightRects({
-          slot,
-          pageNo: p,
-          quote: item.target.quote || null,
-          regions: item.target.regions || [],
-          figureBox: item.target.figureBox || null,
-          scale: state.pdfScale,
-        });
+        const p = Number(item.target.page);
+        if (!Number.isSafeInteger(p) || p < 1 || p > state.pdfDoc.numPages) continue;
+        const slot = await ensureTheatrePageRendered(p, job);
+        if (job !== state.pdfJobId || gen !== state.choreoGen) return;
+        if (!slot?.extractLayer || state.activeExtractions.get(key) !== item) continue;
+        if (item.target.quote && !item.target.figureBox) await ensureMeasurementLayer(slot);
+        if (job !== state.pdfJobId || gen !== state.choreoGen) return;
+        const match = resolvePdfAnchor(computeExactHighlightRects, slot, p, item.target, state.pdfScale);
         const createdEls = [];
         const color = (THEATRE_CURSORS[item.agentKey] || THEATRE_CURSORS.retrieval).color;
         const itemState = item.verificationState || (item.verified ? "verified" : "retrieved");
@@ -9261,7 +10345,7 @@
         }
         const vpH = slot.viewport?.height || 660;
         const safeRibbons = Array.isArray(match.ribbons)
-          ? match.ribbons.filter(r => r && r.height > 2 && r.height <= Math.max(48, vpH * 0.24))
+          ? match.ribbons.filter(r => r && r.height > 2 && r.height <= Math.max(48, vpH * 0.30))
           : [];
         if (safeRibbons.length > 0) {
           if (item.tagText && !match.figureRect) {
@@ -9278,10 +10362,10 @@
           safeRibbons.forEach((r) => {
             const el = document.createElement("div");
             el.className = `theatre-hl-ribbon tone-${item.tone}${stateCls}`;
-            el.style.left = `${Math.round(r.left)}px`;
-            el.style.top = `${Math.round(r.top)}px`;
-            el.style.width = `${Math.round(r.width)}px`;
-            el.style.height = `${Math.round(r.height)}px`;
+            el.style.left = `${r.left}px`;
+            el.style.top = `${r.top}px`;
+            el.style.width = `${r.width}px`;
+            el.style.height = `${r.height}px`;
             slot.extractLayer.appendChild(el);
             createdEls.push(el);
           });
@@ -9289,6 +10373,9 @@
         if ((safeRibbons.length > 0 || match.figureRect) && match.clusterBounds) {
           const recObj = {
             pageNo: p,
+            agentKey: item.agentKey,
+            isPrimary: item.isPrimary,
+            evidenceKey: item.target.key || null,
             docId: item.target?.docId || state.mountedDocId || null,
             evidenceId: item.target?.evidenceId || item.target?.evidence_id || null,
             sourceUnitId: item.target?.sourceUnitId || item.target?.source_unit_id || null,
@@ -9303,24 +10390,17 @@
           if (item.statusNote) {
             attachMarginNoteToCluster(recObj, itemState, item.statusNote);
           }
-          // Re-anchor agent cursor cleanly inside the scaled cluster!
-          const curAnchor = state.cursorAnchors.get(item.agentKey);
-          if (curAnchor && curAnchor.pageNo === p) {
-            curAnchor.localX = match.clusterBounds.left + Math.min(match.clusterBounds.width * 0.4, 90);
-            curAnchor.localY = match.clusterBounds.top + Math.min(match.clusterBounds.height * 0.5, 40);
+          const previous = active.get(item.agentKey);
+          if (item.isPrimary && previous?.active && previous.pageNo === p) {
+            const pt = pickInstantRibbonAnchor(safeRibbons, item.agentKey, match.figureRect);
+            const anchor = { pageNo: p, localX: pt.x, localY: pt.y };
+            state.cursorAnchors.set(item.agentKey, anchor);
+            state.agentPresence.set(item.agentKey, previous);
           }
         }
       }
       resyncAllTheatreCursors();
       refreshSpatialAwareness();
-    }
-
-    function rescaleCursorAnchors(ratio) {
-      if (!Number.isFinite(ratio) || ratio <= 0 || Math.abs(ratio - 1) < 0.001) return;
-      state.cursorAnchors.forEach((anchor) => {
-        anchor.localX *= ratio;
-        anchor.localY *= ratio;
-      });
     }
 
     async function setPdfLayout(layoutMode = "detail", focusPageNo = null) {
@@ -9331,12 +10411,14 @@
       if (els.pdfStack) els.pdfStack.classList.toggle("is-overview-grid", next === "overview");
 
       if (!state.pdfDoc) return;
-      const prevScale = state.pdfScale || 1;
       const preservePage = focusPageNo || state.currentPage || 1;
       cancelAllCursorAnims();
-      await mountTheatrePdf(state.pdfDoc, els.pdfDocName?.textContent, { forceRebuild: true, recalcAutoScale: true });
-      rescaleCursorAnchors((state.pdfScale || 1) / prevScale);
-      await repaintActiveExtractionsAtCurrentScale();
+      if (!await mountTheatrePdf(state.pdfDoc, els.pdfDocName?.textContent, { forceRebuild: true, recalcAutoScale: true })) return;
+      if (callbacks.isV2?.() && callbacks.session?.getFrame?.()) {
+        await applyProjectedFrame(callbacks.session.getFrame(), { forceRepaint: true });
+      } else {
+        await repaintActiveExtractionsAtCurrentScale();
+      }
 
       // In Overview mode, pre-render pages where active agents are working so ALL agents are immediately crystal clear!
       if (next === "overview") {
@@ -9344,9 +10426,6 @@
         state.agentPresence.forEach(p => { if (p?.pageNo) pagesToWarm.add(p.pageNo); });
         state.highlightedPages.forEach(p => pagesToWarm.add(p));
         await Promise.all(Array.from(pagesToWarm).map(p => ensureTheatrePageRendered(p, state.pdfJobId)));
-      }
-      if (callbacks.isV2?.() && callbacks.session?.getFrame?.()) {
-        await applyProjectedFrame(callbacks.session.getFrame(), { forceRepaint: true });
       }
       resyncAllTheatreCursors();
       state.userScrolledPdf = false;
@@ -9522,6 +10601,8 @@
           }
           state.pageSlots.clear();
           state.renderedClusters.clear();
+          state.anchorMatchCache.clear();
+          state.bgRenderQueue = [];
           els.pdfStack.innerHTML = "";
           state.cursorsLayer = null;
 
@@ -9573,6 +10654,24 @@
             state.pendingPdfMount = null;
           }
 
+          const drainBgRenderQueue = () => {
+            if (myJob !== state.pdfJobId) {
+              state.bgRenderQueue = [];
+              return;
+            }
+            while (state.bgRenderActive < 2 && state.bgRenderQueue.length > 0) {
+              const nextPage = state.bgRenderQueue.shift();
+              const nextSlot = state.pageSlots.get(nextPage);
+              if (!nextSlot || nextSlot.rendered || nextSlot.renderPromise) continue;
+              state.bgRenderActive += 1;
+              ensureTheatrePageRendered(nextPage, myJob).finally(() => {
+                state.bgRenderActive = Math.max(0, state.bgRenderActive - 1);
+                if (myJob === state.pdfJobId && state.bgRenderQueue.length > 0) {
+                  setTimeout(drainBgRenderQueue, 16);
+                }
+              });
+            }
+          };
           if (typeof IntersectionObserver !== "undefined" && els.pdfScroll) {
             state.pageObserver = new IntersectionObserver(
               (entries) => {
@@ -9580,10 +10679,15 @@
                 for (const entry of entries) {
                   if (!entry.isIntersecting) continue;
                   const pNo = parseInt(entry.target.dataset.page || "", 10);
-                  if (Number.isSafeInteger(pNo)) ensureTheatrePageRendered(pNo, myJob);
+                  if (!Number.isSafeInteger(pNo)) continue;
+                  const s = state.pageSlots.get(pNo);
+                  if (s && !s.rendered && !s.renderPromise && !state.bgRenderQueue.includes(pNo)) {
+                    state.bgRenderQueue.push(pNo);
+                  }
                 }
+                drainBgRenderQueue();
               },
-              { root: els.pdfScroll, rootMargin: "650px 0px", threshold: 0.01 }
+              { root: els.pdfScroll, rootMargin: "220px 0px", threshold: 0.01 }
             );
             state.pageSlots.forEach(s => state.pageObserver.observe(s.wrapper));
           }
@@ -9619,8 +10723,9 @@
         : (sb.evidencePool || []).map(e => ({
             page: e.page,
             quote: e.quote,
-            regions: [],
-            figureBox: e.isFigure ? e.raw : null,
+            ...anchorMetadata(e),
+            regions: evidenceRegions(e, e.page),
+            figureBox: e.figureBox || null,
             docId: e.docId,
             docName: e.docName || null,
             evidenceId: e.evidenceId || null,
@@ -9670,14 +10775,11 @@
             try { if (chip.dataset.figureBox) chipFig = JSON.parse(chip.dataset.figureBox); } catch (_) {}
             const chipQuote = chip.dataset.quote || null;
             const chipDocId = chip.dataset.docId || chip.getAttribute("data-doc-id") || null;
-            const fallbackT = targets.find(t =>
-                t.page === p &&
-                (!chipDocId || !t.docId || String(t.docId).toLowerCase() === String(chipDocId).toLowerCase()) &&
-                (!chipQuote || t.quote === chipQuote)
-              )
-              || targets.find(t => t.page === p && (!chipDocId || !t.docId || String(t.docId).toLowerCase() === String(chipDocId).toLowerCase()))
-              || (!chipDocId ? targets.find(t => t.page === p) : null);
+            const matches = chipQuote ? targets.filter(t => t.page === p && t.quote === chipQuote &&
+              (!chipDocId || t.docId === chipDocId)) : [];
+            const fallbackT = matches.length === 1 ? matches[0] : null;
             const target = {
+              ...anchorMetadata(fallbackT || {}),
               page: p,
               docId: chipDocId || fallbackT?.docId || null,
               docName: fallbackT?.docName || null,
@@ -10088,12 +11190,7 @@
                 setStageRibbon(roleToTheatreStageIdx("supervisor"), `Supervisor Hub • Đang điều phối${roundLabel}...`);
               } else if (state.pdfDoc) {
                 setStageRibbon(stageIdx, `${resolveTheatreRoleMeta(safeRole).label} đang định vị tài liệu${roundLabel}...`);
-                const p1Slot = state.pageSlots.get(1);
-                const w1 = p1Slot?.viewport?.width || 480;
-                moveTheatreCursor(THEATRE_CURSORS[safeRole] ? safeRole : "scout", 1, w1 * 0.25, 96, {
-                  actionText: `Định vị cấu trúc tài liệu${roundLabel}`,
-                  durationMs: 420,
-                });
+                hideAllTheatreCursors();
               }
               return;
             }
@@ -10152,22 +11249,8 @@
 
       setStageRibbon(roleToTheatreStageIdx("scout"), `Agent 0 • Scout & các Agent đang hoạt động song song trên nhiều trang...`);
       if (state.pdfDoc) {
-        const p1Slot = state.pageSlots.get(1);
-        const w1 = p1Slot?.viewport?.width || 480;
-        moveTheatreCursor("scout", 1, w1 * 0.22, 92, {
-          actionText: "Định vị cấu trúc tài liệu (Trang 1)",
-          durationMs: 420,
-          arcSide: 1,
-          onArrive: () => {
-            if (gen !== state.choreoGen) return;
-            moveTheatreCursor("scout", 1, w1 * 0.56, 114, {
-              actionText: primaryT ? `Định tuyến chứng cứ → Trang ${primaryT.page}` : "Đã quét Trang 1",
-              durationMs: 520,
-              roleMode: "copilot",
-              straight: true,
-            });
-          },
-        });
+        hideAllTheatreCursors();
+        updateAgentPresence("scout", 1, "Định vị cấu trúc tài liệu", true);
       }
 
       schedule(320, async () => {
@@ -10238,19 +11321,6 @@
             navToken: legacyPhaseNav,
             allowDocSwitch: false,
           });
-        } else {
-          const rec = state.renderedClusters.get("primary");
-          const p = rec?.pageNo || primaryT.page;
-          const slot = await ensureTheatrePageRendered(p, state.pdfJobId);
-          const vpW = slot?.viewport?.width || 480;
-          const x = rec?.clusterBounds ? Math.min(vpW - 44, rec.clusterBounds.left + rec.clusterBounds.width + 14) : vpW * 0.72;
-          const y = rec?.clusterBounds ? rec.clusterBounds.top + 14 : 180;
-          moveTheatreCursor("summarizer", p, Math.max(24, x), y, {
-            actionText: "Tổng hợp luận điểm ứng viên",
-            durationMs: 560,
-            roleMode: "copilot",
-            arcSide: 1,
-          });
         }
       });
 
@@ -10305,37 +11375,14 @@
       const norm = normalizeEvidenceRef(raw) || {};
       const value = Number(raw?.page ?? raw?.page_no);
       const page = Number.isSafeInteger(value) && value > 0 ? value : null;
-      const regions = Array.isArray(norm.regions) && norm.regions.length
-        ? norm.regions
-        : (norm.pdfjs_region
-            ? [{ page, ...norm.pdfjs_region }]
-            : (norm.bbox ? [{ page, bbox: norm.bbox }] : []));
+      const regions = evidenceRegions(norm, page);
       const unitType = norm.unit_type || raw?.unit_type || "text";
       const explicitCited = typeof norm.is_cited === "boolean"
         ? norm.is_cited
         : (typeof raw?.is_cited === "boolean" ? raw.is_cited : (typeof raw?.isCited === "boolean" ? raw.isCited : false));
-      const isGraphicFigureType = unitType === "figure" || unitType === "chart" || unitType === "diagram";
-      const figureCandidateBox = norm.visual_bbox || norm.normalized_bbox || norm.bbox || null;
-      const hasGraphicFigureBox = (() => {
-        if (!isGraphicFigureType) return false;
-        if (norm.pdfjs_region) return true;
-        if (!Array.isArray(figureCandidateBox) || figureCandidateBox.length < 4) return false;
-        const [x0, y0, x1, y1] = figureCandidateBox.map(Number);
-        if (![x0, y0, x1, y1].every(Number.isFinite) || x1 <= x0 || y1 <= y0) return false;
-        const isNorm = x1 <= 1.05 && y1 <= 1.05;
-        const h = y1 - y0;
-        const w = x1 - x0;
-        // Genuine figure/chart frame (NOT a 1-line caption < 56pt and NOT an oversized full-page chunk)
-        return isNorm
-          ? (h >= 0.08 && h <= 0.78 && w >= 0.12)
-          : (h >= 58 && h <= 620 && w >= 72);
-      })();
-      const explicitFigureBox = raw?.figureBox || raw?.figure_box || (
-        (hasGraphicFigureBox || (isGraphicFigureType && norm.figure_id && figureCandidateBox))
-          ? { ...norm, page }
-          : null
-      );
+      const explicitFigureBox = norm.figure_box || null;
       return {
+        ...anchorMetadata(norm),
         page,
         quote: norm.quote || String(raw?.quote || raw?.text || "").trim(),
         regions,
@@ -10365,7 +11412,7 @@
         origin_task_id: norm.origin_task_id || null,
         originRole: norm.origin_role || null,
         origin_role: norm.origin_role || null,
-        isFigure: unitType === "figure" || unitType === "chart" || unitType === "diagram" || Boolean(norm.figure_id),
+        isFigure: ["figure", "chart", "diagram"].includes(unitType),
         isEquation: unitType === "equation",
         isCited: explicitCited,
         is_cited: explicitCited,
@@ -10393,16 +11440,9 @@
           if (cKey === lastCiteKey) return;
           lastCiteKey = cKey;
 
-          // Match fallback target STRICTLY by (docId, page) first — never steal a quote from another PDF on the same page!
-          const docMatches = (t) => {
-            if (!cleanDocId) return true;
-            if (!t || !t.docId) return false;
-            return String(t.docId).toLowerCase() === cleanDocId.toLowerCase();
-          };
-          const fallbackT =
-            targets.find(t => t && t.page === page && docMatches(t) && (!quote || t.quote === quote)) ||
-            targets.find(t => t && t.page === page && docMatches(t)) ||
-            (!cleanDocId ? targets.find(t => t && t.page === page) : null);
+          const matches = quote ? targets.filter(t => t?.page === page && t.quote === quote &&
+            (!cleanDocId || t.docId === cleanDocId)) : [];
+          const fallbackT = matches.length === 1 ? matches[0] : null;
 
           // Truthful citation state: Writer paints "cited" (blue), ONLY promoting to "verified"/"rejected"
           // when Fact-Checker's real verification_state already says so (NEVER fake auto-verify after 420ms!).
@@ -10411,6 +11451,7 @@
             : "cited";
 
           const exactTarget = {
+            ...anchorMetadata(fallbackT || {}),
             page,
             docId: cleanDocId || fallbackT?.docId || null,
             docName: fallbackT?.docName || null,
@@ -11491,6 +12532,7 @@
       stopLivePatrol();
       clearTimers();
       cancelAllCursorAnims();
+      clearVipFx();
       if (state.cancelPdfScroll) {
         try { state.cancelPdfScroll(); } catch (_) {}
         state.cancelPdfScroll = null;
@@ -11506,7 +12548,11 @@
     let projectionId = 0;
     let projectedKey = "";
     let projectedRun = null;
+    let activeMountKey = null;
+    let activeMountPromise = null;
+    let isPdfMounting = false;
     let lastProjectedStep = { runId: null, stepIndex: -1 };
+    let recentVerifiedPointers = new Map();
 
     function resolveStepTargetDocId(frame) {
       const curEv = frame?.currentEvent || frame?.latestAcceptedEvent || null;
@@ -11571,18 +12617,42 @@
           !targetDocMatchesMounted(desiredDocObj.id, state.mountedDocId, state.mountedDocName, desiredDocObj.name || desiredDocObj.title)
         );
         if (needInitialMount || needDocSwitch) {
-          cancelPendingEffects();
-          if (needInitialMount) {
-            if (stack) stack.style.visibility = "hidden";
-            if (notice) notice.textContent = "Đang tải tài liệu…";
+          const mountKey = JSON.stringify([versionKey, desiredDocObj ? desiredDocObj.id : null]);
+          if (activeMountPromise && activeMountKey === mountKey) {
+            // Reuse the in-flight mount for the same run/doc instead of livelock-canceling it on playback ticks!
+            const ok = await activeMountPromise;
+            if (seq !== projectionId || !ok) return;
+          } else {
+            cancelPendingEffects();
+            if (needInitialMount) {
+              if (stack) stack.style.visibility = "hidden";
+              if (notice) notice.textContent = "Đang tải tài liệu…";
+            }
+            activeMountKey = mountKey;
+            isPdfMounting = true;
+            const myMountPromise = (async () => {
+              try {
+                const info = await loadPdfForRun(run, state.sessionMeta, desiredDocObj ? desiredDocObj.id : null);
+                if (activeMountKey !== mountKey) return false;
+                if (!info?.pdfDoc) throw new Error("missing PDF");
+                const mountedOk = await mountTheatrePdf(info.pdfDoc, info.docName, { docId: info.docId });
+                if (activeMountKey !== mountKey || !mountedOk) return false;
+                projectedRun = versionKey;
+                populatePdfDocSelect(run, state.sessionMeta, frame.evidence);
+                if (stack) stack.style.visibility = "";
+                if (notice) notice.textContent = "";
+                return true;
+              } finally {
+                if (activeMountKey === mountKey) {
+                  activeMountPromise = null;
+                  isPdfMounting = false;
+                }
+              }
+            })();
+            activeMountPromise = myMountPromise;
+            const ok = await myMountPromise;
+            if (seq !== projectionId || !ok) return;
           }
-          const info = await loadPdfForRun(run, state.sessionMeta, desiredDocObj ? desiredDocObj.id : null);
-          if (seq !== projectionId) return;
-          if (!info?.pdfDoc) throw new Error("missing PDF");
-          await mountTheatrePdf(info.pdfDoc, info.docName, { docId: info.docId });
-          if (seq !== projectionId) return;
-          projectedRun = versionKey;
-          populatePdfDocSelect(run, state.sessionMeta, frame.evidence);
         }
         if (stack) stack.style.visibility = "";
         if (notice) notice.textContent = "";
@@ -11607,27 +12677,44 @@
       );
       const isForwardAnimated = !staticProjection() && (
         isForwardStep ||
-        (frame.runId !== lastProjectedStep.runId && frame.stepIndex === 0)
+        frame.stepIndex === 0
       );
       lastProjectedStep = { runId: frame.runId || null, stepIndex: Number(frame.stepIndex ?? 0) };
 
       cancelPendingEffects();
 
-      // Clear extract overlays before painting projection up to frame.stepIndex (A07 anti-leak)!
-      // During forward step-by-step playback, keep prior specialist cursors visible in `is-copilot` mode
-      // so cursors glide smoothly from their previous page/coords like Figma multiplayer instead of vanishing!
+      // Preserve only verified copilot identities across consecutive forward steps (including 1-step Supervisor bridges).
+      const previousPointers = new Map();
+      if (isForwardStep) {
+        for (const rec of state.renderedClusters.values()) {
+          if (rec.isPrimary && rec.evidenceKey) {
+            previousPointers.set(rec.evidenceKey, rec.agentKey);
+            recentVerifiedPointers.set(rec.evidenceKey, {
+              runId: frame.runId || null,
+              role: rec.agentKey,
+              stepIndex: Number(frame.stepIndex ?? 0),
+            });
+          }
+        }
+        const curIdx = Number(frame.stepIndex ?? 0);
+        for (const [evKey, info] of Array.from(recentVerifiedPointers.entries())) {
+          if (info.runId !== (frame.runId || null) || curIdx - info.stepIndex > 3 || curIdx < info.stepIndex) {
+            recentVerifiedPointers.delete(evKey);
+          } else if (!previousPointers.has(evKey)) {
+            previousPointers.set(evKey, info.role);
+          }
+        }
+      } else {
+        recentVerifiedPointers.clear();
+      }
+      clearPageScanOverlays();
+      hideAllTheatreCursors();
       state.pageSlots.forEach((slot) => {
         if (slot && slot.extractLayer) slot.extractLayer.innerHTML = "";
       });
       state.renderedClusters.clear();
       state.activeExtractions.clear();
       state.highlightedPages.clear();
-      if (!isForwardStep) {
-        hideAllTheatreCursors();
-      } else {
-        demoteActiveCursorsToCopilot(null);
-      }
-
       // V2 renders its report from the projected session. Keep the legacy typewriter empty.
       if (els.typewriterBody) els.typewriterBody.innerHTML = "";
 
@@ -11649,6 +12736,7 @@
       const sameDocEvidence = evList.filter((item) => {
         if (!item || !item.page) return false;
         const itemDocRef = item.catalog_id || item.document_id || null;
+        if (!itemDocRef && !item.doc_name && state.sessionMeta.documents?.length > 1) return false;
         if (itemDocRef) {
           const doc = state.sessionMeta.documents?.find(d => d.id === itemDocRef);
           if (item.document_sha256 && doc?.document_sha256 && doc.document_sha256 !== item.document_sha256) return false;
@@ -11656,93 +12744,53 @@
         return targetDocMatchesMounted(itemDocRef, state.mountedDocId, state.mountedDocName, item.doc_name);
       });
 
-      const curSeq = Number(curEv?.sequence ?? -1);
       const curEvRefs = Array.isArray(curEv?.evidence_refs) ? curEv.evidence_refs : [];
-      const refSigOf = (obj) => {
-        if (!obj || typeof obj !== "object") return "";
-        const pg = Number(obj.page ?? obj.page_no ?? 0) || 0;
-        const q = String(obj.quote || obj.text || "").trim().toLowerCase().replace(/\s+/g, " ").slice(0, 56);
-        const bb = Array.isArray(obj.bbox) && obj.bbox.length >= 4
-          ? obj.bbox.slice(0, 4).map(v => Math.round(Number(v) || 0)).join(",")
-          : "";
-        return pg && (q || bb) ? `${pg}|${q}|${bb}` : "";
-      };
-      const curEvRefIds = new Set();
-      const curEvRankById = new Map();
-      const curEvRankBySig = new Map();
-      curEvRefs.forEach((r, idx) => {
-        if (!r || typeof r !== "object") return;
-        for (const id of [r.evidence_id, r.id, r.source_unit_id]) {
-          if (id) {
-            const k = String(id);
-            curEvRefIds.add(k);
-            if (!curEvRankById.has(k)) curEvRankById.set(k, idx);
-          }
-        }
-        const sig = refSigOf(r);
-        if (sig && !curEvRankBySig.has(sig)) curEvRankBySig.set(sig, idx);
-      });
-      // Include evidence IDs touched by Fact-Checker NLI verdicts on THIS step!
-      if (Array.isArray(curEv?.claim_verifications)) {
-        for (const cv of curEv.claim_verifications) {
-          for (const er of (Array.isArray(cv?.evidence_results) ? cv.evidence_results : [])) {
-            if (er?.evidence_id) curEvRefIds.add(String(er.evidence_id));
-            if (er?.source_unit_id) curEvRefIds.add(String(er.source_unit_id));
-          }
-        }
-      }
-      for (const id of [
-        ...(Array.isArray(curEv?.verified_evidence_ids) ? curEv.verified_evidence_ids : []),
-        ...(Array.isArray(curEv?.rejected_evidence_ids) ? curEv.rejected_evidence_ids : []),
-        ...(Array.isArray(curEv?.verified_unit_ids) ? curEv.verified_unit_ids : []),
-        ...(Array.isArray(curEv?.rejected_unit_ids) ? curEv.rejected_unit_ids : []),
-      ]) {
-        if (id) curEvRefIds.add(String(id));
-      }
-
-      // Determine which matched evidence items are actively touched on THIS step, preserving backend relevance rank!
-      // NEVER place a fake Supervisor cursor, and NEVER misclassify Fact-Checker/Summarizer as Reader figure_reading!
       const isFigureReadingStep = curRoleRaw === "reader" && (
         curActionLow === "figure_reading" ||
         (curEvRefs.length > 0 && curEvRefs.every(r => r && r.unit_type === "figure"))
       );
+      const ranks = rankEventEvidence(curEv, evList);
       const activeRankByIdx = new Map();
       sameDocEvidence.forEach((item, i) => {
-        let rank = Infinity;
-        if (item.evidence_id && curEvRankById.has(String(item.evidence_id))) {
-          rank = Math.min(rank, curEvRankById.get(String(item.evidence_id)));
-        }
-        if (item.source_unit_id && curEvRankById.has(String(item.source_unit_id))) {
-          rank = Math.min(rank, curEvRankById.get(String(item.source_unit_id)));
-        }
-        const sig = refSigOf(item);
-        if (sig && curEvRankBySig.has(sig)) {
-          rank = Math.min(rank, curEvRankBySig.get(sig));
-        }
-        if (rank === Infinity) {
-          const directMatch = Boolean(
-            (curSeq > 0 && item.first_sequence === curSeq) ||
-            (item.evidence_id && curEvRefIds.has(String(item.evidence_id))) ||
-            (item.source_unit_id && curEvRefIds.has(String(item.source_unit_id)))
-          );
-          if (directMatch) rank = 100 + i;
-        }
-        if (rank < Infinity) activeRankByIdx.set(i, rank);
+        if (ranks.has(item)) activeRankByIdx.set(i, ranks.get(item));
       });
 
-      // For specialist synthesis/verification/writing/Round-2 reader steps whose trace doesn't re-list refs,
-      // point the specialist cursor cleanly onto the real matched evidence spans already on this PDF.
-      if (activeRankByIdx.size === 0 && isSpecialistActor && sameDocEvidence.length > 0 && !isFigureReadingStep) {
-        if (curRoleRaw === "writer") {
-          const citedIdxs = sameDocEvidence.map((it, i) => (it.is_cited ? i : -1)).filter(i => i >= 0);
-          const verifiedIdxs = sameDocEvidence.map((it, i) => (it.verification_state === "verified" ? i : -1)).filter(i => i >= 0);
-          const pick = citedIdxs.length > 0 ? citedIdxs : (verifiedIdxs.length > 0 ? verifiedIdxs : [0]);
-          pick.slice(0, 2).forEach((idx, r) => activeRankByIdx.set(idx, r));
-        } else if (curRoleRaw === "fact_checker" || curRoleRaw === "summarizer" || (curRoleRaw === "reader" && Number(curEv?.round_index || 0) >= 0)) {
-          const textIdxs = sameDocEvidence.map((it, i) => (it.unit_type !== "figure" ? i : -1)).filter(i => i >= 0);
-          const pick = textIdxs.length > 0 ? textIdxs : [0];
-          pick.slice(0, 2).forEach((idx, r) => activeRankByIdx.set(idx, r));
-        }
+      // On historical/trace-only runs during active forward playback, downstream synthesis/verification/citation
+      // steps (`summarizer`, `fact_checker`, `writer`) often omit duplicate `evidence_refs` and `location_ref`
+      // even though they are actively operating on the ALREADY-EXTRACTED verified evidence (`sameDocEvidence`).
+      // Only activate when `curEvRefs` is empty AND no explicit page-only scope was given (preserves strict
+      // abstention on page-only & unmatched-occurrence steps, and never leaks future evidence).
+      const hasExplicitPageScope = Boolean(
+        curEv?.location_ref?.page ||
+        curEv?.location_ref?.page_no ||
+        (Array.isArray(curEv?.pages) && curEv.pages.length > 0)
+      );
+      const canReviewAccumulatedEvidence = Boolean(
+        isForwardAnimated &&
+        activeRankByIdx.size === 0 &&
+        curEvRefs.length === 0 &&
+        !hasExplicitPageScope &&
+        sameDocEvidence.length > 0 &&
+        (curRoleRaw === "summarizer" || curRoleRaw === "fact_checker" || curRoleRaw === "writer")
+      );
+      if (canReviewAccumulatedEvidence) {
+        const scored = sameDocEvidence.map((item, idx) => {
+          let tier = 2;
+          if (curRoleRaw === "writer") {
+            tier = item.is_cited === true ? 0 : (item.verification_state === "verified" ? 1 : (item.unit_type !== "figure" ? 2 : 3));
+          } else if (curRoleRaw === "fact_checker") {
+            tier = (item.verification_state === "rejected" || item.verification_state === "verified") ? 0 : (item.unit_type !== "figure" ? 1 : 2);
+          } else {
+            tier = item.unit_type !== "figure" ? 0 : 1;
+          }
+          return { idx, tier };
+        });
+        scored.sort((a, b) => (a.tier - b.tier) || (a.idx - b.idx));
+        const rot = scored.length > 1 ? (Number(frame.stepIndex || 0) % scored.length) : 0;
+        const rotated = scored.slice(rot).concat(scored.slice(0, rot));
+        rotated.forEach((entry, rankIdx) => {
+          activeRankByIdx.set(entry.idx, rankIdx);
+        });
       }
 
       // Order processing:
@@ -11777,9 +12825,9 @@
 
       const orderedIndices = [...inactiveOrder, ...activeOrder];
       const pointerClaimedByActor = new Set();
+      const locatedActiveClusters = [];
       let scrolledThisFrame = false;
       let locatedActiveMatch = false;
-      const unlocatedFigurePages = [];
 
       for (const i of orderedIndices) {
         const item = sameDocEvidence[i];
@@ -11820,7 +12868,7 @@
           keepPrevious: true,
           autoScroll: shouldScrollHere,
           instant: !animateThis,
-          clusterKey: `proj_${frame.stepIndex}_${item.evidence_id || item.source_unit_id || i}`,
+          clusterKey: "proj_" + frame.stepIndex + "_" + (item.key || i),
           navToken,
           allowDocSwitch: false,
         });
@@ -11833,6 +12881,7 @@
           if (isCurrentStepItem) {
             locatedActiveMatch = true;
             markActivePdfPage(item.page);
+            locatedActiveClusters.push({ rec, actor, actionLabel, page: item.page });
           }
           if (item.verification_state === "verified" || item.verification_state === "rejected") {
             attachMarginNoteToCluster(
@@ -11841,80 +12890,118 @@
               item.rationale || (item.verification_state === "verified" ? "NLI Xác minh" : "NLI Bác bỏ")
             );
           }
-        } else if (isCurrentStepItem && item.unit_type === "figure" && Number.isSafeInteger(Number(item.page))) {
-          unlocatedFigurePages.push(Number(item.page));
         }
       }
 
-      // Handle Figure reading steps with real page numbers (e.g. Page 4 & Page 55) that lack PDF bbox:
-      // smoothly scroll & glide Reader's cursor across the real figure caption/page WITHOUT drawing any fake box!
-      if (!locatedActiveMatch && isSpecialistActor && isFigureReadingStep) {
-        const figPages = Array.from(new Set([
-          ...unlocatedFigurePages,
-          ...curEvRefs.filter(r => r && Number.isSafeInteger(Number(r.page))).map(r => Number(r.page)),
-          ...(Array.isArray(curEv?.pages) ? curEv.pages.map(Number) : []),
-        ].filter(p => Number.isSafeInteger(p) && p >= 1 && p <= state.pdfDoc.numPages)));
+      // When playing forward and a step has multiple verified matches on the same page,
+      // gently glide the specialist pointer across up to 3 verified passages (never guessing unverified points).
+      if (isForwardAnimated && locatedActiveClusters.length >= 2) {
+        const primaryCluster = locatedActiveClusters[0];
+        const tourStops = locatedActiveClusters
+          .filter(c => c.page === primaryCluster.page && c.actor === primaryCluster.actor)
+          .slice(1, 3);
+        if (tourStops.length > 0) {
+          const tourGen = state.choreoGen;
+          const speedDiv = getEffectiveSpeed();
+          let delayMs = Math.round(720 / speedDiv);
+          tourStops.forEach((stop, sIdx) => {
+            const pt = pickInstantRibbonAnchor(stop.rec.ribbons, stop.actor, stop.rec.figureRect);
+            if (!pt) return;
+            const tid = setTimeout(() => {
+              if (tourGen !== state.choreoGen || !state.isVisible) return;
+              const tourColor = (callbacks.isV2?.() && globalScope.ResearchDeskMotionArt)
+                ? globalScope.ResearchDeskMotionArt.roleTheme(stop.actor).color
+                : (THEATRE_CURSORS[stop.actor]?.color || "#2563eb");
+              moveTheatreCursor(stop.actor, stop.page, pt.x, pt.y, {
+                actionText: stop.actionLabel,
+                durationMs: 300,
+                arcSide: sIdx % 2 === 0 ? 1 : -1,
+                roleMode: "sweeping",
+                onArrive: () => {
+                  if (tourGen !== state.choreoGen) return;
+                  spawnTargetLockBurst(stop.page, pt.x, pt.y, tourColor);
+                },
+              });
+            }, delayMs);
+            state.timers.push(tid);
+            delayMs += Math.round(420 / speedDiv);
+          });
+        }
+      }
 
-        if (figPages.length > 0) {
-          const pFirst = figPages[0];
+      if (!locatedActiveMatch && isSpecialistActor) {
+        const loc = curEv?.location_ref || curEv;
+        const sameRef = curEvRefs.find(r => r?.page && targetDocMatchesMounted(
+          r.catalog_id || r.document_id, state.mountedDocId, state.mountedDocName, r.doc_name
+        ));
+        const doc = sameRef?.catalog_id || sameRef?.document_id || loc?.document_id;
+        const fallbackEvPage = (isForwardAnimated && !curEvRefs.length && sameDocEvidence.length > 0)
+          ? sameDocEvidence[sameDocEvidence.length - 1].page
+          : NaN;
+        const page = Number(sameRef?.page ?? loc?.page ?? loc?.page_no ?? curEv?.pages?.[0] ??
+          (curRoleRaw === "scout" ? 1 : fallbackEvPage));
+        if ((sameRef || !curEvRefs.length) && targetDocMatchesMounted(doc, state.mountedDocId, state.mountedDocName, loc?.doc_name) &&
+            Number.isSafeInteger(page) && page > 0 && page <= state.pdfDoc.numPages) {
+          const roleScanLabels = {
+            scout: `Khảo sát nguồn · Trang ${page}`,
+            retrieval: `Đang rà soát phạm vi Trang ${page}`,
+            reader: `Đọc tổng quan Trang ${page}`,
+            summarizer: `Tổng hợp ngữ cảnh Trang ${page}`,
+            fact_checker: `Kiểm tra ngữ cảnh Trang ${page}`,
+            writer: `Đối chiếu phạm vi Trang ${page}`,
+          };
           await openLocationWithoutHighlight({
-            docId: state.mountedDocId,
-            page: pFirst,
-            roleKey: curRoleRaw,
-            actionText: `Đọc hiểu Figure · Trang ${pFirst}`,
-            isFigure: true,
-            queryText: frame.question || curEv?.detail || "",
-            autoScroll: true,
-            navToken,
+            docId: doc || state.mountedDocId, page, roleKey,
+            actionText: roleScanLabels[curRoleRaw] || `Đang rà soát Trang ${page}`, navToken,
           });
           if (!isNavigationTokenValid(navToken)) return;
-          locatedActiveMatch = true;
+        }
+      }
 
-          // During active playback, if a figure_reading step inspects a 2nd real page (e.g. Page 55), smoothly glide there too!
-          if (isForwardAnimated && figPages.length > 1) {
-            const pSecond = figPages[1];
-            const gen = navToken.choreoGen;
-            const tid = setTimeout(() => {
-              if (gen !== state.choreoGen || !isNavigationTokenValid(navToken) || !state.isVisible) return;
-              openLocationWithoutHighlight({
-                docId: state.mountedDocId,
-                page: pSecond,
-                roleKey: curRoleRaw,
-                actionText: `Đọc hiểu Figure · Trang ${pSecond}`,
-                isFigure: true,
-                queryText: frame.question || curEv?.detail || "",
-                autoScroll: true,
-                navToken,
-              });
-            }, Math.round(740 / Math.max(0.6, state.speed)));
-            state.timers.push(tid);
+      // During active forward playback on Supervisor orchestration steps, keep the PDF stage visually alive:
+      // 1) Show the Optical HUD Scanner (never a fake text pointer) with the dispatched specialist/Supervisor role,
+      // 2) Keep verified specialist copilot cursors anchored on their already-verified clusters on the active page.
+      let supervisorBridgePage = null;
+      if (isForwardAnimated && !isSpecialistActor && !frame.isTerminal) {
+        const nextRoleRaw = String(curEv?.next_role || curEv?.next_active_roles?.[0] || "").toLowerCase();
+        const scanRole = THEATRE_CURSORS[nextRoleRaw] ? nextRoleRaw : "supervisor";
+        const lastSameEv = sameDocEvidence.length > 0 ? sameDocEvidence[sameDocEvidence.length - 1] : null;
+        const targetScanPage = Number(
+          curEv?.location_ref?.page ?? curEv?.pages?.[0] ?? lastSameEv?.page ?? 1
+        );
+        if (Number.isSafeInteger(targetScanPage) && targetScanPage >= 1 && targetScanPage <= state.pdfDoc.numPages) {
+          const scanSlot = await ensureTheatrePageRendered(targetScanPage, state.pdfJobId);
+          if (!isNavigationTokenValid(navToken)) return;
+          if (scanSlot) {
+            supervisorBridgePage = targetScanPage;
+            const nextThemeLabel = (callbacks.isV2?.() && globalScope.ResearchDeskMotionArt && THEATRE_CURSORS[nextRoleRaw])
+              ? globalScope.ResearchDeskMotionArt.roleTheme(nextRoleRaw).label
+              : (THEATRE_CURSORS[nextRoleRaw]?.short || "");
+            const supCaption = nextThemeLabel
+              ? `Điều phối → ${nextThemeLabel} · Trang ${targetScanPage}`
+              : (lastSameEv ? `Thẩm định bước tiếp theo · Trang ${targetScanPage}` : `Lập kế hoạch & quét tài liệu · Trang ${targetScanPage}`);
+            markActivePdfPage(targetScanPage);
+            showPageScanOverlay(scanSlot, targetScanPage, scanRole, supCaption);
+            if (!scrolledThisFrame && shouldCameraFollow("supervisor", true)) {
+              scrollPdfToTarget(targetScanPage, 0, 480);
+            }
           }
         }
       }
 
-      // Handle specialist steps with explicit page location_ref / pages / Scout on Page 1 (ZERO fake highlight box — D06!)
-      if (!locatedActiveMatch && isSpecialistActor) {
-        const loc = curEv?.location_ref || curEv;
-        const rawPage = Number(loc?.page ?? loc?.page_no ?? (Array.isArray(curEv?.pages) ? curEv.pages[0] : NaN));
-        const fallbackPage = curRoleRaw === "scout" ? 1 : rawPage;
-        const locMatchesMounted = !loc?.document_id || targetDocMatchesMounted(loc.document_id, state.mountedDocId, state.mountedDocName, loc.doc_name);
-        if (locMatchesMounted && Number.isSafeInteger(fallbackPage) && fallbackPage > 0 && fallbackPage <= state.pdfDoc.numPages) {
-          const locAction = curRoleRaw === "scout"
-            ? `Định vị cấu trúc · Trang ${fallbackPage}`
-            : (curRoleRaw === "retrieval"
-                ? (Number(curEv?.round_index || 0) > 0 ? `Mở rộng truy hồi · Trang ${fallbackPage}` : `Truy hồi đa nhánh · Trang ${fallbackPage}`)
-                : `${THEATRE_CURSORS[curRoleRaw].short} · Trang ${fallbackPage}`);
-          await openLocationWithoutHighlight({
-            docId: loc?.document_id || state.mountedDocId,
-            page: fallbackPage,
-            roleKey: curRoleRaw,
-            actionText: locAction,
-            isFigure: false,
-            queryText: frame.question || curEv?.detail || "",
-            autoScroll: true,
-            navToken,
-          });
-          if (!isNavigationTokenValid(navToken)) return;
+      // An old pointer may survive only if that exact extraction is still painted
+      // on the active page. Recompute its position from the new rectangles.
+      if (isForwardAnimated && (locatedActiveMatch || supervisorBridgePage !== null) && previousPointers.size) {
+        const activeAnchorPage = locatedActiveMatch
+          ? state.cursorAnchors.get(curRoleRaw)?.pageNo
+          : supervisorBridgePage;
+        for (const rec of state.renderedClusters.values()) {
+          const role = previousPointers.get(rec.evidenceKey);
+          if (!role || (locatedActiveMatch && role === curRoleRaw) || rec.pageNo !== activeAnchorPage || rec.isPrimary) continue;
+          const rect = rec.ribbons[0] || rec.figureRect;
+          if (!rect || !rec.els.some(el => el.isConnected)) continue;
+          moveTheatreCursor(role, rec.pageNo, rect.left + rect.width * 0.12, rect.top + rect.height * 0.52,
+            { roleMode: "copilot", durationMs: 0, actionText: rec.tagText });
         }
       }
 
@@ -12039,11 +13126,9 @@
     if (els.pdfZoomInBtn) {
       els.pdfZoomInBtn.addEventListener("click", async () => {
         if (!state.pdfDoc) return;
-        const prevScale = state.pdfScale || 1;
         state.pdfScale = Math.min(1.85, Math.round((state.pdfScale + 0.15) * 100) / 100);
         cancelAllCursorAnims();
-        await mountTheatrePdf(state.pdfDoc, els.pdfDocName?.textContent, { forceRebuild: true });
-        rescaleCursorAnchors(state.pdfScale / prevScale);
+        if (!await mountTheatrePdf(state.pdfDoc, els.pdfDocName?.textContent, { forceRebuild: true })) return;
         await repaintActiveExtractionsAtCurrentScale();
         resyncAllTheatreCursors();
       });
@@ -12051,12 +13136,10 @@
     if (els.pdfZoomOutBtn) {
       els.pdfZoomOutBtn.addEventListener("click", async () => {
         if (!state.pdfDoc) return;
-        const prevScale = state.pdfScale || 1;
         const minScale = state.pdfLayout === "overview" ? 0.36 : 0.6;
         state.pdfScale = Math.max(minScale, Math.round((state.pdfScale - 0.15) * 100) / 100);
         cancelAllCursorAnims();
-        await mountTheatrePdf(state.pdfDoc, els.pdfDocName?.textContent, { forceRebuild: true });
-        rescaleCursorAnchors(state.pdfScale / prevScale);
+        if (!await mountTheatrePdf(state.pdfDoc, els.pdfDocName?.textContent, { forceRebuild: true })) return;
         await repaintActiveExtractionsAtCurrentScale();
         resyncAllTheatreCursors();
       });
@@ -12106,6 +13189,7 @@
         state.followAgent = "auto";
         syncAgentBarFollowState();
       },
+      isBusyMounting: () => Boolean(isPdfMounting || activeMountPromise || state.pendingPdfMount),
       getDebugState: () => ({
         isVisible: state.isVisible,
         isLiveStreaming: state.isLiveStreaming,
@@ -13228,6 +14312,7 @@
     extractRealEvidencePool,
     compileRunToStoryboard,
     normalizeEvidenceRef,
+    rankEventEvidence,
     normalizeHandoff,
     resolveTargetOwner,
     normalizeMotionEvents,

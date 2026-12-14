@@ -160,6 +160,165 @@
     }
   }
 
+  const SPECIALIST_ROLE_KEYS = ["scout", "retrieval", "reader", "summarizer", "fact_checker", "writer"];
+
+  function collectDispatchedSpecialistRoles(curEv, art) {
+    if (!curEv || typeof curEv !== "object") return [];
+    const out = [];
+    const add = (raw) => {
+      if (!raw || raw === "__end__" || raw === "end") return;
+      const norm = art.normalizeRole(raw);
+      if (norm && SPECIALIST_ROLE_KEYS.includes(norm) && !out.includes(norm)) {
+        out.push(norm);
+      }
+    };
+    if (Array.isArray(curEv.dispatched_tasks)) {
+      for (const dt of curEv.dispatched_tasks) add(dt?.role);
+    }
+    if (Array.isArray(curEv.next_active_roles)) {
+      for (const nr of curEv.next_active_roles) add(nr);
+    }
+    add(curEv.next_role);
+    return out;
+  }
+
+  function formatRoleList(roleKeys, art, { maxNames = 2 } = {}) {
+    const unique = [];
+    for (const rk of (Array.isArray(roleKeys) ? roleKeys : [])) {
+      const norm = art.normalizeRole(rk);
+      if (norm && !unique.includes(norm)) unique.push(norm);
+    }
+    if (unique.length === 0) return "";
+    const labels = unique.map(rk => {
+      const t = art.roleTheme(rk);
+      return t.shortLabel || t.label || rk;
+    });
+    if (labels.length <= maxNames) return labels.join(" + ");
+    return `${labels.slice(0, maxNames).join(" + ")} +${labels.length - maxNames}`;
+  }
+
+  function computeRailFooterSummary(frame, pbState = null) {
+    const art = getArt();
+    const conc = frame?.concurrency || {};
+    const activeCount = Number(conc.activeAgentCount || 0);
+    const taskCount = Number(frame?.runningTasks?.length || conc.activeTaskCount || 0);
+    const isReplayingStep = Boolean(!frame?.isLive && frame?.allEventCount > 0 && frame?.playhead >= 0 && frame?.playhead < frame?.liveHead);
+    const isPlaying = Boolean(pbState?.isPlaying || (frame?.isLive && frame?.isFollowingLive));
+    const isPausedReplay = Boolean(isReplayingStep && !isPlaying);
+    const curEvRole = frame?.currentEvent?.role ? art.normalizeRole(frame.currentEvent.role) : null;
+
+    const runningRoles = [];
+    for (const t of (Array.isArray(frame?.runningTasks) ? frame.runningTasks : [])) {
+      const rk = t?.role ? art.normalizeRole(t.role) : null;
+      if (rk && !runningRoles.includes(rk)) runningRoles.push(rk);
+    }
+    if (runningRoles.length === 0 && Array.isArray(conc.roles)) {
+      for (const r of conc.roles) {
+        const rk = r ? art.normalizeRole(r) : null;
+        if (rk && !runningRoles.includes(rk)) runningRoles.push(rk);
+      }
+    }
+    if (runningRoles.length === 0 && Array.isArray(frame?.activeRoles)) {
+      for (const r of frame.activeRoles) {
+        const rk = r ? art.normalizeRole(r) : null;
+        if (rk && !runningRoles.includes(rk)) runningRoles.push(rk);
+      }
+    }
+
+    const batchRoles = [];
+    for (const q of (Array.isArray(frame?.queuedTasks) ? frame.queuedTasks : [])) {
+      const rk = q?.role ? art.normalizeRole(q.role) : null;
+      if (rk && !batchRoles.includes(rk)) batchRoles.push(rk);
+    }
+    for (const dr of collectDispatchedSpecialistRoles(frame?.currentEvent, art)) {
+      if (!batchRoles.includes(dr)) batchRoles.push(dr);
+    }
+
+    const activeRoleKey = runningRoles[0] || curEvRole || null;
+    const activeRoleLabel = activeRoleKey ? art.roleTheme(activeRoleKey).label : "";
+    const isParallelAgents = Boolean(runningRoles.length >= 2 || activeCount >= 2 || conc.mode === "parallel_agents");
+    const isBatchMode = Boolean(!isParallelAgents && (conc.mode === "queued_batch" || conc.mode === "batch_dispatch"));
+
+    let text = "";
+    let title = "";
+    let stateClass = "is-idle";
+    let iconKind = "history";
+
+    if (isParallelAgents) {
+      const namesShort = formatRoleList(runningRoles, art, { maxNames: 2 });
+      const namesFull = runningRoles.map(rk => art.roleTheme(rk).label).join(", ");
+      const countNum = Math.max(activeCount, runningRoles.length, 2);
+      title = `${countNum} Agent chạy song song${namesFull ? `: ${namesFull}` : ""}${taskCount > 0 ? ` (${taskCount} tác vụ)` : ""}`;
+      if (isPausedReplay) {
+        text = namesShort ? `Tạm dừng · ${namesShort}` : `Tạm dừng · ${countNum} Agent song song`;
+        stateClass = "is-paused-step";
+        iconKind = "pause";
+      } else {
+        text = namesShort ? `Song song · ${namesShort}` : (conc.label || `${countNum} Agent chạy song song`);
+        stateClass = "is-parallel is-duo";
+        iconKind = "parallel";
+      }
+    } else if (isBatchMode) {
+      const batchShort = formatRoleList(batchRoles, art, { maxNames: 2 });
+      const batchFull = batchRoles.map(rk => art.roleTheme(rk).label).join(", ");
+      title = batchFull ? `Cùng đợt xử lý song song: ${batchFull}` : (conc.label || "Cùng đợt xử lý");
+      if (isPausedReplay) {
+        text = batchShort ? `Tạm dừng · ${batchShort}` : "Tạm dừng · Cùng đợt xử lý";
+        stateClass = "is-paused-step";
+        iconKind = "pause";
+      } else {
+        text = batchShort ? `Đợt song song · ${batchShort}` : (conc.label || "Cùng đợt xử lý");
+        stateClass = "is-parallel is-duo";
+        iconKind = "parallel";
+      }
+    } else if (activeCount === 1 && taskCount >= 2) {
+      title = `${activeRoleLabel || "1 Agent"} đang chạy ${taskCount} tác vụ song song`;
+      if (isPausedReplay) {
+        text = activeRoleLabel ? `Tạm dừng · ${activeRoleLabel} (×${taskCount})` : `Tạm dừng · 1 Agent · ${taskCount} tác vụ`;
+        stateClass = "is-paused-step";
+        iconKind = "pause";
+      } else {
+        text = activeRoleLabel ? `${activeRoleLabel} · ${taskCount} tác vụ` : (conc.label || `1 Agent · ${taskCount} tác vụ`);
+        stateClass = "is-active";
+        iconKind = "dot";
+      }
+    } else if (isPausedReplay) {
+      const total = Math.max(0, Number(frame?.allEventCount || 0));
+      const stepNo = Math.min(total, Math.max(1, Number(frame?.playhead || 0) + 1));
+      text = activeRoleLabel ? `Tạm dừng · ${activeRoleLabel}` : `Tạm dừng · Bước ${stepNo}/${total}`;
+      title = text;
+      stateClass = "is-paused-step";
+      iconKind = "pause";
+    } else if (activeCount === 1 || frame?.isLive || (isReplayingStep && isPlaying)) {
+      text = activeRoleLabel ? `${activeRoleLabel} đang xử lý` : (conc.label && conc.label !== "1 Agent · 1 tác vụ" ? conc.label : "1 Agent đang xử lý");
+      title = text;
+      stateClass = "is-active";
+      iconKind = "dot";
+    } else if (frame?.status === "completed") {
+      text = "Đã hoàn tất";
+      title = text;
+      stateClass = "is-done";
+      iconKind = "checkCircle";
+    } else if (frame?.status === "cancelled") {
+      text = "Đã hủy lượt chạy";
+      title = text;
+      stateClass = "is-err";
+      iconKind = "rejected";
+    } else if (frame?.status === "failed") {
+      text = "Lượt chạy gặp lỗi";
+      title = text;
+      stateClass = "is-err";
+      iconKind = "warn";
+    } else {
+      text = "Chờ khởi chạy";
+      title = text;
+      stateClass = "is-idle";
+      iconKind = "history";
+    }
+
+    return { text, title, stateClass, iconKind };
+  }
+
   function renderAgentRail(container, frame, handlers = {}) {
     if (!container) return;
     const art = getArt();
@@ -199,11 +358,11 @@
         card.style.setProperty("--role-border", theme.border);
         card.style.setProperty("--role-ink", theme.ink);
         card.innerHTML = `
-          <span class="rdm-agent-av">${art.renderAvatar(roleKey, `rail_${roleKey}`)}</span>
+          <span class="rdm-card-sheen" aria-hidden="true"></span>
+          <span class="rdm-agent-av">${art.renderAvatar(roleKey, `rail_${roleKey}`, 52)}</span>
           <span class="rdm-agent-meta">
             <span class="rdm-agent-row1">
               <span class="rdm-agent-name"></span>
-
             </span>
             <span class="rdm-agent-row2">
               <span class="rdm-state-pill"></span>
@@ -224,8 +383,13 @@
       const st = String(info.status || "idle");
       const curEv = frame?.currentEvent || null;
       const curEvRole = curEv?.role ? art.normalizeRole(curEv.role) : null;
-      const isActiveReplayStep = Boolean(!frame?.isLive && frame?.allEventCount > 0 && frame?.playhead >= 0 && frame?.playhead < frame?.liveHead);
-      const isStepActor = curEvRole === roleKey && (st === "running" || isActiveReplayStep);
+      const isActiveStepWindow = Boolean(frame?.allEventCount > 0 && frame?.playhead >= 0 && (frame?.playhead < frame?.liveHead || (frame?.isLive && !frame?.isTerminal)));
+      const isParallelBatchRole = Boolean(
+        frame?.concurrency?.mode === "parallel_agents" &&
+        Array.isArray(frame?.concurrency?.roles) &&
+        frame.concurrency.roles.includes(roleKey)
+      );
+      const isStepActor = (curEvRole === roleKey || isParallelBatchRole) && (st === "running" || isActiveStepWindow);
       card.className = `rdm-agent-card state-${st}${isStepActor ? " is-step-active" : ""}${selectedRole === roleKey ? " is-selected" : ""}`;
       card.setAttribute("aria-pressed", selectedRole === roleKey ? "true" : "false");
 
@@ -235,14 +399,25 @@
       const cntEl = card.querySelector(".rdm-agent-count");
       if (nameEl && (isNew || nameEl.textContent !== theme.label)) nameEl.textContent = theme.label;
       let subtitle = (st === "running" || isStepActor) ? actionLabels[roleKey]
-        : (["idle","completed"].includes(st) ? theme.subtitle : info.statusLabel);
-      if (isStepActor && roleKey === "supervisor" && curEv?.next_role && curEv.next_role !== "__end__" && curEv.next_role !== "end") {
-        const nextTheme = art.roleTheme(curEv.next_role);
-        if (nextTheme && nextTheme.role !== "supervisor") {
+        : (st === "skipped" ? "Đã bỏ qua"
+            : (["idle","completed"].includes(st) ? theme.subtitle : info.statusLabel));
+      if (isStepActor && roleKey === "supervisor") {
+        const dispatched = collectDispatchedSpecialistRoles(curEv, art);
+        if (dispatched.length >= 2) {
+          subtitle = `Song song → ${formatRoleList(dispatched, art, { maxNames: 2 })}`;
+        } else if (dispatched.length === 1) {
+          const nextTheme = art.roleTheme(dispatched[0]);
           subtitle = `Điều phối → ${nextTheme.shortLabel || nextTheme.label}`;
         }
       }
-      const n = info.activeTasks?.length || info.queuedTasks?.length || 0;
+      const histParallelCount = (
+        isStepActor &&
+        frame?.concurrency?.mode === "multi_task_single_agent" &&
+        Array.isArray(frame?.concurrency?.roles) &&
+        frame.concurrency.roles.length === 1 &&
+        frame.concurrency.roles[0] === roleKey
+      ) ? Number(frame.concurrency.activeTaskCount || 0) : 0;
+      const n = info.activeTasks?.length || info.queuedTasks?.length || histParallelCount;
       card.title = `${theme.code} · ${theme.label} · ${info.statusLabel} · ${info.evidenceCount || 0} nguồn`;
       card.setAttribute("aria-label", card.title);
       if (pillEl) pillEl.textContent = subtitle;
@@ -250,7 +425,9 @@
       const markKey = `${st}:${isStepActor ? 1 : 0}`;
       if (mark && mark.dataset?.status !== markKey) {
         if (mark.dataset) mark.dataset.status = markKey;
-        mark.innerHTML = (st === "running" || isStepActor) ? waves : st === "completed" ? art.renderIcon("check", 13) : "";
+        mark.innerHTML = (st === "running" || isStepActor)
+          ? waves
+          : (st === "completed" ? art.renderIcon("check", 14) : (st === "skipped" ? '<span class="rdm-skip-dash" aria-hidden="true">–</span>' : ""));
       }
     });
   }
@@ -277,15 +454,28 @@
       return;
     }
 
-    const prevScrollTop = container.scrollTop || 0;
+    const scrollHost = typeof handlers.getScrollHost === "function" ? (handlers.getScrollHost() || container) : container;
+    const prevScrollTop = Number(scrollHost.scrollTop || 0);
+    const prevGap = Math.max(0, Number(scrollHost.scrollHeight || 0) - prevScrollTop - Number(scrollHost.clientHeight || 0));
+    const pinnedBottom = typeof handlers.isPinnedBottom === "function" ? Boolean(handlers.isPinnedBottom()) : (prevGap <= 64);
+
     const existingByKey = new Map();
     if (typeof container.querySelectorAll === "function") {
       container.querySelectorAll(".rdm-activity-row[data-event-id]").forEach((el) => {
         existingByKey.set(el.dataset.eventId, el);
       });
     }
+    const prevRowCount = existingByKey.size;
 
-    const keepIds = new Set();
+    const keepIds = new Set(visibleEvents.map((ev) => String(ev.event_id)));
+    let removedCount = 0;
+    existingByKey.forEach((el, key) => {
+      if (!keepIds.has(key) && el.parentNode) {
+        removedCount += 1;
+        el.remove();
+      }
+    });
+
     const indices = new Map(events.map((ev, i) => [String(ev?.event_id), i]));
     const bySequence = new Map();
     for (const item of frame.evidence || []) {
@@ -293,9 +483,9 @@
         bySequence.set(item.first_sequence, item);
       }
     }
-    visibleEvents.forEach((ev) => {
+    let addedCount = 0;
+    visibleEvents.forEach((ev, idx) => {
       const eid = String(ev.event_id);
-      keepIds.add(eid);
       const stepIdx = indices.get(eid);
       const theme = art.roleTheme(ev.role);
       const isCur = currentEventId && String(currentEventId) === eid;
@@ -311,6 +501,7 @@
 
       let row = existingByKey.get(eid);
       if (!row) {
+        addedCount += 1;
         row = document.createElement("div");
         row.className = "rdm-activity-row";
         row.dataset.eventId = eid;
@@ -323,8 +514,6 @@
           <button type="button" class="rdm-act-source" hidden><span></span><small></small></button>`;
         row.querySelector(".rdm-act-seek")?.addEventListener("click", () => handlers.onSeekStep?.(row.step, row.event));
         row.querySelector(".rdm-act-source")?.addEventListener("click", () => handlers.onJumpToEvidence?.(row.source));
-        if (container.prepend) container.prepend(row);
-        else container.appendChild(row);
       }
       row.step = stepIdx;
       row.event = ev;
@@ -351,12 +540,24 @@
       if (detailEl && detailEl.textContent !== titleText) {
         detailEl.textContent = titleText;
       }
+      // Place directly into strict chronological top-to-bottom slot (oldest first, newest at bottom)
+      if (container.children && typeof container.insertBefore === "function") {
+        const curAtIdx = container.children[idx] || null;
+        if (curAtIdx !== row) {
+          container.insertBefore(row, curAtIdx);
+        }
+      } else if (!row.parentNode) {
+        container.appendChild(row);
+      }
     });
 
-    existingByKey.forEach((el, key) => {
-      if (!keepIds.has(key) && el.parentNode) el.remove();
-    });
-    container.scrollTop = prevScrollTop;
+    if (prevRowCount === 0 || ((addedCount > 0 || removedCount > 0) && pinnedBottom)) {
+      if (typeof scrollHost.scrollHeight === "number" && scrollHost.scrollHeight > 0) {
+        scrollHost.scrollTop = scrollHost.scrollHeight;
+      }
+    } else {
+      scrollHost.scrollTop = prevScrollTop;
+    }
   }
 
   function renderEvidence(container, frame, handlers = {}) {
@@ -599,32 +800,27 @@
     const curEvRole = curEv?.role ? art.normalizeRole(curEv.role) : null;
     const curEvType = String(curEv?.event_type || "").toLowerCase();
     const curActionLow = String(curEv?.action || "").toLowerCase();
-    const isRunFinishedStep = curEvType === "run_completed" || curEv?.next_role === "__end__" || curEv?.next_role === "end";
+    const atRunEnd = Boolean(frame?.allEventCount > 0 && frame?.playhead >= frame?.liveHead);
+    const hasRunningTasks = Array.isArray(frame?.runningTasks) && frame.runningTasks.length > 0;
+    const isTerminalStatus = frame?.isTerminal || frame?.status === "completed" || frame?.status === "failed" || frame?.status === "cancelled";
+    const isRunFinishedStep = Boolean(
+      curEvType === "run_completed" ||
+      curEvType === "run_failed" ||
+      curEvType === "run_cancelled" ||
+      curEv?.next_role === "__end__" ||
+      curEv?.next_role === "end" ||
+      (atRunEnd && !hasRunningTasks && isTerminalStatus)
+    );
     const isReturnEvent = !isRunFinishedStep && (
       curEvType === "task_completed" ||
       curEvType === "node_completed" ||
       curEvType === "claim_verified"
     );
 
-    // Detect explicit Hub -> Specialist dispatch (`supervisor_hub_dispatched.next_role` or `next_active_roles`)!
+    // Detect explicit Hub -> Specialist dispatch (`dispatched_tasks`, `next_active_roles`, `next_role`)!
     const dispatchedRoles = new Set();
     if (!isRunFinishedStep && curEvRole === "supervisor") {
-      const rawNext = curEv?.next_role ? art.normalizeRole(curEv.next_role) : null;
-      if (rawNext && specialistRoles.includes(rawNext)) {
-        dispatchedRoles.add(rawNext);
-      }
-      if (Array.isArray(curEv?.next_active_roles)) {
-        for (const nr of curEv.next_active_roles) {
-          const norm = art.normalizeRole(nr);
-          if (norm && specialistRoles.includes(norm)) dispatchedRoles.add(norm);
-        }
-      }
-      if (Array.isArray(curEv?.dispatched_tasks)) {
-        for (const dt of curEv.dispatched_tasks) {
-          const norm = dt?.role ? art.normalizeRole(dt.role) : null;
-          if (norm && specialistRoles.includes(norm)) dispatchedRoles.add(norm);
-        }
-      }
+      collectDispatchedSpecialistRoles(curEv, art).forEach(r => dispatchedRoles.add(r));
     }
 
     // Check if the current step IS a direct handoff (e.g. `agent_handoff`, `agent_handoff_received`, `peer_handoff`)
@@ -641,6 +837,12 @@
       }
     }
     dispatchedRoles.forEach(r => activeRoleSet.add(r));
+    if (!isRunFinishedStep && frame?.concurrency?.mode === "parallel_agents" && Array.isArray(frame.concurrency.roles)) {
+      frame.concurrency.roles.forEach(r => {
+        const nr = art.normalizeRole(r);
+        if (nr && specialistRoles.includes(nr)) activeRoleSet.add(nr);
+      });
+    }
     if (curEvRole && curEvRole !== "supervisor" && !isRunFinishedStep && !curHandoff) {
       activeRoleSet.add(curEvRole);
     }
@@ -651,8 +853,8 @@
     const nodePos = { supervisor: { xPct: 50, yPct: 50, cx: 500, cy: 310 } };
     specialistRoles.forEach((key, idx) => {
       const angle = (Math.PI * idx) / 3;
-      const xPct = 50 + 36 * Math.sin(angle);
-      const yPct = 50 - 36 * Math.cos(angle);
+      const xPct = 50 + 38.5 * Math.sin(angle);
+      const yPct = 50 - 37.5 * Math.cos(angle);
       nodePos[key] = { xPct, yPct, cx: (xPct / 100) * VB_W, cy: (yPct / 100) * VB_H };
     });
 
@@ -695,14 +897,29 @@
         paths += `<circle class="rdm-map-packet" r="4.5" fill="${theme.light || theme.color}" stroke="#ffffff" stroke-width="1.6" opacity="0.85"><animateMotion dur="1.35s" begin="0.675s" repeatCount="indefinite" path="${dFlow}"/></circle>`;
       }
 
-      // Midpoint flow pill describing real orchestration transfer (compact so it never clips behind nodes)
-      const midX = ((fromPt.xPct + toPt.xPct) / 2).toFixed(1);
-      const midY = ((fromPt.yPct + toPt.yPct) / 2).toFixed(1);
+      // Dedicated collision-free pill coordinates per spoke so pills NEVER overlap Hub ("Supervisor"), subtitles, or neighbor cards
+      const SPOKE_PILL_POS = {
+        scout:        { x: 50.0, y: 31.5 },
+        retrieval:    { x: 66.5, y: 32.5 },
+        reader:       { x: 79.5, y: 51.2 },
+        summarizer:   { x: 50.0, y: 71.5 },
+        fact_checker: { x: 20.5, y: 51.2 },
+        writer:       { x: 33.5, y: 32.5 },
+      };
+      const pillCoords = SPOKE_PILL_POS[sr] || {
+        x: (hubPt.xPct + targetPt.xPct) / 2,
+        y: (hubPt.yPct + targetPt.yPct) / 2,
+      };
+      const midX = pillCoords.x.toFixed(1);
+      const midY = pillCoords.y.toFixed(1);
       const refCount = isCurrentActor ? (Array.isArray(curEv?.evidence_refs) ? curEv.evidence_refs.length : 0) : 0;
       const claimCount = isCurrentActor ? (Array.isArray(curEv?.claim_verifications) ? curEv.claim_verifications.length : 0) : 0;
+      const isParallelFlow = dispatchedRoles.size >= 2 || activeRoleSet.size >= 2;
       let pillLabel = goingBackToHub ? `Trả kết quả → Hub` : `Điều phối → ${theme.shortLabel}`;
-      if (isDispatched && curActionLow === "supervisor_hub_dispatched" && String(curEv?.next_node || "").includes("parallel")) {
+      if (isDispatched && (dispatchedRoles.size >= 2 || (curActionLow === "supervisor_hub_dispatched" && String(curEv?.next_node || "").includes("parallel")))) {
         pillLabel = `Song song → ${theme.shortLabel}`;
+      } else if (!goingBackToHub && isParallelFlow && isLiveRunning) {
+        pillLabel = `Song song · ${theme.shortLabel}`;
       } else if (goingBackToHub && refCount > 0) {
         pillLabel = `+${refCount} nguồn → Hub`;
       } else if (goingBackToHub && claimCount > 0) {
@@ -716,7 +933,8 @@
       );
     }
 
-    // Draw curved glowing P2P / direct handoff arc + traveling packets for confirmed handoffs
+    // Draw curved handoff arc: vibrant animated beam + packets ONLY on the active handoff step;
+    // past completed handoffs stay subtle, static, and bowed wide so they never mimic parallel active beams!
     const handoffsToDraw = confirmedHandoffs.slice(-2);
     const handoffActiveNodes = new Set();
     for (const h of handoffsToDraw) {
@@ -733,19 +951,20 @@
         handoffActiveNodes.add(fromKey);
         handoffActiveNodes.add(toKey);
       }
-      const mx = (fromPt.cx + toPt.cx) / 2 + (fromPt.cy > toPt.cy ? -55 : 55);
-      const my = (fromPt.cy + toPt.cy) / 2 - 42;
+      const midXRaw = (fromPt.cx + toPt.cx) / 2;
+      const midYRaw = (fromPt.cy + toPt.cy) / 2;
+      const nearHubCenter = Math.hypot(midXRaw - hubPt.cx, midYRaw - hubPt.cy) < 90;
+      const mx = nearHubCenter ? midXRaw - 135 : (midXRaw + (fromPt.cy > toPt.cy ? -55 : 55));
+      const my = nearHubCenter ? midYRaw - 115 : (midYRaw - 42);
       const dArc = `M ${fromPt.cx.toFixed(1)} ${fromPt.cy.toFixed(1)} Q ${mx.toFixed(1)} ${my.toFixed(1)}, ${toPt.cx.toFixed(1)} ${toPt.cy.toFixed(1)}`;
       const arcColor = h.isP2P ? "#9355df" : "#295af5";
-      paths += `<path class="rdm-map-edge-glow" stroke="${arcColor}" d="${dArc}" opacity="${isCurHandoff ? "0.35" : "0.18"}"/>`;
-      paths += `<path class="rdm-map-edge is-handoff${h.isP2P ? " is-p2p" : ""}${isCurHandoff ? " is-active" : ""}" stroke="${arcColor}" d="${dArc}"/>`;
-      if (!reduced) {
-        paths += `<circle class="rdm-map-packet" r="6.5" fill="${arcColor}" stroke="#ffffff" stroke-width="2.2"><animateMotion dur="1.45s" repeatCount="indefinite" path="${dArc}"/></circle>`;
-        if (isCurHandoff) {
+      if (isCurHandoff) {
+        paths += `<path class="rdm-map-edge-glow" stroke="${arcColor}" d="${dArc}" opacity="0.35"/>`;
+        paths += `<path class="rdm-map-edge is-handoff${h.isP2P ? " is-p2p" : ""} is-active" stroke="${arcColor}" d="${dArc}"/>`;
+        if (!reduced) {
+          paths += `<circle class="rdm-map-packet" r="6.5" fill="${arcColor}" stroke="#ffffff" stroke-width="2.2"><animateMotion dur="1.45s" repeatCount="indefinite" path="${dArc}"/></circle>`;
           paths += `<circle class="rdm-map-packet" r="4.5" fill="#ffffff" stroke="${arcColor}" stroke-width="2"><animateMotion dur="1.45s" begin="0.72s" repeatCount="indefinite" path="${dArc}"/></circle>`;
         }
-      }
-      if (isCurHandoff) {
         const pxPct = (((fromPt.cx + 2 * mx + toPt.cx) / 4) / VB_W * 100).toFixed(1);
         const pyPct = (((fromPt.cy + 2 * my + toPt.cy) / 4) / VB_H * 100).toFixed(1);
         const evCnt = h.evidenceCount || (Array.isArray(h.evidenceRefs) ? h.evidenceRefs.length : 0);
@@ -754,6 +973,8 @@
         flowPills.push(
           `<div class="rdm-map-flow-pill is-handoff" style="left:${pxPct}%;top:${pyPct}%;--pill-color:${arcColor};--pill-soft:#f6efff">${esc(label)}</div>`
         );
+      } else {
+        paths += `<path class="rdm-map-edge is-handoff-past${h.isP2P ? " is-p2p" : ""}" stroke="${arcColor}" d="${dArc}"/>`;
       }
     }
 
@@ -766,19 +987,23 @@
         ? isHubTransmitting
         : (activeRoleSet.has(key) || handoffActiveNodes.has(key));
       const doneCheck = st === "completed" && !isStepActive
-        ? `<i class="rdm-map-check" aria-hidden="true">${art.renderIcon("check", 11)}</i>`
-        : "";
+        ? `<i class="rdm-map-check" aria-hidden="true">${art.renderIcon("check", 13)}</i>`
+        : (st === "skipped" && !isStepActive
+            ? `<i class="rdm-map-skip" aria-hidden="true" title="Đã bỏ qua">–</i>`
+            : "");
       const subLabel = isStepActive
         ? (key === "supervisor"
-            ? (dispatchedRoles.size > 0
-                ? `Điều phối → ${art.roleTheme(Array.from(dispatchedRoles)[0]).shortLabel}`
-                : "Đang điều phối")
+            ? (dispatchedRoles.size >= 2
+                ? `Song song (${dispatchedRoles.size} Agent)`
+                : (activeRoleSet.size >= 2 && dispatchedRoles.size === 0
+                    ? `Song song (${activeRoleSet.size} Agent)`
+                    : "Đang điều phối"))
             : (dispatchedRoles.has(key) ? "Nhận lệnh từ Hub" : (actionLabels[key] || theme.runningSubtitle || "Đang xử lý")))
-        : (st === "completed" ? "Hoàn tất" : theme.subtitle);
+        : (st === "completed" ? "Hoàn tất" : (st === "skipped" ? "Đã bỏ qua" : theme.subtitle));
       return `<button type="button" class="rdm-map-node state-${esc(st)}${isStepActive ? " is-step-active" : ""}" data-map-role="${key}"
         aria-pressed="${key === frame.selection?.role}" title="${esc(info.statusLabel || theme.subtitle)}"
         style="left:${pos.xPct.toFixed(2)}%;top:${pos.yPct.toFixed(2)}%;--role-color:${theme.color};--role-soft:${theme.softBg};--role-border:${theme.border}">
-        <span>${art.renderAvatar(key, "map_" + key)}${doneCheck}</span>
+        <span>${art.renderAvatar(key, "map_" + key, 56)}${doneCheck}</span>
         <strong>${esc(theme.label)}</strong>
         <em class="rdm-map-sub">${esc(subLabel)}</em>
       </button>`;
@@ -788,7 +1013,7 @@
 
     container.innerHTML = `
       <div class="rdm-panel-head rdm-map-head">
-        <span class="rdm-map-head-title">Điều phối qua Supervisor</span>
+        <span class="rdm-map-head-title">Sơ đồ điều phối</span>
         <div class="rdm-map-mode-switch" role="group" aria-label="Chọn giao diện sơ đồ Agent">
           <button type="button" class="rdm-map-mode-btn${mapMode === "orbital" ? " active" : ""}" data-rdm-map-mode="orbital" aria-pressed="${mapMode === "orbital"}">Vòng điều phối</button>
           <button type="button" class="rdm-map-mode-btn${mapMode === "classic" ? " active" : ""}" data-rdm-map-mode="classic" aria-pressed="${mapMode === "classic"}">Sơ đồ S-Curve</button>
@@ -971,6 +1196,19 @@
       resizeObserver: null,
       originalParents: new Map(),
       lastFrame: null,
+      writerTypewriter: null,
+      animatedReportRuns: new Set(),
+      waitingReportRunId: null,
+      pendingWriterReplay: false,
+      writerManualScroll: false,
+      dockRunId: null,
+      dockCollapsed: false,
+      dockWaitingRunId: null,
+      dockTypewriter: null,
+      dockSignature: null,
+      dockAnimatedRuns: new Set(),
+      dockManualScroll: false,
+      activityPinnedBottom: true,
     };
 
     function getEls() {
@@ -1038,15 +1276,31 @@
       if (report) report.hidden = next !== "report";
       if (next !== "pdf") setExpanded(false);
       setMobileCol("center");
+      if (next !== "report") {
+        stopWriterTypewriter(true);
+      } else {
+        stopDockTypewriter(false);
+      }
       if (next === "map" && els.mapV2 && state.lastFrame) {
         renderOrchestrationMapV2(els.mapV2, state.lastFrame, buildRenderHandlers());
+      }
+      if (next === "report" && state.lastFrame) {
+        renderReport(state.lastFrame);
+      }
+      if (state.lastFrame) {
+        syncWriterDock(state.lastFrame);
       }
       onSwitchPane(next, state.mapMode);
     }
 
     function setInspectorTab(tab) {
       const next = tab === "evidence" ? "evidence" : (tab === "detail" ? "detail" : "activity");
-      if (next !== state.inspectorTab) getEls().inspectorBody?.replaceChildren?.();
+      if (next !== state.inspectorTab) {
+        getEls().inspectorBody?.replaceChildren?.();
+        const scrollHost = document.getElementById("rdMotionInspectorScroll");
+        if (scrollHost) scrollHost.scrollTop = 0;
+        if (next === "activity") state.activityPinnedBottom = true;
+      }
       state.inspectorTab = next;
       const els = getEls();
       if (els.root && typeof els.root.querySelectorAll === "function") {
@@ -1056,7 +1310,15 @@
           btn.setAttribute("aria-selected", active ? "true" : "false");
         });
       }
-      if (state.lastFrame) renderInspector(state.lastFrame);
+      if (next !== "activity") {
+        stopDockTypewriter(true);
+        const dock = document.getElementById("rdmWriterLiveDock");
+        if (dock) dock.hidden = true;
+      }
+      if (state.lastFrame) {
+        renderInspector(state.lastFrame);
+        syncWriterDock(state.lastFrame);
+      }
     }
 
     function setMobileCol(col) {
@@ -1074,6 +1336,8 @@
     function buildRenderHandlers() {
       return {
         getMountedDocId,
+        getScrollHost: () => document.getElementById("rdMotionInspectorScroll"),
+        isPinnedBottom: () => Boolean(state.activityPinnedBottom),
         unlocatedKeys: state.unlocatedKeys,
         mapMode: state.mapMode,
         onChangeMapMode: (mode) => setMapMode(mode),
@@ -1113,10 +1377,15 @@
       const body = els.inspectorBody;
       if (body.dataset && (body.dataset.tab !== state.inspectorTab || body.dataset.run !== String(frame.runId) ||
           body.querySelector?.(":scope > .rdm-detail-box:not(.rdm-trunc-notice)"))) {
+        if (body.dataset.run !== String(frame.runId)) {
+          state.activityPinnedBottom = true;
+        }
         body.innerHTML = "";
         body.dataset.tab = state.inspectorTab;
         body.dataset.run = String(frame.runId);
         body.scrollTop = 0;
+        const scrollHost = document.getElementById("rdMotionInspectorScroll");
+        if (scrollHost && state.inspectorTab !== "activity") scrollHost.scrollTop = 0;
       }
       if (state.inspectorTab === "evidence") {
         renderEvidence(els.inspectorBody, frame, handlers);
@@ -1124,6 +1393,70 @@
         renderAgentDetail(els.inspectorBody, frame, handlers);
       } else {
         renderActivity(els.inspectorBody, frame, handlers);
+      }
+    }
+
+    function formatSyncedClock(frame, pbState, idx, total) {
+      if (pbState && pbState.clockLabel && pbState.playhead === idx && total > 0) {
+        return pbState.clockLabel;
+      }
+      const fmt = globalScope.ResearchDeskMotionPlayback?.formatPlaybackClock;
+      if (typeof fmt === "function" && Array.isArray(frame?.events) && frame.events.length > 0) {
+        return fmt(frame.events, idx);
+      }
+      return pbState?.clockLabel || (total > 0 ? `Bước ${Math.min(total, idx + 1)}/${total}` : "Chưa có bước");
+    }
+
+    function updateRailFooter(frame, pbState = null) {
+      if (!frame) return;
+      const parallelFooter = document.getElementById("rdMotionParallelFooter");
+      const footerIcon = document.getElementById("rdMotionFooterIcon");
+      const badge = document.getElementById("rdMotionConcurrencyBadge");
+      if (!badge) return;
+
+      const art = getArt();
+      const summary = computeRailFooterSummary(frame, pbState);
+      const iconHtml = summary.iconKind === "dot"
+        ? '<span class="rdm-footer-live-dot" aria-hidden="true"></span>'
+        : art.renderIcon(summary.iconKind, summary.iconKind === "pause" ? 16 : 18);
+
+      badge.textContent = summary.text;
+      badge.title = summary.title || summary.text;
+      badge.hidden = false;
+      if (footerIcon && footerIcon.dataset?.stateKey !== `${summary.stateClass}:${summary.iconKind}`) {
+        if (footerIcon.dataset) footerIcon.dataset.stateKey = `${summary.stateClass}:${summary.iconKind}`;
+        footerIcon.innerHTML = iconHtml;
+      }
+      if (parallelFooter) {
+        parallelFooter.className = `rdm-rail-footer ${summary.stateClass}`;
+        parallelFooter.title = summary.title || summary.text;
+      }
+    }
+
+    function syncTopNavBadges(frame) {
+      const totalSteps = Math.max(0, Number(frame?.allEventCount ?? frame?.stepCount ?? 0));
+      const curStepNum = totalSteps > 0 ? Math.min(totalSteps, Math.max(1, Number(frame?.playhead ?? frame?.stepIndex ?? 0) + 1)) : 0;
+      const isLive = Boolean(frame?.isLive);
+      const hasRun = Boolean(!isLive && totalSteps > 0);
+      const labelText = totalSteps > 0 ? (isLive ? `Live • ${curStepNum}/${totalSteps}` : `${curStepNum}/${totalSteps}`) : "";
+      for (const dotId of ["rdmNavLiveDot", "motionNavLiveDot"]) {
+        const dot = document.getElementById(dotId);
+        if (dot) {
+          dot.classList.toggle("is-live", isLive);
+          dot.classList.toggle("has-run", hasRun);
+        }
+      }
+      for (const badgeId of ["rdmNavStepBadge", "motionNavStepBadge"]) {
+        const b = document.getElementById(badgeId);
+        if (b) {
+          if (totalSteps > 0) {
+            b.textContent = labelText;
+            b.classList.add("visible");
+          } else {
+            b.textContent = "";
+            b.classList.remove("visible");
+          }
+        }
       }
     }
 
@@ -1142,7 +1475,7 @@
         els.playerNextBtn.disabled = idx >= total - 1;
       }
       if (els.playerClock) {
-        const pbClock = pbState?.clockLabel || (total > 0 ? `Bước ${Math.min(total, idx + 1)}/${total}` : "Chưa có bước");
+        const pbClock = formatSyncedClock(frame, pbState, idx, total);
         const time = pbClock.match(/([\d.]+)s \/ ([\d.]+)s/);
         els.playerClock.textContent = time ? mmss(+time[1]) + " / " + mmss(+time[2]) : pbClock;
         els.playerClock.title = pbClock;
@@ -1160,33 +1493,553 @@
         els.playerLiveBtn.classList.toggle("is-live", isLive);
         els.playerLiveBtn.textContent = isLive ? "● Trực tiếp" : "Về trực tiếp";
       }
+      updateRailFooter(frame, pbState);
     }
 
-    function renderReport(frame) {
+    function stopWriterTypewriter(finishFull = false) {
+      if (!state.writerTypewriter) return;
+      const tw = state.writerTypewriter;
+      state.writerTypewriter = null;
+      try {
+        if (finishFull) tw.skip();
+        else tw.destroy();
+      } catch (_) {}
+    }
+
+    function collectWriterFigures(frame, report) {
+      const seen = new Set();
+      const out = [];
+      const pushFig = (ref) => {
+        if (!ref || typeof ref !== "object") return;
+        const docId = String(ref.document_id || ref.catalog_id || "").trim();
+        const figId = String(ref.figure_id || "").trim();
+        const page = Number(ref.page);
+        if (!docId || /[/\\]/.test(docId) || /^\.{1,2}$/.test(docId)) return;
+        if (!/^[\w-]+$/.test(figId) || !Number.isSafeInteger(page) || page < 1) return;
+        const key = `${docId}:${figId}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        out.push({
+          document_id: docId,
+          figure_id: figId,
+          page,
+          caption: String(ref.caption || ref.label || ref.quote || "").trim(),
+          label: String(ref.label || "").trim(),
+          document_name: String(ref.document_name || ref.doc_name || "").trim(),
+          document_sha256: String(ref.document_sha256 || "").trim(),
+          bbox: ref.bbox || null,
+          visual_bbox: ref.visual_bbox || null,
+          figure_box: ref.figure_box || null,
+        });
+      };
+      if (report?.available && Array.isArray(report.figures)) {
+        report.figures.forEach(pushFig);
+      }
+      if (Array.isArray(frame?.evidence)) {
+        frame.evidence.forEach(pushFig);
+      }
+      return out;
+    }
+
+    function syncWriterStudioControls({ typing = false, paused = false, hasReport = false, canAnimate = false, pct = 0, figDone = 0, figTotal = 0 } = {}) {
+      const pauseBtn = document.getElementById("rdmWriterPauseBtn");
+      const skipBtn = document.getElementById("rdmWriterSkipBtn");
+      const replayBtn = document.getElementById("rdmWriterReplayBtn");
+      const pctPill = document.getElementById("rdmReportProgressPill");
+      const track = document.getElementById("rdmReportProgressTrack");
+      const fill = document.getElementById("rdmReportProgressFill");
+      const head = document.getElementById("rdmReportHead");
+      if (head) head.classList.toggle("is-writing", typing && !paused);
+      if (pauseBtn) {
+        pauseBtn.hidden = !typing;
+        pauseBtn.textContent = paused ? "Tiếp tục" : "Tạm dừng";
+      }
+      if (skipBtn) skipBtn.hidden = !typing;
+      if (replayBtn) replayBtn.hidden = !(hasReport && canAnimate && !typing);
+      if (pctPill) {
+        pctPill.hidden = !typing;
+        pctPill.textContent = figTotal > 0 ? `${pct}% · Ảnh ${figDone}/${figTotal}` : `${pct}%`;
+      }
+      if (track) track.hidden = !typing;
+      if (fill) fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    }
+
+    function renderReport(frame, { forceReplay = false } = {}) {
       const el = document.getElementById("rdmReportBody");
-      if (!el) return;
+      if (!el || !frame) return;
+      const art = getArt();
+      const avHost = document.getElementById("rdmReportWriterAv");
+      if (avHost && !avHost.innerHTML) {
+        avHost.innerHTML = art.renderAvatar("writer", "rpt_hdr", 34);
+      }
+
       const report = frame.report;
-      const done = report?.available && report.text;
+      const done = Boolean(report?.available && report.text);
+      const figs = collectWriterFigures(frame, report);
+      const figCount = figs.length;
       const status = document.getElementById("rdmReportState");
-      status.textContent = done ? "Đã có báo cáo" : frame.isTerminal ? "Đã kết thúc" : "Chờ Writer";
-      const signature = JSON.stringify([frame.runId, frame.question, report, !done && frame.kpi, frame.isLive, frame.isTerminal]);
-      if (state.reportSignature === signature) return;
-      state.reportSignature = signature;
-      const heading = `<h2>${esc(frame.question || "Báo cáo nghiên cứu")}</h2>`;
-      if (done || frame.isTerminal && report?.available) {
-        el.innerHTML = heading + (options.renderReport?.(report) ?? esc(report.text));
-      } else {
-        el.innerHTML = heading + `<p>${frame.isTerminal ? "Phiên này chưa có báo cáo." : "Báo cáo sẽ hiển thị khi Writer hoàn tất biên soạn."}</p>
-          <div class="rdm-progress">${getArt().renderIcon("evidence",20)} ${frame.evidence?.length || 0} bằng chứng · ${frame.kpi?.verifiedCount || 0} đã kiểm chứng</div>`;
-        if (!frame.isLive && frame.canSeekReport && frame.playhead < frame.liveHead) {
-          const seek = document.createElement("button");
-          seek.type = "button";
-          seek.innerHTML = getArt().renderIcon("skipforward",16) + "Tua đến báo cáo hoàn chỉnh";
-          seek.onclick = () => playback?.seek(frame.liveHead);
-          el.appendChild(seek);
+      const runKey = String(frame.runId || "default");
+      const createTw = typeof globalScope?.ResearchDeskMotion?.createDomTypewriter === "function"
+        ? globalScope.ResearchDeskMotion.createDomTypewriter
+        : null;
+      const canAnimate = Boolean(
+        createTw &&
+        typeof requestAnimationFrame === "function" &&
+        !isReducedMotionPreferred()
+      );
+      const isReportPaneVisible = state.centerPane === "report";
+      const justArrivedLive = Boolean(done && state.waitingReportRunId && state.waitingReportRunId === runKey);
+      const needsFirstVisitAnim = Boolean(done && isReportPaneVisible && canAnimate && !state.animatedReportRuns.has(runKey));
+      const shouldAnimate = Boolean(done && isReportPaneVisible && canAnimate && (forceReplay || state.pendingWriterReplay || justArrivedLive || needsFirstVisitAnim));
+
+      const writerRunning = frame.roles?.writer?.status === "running" || frame.currentEvent?.role === "writer";
+      if (status) {
+        if (shouldAnimate) {
+          status.textContent = figCount > 0
+            ? `Đang viết nổi từng chữ & trích xuất ${figCount} ảnh...`
+            : "Đang viết nổi từng chữ...";
+        } else if (done) {
+          status.textContent = figCount > 0 ? `Đã hoàn tất · ${figCount} ảnh trích xuất` : "Đã có báo cáo";
+        } else if (writerRunning) {
+          status.textContent = "Đang tổng hợp & soạn thảo...";
+        } else {
+          status.textContent = frame.isTerminal ? "Đã kết thúc" : "Chờ Agent 5";
         }
       }
+
+      const signature = JSON.stringify([
+        frame.runId,
+        frame.question,
+        report,
+        !done && frame.kpi,
+        !done && figCount,
+        !done && writerRunning,
+        frame.isLive,
+        frame.isTerminal,
+        isReportPaneVisible && done && state.animatedReportRuns.has(runKey),
+      ]);
+      if (!forceReplay && !shouldAnimate && state.reportSignature === signature) return;
+      state.reportSignature = signature;
+
+      stopWriterTypewriter(false);
+      state.writerManualScroll = false;
+
+      const heading = `<h2 class="rdm-writer-doc-title">${esc(frame.question || "Báo cáo nghiên cứu")}</h2>`;
+      if (done || (frame.isTerminal && report?.available)) {
+        el.innerHTML = `<div class="rdm-writer-manuscript">${heading}${options.renderReport?.(report) ?? esc(report.text)}</div>`;
+        const manuscriptEl = el.querySelector(".rdm-writer-manuscript") || el;
+        if (typeof options.mountReportFigures === "function" && figCount > 0) {
+          try { options.mountReportFigures(manuscriptEl, report, figs); } catch (_) {}
+        }
+
+        if (shouldAnimate) {
+          state.pendingWriterReplay = false;
+          state.waitingReportRunId = null;
+          state.animatedReportRuns.add(runKey);
+          const totalFigsInDom = manuscriptEl.querySelectorAll("figure.answer-figure, .answer-figure-card").length || figCount;
+          let figDone = 0;
+          let lastScrollTs = 0;
+          syncWriterStudioControls({ typing: true, paused: false, hasReport: true, canAnimate: true, pct: 0, figDone: 0, figTotal: totalFigsInDom });
+          el.scrollTop = 0;
+
+          const tw = createTw(manuscriptEl, {
+            charsPerSecond: 112,
+            getSpeed: () => Number(playback?.getState?.()?.speed) || 1,
+            onPercentProgress: (pct) => {
+              syncWriterStudioControls({ typing: true, paused: tw.isPaused(), hasReport: true, canAnimate: true, pct, figDone, figTotal: totalFigsInDom });
+            },
+            onFigureRevealed: (figEl) => {
+              figDone += 1;
+              if (status) {
+                const pg = figEl?.dataset?.page ? ` Trang ${figEl.dataset.page}` : "";
+                status.textContent = `Đang trích xuất hình${pg} (${figDone}/${totalFigsInDom})...`;
+              }
+            },
+            onProgress: (caretEl) => {
+              if (state.writerManualScroll || !caretEl) return;
+              const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+              if (now - lastScrollTs < 150) return;
+              lastScrollTs = now;
+              try {
+                const cr = caretEl.getBoundingClientRect();
+                const er = el.getBoundingClientRect();
+                if (cr.bottom > er.bottom - 48) {
+                  el.scrollTop += Math.min(130, cr.bottom - er.bottom + 84);
+                }
+              } catch (_) {}
+            },
+            onComplete: () => {
+              if (state.writerTypewriter === tw) state.writerTypewriter = null;
+              if (status) {
+                status.textContent = totalFigsInDom > 0 ? `Đã hoàn tất · ${totalFigsInDom} ảnh trích xuất` : "Đã có báo cáo";
+              }
+              syncWriterStudioControls({ typing: false, paused: false, hasReport: true, canAnimate: true, pct: 100, figDone: totalFigsInDom, figTotal: totalFigsInDom });
+            },
+          });
+          state.writerTypewriter = tw;
+          tw.start();
+          return;
+        }
+
+        if (isReportPaneVisible) {
+          state.animatedReportRuns.add(runKey);
+        }
+        state.waitingReportRunId = null;
+        syncWriterStudioControls({ typing: false, paused: false, hasReport: true, canAnimate, pct: 100, figDone: figCount, figTotal: figCount });
+        el.scrollTop = 0;
+        return;
+      }
+
+      // Pre-Writer Live Standby & Live Extracted Figures Preview
+      state.waitingReportRunId = runKey;
+      syncWriterStudioControls({ typing: false, paused: false, hasReport: false, canAnimate: false });
+
+      const activeRoleKey = (frame.activeRoles || [])[0] || frame.currentEvent?.role || "supervisor";
+      const activeTheme = art.roleTheme(activeRoleKey);
+      const stageHeadline = writerRunning
+        ? "Agent 5 • Writer đang tổng hợp bằng chứng, căn chỉnh trích dẫn & soạn báo cáo..."
+        : (frame.isTerminal
+          ? "Phiên này chưa có báo cáo xuất bản."
+          : `${activeTheme.label} đang xử lý — Agent 5 • Writer sẽ viết nổi từng chữ ngay khi nhận đủ bằng chứng đã kiểm chứng.`);
+
+      const liveShimmer = writerRunning ? `
+        <div class="rdm-writer-draft-shimmer" aria-hidden="true">
+          <span style="width:94%"></span>
+          <span style="width:82%"></span>
+          <span style="width:88%"></span>
+          <span style="width:64%"></span>
+        </div>
+      ` : "";
+
+      const figsPreviewHtml = figCount > 0 ? `
+        <div class="rdm-writer-live-figs">
+          <div class="rdm-writer-live-figs-head">
+            <span>Hình ảnh gốc đã trích xuất cho Agent 5 (${figCount})</span>
+            <small>Nhấn vào ảnh để đóng khung trên PDF</small>
+          </div>
+          <div class="rdm-writer-live-figs-grid">
+            ${figs.map((f, idx) => {
+              const src = `/api/documents/${encodeURIComponent(f.document_id)}/figures/${encodeURIComponent(f.figure_id)}`;
+              const cap = trunc(f.caption || f.label || `Hình trích xuất Trang ${f.page}`, 92);
+              return `
+                <button type="button" class="rdm-writer-fig-preview" data-writer-fig-idx="${idx}" title="Mở hình trên PDF · Trang ${f.page}">
+                  <span class="rdm-writer-fig-badge">Trang ${f.page}</span>
+                  <img src="${esc(src)}" alt="${esc(cap)}" loading="lazy">
+                  <span class="rdm-writer-fig-cap">${esc(cap)}</span>
+                </button>
+              `;
+            }).join("")}
+          </div>
+        </div>
+      ` : "";
+
+      el.innerHTML = `
+        <div class="rdm-writer-standby${writerRunning ? " is-drafting" : ""}">
+          ${heading}
+          <p class="rdm-writer-standby-lead">${esc(stageHeadline)}</p>
+          ${liveShimmer}
+          <div class="rdm-progress">
+            ${art.renderIcon("evidence", 20)}
+            <span>${frame.evidence?.length || 0} bằng chứng · ${frame.kpi?.verifiedCount || 0} đã kiểm chứng NLI${figCount > 0 ? ` · ${figCount} ảnh Figure` : ""}</span>
+          </div>
+          ${figsPreviewHtml}
+        </div>
+      `;
+
+      el.querySelectorAll("[data-writer-fig-idx]").forEach((btn) => {
+        btn.onclick = () => {
+          const idx = parseInt(btn.dataset.writerFigIdx || "-1", 10);
+          const f = figs[idx];
+          if (f) onJumpToEvidence({ ...f, catalog_id: f.document_id, unit_type: "figure", origin_role: "reader" });
+        };
+      });
+
+      if (!frame.isLive && frame.canSeekReport && frame.playhead < frame.liveHead) {
+        const seek = document.createElement("button");
+        seek.type = "button";
+        seek.className = "rdm-writer-seek-btn";
+        seek.innerHTML = art.renderIcon("skipforward", 16) + "Tua đến Agent 5 viết báo cáo";
+        seek.onclick = () => {
+          state.pendingWriterReplay = true;
+          playback?.seek(frame.liveHead);
+        };
+        const host = el.querySelector(".rdm-writer-standby") || el;
+        host.appendChild(seek);
+      }
       el.scrollTop = 0;
+    }
+
+    function replayWriterStudio() {
+      if (!state.mounted) return;
+      setCenterPane("report");
+      const frame = state.lastFrame || (session && typeof session.getFrame === "function" ? session.getFrame() : null);
+      if (!frame) return;
+      if (!frame.report?.available && frame.canSeekReport && frame.playhead < frame.liveHead) {
+        state.pendingWriterReplay = true;
+        playback?.seek(frame.liveHead);
+        return;
+      }
+      renderReport(frame, { forceReplay: true });
+    }
+
+    function stopDockTypewriter(finishFull = false) {
+      if (!state.dockTypewriter) return;
+      const tw = state.dockTypewriter;
+      state.dockTypewriter = null;
+      try {
+        if (finishFull) tw.skip();
+        else tw.destroy();
+      } catch (_) {}
+    }
+
+    function syncWriterDockControls({ typing = false, paused = false, hasReport = false, canAnimate = false, pct = 0, figDone = 0, figTotal = 0 } = {}) {
+      const pauseBtn = document.getElementById("rdmWriterDockPauseBtn");
+      const skipBtn = document.getElementById("rdmWriterDockSkipBtn");
+      const replayBtn = document.getElementById("rdmWriterDockReplayBtn");
+      const pctPill = document.getElementById("rdmWriterDockPct");
+      const track = document.getElementById("rdmWriterDockTrack");
+      const fill = document.getElementById("rdmWriterDockFill");
+      const head = document.getElementById("rdmWriterDockHead");
+      if (head) head.classList.toggle("is-writing", typing && !paused);
+      if (pauseBtn) {
+        pauseBtn.hidden = !typing;
+        pauseBtn.textContent = paused ? "Tiếp tục" : "Tạm dừng";
+      }
+      if (skipBtn) skipBtn.hidden = !typing;
+      if (replayBtn) replayBtn.hidden = !(hasReport && canAnimate && !typing);
+      if (pctPill) {
+        pctPill.hidden = !typing;
+        pctPill.textContent = figTotal > 0 ? `${pct}% · Ảnh ${figDone}/${figTotal}` : `${pct}%`;
+      }
+      if (track) track.hidden = !typing;
+      if (fill) fill.style.width = `${Math.max(0, Math.min(100, pct))}%`;
+    }
+
+    function setDockCollapsed(collapsed) {
+      state.dockCollapsed = Boolean(collapsed);
+      const dock = document.getElementById("rdmWriterLiveDock");
+      const toggleBtn = document.getElementById("rdmWriterDockToggleBtn");
+      if (dock) dock.classList.toggle("is-collapsed", state.dockCollapsed);
+      if (toggleBtn) {
+        toggleBtn.textContent = state.dockCollapsed ? "Mở" : "Thu gọn";
+        toggleBtn.setAttribute("aria-expanded", String(!state.dockCollapsed));
+      }
+    }
+
+    function syncWriterDock(frame, { forceReplay = false } = {}) {
+      const dock = document.getElementById("rdmWriterLiveDock");
+      const body = document.getElementById("rdmWriterDockBody");
+      const status = document.getElementById("rdmWriterDockState");
+      if (!dock || !body) return;
+
+      if (!frame || !frame.runId) {
+        stopDockTypewriter(false);
+        dock.hidden = true;
+        return;
+      }
+
+      const runKey = String(frame.runId || "default");
+      if (state.dockRunId !== runKey) {
+        state.dockRunId = runKey;
+        state.dockCollapsed = false;
+        state.dockSignature = null;
+      }
+
+      const report = frame.report;
+      const hasReport = Boolean(report?.available && report.text);
+      const figs = collectWriterFigures(frame, report);
+      const figCount = figs.length;
+      const writerActive = Boolean(frame.roles?.writer?.status === "running" || frame.currentEvent?.role === "writer");
+      const justArrivedLive = Boolean(hasReport && state.dockWaitingRunId === runKey);
+      const filterRole = frame.selection?.filterRole || null;
+
+      // Live inside Hoạt động tab when on Sơ đồ Agent or Diễn hoạt PDF, right when Agent 5 starts or finishes
+      const showInActivity = Boolean(
+        state.inspectorTab === "activity" &&
+        state.centerPane !== "report" &&
+        (!filterRole || filterRole === "writer") &&
+        (writerActive || hasReport)
+      );
+
+      state.dockWaitingRunId = hasReport ? null : runKey;
+
+      if (!showInActivity) {
+        stopDockTypewriter(false);
+        dock.hidden = true;
+        return;
+      }
+
+      const scrollActivityToBottom = () => {
+        const scrollHost = document.getElementById("rdMotionInspectorScroll");
+        if (!scrollHost || typeof scrollHost.scrollHeight !== "number") return;
+        scrollHost.scrollTop = scrollHost.scrollHeight;
+        if (typeof requestAnimationFrame === "function") {
+          requestAnimationFrame(() => {
+            if (state.mounted && state.inspectorTab === "activity" && state.activityPinnedBottom) {
+              scrollHost.scrollTop = scrollHost.scrollHeight;
+            }
+          });
+        }
+      };
+
+      const wasHidden = dock.hidden;
+      dock.hidden = false;
+      const shouldBringIntoView = Boolean(forceReplay || justArrivedLive || (wasHidden && state.activityPinnedBottom));
+      if (forceReplay || justArrivedLive || wasHidden) {
+        setDockCollapsed(false);
+      } else {
+        setDockCollapsed(state.dockCollapsed);
+      }
+      if (shouldBringIntoView) {
+        state.activityPinnedBottom = true;
+        scrollActivityToBottom();
+      }
+
+      const art = getArt();
+      const avHost = document.getElementById("rdmWriterDockAv");
+      if (avHost && !avHost.innerHTML) {
+        avHost.innerHTML = art.renderAvatar("writer", "dock_hdr", 28);
+      }
+
+      const createTw = typeof globalScope?.ResearchDeskMotion?.createDomTypewriter === "function"
+        ? globalScope.ResearchDeskMotion.createDomTypewriter
+        : null;
+      const canAnimate = Boolean(
+        createTw &&
+        typeof requestAnimationFrame === "function" &&
+        !isReducedMotionPreferred()
+      );
+      const shouldAnimate = Boolean(
+        hasReport &&
+        canAnimate &&
+        (forceReplay || justArrivedLive || !state.dockAnimatedRuns.has(runKey))
+      );
+
+      const sig = JSON.stringify([
+        runKey,
+        hasReport,
+        hasReport ? report.text?.length : 0,
+        figCount,
+        writerActive,
+        Boolean(state.dockAnimatedRuns.has(runKey)),
+      ]);
+      if (!forceReplay && !shouldAnimate && state.dockSignature === sig) return;
+      state.dockSignature = sig;
+
+      stopDockTypewriter(false);
+      state.dockManualScroll = false;
+
+      if (!hasReport) {
+        if (status) {
+          status.textContent = figCount > 0
+            ? `Đang tổng hợp & viết (${figCount} ảnh)...`
+            : "Đang tổng hợp & soạn thảo...";
+        }
+        syncWriterDockControls({ typing: false, paused: false, hasReport: false, canAnimate: false });
+        const figsPreviewHtml = figCount > 0 ? `
+          <div class="rdm-writer-live-figs">
+            <div class="rdm-writer-live-figs-head">
+              <span>Ảnh gốc trích xuất (${figCount})</span>
+              <small>Nhấn để mở trên PDF</small>
+            </div>
+            <div class="rdm-writer-live-figs-grid">
+              ${figs.map((f, idx) => {
+                const src = `/api/documents/${encodeURIComponent(f.document_id)}/figures/${encodeURIComponent(f.figure_id)}`;
+                const cap = trunc(f.caption || f.label || `Hình trích xuất Trang ${f.page}`, 68);
+                return `
+                  <button type="button" class="rdm-writer-fig-preview" data-dock-fig-idx="${idx}" title="Mở hình trên PDF · Trang ${f.page}">
+                    <span class="rdm-writer-fig-badge">Trang ${f.page}</span>
+                    <img src="${esc(src)}" alt="${esc(cap)}" loading="lazy">
+                    <span class="rdm-writer-fig-cap">${esc(cap)}</span>
+                  </button>
+                `;
+              }).join("")}
+            </div>
+          </div>
+        ` : "";
+        body.innerHTML = `
+          <div class="rdm-writer-draft-shimmer" aria-hidden="true">
+            <span style="width:92%"></span>
+            <span style="width:76%"></span>
+            <span style="width:85%"></span>
+          </div>
+          ${figsPreviewHtml}
+        `;
+        body.querySelectorAll("[data-dock-fig-idx]").forEach((btn) => {
+          btn.onclick = () => {
+            const idx = parseInt(btn.dataset.dockFigIdx || "-1", 10);
+            const f = figs[idx];
+            if (f) onJumpToEvidence({ ...f, catalog_id: f.document_id, unit_type: "figure", origin_role: "reader" });
+          };
+        });
+        body.scrollTop = 0;
+        return;
+      }
+
+      // Report available -> render luminous manuscript + real extracted PDF figures right inside Hoạt động!
+      body.innerHTML = `<div class="rdm-writer-manuscript rdm-writer-dock-manuscript">${options.renderReport?.(report) ?? esc(report.text)}</div>`;
+      const manuscriptEl = body.querySelector(".rdm-writer-manuscript") || body;
+      if (typeof options.mountReportFigures === "function" && figCount > 0) {
+        try { options.mountReportFigures(manuscriptEl, report, figs); } catch (_) {}
+      }
+
+      if (shouldAnimate) {
+        state.dockAnimatedRuns.add(runKey);
+        const totalFigsInDom = manuscriptEl.querySelectorAll("figure.answer-figure, .answer-figure-card").length || figCount;
+        let figDone = 0;
+        let lastScrollTs = 0;
+        if (status) {
+          status.textContent = totalFigsInDom > 0
+            ? `Đang viết nổi từng chữ & trích xuất ${totalFigsInDom} ảnh...`
+            : "Đang viết nổi từng chữ...";
+        }
+        syncWriterDockControls({ typing: true, paused: false, hasReport: true, canAnimate: true, pct: 0, figDone: 0, figTotal: totalFigsInDom });
+        body.scrollTop = 0;
+
+        const tw = createTw(manuscriptEl, {
+          charsPerSecond: 118,
+          getSpeed: () => Number(playback?.getState?.()?.speed) || 1,
+          onPercentProgress: (pct) => {
+            syncWriterDockControls({ typing: true, paused: tw.isPaused(), hasReport: true, canAnimate: true, pct, figDone, figTotal: totalFigsInDom });
+          },
+          onFigureRevealed: (figEl) => {
+            figDone += 1;
+            if (status) {
+              const pg = figEl?.dataset?.page ? ` Trang ${figEl.dataset.page}` : "";
+              status.textContent = `Đang trích xuất hình${pg} (${figDone}/${totalFigsInDom})...`;
+            }
+          },
+          onProgress: (caretEl) => {
+            if (state.dockManualScroll || !caretEl || state.dockCollapsed) return;
+            const now = typeof performance !== "undefined" ? performance.now() : Date.now();
+            if (now - lastScrollTs < 150) return;
+            lastScrollTs = now;
+            try {
+              const cr = caretEl.getBoundingClientRect();
+              const br = body.getBoundingClientRect();
+              if (cr.bottom > br.bottom - 28) {
+                body.scrollTop += Math.min(100, cr.bottom - br.bottom + 54);
+              }
+            } catch (_) {}
+          },
+          onComplete: () => {
+            if (state.dockTypewriter === tw) state.dockTypewriter = null;
+            if (status) {
+              status.textContent = totalFigsInDom > 0 ? `Đã hoàn tất · ${totalFigsInDom} ảnh trích xuất` : "Đã hoàn tất báo cáo";
+            }
+            syncWriterDockControls({ typing: false, paused: false, hasReport: true, canAnimate: true, pct: 100, figDone: totalFigsInDom, figTotal: totalFigsInDom });
+          },
+        });
+        state.dockTypewriter = tw;
+        tw.start();
+        return;
+      }
+
+      if (status) {
+        status.textContent = figCount > 0 ? `Đã hoàn tất · ${figCount} ảnh trích xuất` : "Đã hoàn tất báo cáo";
+      }
+      syncWriterDockControls({ typing: false, paused: false, hasReport: true, canAnimate, pct: 100, figDone: figCount, figTotal: figCount });
+      body.scrollTop = 0;
     }
 
     function setExpanded(value) {
@@ -1194,54 +2047,46 @@
       document.getElementById("rdmExpandPdf")?.setAttribute("aria-pressed", String(value));
     }
 
+    function setSessionRuns(runs = [], activeRunId = null) {
+      const sel = document.getElementById("rdmRunSelect");
+      if (!sel) return;
+      const list = Array.isArray(runs) ? runs.filter(r => r && r.id) : [];
+      if (list.length <= 1) {
+        sel.hidden = true;
+        sel.innerHTML = "";
+        return;
+      }
+      sel.hidden = false;
+      sel.innerHTML = list.map((r, i) => {
+        const q = trunc(r.question || `Lượt ${i + 1}`, 22);
+        return `<option value="${esc(r.id)}">Lượt ${i + 1}/${list.length} · ${esc(q)}</option>`;
+      }).join("");
+      const targetId = activeRunId ? String(activeRunId) : String(list[list.length - 1].id);
+      if (list.some(r => String(r.id) === targetId)) {
+        sel.value = targetId;
+      }
+    }
+
     function renderFrame(frame) {
       state.lastFrame = frame;
+      syncTopNavBadges(frame);
       if (!state.mounted || !frame) return;
       const els = getEls();
       const handlers = buildRenderHandlers();
 
       const title = document.getElementById("rdmQuestion");
       if (title) title.textContent = title.title = frame.question || "Phiên nghiên cứu";
+      const runSelect = document.getElementById("rdmRunSelect");
+      if (runSelect && !runSelect.hidden && frame.runId) {
+        const rid = String(frame.runId);
+        if (Array.from(runSelect.options || []).some(o => o.value === rid)) {
+          runSelect.value = rid;
+        }
+      }
       const count = document.getElementById("rdmEvidenceCount");
       if (count) count.textContent = String(frame.evidence?.length || 0);
-      const navDot = document.getElementById("rdmNavLiveDot");
-      const navStep = document.getElementById("rdmNavStepBadge");
-      const totalSteps = Math.max(0, Number(frame.allEventCount ?? frame.stepCount ?? 0));
-      const curStepNum = totalSteps > 0 ? Math.min(totalSteps, Math.max(1, Number(frame.playhead ?? frame.stepIndex ?? 0) + 1)) : 0;
-      if (navDot) {
-        navDot.classList.toggle("is-live", Boolean(frame.isLive));
-        navDot.classList.toggle("has-run", Boolean(!frame.isLive && totalSteps > 0));
-      }
-      if (navStep) {
-        if (totalSteps > 0) {
-          navStep.textContent = `${curStepNum}/${totalSteps}`;
-          navStep.classList.add("visible");
-        } else {
-          navStep.textContent = "";
-          navStep.classList.remove("visible");
-        }
-      }
       renderReport(frame);
       if (els.railList) renderAgentRail(els.railList, frame, handlers);
-      const parallelFooter = document.getElementById("rdMotionParallelFooter");
-      if (els.concurrencyBadge) {
-        const activeCount = Number(frame.concurrency?.activeAgentCount || 0);
-        const taskCount = Number(frame.runningTasks?.length || 0);
-        const isReplayingStep = Boolean(!frame.isLive && frame.allEventCount > 0 && frame.playhead < frame.liveHead);
-        let footerText = frame.concurrency?.label || "";
-        if (!footerText) {
-          if (activeCount > 1) footerText = `${activeCount} Agent chạy song song`;
-          else if (activeCount === 1 || isReplayingStep) footerText = "1 Agent đang xử lý";
-          else if (frame.status === "completed") footerText = "Đã hoàn tất";
-          else footerText = "Chờ khởi chạy";
-        }
-        els.concurrencyBadge.textContent = footerText;
-        els.concurrencyBadge.hidden = false;
-        if (parallelFooter) {
-          parallelFooter.classList.toggle("is-duo", activeCount > 1 || taskCount > 1 || isReplayingStep);
-          parallelFooter.classList.toggle("is-done", frame.status === "completed" && activeCount === 0 && !isReplayingStep);
-        }
-      }
       const handoffOverlay = document.getElementById("rdMotionHandoffOverlay");
       if (handoffOverlay) {
         if (state.centerPane === "pdf") renderHandoffOverlay(handoffOverlay, frame);
@@ -1276,6 +2121,7 @@
         }
       }
       renderInspector(frame);
+      syncWriterDock(frame);
       renderPlayer(frame, playback && typeof playback.getState === "function" ? playback.getState() : null);
     }
 
@@ -1310,9 +2156,6 @@
       els.root.querySelectorAll("[data-rdm-back-research]").forEach((btn) => {
         bind(btn, "click", () => onRequestResearchView());
       });
-      els.root.querySelectorAll("[data-rdm-rollback]").forEach((btn) => {
-        bind(btn, "click", () => onRollbackLegacy());
-      });
 
       const byId = id => document.getElementById(id);
       for (const [button,key] of [["theatrePdfPrevBtn","prev"], ["theatrePdfNextBtn","next"]]) {
@@ -1324,7 +2167,15 @@
         }
       }
       els.root.querySelectorAll("[data-icon]").forEach(el => {
-        el.innerHTML = getArt().renderIcon(el.dataset.icon, el.dataset.icon === "question" ? 23 : 18);
+        const iconName = el.dataset.icon;
+        const size = iconName === "question" ? 22 : (iconName === "down" ? 16 : 19);
+        el.innerHTML = getArt().renderIcon(iconName, size);
+      });
+      bind(byId("rdmRunSelect"), "change", (ev) => {
+        const nextRunId = ev?.target?.value || null;
+        if (nextRunId && typeof options.onSelectRun === "function") {
+          options.onSelectRun(nextRunId);
+        }
       });
       bind(byId("rdmInfo"), "click", () => { setInspectorTab("detail"); setMobileCol("inspector"); });
       bind(byId("rdmAgentDetails"), "click", () => setInspectorTab("detail"));
@@ -1354,6 +2205,71 @@
           try { localStorage.setItem("rdm." + key, String(input.checked)); } catch (_) {}
         });
       });
+      bind(byId("rdmWriterReplayBtn"), "click", () => {
+        if (state.lastFrame) renderReport(state.lastFrame, { forceReplay: true });
+      });
+      bind(byId("rdmWriterPauseBtn"), "click", () => {
+        const tw = state.writerTypewriter;
+        if (!tw || tw.isDone()) return;
+        const btn = byId("rdmWriterPauseBtn");
+        const statusEl = byId("rdmReportState");
+        const head = byId("rdmReportHead");
+        if (tw.isPaused()) {
+          tw.resume();
+          if (btn) btn.textContent = "Tạm dừng";
+          if (statusEl) statusEl.textContent = "Đang viết nổi từng chữ...";
+          if (head) head.classList.add("is-writing");
+        } else {
+          tw.pause();
+          if (btn) btn.textContent = "Tiếp tục";
+          if (statusEl) statusEl.textContent = "Đã tạm dừng viết";
+          if (head) head.classList.remove("is-writing");
+        }
+      });
+      bind(byId("rdmWriterSkipBtn"), "click", () => {
+        stopWriterTypewriter(true);
+      });
+      bind(byId("rdmReportBody"), "wheel", () => { state.writerManualScroll = true; }, { passive: true });
+      bind(byId("rdmReportBody"), "pointerdown", () => { state.writerManualScroll = true; }, { passive: true });
+      bind(byId("rdmWriterDockReplayBtn"), "click", () => {
+        if (state.lastFrame) syncWriterDock(state.lastFrame, { forceReplay: true });
+      });
+      bind(byId("rdmWriterDockPauseBtn"), "click", () => {
+        const tw = state.dockTypewriter;
+        if (!tw || tw.isDone()) return;
+        const btn = byId("rdmWriterDockPauseBtn");
+        const statusEl = byId("rdmWriterDockState");
+        const head = byId("rdmWriterDockHead");
+        if (tw.isPaused()) {
+          tw.resume();
+          if (btn) btn.textContent = "Tạm dừng";
+          if (statusEl) statusEl.textContent = "Đang viết nổi từng chữ...";
+          if (head) head.classList.add("is-writing");
+        } else {
+          tw.pause();
+          if (btn) btn.textContent = "Tiếp tục";
+          if (statusEl) statusEl.textContent = "Đã tạm dừng viết";
+          if (head) head.classList.remove("is-writing");
+        }
+      });
+      bind(byId("rdmWriterDockSkipBtn"), "click", () => {
+        stopDockTypewriter(true);
+      });
+      bind(byId("rdmWriterDockExpandBtn"), "click", () => {
+        stopDockTypewriter(false);
+        replayWriterStudio();
+      });
+      bind(byId("rdmWriterDockToggleBtn"), "click", () => {
+        setDockCollapsed(!state.dockCollapsed);
+      });
+      bind(byId("rdmWriterDockBody"), "wheel", () => { state.dockManualScroll = true; }, { passive: true });
+      bind(byId("rdmWriterDockBody"), "pointerdown", () => { state.dockManualScroll = true; }, { passive: true });
+      const inspScroll = byId("rdMotionInspectorScroll");
+      bind(inspScroll, "scroll", () => {
+        if (state.inspectorTab !== "activity" || !inspScroll) return;
+        const gap = Math.max(0, Number(inspScroll.scrollHeight || 0) - Number(inspScroll.scrollTop || 0) - Number(inspScroll.clientHeight || 0));
+        state.activityPinnedBottom = gap <= 56;
+      }, { passive: true });
       bind(byId("rdmExpandPdf"), "click", () => setExpanded(!els.root.classList.contains("rdm-expanded")));
       bind(byId("rdmFullScreen"), "click", async () => {
         try {
@@ -1364,6 +2280,10 @@
       bind(byId("rdmSpeed"), "change", ev => playback?.setSpeed(Number(ev.target.value)));
       bind(byId("rdmResetBtn"), "click", () => {
         options.onUserPlaybackAction?.("reset");
+        state.activityPinnedBottom = true;
+        if (state.lastFrame?.runId) {
+          state.dockAnimatedRuns.delete(String(state.lastFrame.runId));
+        }
         playback?.seek(0);
       });
       bind(els.playerPlayBtn, "click", () => {
@@ -1371,8 +2291,11 @@
         const st = playback.getState();
         if (st.isPlaying || (state.lastFrame?.isLive && state.lastFrame?.isFollowingLive)) playback.pause();
         else {
+          if (state.lastFrame?.runId && state.lastFrame.playhead >= state.lastFrame.liveHead) {
+            state.dockAnimatedRuns.delete(String(state.lastFrame.runId));
+          }
+          state.activityPinnedBottom = true;
           options.onUserPlaybackAction?.("play");
-          if (st.playhead >= st.liveHead && !state.lastFrame?.isLive) playback.seek(0);
           playback.resume();
         }
       });
@@ -1392,6 +2315,7 @@
       });
       bind(els.playerLiveBtn, "click", () => {
         options.onUserPlaybackAction?.("live");
+        state.activityPinnedBottom = true;
         if (playback) playback.goLive();
         else if (session) session.goLive();
       });
@@ -1423,7 +2347,15 @@
     function unmount() {
       if (!state.mounted) return;
       state.mounted = false;
+      stopWriterTypewriter(false);
+      stopDockTypewriter(false);
       state.reportSignature = null;
+      state.dockSignature = null;
+      state.dockRunId = null;
+      state.dockCollapsed = false;
+      state.dockWaitingRunId = null;
+      state.activityPinnedBottom = true;
+      state.pendingWriterReplay = false;
       setExpanded(false);
       if (document.fullscreenElement === getEls().root) document.exitFullscreen().catch(() => {});
       const menu = document.getElementById("rdmDisplay");
@@ -1478,7 +2410,9 @@
       setMapMode,
       setInspectorTab,
       setMobileCol,
+      setSessionRuns,
       renderFrame,
+      replayWriterStudio,
       markEvidenceUnlocated,
       isMounted: () => state.mounted,
       getState: () => ({
@@ -1495,6 +2429,7 @@
 
   const exportsObj = {
     isReducedMotionPreferred,
+    computeRailFooterSummary,
     renderAgentRail,
     renderActivity,
     renderEvidence,

@@ -91,6 +91,8 @@
       next_role: next.next_role || prev.next_role || null,
       next_node: next.next_node || prev.next_node || null,
       next_active_roles: safeArray(next.next_active_roles).length > 0 ? safeArray(next.next_active_roles) : safeArray(prev.next_active_roles),
+      executed_roles: safeArray(next.executed_roles).length > 0 ? safeArray(next.executed_roles) : safeArray(prev.executed_roles),
+      parallel_task_count: next.parallel_task_count ?? prev.parallel_task_count ?? null,
       handoff: next.handoff || prev.handoff || null,
       stats: next.stats ? { ...(prev.stats || {}), ...next.stats } : (prev.stats || null),
       duration_ms: next.duration_ms ?? prev.duration_ms ?? null,
@@ -214,15 +216,14 @@
           doc_name: ref.doc_name,
         })
       : String(ref.catalog_id || ref.document_id || ref.doc_name || "unknown").toLowerCase();
-    const docPart = canonicalDoc || "unknown";
+    const docPart = JSON.stringify([canonicalDoc || "unknown", ref.document_sha256 || null]);
     const pagePart = Number.isInteger(ref.page) ? ref.page : (parseInt(ref.page, 10) || 0);
     const idPart = String(ref.evidence_id || ref.source_unit_id || ref.chunk_id || "").trim();
-    if (idPart) {
-      return `${docPart}:${pagePart}:id:${idPart}`;
-    }
-    const quote = String(ref.quote || "").trim();
-    const boxPart = Array.isArray(ref.bbox) ? ref.bbox.join(",") : "";
-    return `${docPart}:${pagePart}:q:${quote.slice(0, 64)}:${quote.length}:${boxPart}`;
+    // Do not truncate a legacy quote: adjacent passages can have the same prefix.
+    return JSON.stringify([docPart, pagePart, idPart, ref.occurrence_id || null,
+      ref.figure_id || null, ref.occurrence_id ? null : [
+        ref.bbox, ref.normalized_bbox, ref.visual_bbox, ref.pdfjs_region, ref.regions, ref.quote,
+      ]]);
   }
 
   function computeConcurrencySummary(motionState, slicedEvents) {
@@ -270,6 +271,31 @@
         activeTaskCount: 0,
         label: "Cùng đợt xử lý",
       };
+    }
+    if (latest && latest.accepted !== false) {
+      const execRoles = safeArray(latest.executed_roles).filter(r => r && r !== "supervisor");
+      const parCount = Number.isInteger(latest.parallel_task_count) ? latest.parallel_task_count : 0;
+      if (execRoles.length >= 2) {
+        return {
+          mode: "parallel_agents",
+          activeAgentCount: execRoles.length,
+          activeTaskCount: Math.max(parCount, execRoles.length),
+          roles: execRoles,
+          label: `${execRoles.length} Agent chạy song song`,
+        };
+      }
+      if (parCount >= 2) {
+        const singleRole = execRoles[0] || (latest.role && latest.role !== "supervisor" ? latest.role : null);
+        if (singleRole) {
+          return {
+            mode: "multi_task_single_agent",
+            activeAgentCount: 1,
+            activeTaskCount: parCount,
+            roles: [singleRole],
+            label: `1 Agent · ${parCount} tác vụ`,
+          };
+        }
+      }
     }
     return {
       mode: "idle",
@@ -371,7 +397,18 @@
       if (ev.event_type === "task_created" || ev.event_type === "task_started" || ev.event_type === "task_retried") {
         rInfo.latestInput = ev.detail || ev.document_id || rInfo.latestInput;
       }
-      if (ev.event_type === "task_completed" || ev.event_type === "node_completed" || ev.event_type === "claim_verified") {
+      const evActLow = String(ev.action || "").trim().toLowerCase();
+      const evStLow = String(ev.status || "").trim().toLowerCase();
+      const isSubstantiveCompletion =
+        (ev.event_type === "task_completed" || ev.event_type === "node_completed" || ev.event_type === "claim_verified") &&
+        evStLow === "completed" &&
+        evActLow !== "bypass_discovery" &&
+        evActLow !== "task_skipped" &&
+        evActLow !== "supervisor_hub_dispatched" &&
+        evActLow !== "supervisor_decision_evaluated" &&
+        evActLow !== "task_proposal_evaluated" &&
+        evActLow !== "workflow_plan_selected";
+      if (isSubstantiveCompletion) {
         rInfo.completedTaskCount += 1;
         const refCount = safeArray(ev.evidence_refs).length;
         const claimCount = safeArray(ev.claim_verifications).length;
@@ -400,6 +437,7 @@
     }
 
     const completedSet = new Set(safeArray(motionState.completedRoles).map(r => normRole(r)).filter(Boolean));
+    const skippedSet = new Set(safeArray(motionState.skippedRoles).map(r => normRole(r)).filter(Boolean));
     const activeSet = new Set(safeArray(motionState.activeRoles).map(r => normRole(r)).filter(Boolean));
     const activeSource = String(motionState.activeSource || "idle");
 
@@ -431,9 +469,13 @@
         info.status = "queued";
         info.statusLabel = "Đã xếp hàng";
         info.activitySource = "queued";
-      } else if (completedSet.has(r) || info.completedTaskCount > 0) {
+      } else if (completedSet.has(r)) {
         info.status = "completed";
         info.statusLabel = "Hoàn tất";
+        info.activitySource = "actual";
+      } else if (skippedSet.has(r)) {
+        info.status = "skipped";
+        info.statusLabel = "Bỏ qua";
         info.activitySource = "actual";
       } else {
         info.status = "idle";
@@ -464,7 +506,14 @@
           ? api.normalizeEvidenceRef(rawRef)
           : cloneRef(rawRef);
         if (!ref) continue;
-        const key = buildEvidenceKey(api, ref);
+        let key = buildEvidenceKey(api, ref);
+        // Older Writer events omit the bbox. Only enrich a unique, compatible occurrence.
+        if (!ref.occurrence_id && !ref.bbox && !ref.pdfjs_region && !ref.normalized_bbox && !ref.visual_bbox &&
+            !ref.regions && !ref.figure_box && (ref.evidence_id || ref.source_unit_id) && api.rankEventEvidence) {
+          const candidates = Array.from(evidenceByKey.values());
+          const matches = api.rankEventEvidence({ evidence_refs: [ref] }, candidates);
+          if (matches.size === 1) key = matches.keys().next().value.key;
+        }
         const owner = typeof api.resolveTargetOwner === "function"
           ? api.resolveTargetOwner(ref, ev, { index: refIdx, runningTasks: motionState.runningTasks })
           : { role: ref.origin_role || ref.role || (evRole !== "supervisor" ? evRole : null), taskId: ref.origin_task_id || ev.task_id || null };
@@ -481,6 +530,8 @@
               regions: ref.regions || prev.regions || null,
               pdfjs_region: ref.pdfjs_region || prev.pdfjs_region || null,
               figure_id: ref.figure_id || prev.figure_id || null,
+              figure_box: ref.figure_box || prev.figure_box || null,
+              region_verified: ref.region_verified === true || prev.region_verified === true,
               unit_type: ref.unit_type && ref.unit_type !== "text" ? ref.unit_type : (prev.unit_type || ref.unit_type || "text"),
               extraction_method: ref.extraction_method || prev.extraction_method || null,
               origin_role: prev.origin_role || owner.role || null,
@@ -496,6 +547,9 @@
               document_id: ref.catalog_id || ref.document_id || null,
               catalog_id: ref.catalog_id || null,
               document_sha256: ref.document_sha256 || null,
+              occurrence_id: ref.occurrence_id || null,
+              region_verified: ref.region_verified === true,
+              figure_box: ref.figure_box || null,
               doc_name: ref.doc_name || null,
               page: ref.page,
               quote: ref.quote || "",
@@ -555,9 +609,10 @@
                 ? "CONTRADICT"
                 : ((rawV === "SUPPORT" || rawV === "SUPPORTED" || rawV === "VERIFIED") ? "SUPPORT" : "NOT_ENOUGH_INFO");
               const rationale = String(er.rationale || cv.rationale || "").trim();
-              const ids = [er.evidence_id, er.source_unit_id].filter(Boolean).map(String);
-              const matchedKeys = new Set();
-              ids.forEach(id => (evidenceByIdIndex.get(id) || []).forEach(k => matchedKeys.add(k)));
+              const matches = api.rankEventEvidence?.({ evidence_refs: [er] }, Array.from(evidenceByKey.values()));
+              const matchedKeys = matches
+                ? Array.from(matches.keys(), e => e.key)
+                : evidenceByIdIndex.get(er.evidence_id || er.source_unit_id) || [];
               matchedKeys.forEach((mk) => {
                 const entry = evidenceByKey.get(mk);
                 if (!entry) return;
@@ -590,7 +645,9 @@
           const rejIds = [...safeArray(ev.rejected_evidence_ids), ...safeArray(ev.rejected_unit_ids)].map(String);
           const verIds = [...safeArray(ev.verified_evidence_ids), ...safeArray(ev.verified_unit_ids)].map(String);
           for (const id of rejIds) {
-            for (const mk of (evidenceByIdIndex.get(id) || [])) {
+            const keys = evidenceByIdIndex.get(id) || [];
+            if (keys.length !== 1) continue;
+            for (const mk of keys) {
               const entry = evidenceByKey.get(mk);
               if (entry) {
                 entry.verdict = "CONTRADICT";
@@ -599,7 +656,9 @@
             }
           }
           for (const id of verIds) {
-            for (const mk of (evidenceByIdIndex.get(id) || [])) {
+            const keys = evidenceByIdIndex.get(id) || [];
+            if (keys.length !== 1) continue;
+            for (const mk of keys) {
               const entry = evidenceByKey.get(mk);
               if (entry && entry.verdict !== "CONTRADICT") {
                 entry.verdict = "SUPPORT";

@@ -163,6 +163,7 @@
     const session = options.session || null;
     const onProjectFrame = typeof options.onProjectFrame === "function" ? options.onProjectFrame : () => {};
     const onCancelEffects = typeof options.onCancelEffects === "function" ? options.onCancelEffects : () => {};
+    const isBusy = typeof options.isBusy === "function" ? options.isBusy : () => false;
     const scheduleTimer = typeof options.setTimeoutFn === "function" ? options.setTimeoutFn : setTimeout;
     const cancelTimer = typeof options.clearTimeoutFn === "function" ? options.clearTimeoutFn : clearTimeout;
 
@@ -178,6 +179,7 @@
       disposed: false,
       listeners: new Set(),
       unsubscribeSession: null,
+      lastRunId: null,
       lastEvents: [],
     };
 
@@ -221,6 +223,19 @@
       if (!frame || state.disposed) return;
       const total = Math.max(0, Number(frame.allEventCount ?? frame.stepCount ?? 0));
       state.liveHead = Math.max(-1, total - 1);
+      const nextRunId = frame.runId ? String(frame.runId) : null;
+      const runChanged = nextRunId !== state.lastRunId;
+      if (runChanged) {
+        clearTickTimer();
+        state.lastRunId = nextRunId;
+        state.isPlaying = false;
+        state.isPaused = false;
+        state.isFollowingLive = Boolean(frame.isFollowingLive ?? true);
+        state.lastEvents = Array.isArray(frame.events) ? frame.events : [];
+        state.playhead = Number.isInteger(frame.playhead) ? frame.playhead : state.liveHead;
+        notify();
+        return;
+      }
       // Keep full event timestamps reference from session bucket when available
       if (Array.isArray(frame.events) && frame.events.length >= state.lastEvents.length) {
         state.lastEvents = frame.events;
@@ -229,6 +244,14 @@
       }
       if (state.isFollowingLive && !state.isPaused) {
         state.playhead = state.liveHead;
+      } else if (Number.isInteger(frame.playhead) && frame.playhead !== state.playhead && !state.isPlaying) {
+        if (frame.isFollowingLive) {
+          state.isPaused = false;
+          state.isFollowingLive = true;
+          state.playhead = frame.playhead;
+        } else {
+          state.playhead = Math.max(-1, Math.min(state.liveHead, frame.playhead));
+        }
       } else if (state.playhead > state.liveHead) {
         state.playhead = state.liveHead;
       }
@@ -249,6 +272,14 @@
       state.timerId = scheduleTimer(() => {
         state.timerId = null;
         if (state.disposed || !state.isPlaying || gen !== state.scrubGeneration) return;
+        if (isBusy()) {
+          // Wait briefly while the PDF document finishes mounting so steps never fly past behind a loading notice.
+          state.timerId = scheduleTimer(() => {
+            state.timerId = null;
+            if (!state.disposed && state.isPlaying && gen === state.scrubGeneration) scheduleNextTick();
+          }, 140);
+          return;
+        }
         if (state.playhead < state.liveHead) {
           const nextIdx = state.playhead + 1;
           state.playhead = nextIdx;
@@ -306,13 +337,16 @@
       if (state.disposed || state.liveHead < 0) return getState();
       state.isPaused = false;
       state.isFollowingLive = false;
-      if (state.playhead >= state.liveHead) {
+      const restarting = state.playhead >= state.liveHead;
+      if (restarting) {
         state.playhead = 0;
         cancelPendingVisuals("replay_restart");
+      }
+      state.isPlaying = true;
+      if (restarting) {
         const frame = session ? session.setPlayhead(0, { followLive: false }) : null;
         onProjectFrame(frame, { mode: "play", scrubGeneration: state.scrubGeneration });
       }
-      state.isPlaying = true;
       notify();
       scheduleNextTick();
       return getState();
