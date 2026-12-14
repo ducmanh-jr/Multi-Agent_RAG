@@ -576,7 +576,21 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
             unit_spans = by_unit.get(link, [])
             if len(unit_spans) > 1:
                 narrowed = [eid for eid in unit_spans if _contains(_normalized(evidence_quote(checked[eid])), text)]
-                unit_spans = narrowed if len(narrowed) == 1 else []
+                if len(narrowed) == 1:
+                    unit_spans = narrowed
+                elif len(narrowed) > 1:
+                    exact_narrow = [eid for eid in narrowed if _normalized(evidence_quote(checked[eid])) == text]
+                    if len(exact_narrow) == 1:
+                        unit_spans = exact_narrow
+                    else:
+                        locs = {citation_location(checked[eid]) for eid in narrowed}
+                        unit_spans = (
+                            [min(narrowed, key=lambda eid: len(evidence_quote(checked[eid])))]
+                            if len(locs) == 1
+                            else []
+                        )
+                else:
+                    unit_spans = []
             if unit_spans:
                 evidence_ids.extend(unit_spans)
             else:

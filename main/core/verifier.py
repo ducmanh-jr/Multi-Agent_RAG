@@ -3360,6 +3360,24 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
             best_premise = find_best_supporting_unit(search_probe, linked) if linked else None
             if best_premise is None and linked:
                 best_premise = linked[0]
+            # If the Summarizer mis-linked a claim with specific numeric values to a chunk lacking those
+            # numbers (e.g., citing Algorithm 1 p.4 instead of Table 1 p.5), recover the true supporting unit
+            # strictly within the same document so NLI checks the right table/passage.
+            if best_premise is not None and units and len(units) > 1:
+                c_nums_probe = extract_numbers_and_years(c["text"])
+                bp_txt = str(best_premise.get("text") or best_premise.get("content") or "")
+                bp_doc = best_premise.get("doc_id")
+                if c_nums_probe and not check_numerical_and_date_consistency(c["text"], bp_txt)[0]:
+                    num_exact_units = [
+                        u for u in units
+                        if (not bp_doc or u.get("doc_id") == bp_doc)
+                        and check_numerical_and_date_consistency(c["text"], str(u.get("text") or u.get("content") or ""))[0]
+                    ]
+                    if num_exact_units:
+                        recovered = find_best_supporting_unit(c["text"], num_exact_units, min_overlap=0.0) or num_exact_units[0]
+                        best_premise = recovered
+                        anchor_quote = ""
+                        scopes[-1] = [recovered]
             premises.append(best_premise)
             anchors.append(anchor_quote or c["text"])
         pairs = [
@@ -3539,7 +3557,7 @@ def _review_claims_impl(state, reviewer: Optional[Callable] = None):
                                 u_page = unit.get("page_no")
                                 if u_doc and type(u_page) is int:
                                     same_page_caps = []
-                                    for other_u in scoped:
+                                    for other_u in units:
                                         if (
                                             isinstance(other_u, dict)
                                             and other_u.get("doc_id") == u_doc

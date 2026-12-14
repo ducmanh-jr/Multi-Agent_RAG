@@ -800,6 +800,7 @@ def _find_matching_sentences(claim_text: str, source_text: str) -> list[str]:
 _SPLIT_CONTEXT = re.compile(
     r"\b(?:tập|bộ|dữ liệu)\s+(?:dữ liệu\s+)?(?:huấn luyện|kiểm thử|kiểm tra|xác thực|thẩm định|train|dev|test|validation)"
     r"|\b(?:test(?:ing)?|train(?:ing)?|validation|valid|dev(?:elopment)?|val|holdout)(?=[ -]+(?:set|split|data(?:set)?|samples?|accuracy|performance|results?|score|loss|f1|bleu|precision|recall)\b)"
+    r"|\b(?:test(?:ing)?|train(?:ing)?|validation|valid|dev(?:elopment)?|val|holdout)\s*:"
     r"|\b(?:on|for|in)\s+(?:the\s+)?(?:test|train|dev|validation|holdout)\b", re.I)
 _METRIC = {
     "accuracy": r"accuracy|độ chính xác", "precision": r"precision|độ chính xác dương",
@@ -1720,7 +1721,15 @@ def verify_derived_claim(
     allow_cross_split = bool(derivation.get("allow_cross_split", False))
     allow_cross_split = allow_cross_split and len(dataset_splits(claim_text)) >= 2
     tolerance = float(derivation.get("tolerance", 0.05))
-    if not math.isfinite(tolerance) or not 0 <= tolerance <= 0.05:
+    max_tol = 0.05
+    if op == "ratio" and len(operands) == 2:
+        try:
+            _v0, _v1 = abs(float(operands[0]["value"])), abs(float(operands[1]["value"]))
+            if _v1 > 0:
+                max_tol = max(0.05, (_v0 / _v1) * 0.025)
+        except (KeyError, TypeError, ValueError):
+            max_tol = 0.05
+    if not math.isfinite(tolerance) or not 0 <= tolerance <= max_tol:
         return {"passed": False, "reason": "invalid_tolerance"}
 
     if not sources:

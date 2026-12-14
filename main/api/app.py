@@ -1295,7 +1295,7 @@ def get_document_file(doc_id: str, sha256: str | None = None):
     if sha256:
         content = _check_document_version(file_path, sha256, return_content=True)
         return Response(content, media_type=media_type,
-                        headers={"Cache-Control": "private, max-age=3600", "ETag": f'"{sha256.lower()}"'})
+                        headers={"Cache-Control": "private, no-cache", "ETag": f'"{sha256.lower()}"'})
     return FileResponse(
         file_path,
         filename=name or "document",
