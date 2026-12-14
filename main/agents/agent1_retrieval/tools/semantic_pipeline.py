@@ -31,6 +31,7 @@ from agents.agent1_retrieval.tools.remote_dense import (
 from agents.agent1_retrieval.tools.remote_rerank import MAX_CANDIDATES, RerankError, rerank_passages
 from core.config import get_run_settings
 from core.pdf_figures import extract_pdf_figures
+from core.provider_router import is_gemini_permitted
 from core.task_scheduler import (
     TaskCancelledError,
     effective_http_timeout,
@@ -1620,7 +1621,8 @@ def enhance_with_dense_and_rerank(
     reranking when available. Always fails open to sparse_docs on remote unavailability.
     """
     settings = get_run_settings()
-    candidate_limit = 2 * top_k if page_diverse else top_k
+    rerank_pool_limit = max(top_k, MAX_CANDIDATES) if enable_rerank else top_k
+    candidate_limit = max(2 * top_k if page_diverse else top_k, rerank_pool_limit)
     fused = list(sparse_docs)
     dense_trace: dict[str, Any] = {"status": "disabled"}
     sparse_hashes: set[str] | None = None
@@ -1650,7 +1652,7 @@ def enhance_with_dense_and_rerank(
                 for doc in fused
                 if isinstance(doc, dict)
             }
-            fusion_limit = 2 * candidate_limit if page_diverse else top_k
+            fusion_limit = max(2 * candidate_limit if page_diverse else top_k, rerank_pool_limit)
             fused = reciprocal_rank_fusion(
                 [fused, dense_docs] if fused else [dense_docs],
                 k=dense_rrf_k,
@@ -1671,53 +1673,71 @@ def enhance_with_dense_and_rerank(
                 dense_trace["backend"] = "kaggle_bge_m3"
             logger.warning("[SemanticPipeline] Kaggle dense fallback to sparse: %s", exc)
 
-    # 2. Secondary Dense: Gemini Embedding API (when Kaggle dense wasn't used & Gemini dense is enabled)
+    # 2. Secondary Dense: Gemini Embedding API (when Kaggle dense wasn't used & Gemini dense is permitted by policy)
     if dense_trace.get("status") != "used" and enable_gemini_dense and active_pool and settings.GEMINI_API_KEY:
-        raise_if_task_cancelled("semantic_pre_gemini_dense")
-        try:
-            # Cap pool size per request to keep latency & API quota bounded
-            bounded_pool = active_pool[:64]
-            texts = [query] + [str(d.get("text") or d.get("content") or "") for d in bounded_pool]
-            vectors = _embed_gemini_batch(
-                texts,
-                api_key=settings.GEMINI_API_KEY,
-                model=settings.GEMINI_EMBEDDING_MODEL,
-                client=http_client,
-                timeout=min(float(settings.REMOTE_TIMEOUT_SECONDS), 25.0),
-            )
-            raise_if_task_cancelled("semantic_post_gemini_dense")
-            q_vec, doc_vecs = vectors[0], vectors[1:]
-            scored = sorted(
-                zip(bounded_pool, (_cosine(q_vec, v) for v in doc_vecs)),
-                key=lambda item: item[1],
-                reverse=True,
-            )
-            dense_docs = [doc for doc, _ in scored[:candidate_limit]]
-            sparse_hashes = {
-                str(doc.get("context_hash") or doc.get("id") or "")
-                for doc in fused
-                if isinstance(doc, dict)
-            }
-            fusion_limit = 2 * candidate_limit if page_diverse else top_k
-            fused = reciprocal_rank_fusion(
-                [fused, dense_docs] if fused else [dense_docs],
-                k=dense_rrf_k,
-                top_n=fusion_limit,
-                weights=[1.0, dense_weight] if fused else [1.0],
-            )
+        active_mode = (settings.get_inference_mode() or "").strip().lower()
+        hybrid_profile = (getattr(settings, "HYBRID_PROVIDER_PROFILE", "auto") or "auto").strip().lower()
+        gemini_dense_permitted = is_gemini_permitted(active_mode, role="embedding") and not (
+            hybrid_profile == "local_only" and active_mode != "gemini"
+        )
+        if not gemini_dense_permitted:
             dense_trace = {
-                "status": "used",
-                "model": settings.GEMINI_EMBEDDING_MODEL,
+                "status": "blocked_by_policy",
+                "reason": "gemini_dense_not_permitted",
             }
             if include_backend:
                 dense_trace["backend"] = "gemini_embedding"
-        except TaskCancelledError:
-            raise
-        except Exception as exc:
-            dense_trace = {"status": "fallback", "reason": type(exc).__name__}
-            if include_backend:
-                dense_trace["backend"] = "gemini_embedding"
-            logger.warning("[SemanticPipeline] Gemini dense fallback to sparse: %s", exc)
+            logger.info(
+                "[SemanticPipeline] Blocked Gemini dense embedding by policy (mode=%s, profile=%s)",
+                active_mode or "unknown",
+                hybrid_profile,
+            )
+        else:
+            raise_if_task_cancelled("semantic_pre_gemini_dense")
+            try:
+                # Cap pool size per request to keep latency & API quota bounded
+                bounded_pool = active_pool[:64]
+                texts = [query] + [str(d.get("text") or d.get("content") or "") for d in bounded_pool]
+                vectors = _embed_gemini_batch(
+                    texts,
+                    api_key=settings.GEMINI_API_KEY,
+                    model=settings.GEMINI_EMBEDDING_MODEL,
+                    client=http_client,
+                    timeout=min(float(settings.REMOTE_TIMEOUT_SECONDS), 25.0),
+                )
+                raise_if_task_cancelled("semantic_post_gemini_dense")
+                q_vec, doc_vecs = vectors[0], vectors[1:]
+                scored = sorted(
+                    zip(bounded_pool, (_cosine(q_vec, v) for v in doc_vecs)),
+                    key=lambda item: item[1],
+                    reverse=True,
+                )
+                dense_docs = [doc for doc, _ in scored[:candidate_limit]]
+                sparse_hashes = {
+                    str(doc.get("context_hash") or doc.get("id") or "")
+                    for doc in fused
+                    if isinstance(doc, dict)
+                }
+                fusion_limit = max(2 * candidate_limit if page_diverse else top_k, rerank_pool_limit)
+                fused = reciprocal_rank_fusion(
+                    [fused, dense_docs] if fused else [dense_docs],
+                    k=dense_rrf_k,
+                    top_n=fusion_limit,
+                    weights=[1.0, dense_weight] if fused else [1.0],
+                )
+                dense_trace = {
+                    "status": "used",
+                    "model": settings.GEMINI_EMBEDDING_MODEL,
+                }
+                if include_backend:
+                    dense_trace["backend"] = "gemini_embedding"
+            except TaskCancelledError:
+                raise
+            except Exception as exc:
+                dense_trace = {"status": "fallback", "reason": type(exc).__name__}
+                if include_backend:
+                    dense_trace["backend"] = "gemini_embedding"
+                logger.warning("[SemanticPipeline] Gemini dense fallback to sparse: %s", exc)
 
     if not fused and active_pool:
         fused = active_pool[:candidate_limit]
@@ -1731,31 +1751,37 @@ def enhance_with_dense_and_rerank(
     if page_diverse and fused:
         fused = prefer_distinct_pages(fused)
 
-    final_docs = fused[:top_k]
-    if sparse_hashes is not None and dense_trace.get("status") == "used":
-        dense_trace["admitted_passages"] = sum(
-            str(doc.get("context_hash") or doc.get("id") or "") not in sparse_hashes
-            for doc in final_docs
-            if isinstance(doc, dict)
-        )
-
     raise_if_task_cancelled("semantic_pre_rerank")
 
-    # 3. Guarded Cross-Encoder Reranking (Kaggle /api/rerank, protecting top-k prefix)
+    # 3. Guarded Cross-Encoder Reranking BEFORE final top-k truncation so passages ranked
+    #    top_k+1 .. MAX_CANDIDATES can be promoted into the final top-k result set.
+    rerank_pool = fused[:rerank_pool_limit]
     rerank_trace: dict[str, Any] = {"status": "disabled"}
     safe_prefix = max(0, min(int(keep_prefix), MAX_CANDIDATES - 1))
     if enable_rerank:
         if kaggle_dense_failed or (dense_trace.get("status") == "fallback" and dense_trace.get("backend") == "kaggle_bge_m3"):
             rerank_trace = {"status": "skipped", "reason": "dense_fallback"}
-        elif min(len(final_docs), MAX_CANDIDATES) - safe_prefix < 2:
+        elif safe_prefix >= int(top_k):
+            rerank_trace = {
+                "status": "skipped",
+                "reason": "prefix_locks_top_k",
+                "kept_prefix": safe_prefix,
+                "changed": False,
+            }
+        elif min(len(rerank_pool), MAX_CANDIDATES) - safe_prefix < 2:
             rerank_trace = {"status": "skipped", "reason": "insufficient_candidates"}
         elif not settings.REMOTE_INFERENCE_URL:
             rerank_trace = {"status": "fallback", "reason": "reranker_not_configured"}
         else:
             try:
-                final_docs, revision, changed = rerank_passages(
+                from agents.agent1_retrieval.tools.remote_rerank import clear_last_rerank_model, get_last_rerank_model
+
+                candidate_count = min(len(rerank_pool), MAX_CANDIDATES)
+                pre_top_k_ids = [id(d) for d in rerank_pool[:top_k]]
+                clear_last_rerank_model()
+                rerank_pool, revision, pool_changed = rerank_passages(
                     query,
-                    final_docs,
+                    rerank_pool,
                     client=http_client,
                     url=settings.REMOTE_INFERENCE_URL,
                     model=settings.RERANKER_MODEL,
@@ -1764,15 +1790,27 @@ def enhance_with_dense_and_rerank(
                     max_text_length=1600,
                 )
                 raise_if_task_cancelled("semantic_post_rerank")
+                reported_model = get_last_rerank_model() or settings.RERANKER_MODEL
+                top_k_changed = [id(d) for d in rerank_pool[:top_k]] != pre_top_k_ids
                 rerank_trace = {
                     "status": "used",
-                    "model": settings.RERANKER_MODEL,
+                    "model": reported_model,
                     "revision": revision,
-                    "changed": changed,
+                    "changed": bool(top_k_changed),
+                    "pool_changed": bool(pool_changed),
                     "kept_prefix": safe_prefix,
+                    "candidate_count": candidate_count,
                 }
             except RerankError as exc:
                 rerank_trace = {"status": "fallback", "reason": str(exc)}
                 logger.warning("[SemanticPipeline] Reranker fallback to fused order: %s", exc)
+
+    final_docs = rerank_pool[:top_k]
+    if sparse_hashes is not None and dense_trace.get("status") == "used":
+        dense_trace["admitted_passages"] = sum(
+            str(doc.get("context_hash") or doc.get("id") or "") not in sparse_hashes
+            for doc in final_docs
+            if isinstance(doc, dict)
+        )
 
     return final_docs, dense_trace, rerank_trace
