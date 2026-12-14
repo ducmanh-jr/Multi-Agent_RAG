@@ -34,6 +34,7 @@ from typing import Any, Optional
 
 
 from core.config import settings
+from core.pdf_targets import compact_target_quote
 
 from utils.logger import logger
 
@@ -220,6 +221,19 @@ def _create_tables(conn: sqlite3.Connection):
             dag_json TEXT DEFAULT '{}',
             created_at TEXT NOT NULL,
             PRIMARY KEY (run_id, step_index)
+        );
+    """)
+
+    # 7. Persisted Motion Event History Table (PR 6: full replay across reload/reconnect)
+    cursor.execute("""
+        CREATE TABLE IF NOT EXISTS run_motion_events (
+            run_id TEXT NOT NULL REFERENCES research_runs(id) ON DELETE CASCADE,
+            sequence INTEGER NOT NULL,
+            event_id TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            created_at TEXT NOT NULL,
+            PRIMARY KEY (run_id, sequence),
+            UNIQUE (run_id, event_id)
         );
     """)
 
@@ -846,6 +860,175 @@ def _json_safe_snapshot(data: Any) -> str:
     return json.dumps(data, ensure_ascii=False, default=str)
 
 
+def _sanitize_motion_payload_for_db(ev: dict[str, Any]) -> dict[str, Any]:
+    """Filters a motion event down to minimal replay metadata (no PDF binary, server paths, or secrets)."""
+    blocked_keys = {
+        "source_path", "pdf_path", "pdf_paths", "path", "file_path", "abs_path",
+        "api_key", "secret", "password", "token", "authorization", "cookie",
+        "raw_pdf", "pdf_bytes", "content_bytes",
+    }
+
+    def _clean_ref(ref: Any) -> dict[str, Any] | None:
+        if not isinstance(ref, dict):
+            return None
+        out: dict[str, Any] = {}
+        allowed = (
+            "evidence_id", "source_unit_id", "chunk_id", "document_id", "catalog_id",
+            "document_sha256", "occurrence_id", "figure_box", "region_verified",
+            "doc_id", "doc_name", "page", "bbox", "normalized_bbox", "visual_bbox",
+            "regions", "pdfjs_region", "figure_id", "unit_type", "extraction_method",
+            "role", "origin_role", "origin_task_id", "is_cited", "verification_state",
+            "verdict", "rationale", "claim_ids", "source_origin",
+        )
+        for k in allowed:
+            if k in ref and ref[k] is not None:
+                out[k] = _clean_nested(ref[k])
+        if "evidence_id" not in out and ref.get("id") is not None:
+            out["evidence_id"] = str(ref["id"])
+        if "page" not in out and ref.get("page_no") is not None:
+            out["page"] = ref["page_no"]
+        q = ref.get("quote") or ref.get("text")
+        if isinstance(q, str) and q.strip():
+            out["quote"] = compact_target_quote(q, 400) if len(q.strip()) > 400 else q.strip()
+        return out
+
+    def _clean_nested(val: Any, depth: int = 0) -> Any:
+        if depth > 4:
+            return None
+        if isinstance(val, dict):
+            cleaned: dict[str, Any] = {}
+            for nk, nv in val.items():
+                lnk = str(nk).lower()
+                if lnk in blocked_keys or "secret" in lnk or "password" in lnk or "api_key" in lnk:
+                    continue
+                cleaned[nk] = _clean_nested(nv, depth + 1)
+            return cleaned
+        if isinstance(val, list):
+            return [_clean_nested(item, depth + 1) for item in val[:32]]
+        if isinstance(val, (bytes, bytearray)):
+            return None
+        return val
+
+    sanitized: dict[str, Any] = {}
+    for k, v in (ev or {}).items():
+        lk = str(k).lower()
+        if lk in blocked_keys or "secret" in lk or "password" in lk or "api_key" in lk:
+            continue
+        if k in ("evidence_refs", "targets") and isinstance(v, list):
+            cleaned_refs = [cr for cr in (_clean_ref(item) for item in v[:16]) if cr is not None]
+            sanitized[k] = cleaned_refs
+        elif k == "detail" and isinstance(v, str):
+            sanitized[k] = v[:500]
+        elif k == "error" and isinstance(v, str):
+            sanitized[k] = v[:400]
+        else:
+            sanitized[k] = _clean_nested(v, 0)
+    return sanitized
+
+
+def _compute_complete_through(conn: sqlite3.Connection, run_id: str) -> int:
+    rows = conn.execute(
+        "SELECT sequence FROM run_motion_events WHERE run_id = ? ORDER BY sequence ASC",
+        (run_id,),
+    ).fetchall()
+    contiguous = 0
+    for row in rows:
+        seq = int(row["sequence"])
+        if seq == contiguous + 1:
+            contiguous = seq
+        elif seq > contiguous + 1:
+            break
+    return contiguous
+
+
+def append_motion_batch(run_id: str, events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Idempotently persists a batch of sanitized motion events for an existing run."""
+    if not run_id or not events:
+        return {"written": 0, "skipped_deleted": False, "complete_through": 0}
+    now = datetime.datetime.now().isoformat()
+    with db_session() as conn, conn:
+        exists = conn.execute(
+            "SELECT 1 FROM research_runs WHERE id = ?",
+            (run_id,),
+        ).fetchone()
+        if not exists:
+            return {"written": 0, "skipped_deleted": True, "complete_through": 0}
+        rows_to_insert = []
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            eid = str(ev.get("event_id") or "").strip()
+            raw_seq = ev.get("sequence")
+            if not eid or not isinstance(raw_seq, int) or isinstance(raw_seq, bool) or raw_seq < 1:
+                continue
+            clean = _sanitize_motion_payload_for_db(ev)
+            clean["run_id"] = run_id
+            clean["event_id"] = eid
+            clean["sequence"] = raw_seq
+            rows_to_insert.append((run_id, raw_seq, eid, _json_safe_snapshot(clean), now))
+        written = 0
+        if rows_to_insert:
+            cursor = conn.executemany(
+                """
+                INSERT OR IGNORE INTO run_motion_events (run_id, sequence, event_id, payload_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                rows_to_insert,
+            )
+            written = max(0, int(cursor.rowcount or 0))
+        complete_through = _compute_complete_through(conn, run_id)
+    return {
+        "written": written,
+        "skipped_deleted": False,
+        "complete_through": complete_through,
+    }
+
+
+def list_run_motion_events(
+    run_id: str,
+    *,
+    after_sequence: int = 0,
+    limit: int = 200,
+) -> dict[str, Any]:
+    """Returns paginated persisted motion events strictly ordered by sequence."""
+    safe_after = max(0, int(after_sequence or 0))
+    safe_limit = max(1, min(500, int(limit or 200)))
+    with db_session() as conn:
+        rows = conn.execute(
+            """
+            SELECT sequence, event_id, payload_json
+            FROM run_motion_events
+            WHERE run_id = ? AND sequence > ?
+            ORDER BY sequence ASC
+            LIMIT ?
+            """,
+            (run_id, safe_after, safe_limit + 1),
+        ).fetchall()
+        has_more = len(rows) > safe_limit
+        page_rows = rows[:safe_limit]
+        events: list[dict[str, Any]] = []
+        next_sequence = safe_after
+        for row in page_rows:
+            try:
+                payload = json.loads(row["payload_json"])
+            except Exception:
+                payload = {"run_id": run_id, "event_id": row["event_id"], "sequence": int(row["sequence"])}
+            if isinstance(payload, dict):
+                payload["run_id"] = run_id
+                payload["sequence"] = int(row["sequence"])
+                payload["event_id"] = str(row["event_id"])
+                events.append(payload)
+            next_sequence = max(next_sequence, int(row["sequence"]))
+        complete_through = _compute_complete_through(conn, run_id)
+    return {
+        "run_id": run_id,
+        "events": events,
+        "next_sequence": next_sequence,
+        "has_more": has_more,
+        "complete_through": complete_through,
+    }
+
+
 def save_run_checkpoint(
     run_id: str,
     step_index: int,
@@ -854,12 +1037,18 @@ def save_run_checkpoint(
     *,
     evidence_store: Optional[dict[str, Any]] = None,
     dag_state: Optional[dict[str, Any]] = None,
+    config=None,
+    mode: str | None = None,
 ) -> bool:
     """Persists a recoverable node-level checkpoint for a research run."""
     if not run_id:
         return False
     now = datetime.datetime.now().isoformat()
     try:
+        from core.checkpoint_provenance import checkpoint_metadata
+
+        snapshot = json.loads(_json_safe_snapshot(state_snapshot))
+        snapshot["_checkpoint_integrity"] = checkpoint_metadata(snapshot, config, mode)
         with db_session() as conn:
             conn.execute(
                 """
@@ -871,7 +1060,7 @@ def save_run_checkpoint(
                     run_id,
                     int(step_index),
                     str(node_name),
-                    _json_safe_snapshot(state_snapshot),
+                    _json_safe_snapshot(snapshot),
                     _json_safe_snapshot(evidence_store or {}),
                     _json_safe_snapshot(dag_state or {}),
                     now,
@@ -894,11 +1083,14 @@ def _decode_checkpoint_row(row: sqlite3.Row) -> dict[str, Any]:
         except Exception:
             return {}
 
+    state = _loads(row["state_json"])
+    integrity = state.pop("_checkpoint_integrity", None)
     return {
         "run_id": row["run_id"],
         "step_index": int(row["step_index"]),
         "node_name": row["node_name"],
-        "state": _loads(row["state_json"]),
+        "state": state,
+        "integrity": integrity,
         "evidence_store": _loads(row["evidence_store_json"]),
         "dag": _loads(row["dag_json"]),
         "created_at": row["created_at"],

@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 from functools import partial
 import hashlib
 import inspect
@@ -10,10 +11,12 @@ from langchain_core.runnables import RunnableLambda
 from langgraph.graph import END, START, StateGraph
 
 from agents.agent0_scout.node import ScoutAgent
+from core.checkpoint_provenance import task_fingerprint
 from core.agent_decisions import decide_for_role
 from core.agent_executor import (
     AgentTaskAdapter,
     AgentTaskExecutor,
+    scope_document_inputs,
     InvalidTaskDependencyError,
     compute_commit_id,
 )
@@ -232,11 +235,17 @@ def orchestrator_router_node(
             and bool(getattr(run_settings, "GEMINI_API_KEY", ""))
         )
         if should_refine_gemini:
+            from core.supervisor import SUPERVISOR_PLANNER_SYSTEM_PROMPT
             from utils.llm_client import llm_client
 
             def _planner_llm(prompt: str) -> Any:
                 with agent_inference_mode("gemini"):
-                    return llm_client.generate_json(prompt, temperature=0.0, agent="retrieval")
+                    return llm_client.generate_json(
+                        prompt,
+                        system_instruction=SUPERVISOR_PLANNER_SYSTEM_PROMPT,
+                        temperature=0.0,
+                        agent="planner",
+                    )
 
             refined = supervisor_planner.plan_query_with_llm(
                 query=resolved_query,
@@ -1127,7 +1136,7 @@ def build_research_rag_graph(
         active_run_id = str(state.get("run_id") or (task.run_id if task else "") or "").strip() or None
         result_obj = AgentResult(
             role=role,
-            status=str(dec_dict.get("status") or "completed"),
+            status=str(update.get("status") or dec_dict.get("status") or "completed"),
             decision=dec_dict,
             task_id=task.task_id if task else None,
             parent_task_id=parent_tid,
@@ -1184,6 +1193,7 @@ def build_research_rag_graph(
                 update,
                 reason=str(dec_dict.get("reason") or dec_action),
                 focus=focus_tuple,
+                decision=dec_dict,
             )
             if p2p_outcome is not None:
                 p2p_trace = list(wrapped.get("reasoning_trace") or [])
@@ -1192,6 +1202,11 @@ def build_research_rag_graph(
                 wrapped["peer_negotiation_outcome"] = p2p_outcome.to_dict()
                 if p2p_outcome.status == "accepted":
                     next_retry = int(state.get("retry_count") or 0) + 1
+                    approval = p2p_outcome.trace_events[0]
+                    wrapped["handoff_budgets"] = next_handoff_budgets(
+                        state.get("handoff_budgets"), approval["budget_category"], fallback_total=next_retry - 1,
+                    )
+                    wrapped["peer_negotiation_outcome"]["policy_signature"] = approval["signature"]
                     wrapped["retry_count"] = next_retry
                     wrapped["peer_negotiation_rounds"] = int(state.get("peer_negotiation_rounds") or 0) + 1
                     if p2p_outcome.agreed_focus:
@@ -1209,6 +1224,7 @@ def build_research_rag_graph(
                         "signature": p2p_outcome.offer.signature(),
                         "agreed_query": p2p_outcome.agreed_query,
                         "candidate_pages": list(p2p_outcome.candidate_pages),
+                        "candidate_locations": [list(v) for v in p2p_outcome.candidate_locations],
                         "retry_count": next_retry,
                     })
                     p2p_trace.append({
@@ -1217,7 +1233,8 @@ def build_research_rag_graph(
                         "recipient": target_agent,
                         "reason": f"peer_accepted:{p2p_outcome.offer.offer_id}",
                         "focus": list(p2p_outcome.agreed_focus or (p2p_outcome.agreed_query,)),
-                        "signature": p2p_outcome.offer.signature(),
+                        "signature": approval["signature"],
+                        "offer_id": p2p_outcome.offer.offer_id,
                         "retry_count": next_retry,
                         "peer_direct": True,
                     })
@@ -1341,11 +1358,13 @@ def build_research_rag_graph(
     def run_specialist(role: str, state: AgentState, *, inline_handoff: bool | None = None) -> dict[str, Any]:
         use_inline_handoff = (not hub_mode) if inline_handoff is None else bool(inline_handoff)
         task = _active_task_for(state, role) if hub_mode else None
+        signature = task_fingerprint(task, state, run_config, mode) if task is not None else None
         if hub_mode and task is not None:
             committed_map = state.get("committed_task_commits")
             if isinstance(committed_map, dict):
                 existing_commit = committed_map.get(task.task_id)
-                if isinstance(existing_commit, dict) and existing_commit.get("commit_id"):
+                if (isinstance(existing_commit, dict) and existing_commit.get("commit_id")
+                        and existing_commit.get("input_fingerprint") == signature):
                     cached_out = dict(existing_commit.get("output") or {})
                     cached_res = existing_commit.get("agent_result")
                     cached_out["pending_tasks"] = []
@@ -1362,11 +1381,11 @@ def build_research_rag_graph(
                     ]
                     return cached_out
         request = (task.to_handoff_request() if task else None) or _handoff_for(state, role, "recipient")
-        inputs = prepare_handoff_input(state, request) if request else state
+        inputs = prepare_handoff_input(state, request) if request else deepcopy(state)
         if task is not None and isinstance(task.metadata, dict):
             t_doc = str(task.metadata.get("target_doc_id") or task.metadata.get("target_pdf") or "").strip()
             if t_doc:
-                inputs = {**inputs, "pdf_path": t_doc, "pdf_paths": [t_doc]}
+                inputs = scope_document_inputs(inputs, t_doc)
             t_query = str(task.metadata.get("target_query") or "").strip()
             if t_query:
                 existing_subs = [
@@ -1515,6 +1534,9 @@ def build_research_rag_graph(
         else:
             update = run_agents[role](inputs)
 
+        if comparison is None and not visual:
+            work_order = task or AgentTask(role=role, objective=state.get("query") or role)
+            update = AgentTaskExecutor.validate_specialist_result(work_order, update, inputs)
         if role == "retrieval":
             # Track cumulative seen_chunks & truthful evidence growth across retries for ALL retrieval modes
             prev_seen_list = list(state.get("seen_chunks") or [])
@@ -1878,6 +1900,7 @@ def build_research_rag_graph(
                 if k not in {"committed_task_commits", "agent_messages", "pending_tasks", "last_result", "reasoning_trace"}
             }
             commit_store[task.task_id] = {
+                "input_fingerprint": signature,
                 "commit_id": cid,
                 "task_id": task.task_id,
                 "role": role,
@@ -2634,7 +2657,7 @@ def build_research_rag_graph(
             planner_llm_fn=planner_llm_fn,
             execution_mode=mode,
         )
-        out["supervisor_mode"] = "hub" if hub_mode else "pipeline"
+        out["supervisor_mode"] = effective_supervisor_mode
         if graph_disabled_handoffs:
             out["disabled_agent_handoffs"] = list(dict.fromkeys([
                 *graph_disabled_handoffs,
@@ -2734,6 +2757,11 @@ def build_research_rag_graph(
                 def _route_peer(st: AgentState) -> str:
                     p2p = st.get("peer_negotiation_outcome")
                     if isinstance(p2p, dict) and p2p.get("status") == "accepted":
+                        if (expected_sender in (st.get("disabled_agent_handoffs") or [])
+                                or st.get("processing_status") == "CANCELLED"
+                                or p2p.get("round_index") != int(st.get("retry_count") or 0) - 1
+                                or not p2p.get("policy_signature")):
+                            return "supervisor_node"
                         if str(p2p.get("sender") or "") == expected_sender:
                             dest = f"{p2p.get('recipient')}_node"
                             if dest in allowed_targets:

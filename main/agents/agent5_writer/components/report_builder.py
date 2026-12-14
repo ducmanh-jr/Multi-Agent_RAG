@@ -79,14 +79,14 @@ def citation_target_key(span: dict[str, Any]) -> tuple[str, int, Any] | None:
     loc = citation_location(span)
     if loc is None:
         return None
-    return (loc[0], loc[1], citation_region_key(span))
+    return (loc[0], loc[1], (span.get("document_sha256"), span.get("id"), citation_region_key(span)))
 
 
 def build_citation_references(evidence_spans: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """
-    Number source regions/pages in the order of the supplied linked evidence.
+    Number evidence IDs in order of first use.
     Two distinct `bbox` regions on the same page receive distinct `[1]`, `[2]` ref_ids,
-    while legacy page-only spans (`bbox=None`) group cleanly per `(doc_id, page)`.
+    even when the reader has only a page and an offset.
     """
     references: dict[tuple[str, int, Any], dict[str, Any]] = {}
     for span in evidence_spans:
@@ -101,6 +101,9 @@ def build_citation_references(evidence_spans: list[dict[str, Any]]) -> list[dict
             "page": page,
             "evidence_id": evidence_id,
         }
+        for key in ("document_sha256", "occurrence_id", "region_id", "coordinate_space", "character_offset"):
+            if span.get(key) not in (None, ""):
+                entry[key] = span[key]
         bbox = _normalized_bbox(span.get("bbox"))
         if region_key is not None and bbox is not None:
             entry["bbox"] = bbox
@@ -253,10 +256,6 @@ def build_academic_report(
         for ref in citation_references
         if ref.get("evidence_id") in spans_by_id and citation_target_key(spans_by_id[ref["evidence_id"]]) is not None
     }
-    refs_by_page: dict[tuple[str, int], int] = {}
-    for ref in citation_references:
-        refs_by_page.setdefault((ref["document_id"], ref["page"]), ref["ref_id"])
-
     doc_title_lookup = {}
     for doc in sources_to_process:
         document_id = str(doc.get("doc_id") or doc.get("document_id") or "").strip()
@@ -279,6 +278,7 @@ def build_academic_report(
             "bbox": span.get("bbox"),
         })
 
+    published_claims = []
     supported = []
     unlinked = []
     findings_lines = []
@@ -296,13 +296,13 @@ def build_academic_report(
             t_key = citation_target_key(sp)
             if t_key in refs_by_target:
                 claim_ref_ids.add(refs_by_target[t_key])
-            elif citation_location(sp) in refs_by_page:
-                claim_ref_ids.add(refs_by_page[citation_location(sp)])
         refs = sorted(claim_ref_ids)
         if not refs:
             unlinked.append(claim)
             continue
         supported.append(claim)
+        published_claims.append({"text": text, "claim_ids": [claim.get("claim_id") or claim.get("id")],
+                                 "ref_ids": refs, "evidence_ids": list(_claim_evidence_ids(claim))})
         doc_ids_for_claim = list(dict.fromkeys(ref_doc_lookup[r] for r in refs if r in ref_doc_lookup))
         if len(doc_ids_for_claim) == 1:
             doc_claim_pairs.append((doc_ids_for_claim[0], text))
@@ -423,8 +423,13 @@ def build_academic_report(
                 summary_narrative = conflict_banner + "\n\n" + "\n\n".join(dedup_summary)
             else:
                 if verified_table_md and verified_table_md.strip():
+                    details_hdr = (
+                        "**Verified Key Details:**"
+                        if lang == "en"
+                        else "**Chi tiết đã xác minh theo nguồn:**"
+                    )
                     bullet_notes = "\n".join(f"- {item}" for item in dedup_summary)
-                    summary_narrative = f"{verified_table_md.strip()}\n\n{bullet_notes}"
+                    summary_narrative = f"{verified_table_md.strip()}\n\n{details_hdr}\n{bullet_notes}"
                 else:
                     summary_narrative = "\n\n".join(dedup_summary)
     elif is_ood:
@@ -527,8 +532,9 @@ def build_academic_report(
     # 4. Disclaimers for ungrounded / contradicted assertions
     disclaimer_block = ""
     if rejected_claims or unlinked or truly_unverified:
+        unlinked_suffix = "*(Unverified citation)*" if lang == "en" else "*(Trích dẫn chưa xác minh)*"
         disclaimer_lines = [
-            f"- {_escape_raw_citations(get_claim_text(c))} *(Trích dẫn chưa xác minh)*"
+            f"- {_escape_raw_citations(get_claim_text(c))} {unlinked_suffix}"
             for c in unlinked
         ]
         for rc in contradicted_claims:
@@ -1047,10 +1053,10 @@ def build_academic_report(
             else "## 1. Ma trận Luận điểm Cốt lõi & Đối soát Bằng chứng"
         )
     cited_docs = [{**span, "text": evidence_quote(span)} for span in spans_by_id.values()]
-    matrix_md = build_cross_paper_matrix(query, cited_docs, verified_claims) if verified_claims else findings_str
-    raw_gaps = detect_research_gaps_and_hypotheses(query, verified_claims, cited_docs) if cited_docs else []
+    matrix_md = build_cross_paper_matrix(query, cited_docs, verified_claims, lang=lang) if verified_claims else findings_str
+    raw_gaps = detect_research_gaps_and_hypotheses(query, verified_claims, cited_docs, lang=lang) if cited_docs else []
     substantive_gaps = [g for g in raw_gaps if not g.get("is_boilerplate") and g.get("hypothesis_id") != "OBSERVATION-01"]
-    gaps_md = format_gap_radar_markdown(substantive_gaps) if substantive_gaps else ""
+    gaps_md = format_gap_radar_markdown(substantive_gaps, lang=lang) if substantive_gaps else ""
 
     display_summary = re.sub(r"\n{3,}", "\n\n", _polish_display_math(summary_narrative)).strip()
 
@@ -1168,6 +1174,8 @@ def build_academic_report(
         "rejected_claims": rejected_claims,
         "references": references,
         "citation_renderer": "academic_report",
+        "has_verified_table": bool(verified_table_md and verified_table_md.strip()),
+        "published_claims": published_claims,
         "citation_references": citation_references,
         "statistical_audit": statistical_audit,
         "code_verification": code_verification,

@@ -20,6 +20,7 @@ import unicodedata
 from typing import Any
 
 from agents.agent1_retrieval.tools.bm25 import SimpleBM25
+from core.document_identity import physical_page
 from core.base_agent import BaseAgent
 from core.claim_semantics import (
     detect_cross_document_metric_conflicts,
@@ -458,7 +459,7 @@ def extract_task_allocation_table(
         if not ("task" in text_lower or ("người thực hiện" in text_lower and "ước lượng" in text_lower) or ("phân công" in text_lower and "point" in text_lower)):
             continue
 
-        page_no = int(u.get("page_no", 1))
+        page_no = physical_page(u.get("page_no"))
         doc_id = str(u.get("doc_id", "doc"))
         lines = [l.strip() for l in text.split("\n") if l.strip()]
         if not lines:
@@ -540,11 +541,15 @@ def extract_task_allocation_table(
 
             evidence_spans = [
                 EvidenceSpan(
+                    bbox=u.get("bbox"),
+                    document_sha256=u.get("document_sha256"), source_path=u.get("source_path"),
+                    coordinate_space=u.get("coordinate_space"), extractor_version=u.get("extractor_version"),
+                    character_offset=u.get("character_offset"), region_id=u.get("region_id"),
                     id="ev_1",
                     quote=text[:500],
                     source_unit_id=u.get("id", "doc"),
                     doc_id=doc_id,
-                    page_no=page_no,
+                    page_no=physical_page(u.get("page_no")),
                 ).to_dict()
             ]
 
@@ -783,7 +788,7 @@ class CPUMinSummarizerAgent(BaseAgent):
                     "id": str(getattr(u, "id", "doc")),
                     "text": str(getattr(u, "text", u)),
                     "doc_id": str(getattr(u, "doc_id", "doc")),
-                    "page_no": int(getattr(u, "page_no", 1)),
+                    "page_no": physical_page(getattr(u, "page_no", None)),
                 }
             )
             for u in raw_units
@@ -880,22 +885,30 @@ class CPUMinSummarizerAgent(BaseAgent):
                     }
                     spans_out = [
                         EvidenceSpan(
+                            bbox=hi_u.get("bbox"),
+                            document_sha256=hi_u.get("document_sha256"), source_path=hi_u.get("source_path"),
+                            coordinate_space=hi_u.get("coordinate_space"), extractor_version=hi_u.get("extractor_version"),
+                            character_offset=hi_u.get("character_offset"), region_id=hi_u.get("region_id"),
                             id="ev_1",
                             quote=str(hi_u.get("text") or "")[:500],
                             source_unit_id=str(hi_u.get("id") or "doc_1"),
                             doc_id=str(hi_u.get("doc_id") or "doc"),
-                            page_no=int(hi_u.get("page_no", 1)),
+                            page_no=physical_page(hi_u.get("page_no")),
                         ).to_dict()
                     ]
                     ev_ids = ["ev_1"]
                     if lo_u.get("id") != hi_u.get("id"):
                         spans_out.append(
                             EvidenceSpan(
+                                bbox=lo_u.get("bbox"),
+                                document_sha256=lo_u.get("document_sha256"), source_path=lo_u.get("source_path"),
+                                coordinate_space=lo_u.get("coordinate_space"), extractor_version=lo_u.get("extractor_version"),
+                                character_offset=lo_u.get("character_offset"), region_id=lo_u.get("region_id"),
                                 id="ev_2",
                                 quote=str(lo_u.get("text") or "")[:500],
                                 source_unit_id=str(lo_u.get("id") or "doc_2"),
                                 doc_id=str(lo_u.get("doc_id") or "doc"),
-                                page_no=int(lo_u.get("page_no", 1)),
+                                page_no=physical_page(lo_u.get("page_no")),
                             ).to_dict()
                         )
                         ev_ids.append("ev_2")
@@ -1087,7 +1100,7 @@ class CPUMinSummarizerAgent(BaseAgent):
                             continue
                         seen_doc_norms.add(norm_p)
                         used_in_u.update(consumed)
-                        d_passages.append((s, passage, int(u.get("page_no", 1)), u))
+                        d_passages.append((s, passage, physical_page(u.get("page_no")), u))
 
                 if not d_passages:
                     continue
@@ -1149,11 +1162,14 @@ class CPUMinSummarizerAgent(BaseAgent):
                 )
                 evidence_spans.append(
                     EvidenceSpan(
+                        document_sha256=core_u.get("document_sha256"), source_path=core_u.get("source_path"),
+                        coordinate_space=core_u.get("coordinate_space"), extractor_version=core_u.get("extractor_version"),
+                        character_offset=core_u.get("character_offset"), region_id=core_u.get("region_id"),
                         id=f"ev_{len(evidence_spans)+1}",
                         quote=core_passage,
                         source_unit_id=core_u.get("id", "doc"),
                         doc_id=d_id,
-                        page_no=core_p,
+                        page_no=physical_page(core_u.get("page_no")),
                         bbox=core_u.get("bbox"),
                     ).to_dict()
                 )
@@ -1170,11 +1186,14 @@ class CPUMinSummarizerAgent(BaseAgent):
                         )
                         evidence_spans.append(
                             EvidenceSpan(
+                                document_sha256=u_obj.get("document_sha256"), source_path=u_obj.get("source_path"),
+                                coordinate_space=u_obj.get("coordinate_space"), extractor_version=u_obj.get("extractor_version"),
+                                character_offset=u_obj.get("character_offset"), region_id=u_obj.get("region_id"),
                                 id=f"ev_{len(evidence_spans)+1}",
                                 quote=p_text,
                                 source_unit_id=u_obj.get("id", "doc"),
                                 doc_id=d_id,
-                                page_no=p_no,
+                                page_no=physical_page(u_obj.get("page_no")),
                                 bbox=u_obj.get("bbox"),
                             ).to_dict()
                         )
@@ -1235,7 +1254,7 @@ class CPUMinSummarizerAgent(BaseAgent):
             page_passages: dict[int, list[tuple[str, str, dict[str, Any]]]] = {}
             seen_global_norms: set[str] = set()
             for u in d_units:
-                p_no = int(u.get("page_no", 1))
+                p_no = physical_page(u.get("page_no"))
                 s_list = extract_clean_sentences(str(u.get("text", "")))
                 used_local: set[int] = set()
                 for idx_s, s in enumerate(s_list):
@@ -1290,11 +1309,14 @@ class CPUMinSummarizerAgent(BaseAgent):
                     )
                     evidence_spans.append(
                         EvidenceSpan(
+                            document_sha256=u_ref.get("document_sha256"), source_path=u_ref.get("source_path"),
+                            coordinate_space=u_ref.get("coordinate_space"), extractor_version=u_ref.get("extractor_version"),
+                            character_offset=u_ref.get("character_offset"), region_id=u_ref.get("region_id"),
                             id=f"ev_{ref_counter}",
                             quote=passage_text,
                             source_unit_id=u_ref.get("id", "doc"),
                             doc_id=single_doc_id,
-                            page_no=p_no,
+                            page_no=physical_page(u_ref.get("page_no")),
                             bbox=u_ref.get("bbox"),
                         ).to_dict()
                     )
@@ -1666,11 +1688,14 @@ class CPUMinSummarizerAgent(BaseAgent):
                 ]
                 neg_spans = [
                     EvidenceSpan(
+                        document_sha256=neg_u.get("document_sha256"), source_path=neg_u.get("source_path"),
+                        coordinate_space=neg_u.get("coordinate_space"), extractor_version=neg_u.get("extractor_version"),
+                        character_offset=neg_u.get("character_offset"), region_id=neg_u.get("region_id"),
                         id="ev_1",
                         quote=neg_sent,
                         source_unit_id=neg_u.get("id", "doc_1"),
                         doc_id=neg_u.get("doc_id", "doc"),
-                        page_no=neg_page,
+                        page_no=physical_page(neg_u.get("page_no")),
                         bbox=neg_u.get("bbox"),
                     ).to_dict()
                 ]
@@ -2194,11 +2219,14 @@ class CPUMinSummarizerAgent(BaseAgent):
             if u.get("id") in used_unit_ids or idx <= len(claims):
                 evidence_spans.append(
                     EvidenceSpan(
+                        document_sha256=u.get("document_sha256"), source_path=u.get("source_path"),
+                        coordinate_space=u.get("coordinate_space"), extractor_version=u.get("extractor_version"),
+                        character_offset=u.get("character_offset"), region_id=u.get("region_id"),
                         id=f"ev_{len(evidence_spans)+1}",
                         quote=c.get("verbatim_quote") or c.get("passage") or c["sentence"],
                         source_unit_id=u.get("id", "doc_1"),
                         doc_id=u.get("doc_id", "doc"),
-                        page_no=u.get("page_no", 1),
+                        page_no=physical_page(u.get("page_no")),
                         bbox=u.get("bbox"),
                     ).to_dict()
                 )

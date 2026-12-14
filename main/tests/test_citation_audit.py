@@ -62,9 +62,13 @@ def test_legacy_claim_without_links_requires_unique_verbatim_page(source_state):
 def test_raw_report_cannot_adopt_existing_span_numbering(source_state):
     result = write_with_citation_audit(source_state, lambda _: {
         "final_report": "An answer from a remote writer [1].",
-        "written_report_data": {"citation_references": [{"ref_id": 1, "evidence_id": "ev-a"}]},
+        "written_report_data": {"citation_references": [{"ref_id": 43, "evidence_id": "forged"}]},
     })
-    assert get_citation_audit(result["reasoning_trace"])["references"] == []
+    audit = get_citation_audit(result["reasoning_trace"])
+    assert audit["post_writer_fallback"]["triggered"]
+    assert "remote writer" not in result["final_report"]
+    assert source_state["verified_claims"][0]["text"] in result["final_report"]
+    assert [(r["ref_id"], r["evidence_id"]) for r in audit["references"]] == [(1, "ev-a")]
 
 
 def _report_trace(source_state):
@@ -90,7 +94,9 @@ def test_document_link_is_never_reassigned_after_reupload(source_state, tmp_path
     assert citation_references(trace, spans, [original, replacement]) == []
     pin_citation_provenance(trace, source_state, [original])
     references = citation_references(trace, spans, [original, replacement])
-    assert references == [{"ref_id": 1, "document_id": "old", "page": 2, "evidence_id": "ev-a"}]
+    assert references == [{"ref_id": 1, "document_id": "old", "page": 2, "evidence_id": "ev-a",
+                           "document_sha256": original["sha256"], "quote": spans[0]["quote"],
+                           "occurrence_id": spans[0]["occurrence_id"]}]
     assert format_run_evidence(spans, references)[0]["document_id"] == "old"
     assert citation_references(trace, spans, [replacement]) == []
     assert citation_references([], spans, [original]) == []
@@ -421,3 +427,85 @@ def test_multi_diff_and_row_metric_benchmark_tables_verify_accurately_and_block_
     bad_cs = "Chênh lệch giữa Method B (92%) và Method A (81%) là 11 điểm phần trăm."
     d_cs = infer_and_bind_derived_claim(bad_cs, [cross_split_span])
     assert d_cs is None or not verify_derived_claim(bad_cs, d_cs, [cross_split_span]).get("passed")
+
+
+def test_wave58_equation_bbox_locator_and_oversized_chunk_region_filter(tmp_path):
+    import fitz
+    from core.pdf_ingest import compute_file_sha256, locate_equation_bbox_on_page
+    from core.pdf_targets import pdf_target_fields
+
+    pdf_path = tmp_path / "eq_demo.pdf"
+    doc = fitz.open()
+    page = doc.new_page(width=540, height=765)
+    page.insert_text((290, 265), "Standard Scaler formula:", fontsize=10)
+    page.insert_text((310, 290), "Z = (X - u) / s", fontsize=11)
+    page.insert_text((465, 290), "(5)", fontsize=10)
+    page.insert_text((290, 325), "X is original value, u is mean", fontsize=10)
+    doc.save(pdf_path)
+    doc.close()
+
+    sha = compute_file_sha256(pdf_path)
+    quote = "Standard Scaler Z (5): $$Z = \\frac{(X - \\mu)}{\\sigma}$$ (X is original value)"
+    box = locate_equation_bbox_on_page(pdf_path, sha, 1, quote)
+    assert box is not None
+    assert 250 <= box[1] <= 295 and (box[3] - box[1]) <= 95
+
+    doc_rec = {"id": "doc_eq", "name": "eq_demo.pdf", "path": str(pdf_path), "sha256": sha, "catalogued": True}
+    fields = pdf_target_fields({"id": "vis_eq_doc_eq_p1_1", "quote": quote}, doc_rec, 1)
+    assert fields.get("region_verified") is True
+    assert fields.get("unit_type") == "equation"
+    assert isinstance(fields.get("pdfjs_region"), dict)
+
+    # Oversized chunk bbox (> 300pt tall) must NEVER be emitted as a raw region hint
+    spans = [
+        {"id": "ev_big", "doc_id": "doc_eq", "page_no": 1, "quote": "Standard Scaler formula:", "bbox": [50.0, 40.0, 490.0, 660.0]},
+        {"id": "ev_eq", "source_unit_id": "vis_eq_doc_eq_p1_1", "doc_id": "doc_eq", "page_no": 1, "quote": quote},
+    ]
+    formatted = format_run_evidence(spans, [], documents=[doc_rec])
+    assert formatted[0]["regions"] == []
+    assert formatted[1].get("region_verified") is True
+    assert formatted[1].get("unit_type") == "equation"
+    assert len(formatted[1]["regions"]) == 1
+
+    # Trace hydration: hydrates unverified equation target AND purges misaligned unverified prose chunk bbox
+    from api.citations import hydrate_trace_pdf_targets
+    traces = [
+        {
+            "agent": "reader",
+            "action": "vision_equation_reading",
+            "live_pdf_snapshot": {
+                "targets": [
+                    {
+                        "page": 1,
+                        "document_id": "doc_eq",
+                        "source_unit_id": "vis_eq_doc_eq_p1_1",
+                        "unit_type": "text",
+                        "extraction_method": "equation_latex_ocr",
+                        "quote": quote,
+                        "bbox": None,
+                    },
+                    {
+                        "page": 1,
+                        "document_id": "doc_eq",
+                        "unit_type": "text",
+                        "quote": "Standard Scaler formula: Z = (X - u) / s",
+                        "bbox": [40.0, 20.0, 480.0, 80.0],  # misaligned! actual text is at y~265..290
+                    },
+                    {
+                        "page": 1,
+                        "document_id": "doc_eq",
+                        "unit_type": "text",
+                        "quote": "Standard Scaler formula: Z = (X - u) / s",
+                        "bbox": [280.0, 250.0, 490.0, 310.0],  # aligned! must be preserved
+                    },
+                ]
+            },
+        }
+    ]
+    hydrated = hydrate_trace_pdf_targets(traces, [doc_rec])
+    ht = hydrated[0]["live_pdf_snapshot"]["targets"]
+    assert ht[0].get("region_verified") is True
+    assert ht[0].get("unit_type") == "equation"
+    assert isinstance(ht[0].get("pdfjs_region"), dict)
+    assert "bbox" not in ht[1]  # misaligned unverified bbox purged
+    assert ht[2].get("bbox") == [280.0, 250.0, 490.0, 310.0]  # aligned bbox kept

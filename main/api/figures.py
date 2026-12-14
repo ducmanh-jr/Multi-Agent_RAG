@@ -4,6 +4,7 @@ import os
 import re
 from urllib.parse import quote
 
+from core.pdf_targets import pdf_target_fields
 
 _FIGURE_ID = re.compile(r"fig-[0-9a-f]{24}-p([1-9]\d*)-f[1-9]\d*")
 
@@ -12,39 +13,10 @@ def _path_key(path):
     return os.path.normcase(os.path.realpath(path))
 
 
-def _valid_bbox(raw):
-    if not isinstance(raw, (list, tuple)) or len(raw) < 4:
-        return None
-    try:
-        x0, y0, x1, y1 = (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
-    except (TypeError, ValueError):
-        return None
-    if x1 <= x0 or y1 <= y0:
-        return None
-    return [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
-
-
-def _hydrate_figure_region(doc_path: str | None, page: int, figure_id: str, raw_bbox=None) -> tuple[list[float] | None, dict | None]:
-    bbox = _valid_bbox(raw_bbox)
-    if bbox is None and doc_path and os.path.isfile(doc_path):
-        try:
-            from core.pdf_figures import extract_pdf_figures
-
-            for item in extract_pdf_figures(doc_path):
-                if item.get("figure_id") == figure_id:
-                    bbox = _valid_bbox(item.get("bbox"))
-                    break
-        except Exception:
-            bbox = None
-    region = None
-    if bbox is not None and doc_path and os.path.isfile(doc_path):
-        try:
-            from core.pdf_ingest import build_pdfjs_region_descriptor
-
-            region = build_pdfjs_region_descriptor(doc_path, page, bbox)
-        except Exception:
-            region = None
-    return bbox, region
+def _hydrate_figure_region(entry: dict, document: dict, file_versions: dict | None = None) -> None:
+    fields = pdf_target_fields(entry, document, entry["page"], file_versions)
+    if fields.get("figure_box"):
+        entry.update(fields)
 
 
 def pin_answer_figures(trace: list, documents: list, selected_paths: list) -> None:
@@ -78,24 +50,25 @@ def pin_answer_figures(trace: list, documents: list, selected_paths: list) -> No
             if key in seen:
                 continue
             seen.add(key)
-            bbox, pdfjs_region = _hydrate_figure_region(doc.get("path"), page, ref["figure_id"], ref.get("bbox"))
             entry = {
                 "figure_id": ref["figure_id"], "document_id": doc["id"],
                 "document_name": doc.get("name") or doc["id"], "page": page,
                 "label": str(ref.get("label") or ""), "caption": str(ref.get("caption") or ""),
             }
-            if bbox is not None:
-                entry["bbox"] = bbox
-            if pdfjs_region is not None:
-                entry["pdfjs_region"] = pdfjs_region
+            _hydrate_figure_region(entry, doc)
             pinned.append(entry)
         event["figures"] = pinned
 
 
-def answer_figures(trace: list) -> list[dict]:
+def answer_figures(
+    trace: list,
+    documents_by_id: dict[str, dict] | None = None,
+    file_versions: dict | None = None,
+) -> list[dict]:
     for event in reversed(trace):
         if event.get("action") == "answer_figures":
             results = []
+            local_versions = file_versions if file_versions is not None else {}
             for ref in event.get("figures") or []:
                 if not (
                     isinstance(ref, dict)
@@ -107,20 +80,21 @@ def answer_figures(trace: list) -> list[dict]:
                     **ref,
                     "image_url": f"/api/documents/{quote(ref['document_id'], safe='')}/figures/{ref['figure_id']}",
                 }
-                if not item.get("bbox") or not item.get("pdfjs_region"):
+                if not item.get("figure_box"):
+                    # Historical traces can carry the caption's rectangle as the figure bbox.
+                    item.pop("bbox", None)
+                    item.pop("pdfjs_region", None)
                     try:
-                        from core import db
-
-                        doc = db.get_document(ref["document_id"])
-                        doc_path = (doc or {}).get("path")
-                        page_no = int(ref.get("page") or 1)
-                        bbox, region = _hydrate_figure_region(doc_path, page_no, ref["figure_id"], item.get("bbox"))
-                        if bbox is not None:
-                            item["bbox"] = bbox
-                        if region is not None:
-                            item["pdfjs_region"] = region
+                        doc = documents_by_id.get(ref["document_id"]) if documents_by_id is not None else None
+                        if doc is None:
+                            from core import db
+                            doc = db.get_document(ref["document_id"])
+                        if doc and type(item.get("page")) is int:
+                            _hydrate_figure_region(item, doc, local_versions)
                     except Exception:
                         pass
+                if item.get("document_sha256"):
+                    item["image_url"] += f"?sha256={item['document_sha256']}"
                 results.append(item)
             return results
     return []

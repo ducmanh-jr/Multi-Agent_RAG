@@ -22,14 +22,15 @@ def test_findings_and_bibliography_share_the_linked_source_pages():
         evidence_spans=spans,
     )
 
-    assert "Paper B states the main observation. [2]" in report
-    assert "Paper A describes two outcomes. [1]\n" in report
+    assert "Paper B states the main observation. [3]" in report
+    assert "Paper A describes two outcomes. [1] [2]\n" in report
     assert "The older result has no explicit link." not in data["academic_report"]
-    assert "The older result has no explicit link. *(Trích dẫn chưa xác minh)*" in data["audit_ledger"]
+    assert "The older result has no explicit link. *(Unverified citation)*" in data["audit_ledger"]
     assert data["citation_renderer"] == "academic_report"
     assert data["citation_references"] == [
         {"ref_id": 1, "document_id": "paper-a", "page": 2, "evidence_id": "a1"},
-        {"ref_id": 2, "document_id": "paper-b", "page": 2, "evidence_id": "b"},
+        {"ref_id": 2, "document_id": "paper-a", "page": 2, "evidence_id": "a2"},
+        {"ref_id": 3, "document_id": "paper-b", "page": 2, "evidence_id": "b"},
     ]
 
 

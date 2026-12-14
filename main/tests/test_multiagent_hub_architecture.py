@@ -425,10 +425,17 @@ def test_hub_selective_llm_arbiter_invoked_only_on_ambiguous_conflict(monkeypatc
     runners = {
         "retrieval": lambda s: {"retrieved_docs": [{"id": "u1", "doc_id": "d1", "page_no": 1, "text": "Alpha achieved 90%."}]},
         "reader": lambda s: {"source_units": [{"id": "u1", "doc_id": "d1", "page_no": 1, "text": "Alpha achieved 90%."}]},
-        "summarizer": lambda s: {"answer": "Alpha achieved 90%.", "claims": [{"id": "c1", "text": "Alpha achieved 90%.", "evidence_ids": ["u1"]}]},
+        "summarizer": lambda s: {
+            "answer": "Alpha achieved 90%. Beta achieved 50%.",
+            "claims": [
+                {"id": "c1", "text": "Alpha achieved 90%.", "evidence_ids": ["ev1"]},
+                {"id": "c2", "text": "Beta achieved 50%.", "evidence_ids": ["ev1"]},
+            ],
+            "evidence_spans": [{"id": "ev1", "doc_id": "d1", "source_unit_id": "u1", "page_no": 1, "quote": "Alpha achieved 90%."}],
+        },
         "fact_checker": lambda s: {
             "fact_check_label": "not_enough_info",
-            "verified_claims": [{"id": "c1", "claim_text": "Alpha achieved 90%.", "status": "SUPPORT", "evidence_ids": ["u1"]}],
+            "verified_claims": [{"id": "c1", "claim_text": "Alpha achieved 90%.", "status": "SUPPORT", "evidence_ids": ["ev1"]}],
             "rejected_claims": [{"id": "c2", "claim_text": "Beta achieved 50%.", "status": "NOT_ENOUGH_INFO"}],
             "evidence_gaps": [{"missing_aspect": "Beta accuracy", "suggested_query": "Beta accuracy"}],
         },
@@ -448,7 +455,10 @@ def test_hub_selective_llm_arbiter_invoked_only_on_ambiguous_conflict(monkeypatc
 
     assert len(arbiter_calls) == 1
     assert any(m.get("kind") == "arbitration" and m.get("recipient") == "writer" for m in out["agent_messages"])
-    assert "Published verified subset" in out["final_report"]
+    assert "90%" in out["final_report"] and "[1]" in out["final_report"]
+    body, _, notes = out["final_report"].partition("<!-- DUAL_REPORT_SPLIT -->")
+    assert "50%" not in body and "Published verified subset" not in body
+    assert "Insufficient Evidence" in notes and "50%" in notes
 
 
 def test_hub_checkpoint_interrupt_and_resume_preserves_messages_and_finishes(

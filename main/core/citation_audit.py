@@ -1,6 +1,7 @@
 """Check report citations and post-Writer prose against audited source units and verified claims."""
 
 import math
+from copy import deepcopy
 import re
 import unicodedata
 from collections import Counter, defaultdict
@@ -489,8 +490,15 @@ def _span_source_matches(state: AgentState) -> Iterator[tuple[dict[str, Any], li
         matches = [
             unit for text, unit in source_index.get((unit_id, location), ()) if _contains(text, excerpt)
         ]
-        if matches:
-            yield span, matches
+        if len(matches) != 1:
+            continue
+        unit = matches[0]
+        if any(span.get(key) and span[key] != unit.get(key) for key in
+               ("document_sha256", "region_id", "source_path", "extractor_version")):
+            continue
+        if unit.get("context_hash") and unit["context_hash"] != compute_context_hash(evidence_quote(unit), *location):
+            continue
+        yield span, matches
 
 
 def citation_source_units(state: AgentState, evidence_ids: set[str]) -> dict[str, dict[str, Any]]:
@@ -556,7 +564,7 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
                 eid: citation_location(span) for eid, span in checked.items()
                 if _contains(_normalized(evidence_quote(span)), text)
             }
-            if len(set(exact_spans.values())) == 1:
+            if len(exact_spans) == 1:
                 links = list(exact_spans)
 
         evidence_ids = []
@@ -568,31 +576,21 @@ def audit_claim_citations(state: AgentState) -> dict[str, Any]:
             unit_spans = by_unit.get(link, [])
             if len(unit_spans) > 1:
                 narrowed = [eid for eid in unit_spans if _contains(_normalized(evidence_quote(checked[eid])), text)]
-                if not narrowed:
-                    from utils.bilingual import expand_bilingual_tokens
-
-                    c_nums = _numeric_literals(text)
-                    c_toks = {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", text.lower()) if len(w) >= 3}
-                    c_exp = expand_bilingual_tokens(text, c_toks)
-
-                    def _span_score(eid: str) -> tuple[int, int, int]:
-                        q = evidence_quote(checked[eid])
-                        q_nums = _numeric_literals(q, for_source=True) if c_nums else set()
-                        num_cov = len(c_nums & q_nums)
-                        all_nums = 1 if (c_nums and c_nums.issubset(q_nums)) else 0
-                        lex_ov = len(c_exp & {w for w in re.findall(r"[a-zA-Z0-9À-ỹ]+", q.lower()) if len(w) >= 3})
-                        return (all_nums, num_cov, lex_ov)
-
-                    scored_eids = sorted(unit_spans, key=_span_score, reverse=True)
-                    best_score = _span_score(scored_eids[0])
-                    if best_score > (0, 0, 0):
-                        narrowed = [
-                            eid for eid in scored_eids[:2]
-                            if _span_score(eid)[0] == best_score[0]
-                            and _span_score(eid)[1] >= max(0, best_score[1] - 1)
-                            and _span_score(eid)[2] >= max(0, best_score[2] - 1)
-                        ]
-                unit_spans = narrowed or unit_spans
+                if len(narrowed) == 1:
+                    unit_spans = narrowed
+                elif len(narrowed) > 1:
+                    exact_narrow = [eid for eid in narrowed if _normalized(evidence_quote(checked[eid])) == text]
+                    if len(exact_narrow) == 1:
+                        unit_spans = exact_narrow
+                    else:
+                        locs = {citation_location(checked[eid]) for eid in narrowed}
+                        unit_spans = (
+                            [min(narrowed, key=lambda eid: len(evidence_quote(checked[eid])))]
+                            if len(locs) == 1
+                            else []
+                        )
+                else:
+                    unit_spans = []
             if unit_spans:
                 evidence_ids.extend(unit_spans)
             else:
@@ -720,74 +718,164 @@ def _verify_post_writer_prose(
     approved_claims: list[dict[str, Any]],
     approved_spans: list[dict[str, Any]],
     allowed_ref_ids: set[int],
+    references: list[dict[str, Any]] | None = None,
 ) -> tuple[bool, str]:
-    """
-    Post-Writer Deterministic Gate:
-    Verifies every sentence emitted by Writer (`answer` / `short_answer` / Executive Summary)
-    against the approved `verified_claims` and `evidence_spans`.
-    Blocks any hallucinated numbers (e.g., `999 layers` when claim says `12 layers`), unit changes,
-    negation flips, comparative subject swaps (`A > B` -> `B > A`), subscript/superscript edits,
-    or unauthorized `[k]` citation markers.
-    """
-    if not published_answer or not published_answer.strip():
+    """Only certified statements may be rendered. A marker terminates each statement."""
+    if not published_answer.strip():
         return False, "empty_writer_answer"
-
-    # 1. Verify all [k] citation markers belong to allowed_ref_ids
-    cited_nums = {
-        int(m.group(1))
-        for m in re.finditer(r"(?<!\\)\[(\d+)\](?!\()", published_answer)
-    }
-    if cited_nums - allowed_ref_ids:
-        return False, f"unauthorized_citation_markers:{sorted(cited_nums - allowed_ref_ids)}"
-
-    approved_claim_texts = [claim_text(c) for c in approved_claims if claim_text(c).strip()]
-    approved_quotes = [evidence_quote(s) for s in approved_spans if evidence_quote(s).strip()]
-    approved_corpus = "\n".join([*approved_claim_texts, *approved_quotes])
-
-    allowed_literals: set[str] = set()
-    for txt in [*approved_claim_texts, *approved_quotes]:
-        allowed_literals |= _numeric_literals(txt, for_source=True)
-
-    allowed_quantities = [
-        q
-        for txt in [*approved_claim_texts, *approved_quotes]
-        for q in extract_structured_quantities(txt)
-    ]
-
-    # Unescape literal citations \[2] before checking numeric literals so source markers aren't flagged
-    unescaped_ans = published_answer.replace(r"\[", "[").replace(r"\]", "]")
-    # Strip fenced code blocks when splitting prose sentences
-    prose_only = re.sub(r"```[\s\S]*?```|`[^`\n]+`", " ", unescaped_ans)
-
-    ans_literals = _numeric_literals(prose_only)
-    extra_literals = sorted(ans_literals - allowed_literals)
-    if extra_literals:
-        return False, f"unapproved_numeric_or_script_literals:{extra_literals}"
-
-    # Check unit consistency on every extracted quantity in Writer prose
-    for qv, qu, raw_str in extract_structured_quantities(prose_only):
-        if qu in {"%", "pp", "km/h", "m/h", "m/s", "km", "m", "cm", "mm", "ms", "s", "gb", "mb", "kg", "g", "l", "ml", "day", "layer"}:
-            if not any(
-                math.isclose(qv, av, abs_tol=0.05) and (qu == au or (not au and qu == "layer"))
-                for av, au, _ in allowed_quantities
-            ):
-                return False, f"unapproved_quantity_or_unit:{raw_str}{qu}"
-
-    # Sentence-by-sentence semantic polarity, comparative direction & math AST check
-    sentences = [
-        s.strip()
-        for s in re.split(r"(?<=[.!?])\s+|\n+", prose_only)
-        if len(s.strip()) >= 8
-    ]
-    for sent in sentences:
-        sem_ok, _, sem_reason = check_sentence_entailment_guards(sent, approved_corpus)
-        if not sem_ok:
-            return False, f"writer_semantic_drift:{sem_reason}"
-        math_ok, math_reason = check_math_and_domain_consistency(sent, approved_corpus)
-        if not math_ok:
-            return False, f"writer_math_drift:{math_reason}"
-
+    if references is None:
+        from agents.agent5_writer.components.report_builder import build_citation_references
+        references = build_citation_references(approved_spans)
+    lookup = {r["ref_id"]: r["evidence_id"] for r in references
+              if type(r.get("ref_id")) is int and r.get("evidence_id")}
+    if len(lookup) != len(references) or set(lookup) != allowed_ref_ids:
+        return False, "ambiguous_reference_map"
+    spans = {s["id"]: s for s in approved_spans if s.get("id")}
+    if len(spans) != len(approved_spans) or not set(lookup.values()) <= spans.keys():
+        return False, "unresolved_evidence"
+    def normalized(value):
+        return _normalized(value.replace(r"\[", "[").replace(r"\]", "]")).rstrip(".!? ")
+    approved = {(normalized(claim_text(c)), frozenset(_link_ids(c))) for c in approved_claims}
+    end = 0
+    for match in re.finditer(r"(?:(?<!\\)\[\d+\](?!\()[ \t]*)+[.!?]?", published_answer):
+        statement = published_answer[end:match.start()].strip()
+        end = match.end()
+        ids = {int(m) for m in re.findall(r"\[(\d+)\]", match[0])}
+        if ids - allowed_ref_ids:
+            return False, "unauthorized_citation_markers"
+        evidence = frozenset(lookup[i] for i in ids)
+        if (normalized(statement), evidence) not in approved:
+            return False, "unapproved_statement_or_reference"
+        source = "\n".join(evidence_quote(spans[eid]) for eid in evidence)
+        if not check_sentence_entailment_guards(statement, source)[0]:
+            return False, "writer_semantic_drift"
+        if not check_math_and_domain_consistency(statement, source)[0]:
+            return False, "writer_math_drift"
+    if not end or published_answer[end:].strip():
+        return False, "uncited_content"
     return True, "ok"
+
+
+_TABLE_PLACEHOLDER_CELLS = {
+    "", "—", "–", "-", "--", "n/a", "na", "none",
+    "không nêu", "chưa nêu", "không báo cáo", "chưa báo cáo", "not reported",
+}
+
+
+def _verified_table(data: dict, approved: list[dict]) -> str | None:
+    if not data.get("has_verified_table"):
+        return None
+    table = str(data.get("answer") or "").partition("\n\n")[0].strip()
+    raw_lines = [ln.strip() for ln in table.splitlines() if ln.strip()]
+    if len(raw_lines) < 3:
+        return None
+    rows = [
+        [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip("|"))]
+        for line in raw_lines
+    ]
+    if any(len(row) != len(rows[0]) or len(row) < 3 for row in rows):
+        return None
+    if not all(re.fullmatch(r":?-{2,}:?", cell) for cell in rows[1]):
+        return None
+
+    def _norm_dec(text: str) -> str:
+        return re.sub(r"(?<=\d),(?=\d)", ".", text or "")
+
+    def _compact(value: str) -> str:
+        cleaned = _norm_dec(value.replace(r"\text", "").replace(r"\|", "|"))
+        return re.sub(r"[^\w%±.]+|_", "", cleaned).casefold()
+
+    def _tokens(value: str) -> list[str]:
+        cleaned = _norm_dec(value.replace(r"\text", "").replace(r"\|", "|"))
+        return [t for t in re.findall(r"[a-z0-9à-ỹ]+(?:[.%][a-z0-9]+)*", cleaned.casefold()) if len(t) >= 2]
+
+    def _cell_grounded_in_claim(cell: str, c_text: str, c_compact: str, c_nums: set[str]) -> bool:
+        c_strip = cell.strip()
+        if c_strip.casefold() in _TABLE_PLACEHOLDER_CELLS:
+            return True
+        val_compact = _compact(c_strip)
+        if not val_compact:
+            return True
+        # Numeric literals inside the cell MUST be strictly grounded in this exact claim
+        cell_nums = _numeric_literals(c_strip)
+        if cell_nums and _missing_numeric_literals(cell_nums, c_nums, c_strip, c_text):
+            return False
+        if val_compact in c_compact:
+            return True
+        toks = _tokens(c_strip)
+        if not toks:
+            return bool(cell_nums)
+        c_tok_set = set(_tokens(c_text))
+        hits = sum(1 for t in toks if t in c_tok_set or t in c_compact)
+        return (hits / len(toks)) >= 0.60
+
+    by_ref = {r.get("ref_id"): r.get("evidence_id") for r in data.get("citation_references", [])}
+    claim_cache = [
+        (
+            c,
+            set(_link_ids(c)),
+            claim_text(c),
+            _compact(claim_text(c)),
+            _numeric_literals(claim_text(c), for_source=True),
+        )
+        for c in approved
+    ]
+
+    for row in rows[2:]:
+        if not re.fullmatch(r"(?:\[\d+\]\s*)+", row[-1]):
+            return None
+        links = {by_ref.get(int(num)) for num in re.findall(r"\d+", row[-1])}
+        if not links or None in links:
+            return None
+
+        # Row-level strict numeric audit across claims bound to `links`
+        linked_claims = [entry for entry in claim_cache if entry[1] and entry[1] <= links]
+        if not linked_claims:
+            return None
+        row_body = " | ".join(row[:-1])
+        combined_claim_text = "\n".join(entry[2] for entry in linked_claims)
+        row_nums = _numeric_literals(row_body)
+        if row_nums and _missing_numeric_literals(
+            row_nums, _numeric_literals(combined_claim_text, for_source=True), row_body, combined_claim_text
+        ):
+            return None
+
+        # Path A: Single approved claim supplies all non-placeholder cells for this exact citation set
+        single_ok = False
+        for _, c_links, c_text, c_compact, c_nums in linked_claims:
+            if c_links != links:
+                continue
+            if all(_cell_grounded_in_claim(cell, c_text, c_compact, c_nums) for cell in row[:-1]):
+                single_ok = True
+                break
+        if single_ok:
+            continue
+
+        # Path B: Multi-claim row for the SAME subject — subject (col 0) MUST appear in every
+        # contributing claim so values from two different entities can NEVER be cross-swapped!
+        subj_cell = row[0].strip()
+        if subj_cell.casefold() in _TABLE_PLACEHOLDER_CELLS or not _compact(subj_cell):
+            return None
+        subj_claims = [
+            entry for entry in linked_claims
+            if _cell_grounded_in_claim(subj_cell, entry[2], entry[3], entry[4])
+        ]
+        if not subj_claims:
+            return None
+        used_links: set[Any] = set()
+        for cell in row[1:-1]:
+            if cell.strip().casefold() in _TABLE_PLACEHOLDER_CELLS:
+                continue
+            matched_entry = next(
+                (entry for entry in subj_claims if _cell_grounded_in_claim(cell, entry[2], entry[3], entry[4])),
+                None,
+            )
+            if matched_entry is None:
+                return None
+            used_links.update(matched_entry[1])
+        if used_links != links:
+            return None
+    return table
 
 
 def write_with_citation_audit(
@@ -933,61 +1021,61 @@ def write_with_citation_audit(
     writer_state["verification_status"] = pre_write_status.value
     writer_state["verification_summary"] = pre_write_summary
 
-    result = write(writer_state)
+    approved_ids = {eid for check in audit["claims"].values() for eid in check["evidence_ids"]}
+    approved_spans = [s for s in state.get("evidence_spans") or []
+                      if isinstance(s, dict) and s.get("id") in approved_ids]
+    writer_state["evidence_spans"] = approved_spans
+    result = write(deepcopy(writer_state))
     report_data = result.get("written_report_data") or {}
     post_writer_fallback = False
     is_figure_renderer = isinstance(report_data, dict) and report_data.get("citation_renderer") == "figure_report"
+    # Legacy writers return plain prose with no trusted numbering. Re-render only
+    # approved claims, with fresh references, instead of publishing their raw text.
+    if approved_claims and (not isinstance(report_data, dict) or report_data.get("citation_renderer") not in {"academic_report", "figure_report"}):
+        report_data = {"citation_renderer": "academic_report"}
+        result = {key: result[key] for key in ("reasoning_trace", "tools_used", "agent_decision") if key in result}
     # Only the shared renderer owns the numbering. A raw external report has no trusted mapping.
     if isinstance(report_data, dict) and report_data.get("citation_renderer") in {"academic_report", "figure_report"}:
-        approved_ids = {eid for check in audit["claims"].values() for eid in check["evidence_ids"]}
-        approved_refs = [
-            ref for ref in report_data.get("citation_references", [])
-            if isinstance(ref, dict) and ref.get("evidence_id") in approved_ids
-        ]
+        approved_refs = [r for r in report_data.get("citation_references", [])
+                         if isinstance(r, dict) and r.get("evidence_id") in approved_ids]
         if report_data.get("citation_renderer") == "academic_report":
-            if report_data.get("status") == "ANSWERED_DIRECT_QUOTE" and approved_claims:
-                allowed_ref_ids = {int(r["ref_id"]) for r in approved_refs if isinstance(r.get("ref_id"), int)}
-                approved_spans = [
-                    sp for sp in (state.get("evidence_spans") or [])
-                    if isinstance(sp, dict) and sp.get("id") in approved_ids
-                ]
-                prose_ok, prose_reason = _verify_post_writer_prose(
-                    str(report_data.get("answer") or ""),
-                    approved_claims=approved_claims,
-                    approved_spans=approved_spans,
-                    allowed_ref_ids=allowed_ref_ids,
+            if approved_claims:
+                from agents.agent5_writer.components.report_builder import build_academic_report
+
+                # Compare all visible surfaces with a fresh render from the audited inputs.
+                # Headings, localized notices and bibliography are fixed by this renderer.
+                table = _verified_table(report_data, approved_claims)
+                safe_md, safe_data = build_academic_report(
+                    verified_table_md=table,
+                    query=str(writer_state.get("query") or ""), verified_claims=approved_claims,
+                    rejected_claims=writer_state["rejected_claims"], retrieved_docs=writer_state.get("retrieved_docs") or [],
+                    answer_status=writer_state.get("answer_status"), evidence_spans=approved_spans,
+                    answer_language=writer_state.get("answer_language"), verification_status=pre_write_status.value,
+                    verification_summary=pre_write_summary, evidence_gaps=writer_state.get("evidence_gaps") or [],
+                    unverified_claims=writer_state["unverified_claims"],
                 )
-                if not prose_ok:
-                    # Deterministic fallback: revert mutated Writer prose to approved claims
-                    from agents.agent5_writer.components.report_builder import build_academic_report
-
-                    post_writer_fallback = True
-                    fallback_status, fallback_summary = _compute_post_audit_status(post_writer_fallback=True)
-                    safe_md, safe_data = build_academic_report(
-                        query=str(writer_state.get("query") or ""),
-                        verified_claims=writer_state["verified_claims"],
-                        rejected_claims=writer_state.get("rejected_claims") or [],
-                        retrieved_docs=writer_state.get("retrieved_docs") or [],
-                        answer=writer_state.get("answer"),
-                        answer_status=writer_state.get("answer_status"),
-                        evidence_spans=writer_state.get("evidence_spans") or [],
-                        statistical_audit=writer_state.get("statistical_audit"),
-                        code_verification=writer_state.get("code_verification"),
-                        answer_language=writer_state.get("answer_language"),
-                        verification_status=fallback_status.value,
-                        verification_summary=fallback_summary,
-                        evidence_gaps=writer_state.get("evidence_gaps") or [],
-                        unverified_claims=writer_state.get("unverified_claims") or [],
+                audit["writer_missing_evidence"] = sorted(approved_ids - {r["evidence_id"] for r in approved_refs})
+                approved_refs = safe_data["citation_references"]
+                ids = {r["ref_id"] for r in approved_refs}
+                for row in safe_data["published_claims"]:
+                    text = re.sub(r"(?<!\\)\[(\d+)\]", r"\\[\1]", row["text"])
+                    marks = " ".join(f"[{ref}]" for ref in row["ref_ids"])
+                    ok, reason = _verify_post_writer_prose(
+                        f"{text} {marks}", approved_claims=approved_claims, approved_spans=approved_spans,
+                        allowed_ref_ids=ids, references=approved_refs,
                     )
+                    if not ok:
+                        raise ValueError(f"Unverified canonical statement: {reason}")
+                if (any(obj.get(key, safe_data["answer"]) != safe_data["answer"]
+                        for obj in (result, report_data) for key in ("answer", "short_answer"))
+                        or result.get("final_report") != safe_md or report_data.get("academic_report") != safe_data["academic_report"]
+                        or report_data.get("citation_references") != approved_refs):
+                    post_writer_fallback = True
+                    audit["post_writer_fallback"] = {"triggered": True, "reason": "writer_output_mismatch"}
                     result["final_report"] = safe_md
-                    result["written_report_data"] = safe_data
-                    report_data = safe_data
-                    approved_refs = [
-                        ref for ref in report_data.get("citation_references", [])
-                        if isinstance(ref, dict) and ref.get("evidence_id") in approved_ids
-                    ]
-                    audit["post_writer_fallback"] = {"triggered": True, "reason": prose_reason}
-
+                    safe_data["has_verified_table"] = bool(table)
+                    result["written_report_data"] = report_data = safe_data
+                audit["published_claims"] = safe_data["published_claims"]
             result["answer"] = report_data["answer"]
             result["short_answer"] = report_data["answer"]
             if report_data["status"] in {"NOT_FOUND_IN_DOCUMENT", "CLARIFICATION_NEEDED", "INSUFFICIENT_EVIDENCE"}:
@@ -995,7 +1083,6 @@ def write_with_citation_audit(
             if report_data["status"] == "INSUFFICIENT_EVIDENCE":
                 result["confidence"] = "low"
         audit["references"] = approved_refs
-
     effective_ans_status = result.get("answer_status") or (
         report_data.get("status") if isinstance(report_data, dict) else None
     ) or state.get("answer_status")

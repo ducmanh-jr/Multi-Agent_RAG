@@ -1264,6 +1264,10 @@ def verify_and_time_m0_gate(
             good_pred = {**case["good_prediction"], "source_units": real_units} if real_units else case["good_prediction"]
             bad_pred = {**case["bad_prediction"], "source_units": real_units} if real_units else case["bad_prediction"]
 
+            # Bind both sides of the synthetic region fixtures to the rendered PDF bytes.
+            for row, key in ((case, "gold_regions"), (good_pred, "cited_regions"), (bad_pred, "cited_regions")):
+                for region in row.get(key, []):
+                    region["sha256"] = hashes_first[region["document"]]
             t_case = time.perf_counter()
             good_res = evaluate_three_layer_case(case, good_pred)
             bad_res = evaluate_three_layer_case(case, bad_pred)
@@ -1294,7 +1298,7 @@ def verify_and_time_m0_gate(
 
         cpu_slice_summary = None
         if run_cpu_baseline_slice:
-            from eval.run_benchmark import run_mode_evaluation
+            from eval.run_benchmark import bind_gold_sources, run_mode_evaluation
             from core import db
 
             prev_db_path, prev_init = db.DB_PATH, db._db_initialized
@@ -1303,7 +1307,8 @@ def verify_and_time_m0_gate(
                 db._db_initialized = False
                 db.init_db()
                 t_slice = time.perf_counter()
-                slice_eval = run_mode_evaluation("cpu_min", cases[:10], pdf_dir, cache_regime="warm_no_cache")
+                sample = [bind_gold_sources(case, hashes_second) for case in cases[:10]]
+                slice_eval = run_mode_evaluation("cpu_min", sample, pdf_dir, cache_regime="warm_no_cache")
                 slice_sec = round(time.perf_counter() - t_slice, 3)
                 cpu_slice_summary = {
                     "questions_timed": 10,

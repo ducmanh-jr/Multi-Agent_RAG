@@ -238,11 +238,14 @@ def test_pr08_evidence_store_and_sqlite_checkpoint_resume(monkeypatch, tmp_path)
             "query": saved["question"],
             "pdf_path": str(pdf_path),
             "pdf_paths": [str(pdf_path)],
-            "source_units": state["source_units"],
+            "document_scope": [{"id": "doc_1", "path": str(pdf_path), "sha256": doc_sha, "catalogued": True}],
+            "source_units": [{"id": "u1", "doc_id": "doc_1", "document_sha256": doc_sha, "page_no": 1,
+                              "text": "The model achieves 91.2% accuracy."}],
             "max_reflection_loops": 0,
         },
         evidence_store=store.to_dict(),
         dag_state={"total_tasks": 5},
+        mode="cpu_min",
     )
     latest = db.get_latest_run_checkpoint(saved["id"])
     assert latest is not None

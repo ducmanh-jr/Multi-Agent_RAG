@@ -21,6 +21,7 @@ from agents.agent1_retrieval.tools.semantic_pipeline import (
 from core.coordination import AgentDecision
 from core.pdf_ingest import is_parser_error_text
 from core.state import SourceUnit, compute_content_hash
+from core.document_identity import physical_page
 from utils.logger import logger
 
 
@@ -133,27 +134,22 @@ def resolve_covered_pdf_paths(
         doc_sha: str = "",
         doc_id: str = "",
     ) -> bool:
-        # 1. Explicit document_scope ID
-        if scope_id and scope_id in scope_id_to_path:
-            covered.add(scope_id_to_path[scope_id])
-            return True
-        if doc_id and doc_id in scope_id_to_path:
-            covered.add(scope_id_to_path[doc_id])
-            return True
-        # 2. Canonical normalized source_path
+        constraints = []
+        if scope_id:
+            constraints.append({scope_id_to_path[scope_id]} if scope_id in scope_id_to_path else set())
+        if doc_id in scope_id_to_path:
+            constraints.append({scope_id_to_path[doc_id]})
         if source_path:
-            c_src = canonical_doc_path(source_path)
-            if c_src in canon_to_path:
-                covered.add(canon_to_path[c_src])
-                return True
-        # 3. File SHA-256
+            match = canon_to_path.get(canonical_doc_path(source_path))
+            constraints.append({match} if match else set())
         if doc_sha:
-            matches = _ensure_sha_index().get(doc_sha.strip())
-            if matches:
-                # Only auto-cover unique SHA match unless all share identical bytes
-                for mp in matches:
-                    covered.add(mp)
-                return True
+            constraints.append(set(_ensure_sha_index().get(doc_sha.strip(), [])))
+        if constraints:
+            matches = set.intersection(*constraints)
+            if len(matches) != 1:
+                return False
+            covered.update(matches)
+            return True
         # 5. Unambiguous stem fallback ONLY when stem is unique across pdf_paths
         if doc_id:
             st = _normalized_stem(doc_id)
@@ -515,6 +511,7 @@ def build_source_units_from_docs(
     for idx, doc in enumerate(selected_docs):
         if not isinstance(doc, dict):
             continue
+        original = str(doc.get("text_raw") or doc.get("text") or doc.get("content") or "")
         raw_text = str(doc.get("text") or doc.get("content") or "").strip()
         if is_parser_error_text(raw_text):
             continue
@@ -523,12 +520,9 @@ def build_source_units_from_docs(
             continue
 
         doc_id = str(doc.get("doc_id") or doc.get("title") or f"doc_{idx + 1}")
-        raw_page = doc.get("page_no") if doc.get("page_no") is not None else doc.get("page", 1)
-        try:
-            page_no = int(raw_page) if raw_page is not None and not isinstance(raw_page, bool) else 1
-        except (TypeError, ValueError):
-            page_no = 1
-        pages_covered.add(page_no)
+        page_no = physical_page(doc.get("page_no", doc.get("page")))
+        if page_no is not None:
+            pages_covered.add(page_no)
 
         orig_offset = doc.get("character_offset")
         if orig_offset is None:
@@ -561,7 +555,8 @@ def build_source_units_from_docs(
             doc_id=doc_id,
             page_no=page_no,
             bbox=doc.get("bbox"),
-            character_offset=unit_offset,
+            character_offset=unit_offset if orig_offset is not None else None,
+            text_raw=original,
             provenance=list(doc.get("provenance") or []),
             unit_type=str(doc.get("unit_type") or "text"),
             document_sha256=str(doc.get("document_sha256") or ""),
@@ -685,20 +680,18 @@ def ingest_pdf_fallbacks(
             elif isinstance(ch, dict):
                 raw_text = str(ch.get("text") or ch.get("content") or "").strip()
                 doc_id = str(ch.get("doc_id") or fallback_doc_id)
-                try:
-                    page_no = int(ch.get("page_no") or ch.get("page") or 1)
-                except (TypeError, ValueError):
-                    page_no = 1
+                page_no = physical_page(ch.get("page_no", ch.get("page")))
                 uid = str(ch.get("id") or f"{doc_id}_p{page_no}_u{idx + 1}")
                 bbox = ch.get("bbox")
-                orig_offset = ch.get("character_offset") or ch.get("start_offset") or ch.get("offset")
+                orig_offset = ch.get("character_offset", ch.get("start_offset", ch.get("offset")))
             else:
                 continue
 
             clean_text = text_cleaner(raw_text) if text_cleaner else raw_text.strip()
             if not clean_text or is_parser_error_text(clean_text):
                 continue
-            pages_covered.add(page_no)
+            if page_no is not None:
+                pages_covered.add(page_no)
             unit_offset = int(orig_offset) if orig_offset is not None else curr_offset
             fb_meta = (
                 {
@@ -714,7 +707,11 @@ def ingest_pdf_fallbacks(
                 if isinstance(ch, dict)
                 else dict(getattr(ch, "metadata", None) or {})
             )
-            ch_sha = str(ch.get("document_sha256") if isinstance(ch, dict) else getattr(ch, "document_sha256", "")) or file_sha
+            data = ch if isinstance(ch, dict) else vars(ch)
+            ch_sha = str(data.get("document_sha256") or file_sha or "")
+            if file_sha and file_sha != ch_sha:
+                continue
+            fb_meta.update(data.get("metadata") or {})
             fb_method = str(
                 (ch.get("extraction_method") if isinstance(ch, dict) else getattr(ch, "extraction_method", ""))
                 or fb_meta.get("extraction_method")
@@ -729,8 +726,11 @@ def ingest_pdf_fallbacks(
                 doc_id=doc_id,
                 page_no=page_no,
                 bbox=bbox,
-                character_offset=unit_offset,
-                unit_type=str(ch.get("unit_type") if isinstance(ch, dict) else getattr(ch, "unit_type", "text")) or ("ocr_scan" if used_ocr else "text"),
+                character_offset=unit_offset if orig_offset is not None else None,
+                text_raw=data.get("text_raw") or data.get("text") or raw_text,
+                coordinate_space=str(data.get("coordinate_space") or "pdf_points_top_left"),
+                extractor_version=str(data.get("extractor_version") or ""),
+                unit_type=str(data.get("unit_type") or ("ocr_scan" if used_ocr else "text")),
                 document_sha256=ch_sha,
                 page_rotation=int((ch.get("page_rotation") if isinstance(ch, dict) else getattr(ch, "page_rotation", 0)) or 0),
                 source_path=path_str,

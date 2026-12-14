@@ -962,10 +962,10 @@ def test_p1_parallel_dispatch_enforces_dependencies_priority_and_deadlines(monke
         runners = {
             "retrieval": retrieval_fn,
             "reader": lambda s: {"source_units": list(s.get("retrieved_docs") or [])},
-            "summarizer": lambda s: {"answer": "Hit 42 [1].", "claims": [{"id": "cl1", "text": "Hit 42.", "evidence_ids": ["c_high"]}]},
+            "summarizer": lambda s: {"answer": "Hit 42 [1].", "claims": [{"id": "cl1", "text": "Hit 42.", "evidence_ids": [u["id"] for u in s.get("source_units", [])[:1]]}]},
             "fact_checker": lambda s: {
                 "fact_check_label": "support",
-                "verified_claims": [{"id": "cl1", "claim_text": "Hit 42.", "status": "SUPPORT", "evidence_ids": ["c_high"]}],
+                "verified_claims": [{"id": "cl1", "claim_text": "Hit 42.", "status": "SUPPORT", "evidence_ids": [u["id"] for u in s.get("source_units", [])[:1]]}],
                 "rejected_claims": [],
             },
             "writer": lambda s: {"final_report": "Hit 42 [1]."},
@@ -4650,13 +4650,15 @@ def test_wave10_step2_cross_family_aliases_and_checkpoint_resume_legacy(tmp_path
     nli_calls.clear()
     seen_gen_families.clear()
 
+    import hashlib
+    digest = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
     admission = manifest_event(run_cfg, mode="hybrid", auto_scout=False, scout_enabled=False, reflection_loops=0, supervisor_mode="pipeline")
     legacy_run = test_db.save_run(
         run_id="run_w10_legacy_ckpt",
         question="How much does LoRA reduce trainable parameters?",
         status="failed",
         reasoning_trace=[admission],
-        documents=[{"id": saved_doc["id"], "name": saved_doc["name"], "path": saved_doc["path"], "sha256": "b" * 64}],
+        documents=[{"id": saved_doc["id"], "name": saved_doc["name"], "path": saved_doc["path"], "sha256": digest}],
     )
     test_db.save_run_checkpoint(
         legacy_run["id"],
@@ -4666,17 +4668,18 @@ def test_wave10_step2_cross_family_aliases_and_checkpoint_resume_legacy(tmp_path
             "query": "How much does LoRA reduce trainable parameters?",
             "pdf_path": str(pdf_path),
             "pdf_paths": [str(pdf_path)],
-            "document_scope": [{"id": saved_doc["id"], "name": "lora_note.pdf", "path": str(pdf_path), "catalogued": True}],
+            "document_scope": [{"id": saved_doc["id"], "name": "lora_note.pdf", "path": str(pdf_path), "catalogued": True, "sha256": digest}],
             "supervisor_mode": "pipeline",
-            "retrieved_docs": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
-            "source_units": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
+            "retrieved_docs": [{"id": "u1", "doc_id": "lora_note", "document_sha256": digest, "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
+            "source_units": [{"id": "u1", "doc_id": "lora_note", "document_sha256": digest, "page_no": 1, "text": "LoRA reduces trainable parameters by 10,000 times."}],
             "answer": "LoRA reduces trainable parameters by 10,000 times [1].",
             "claims": [{"id": "c1", "text": "LoRA reduces trainable parameters by 10,000 times.", "evidence_ids": ["u1"]}],
-            "evidence_spans": [{"id": "u1", "doc_id": "lora_note", "page_no": 1, "quote": "LoRA reduces trainable parameters by 10,000 times."}],
+            "evidence_spans": [{"id": "u1", "doc_id": "lora_note", "document_sha256": digest, "page_no": 1, "quote": "LoRA reduces trainable parameters by 10,000 times."}],
             "critic_action": "approve",
             "retry_count": 0,
             # Intentionally OMIT generator_model_family and verifier_model_family (legacy format)
         },
+        config=run_cfg, mode="hybrid",
     )
 
     async def _run_legacy_resume():
@@ -7015,7 +7018,7 @@ def test_wave21_pdf_highlight_alignment_and_completeness():
          - Kerning/ligature split (`Optimiz` + `ation`, `94.` + `2%`) matches cleanly.
          - Line-wrapped soft hyphen (`self-` + `attention`) highlights both lines cleanly.
          - Partial single-line quote trims ribbon precisely (does not highlight full unrelated line).
-         - Bi-directional boundary expansion recovers leading & trailing words around OCR drift.
+         - Unverified OCR substitutions never authorize a highlight.
          - Two-column gutter protection never merges column 1 and column 2 into one bar.
          - Multi-row Markdown pipe table highlights ALL quoted rows.
          - Duplicate phrase on same page prefers the occurrence overlapping backend `regions`.
@@ -7181,10 +7184,8 @@ console.log(JSON.stringify({{ c1, c2, c3, c4, c5_merged, c6, c7, c8, c9, c10 }})
     assert out["c3"]["ribbons"][0]["left"] > 140
     assert out["c3"]["ribbons"][0]["left"] + out["c3"]["ribbons"][0]["width"] < 460
 
-    # 4. Bi-directional boundary expansion starts at 'Adam' (~50) and covers final word 'networks.' (~430)
-    assert len(out["c4"]["ribbons"]) == 1
-    assert out["c4"]["ribbons"][0]["left"] <= 55
-    assert out["c4"]["ribbons"][0]["left"] + out["c4"]["ribbons"][0]["width"] >= 425
+    # No guessing a passage with unverified OCR substitutions.
+    assert out["c4"]["ribbons"] == []
 
     # 5. Two-column gutter produces 2 separate ribbons (NEVER 1 ribbon spanning gutter!)
     assert len(out["c5_merged"]) == 2
@@ -7229,8 +7230,8 @@ def test_wave22_latex_academic_output_typography():
     assert "font-variant-ligatures: common-ligatures contextual;" in style_css
     assert "font-variant-numeric: lining-nums tabular-nums;" in style_css
     assert ".chatbot-answer-body .chat-table" in style_css
-    assert "border-top: 1.8px solid #18181b;" in style_css
-    assert "border-bottom: 1.8px solid #18181b;" in style_css
+    assert "border-top: 2px solid #1e293b;" in style_css or "border-top: 1.8px solid #18181b;" in style_css
+    assert "border-bottom: 1.8px solid #1e293b;" in style_css or "border-bottom: 1.8px solid #18181b;" in style_css
     assert ".chatbot-answer-body .inline-citation-badge" in style_css
 
     assert "STIX+Two+Text" in app_js
@@ -7247,10 +7248,9 @@ def test_wave22_latex_recovery_and_equation_highlighting():
          mixed-dollar `\\leftarrow`/`\\cdot`/`\\widehat`/`\\sqrt`) so ZERO raw LaTeX commands leak to the UI.
       3. `normalizeUnicodeMathForKatex` auto-aligns `\\begin{aligned}...\\end{aligned}` blocks lacking `&`
          along relation operators (`&\\leftarrow`).
-      4. `applyYellowHighlightOnTextLayer` (MODE C1/C2):
-         - Matches multi-line `\\begin{aligned}` 7-step blocks monotonically 1-to-1 WITHOUT being hijacked
-           by trailing legend words onto unrelated `Require:` lines.
-         - Matches each individual equation line (including Computer Modern `bm`/`mb` hat order) precisely.
+      4. PDF anchoring:
+         - Unlocated generated LaTeX cannot trigger a cursor on unrelated text.
+         - Exact PDF glyphs still locate all seven update lines.
          - Trims mid-item sentence boundaries (`. Good default settings...` / `10−8. All operations...`)
            cleanly via sub-item character ranges.
     """
@@ -7376,6 +7376,26 @@ for (const [k, q] of Object.entries(quotes)) {{
   }}));
 }}
 
+// Rewritten TeX includes text absent from the page. Only native PDF text or
+// independently verified geometry may be used to place the corresponding pointer.
+for (const [name, rects] of Object.entries(hlOut)) {{
+  if (rects.length) throw Error("Unexpected anchor for unverified TeX " + name);
+}}
+const literal = {{
+  aligned7: ["t ← t + 1", "gt ← ∇θft(θt−1)", "mt ← β1 · mt−1 + (1 − β1) · gt",
+    "vt ← β2 · vt−1 + (1 − β2) · g2 t", "mt/(1 − βt 1)", "vt/(1 − βt 2)", "θt ← θt−1 − α · mbt/(√vbt + ϵ)"],
+  t_step: ["t ← t + 1"],
+  m_hat: ["mt/(1 − βt 1)"],
+  v_hat: ["vt/(1 − βt 2)"],
+  defaults: ["Good default settings for the tested machine learning problems are α = 0.001, β1 = 0.9, β2 = 0.999 and ϵ = 10−8."],
+}};
+for (const [key, lines] of Object.entries(literal)) {{
+  const tl = {{ querySelectorAll: () => [], getBoundingClientRect: () => ({{width: 0, height: 0}}) }};
+  hlOut[key] = lines.flatMap(quote => applyYellowHighlightOnTextLayer(tl, quote, {{
+    viewport, scale: 1, textContent: {{items: pdfItems}}, measureOnly: true
+  }}).ribbons.map(r => ({{ ...r, right: r.left + r.width, bottom: r.top + r.height }})));
+}}
+
 const cites = new Map([[1, {{ documentId: "adam_2014", page: 2, name: "adam_2014.pdf", quote: "q" }}]]);
 const renderedMd = renderMarkdown({json.dumps(legacy_md, ensure_ascii=False)}, cites, {{ singleDoc: true }});
 const alignedNorm = normalizeUnicodeMathForKatex("\\\\begin{{aligned}} t \\\\leftarrow t + 1 \\\\\\\\ g_t \\\\leftarrow \\\\nabla_\\\\theta f_t(\\\\theta_{{t-1}}) \\\\end{{aligned}}");
@@ -7429,8 +7449,9 @@ def test_wave23_session_switch_auto_pdf_sync_and_caching():
     app_js = (REPO_ROOT / "main" / "web" / "assets" / "js" / "app.js").read_text(encoding="utf-8")
     index_html = (REPO_ROOT / "main" / "web" / "index.html").read_text(encoding="utf-8")
 
-    assert '"Cache-Control": "private, max-age=3600"' in app_py
-    assert re.search(r"app\.js\?v=202612\d+_wave(?:2[3-9]|3\d)", index_html)
+    assert '"Cache-Control": "private, no-cache"' in app_py
+    assert '"ETag":' in app_py and "sha256.lower()" in app_py
+    assert re.search(r"app\.js\?v=202612\d+_wave(?:2[3-9]|[3-9]\d|\d{3,})", index_html)
 
     assert "const sessionDetailCache = new Map();" in app_js
     assert "activeSessionAbortController" in app_js
@@ -7468,8 +7489,8 @@ def test_wave24_continuous_multipage_pdf_viewer_and_citation_only_navigation():
     assert 'id="pdfPagesStack"' in index_html
     assert 'id="pdfPageWrapper"' in index_html
     assert 'id="pdfHighlightLayer"' in index_html
-    assert re.search(r"app\.js\?v=202612\d+_wave(?:2[4-9]|3\d)", index_html)
-    assert re.search(r"style\.css\?v=202612\d+_(?:wave2[4-9]|v\d+)", index_html)
+    assert re.search(r"app\.js\?v=202612\d+_wave(?:2[4-9]|[3-9]\d|\d{3,})", index_html)
+    assert re.search(r"style\.css\?v=202612\d+_(?:wave(?:2[4-9]|[3-9]\d|\d{3,})|v\d+)", index_html)
 
     assert ".pdf-pages-stack" in style_css
     assert ".pdf-page-wrapper" in style_css
@@ -7507,8 +7528,8 @@ def test_wave25_agent_motion_studio_and_pdf_overlay_contract():
 
     # Asset wiring & DOM structure
     import re
-    assert re.search(r"agent-motion\.css\?v=202612\d+_wave(?:2[5-9]|3\d)", index_html)
-    assert re.search(r"agent-motion\.js\?v=202612\d+_wave(?:2[5-9]|3\d)", index_html)
+    assert re.search(r"agent-motion\.css\?v=202612\d+_wave(?:2[5-9]|[3-9]\d|\d{3,})", index_html)
+    assert re.search(r"agent-motion\.js\?v=202612\d+_wave(?:2[5-9]|[3-9]\d|\d{3,})", index_html)
     assert 'id="agentMotionView"' in index_html
     assert 'data-workspace-view="research"' in index_html
     assert 'data-workspace-view="motion"' in index_html
@@ -7723,7 +7744,8 @@ def test_wave26_academic_latex_typography_agent_naming_and_pdf_theatre():
         assert old_label not in index_html
     for agent_label in (
         "Agent Điều Phối • Planner",
-        "Agent 0 &amp; 1 • Scout &amp; Retrieval",
+        "Agent 0 • Scout",
+        "Agent 1 • Retrieval",
         "Agent 2 • Reader &amp; Vision",
         "Agent 3 • Summarizer",
         "Agent 4 • Fact-Checker",
@@ -7837,7 +7859,7 @@ def test_wave29_theatre_multipage_overview_minimap_and_agent_camera_follow():
     ):
         assert token in index_html, f"Missing Wave 29 HTML token: {token}"
     import re
-    assert re.search(r"agent-motion\.js\?v=202612\d+_wave(?:29|3\d)", index_html)
+    assert re.search(r"agent-motion\.js\?v=202612\d+_wave(?:29|[3-9]\d|\d{3,})", index_html)
 
     # 2. CSS Multi-page overview grid, Agent Bar, Offscreen Pills & Minimap Rail
     for css_tok in (
@@ -7859,7 +7881,7 @@ def test_wave29_theatre_multipage_overview_minimap_and_agent_camera_follow():
         "function updateAgentPresence(",
         "function setFollowAgent(",
         "function shouldCameraFollow(",
-        "function rescaleCursorAnchors(",
+        "function resolvePdfAnchor(",
         "async function repaintActiveExtractionsAtCurrentScale(",
         "async function setPdfLayout(",
     ):

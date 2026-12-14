@@ -113,7 +113,7 @@ def test_cross_modal_grounding_flags_visual_only_numbers():
         "document_schema": {"figure_evidence": {"explicit": True, "status": "matched", "figures": [{**fig_warn, "cross_check": cc_warn}]}},
         "source_units": [],
     })
-    assert "Lưu ý đối chiếu ảnh–chữ" in draft["answer"]
+    assert "Image–text cross-check note" in draft["answer"] or "Lưu ý đối chiếu ảnh–chữ" in draft["answer"]
     assert "98.7" in draft["answer"]
 
 

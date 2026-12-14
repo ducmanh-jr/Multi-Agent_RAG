@@ -51,8 +51,16 @@ def research_team(monkeypatch):
 
     monkeypatch.setattr(graph, "get_agent_runners", lambda mode: {
         "retrieval": retrieve,
-        "reader": lambda state: {},
-        "summarizer": lambda state: {},
+        "reader": lambda state: {
+            "source_units": [],
+            "agent_decision": {
+                "source_agent": "reader",
+                "action": "proceed",
+                "target_agent": "summarizer",
+                "reason": "stub_proceed",
+            },
+        },
+        "summarizer": lambda state: {"claims": [], "evidence_spans": []},
         "fact_checker": lambda state: {"fact_check_label": "support"},
         "writer": lambda state: {"final_report": "Research complete."},
     })
@@ -614,8 +622,8 @@ def test_manifest_records_real_retrieval_outcome(client, tmp_path, monkeypatch, 
     monkeypatch.setattr(settings, "CORPUS_PATH", str(tmp_path / "unused.jsonl"))
     monkeypatch.setattr(graph, "get_agent_runners", lambda mode: {
         "retrieval": GPUFinetuneRetrievalAgent(enable_remote_router=False).run,
-        "reader": lambda state: {},
-        "summarizer": lambda state: {},
+        "reader": lambda state: {"source_units": []},
+        "summarizer": lambda state: {"claims": [], "evidence_spans": []},
         "fact_checker": lambda state: {"fact_check_label": "support"},
         "writer": lambda state: {"final_report": "Research complete."},
     })
@@ -680,8 +688,8 @@ def test_manifest_records_the_worker_used_by_summarizer_and_fact_checker(client,
     db.save_document("paper", path.name, str(path), path.stat().st_size)
     monkeypatch.setattr(settings, "REMOTE_INFERENCE_URL", "https://model-observation.invalid")
     monkeypatch.setattr(graph, "get_agent_runners", lambda mode: {
-        "retrieval": lambda state: {},
-        "reader": lambda state: {"source_units": [SourceUnit("unit", statement, "paper").to_dict()]},
+        "retrieval": lambda state: {"retrieved_docs": []},
+        "reader": lambda state: {"source_units": [SourceUnit("unit", statement, "paper", page_no=1).to_dict()]},
         "summarizer": GPUFinetuneSummarizerAgent().run,
         "fact_checker": GPUFinetuneFactCheckerAgent().run,
         "writer": GPUFinetuneWriterAgent().run,

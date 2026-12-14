@@ -27,6 +27,7 @@ from datetime import datetime, timezone
 import threading
 import time
 from typing import Any, Literal
+import uuid
 
 MotionEventType = Literal[
     "task_created",
@@ -68,7 +69,11 @@ _ACTIVE_MOTION_RUN_ID: contextvars.ContextVar[str | None] = contextvars.ContextV
 
 _BUS_LOCK = threading.Lock()
 _EMITTERS_BY_RUN: dict[str, list[MotionEventCallback]] = {}
-_SEQ_BY_RUN: dict[str, int] = {}
+
+
+def new_motion_event_id() -> str:
+    """Generates a unique `event_id` completely independent of sequence numbers."""
+    return f"evt_{uuid.uuid4().hex}"
 
 
 def utc_iso_now(epoch: float | None = None) -> str:
@@ -76,15 +81,6 @@ def utc_iso_now(epoch: float | None = None) -> str:
     ts = time.time() if epoch is None else float(epoch)
     dt = datetime.fromtimestamp(ts, tz=timezone.utc)
     return dt.isoformat(timespec="milliseconds").replace("+00:00", "Z")
-
-
-def next_motion_sequence(run_id: str) -> int:
-    """Allocates a strictly monotonic sequence number for a run (thread-safe)."""
-    rid = str(run_id or "").strip() or "_global"
-    with _BUS_LOCK:
-        seq = _SEQ_BY_RUN.get(rid, 0) + 1
-        _SEQ_BY_RUN[rid] = seq
-        return seq
 
 
 def get_active_motion_run_id() -> str | None:
@@ -98,7 +94,6 @@ def register_motion_emitter(run_id: str, callback: MotionEventCallback) -> Calla
         return lambda: None
     with _BUS_LOCK:
         _EMITTERS_BY_RUN.setdefault(rid, []).append(callback)
-        _SEQ_BY_RUN.setdefault(rid, 0)
 
     unregistered = False
 
@@ -116,7 +111,6 @@ def register_motion_emitter(run_id: str, callback: MotionEventCallback) -> Calla
                     pass
                 if not listeners:
                     _EMITTERS_BY_RUN.pop(rid, None)
-                    _SEQ_BY_RUN.pop(rid, None)
 
     return _unregister
 
@@ -132,6 +126,31 @@ def bind_motion_event_emitter(run_id: str, callback: MotionEventCallback):
     finally:
         unregister()
         _ACTIVE_MOTION_RUN_ID.reset(token)
+
+
+_STANDARD_MOTION_EVENT_KEYS = frozenset({
+    "event_id",
+    "sequence",
+    "run_id",
+    "task_id",
+    "parent_task_id",
+    "role",
+    "event_type",
+    "status",
+    "activity_source",
+    "attempt",
+    "round_index",
+    "document_id",
+    "evidence_refs",
+    "claim_verifications",
+    "started_at",
+    "finished_at",
+    "duration_ms",
+    "handoff",
+    "detail",
+    "error",
+    "will_retry",
+})
 
 
 def build_motion_event(
@@ -156,11 +175,12 @@ def build_motion_event(
     round_index: int = 0,
     detail: str = "",
     error: str | None = None,
+    will_retry: bool = False,
     extra: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Constructs a normalized `MotionEvent` dictionary conforming to the PR 0 contract."""
+    """Constructs a normalized `MotionEvent` dictionary conforming to the PR 0/PR 1 contract."""
     resolved_run = str(run_id or get_active_motion_run_id() or "").strip() or None
-    seq = int(sequence) if sequence is not None else next_motion_sequence(resolved_run or "_global")
+    seq = int(sequence) if sequence is not None else None
     norm_type = str(event_type or "task_started").strip().lower()
     norm_role = str(role or "supervisor").strip().lower()
     norm_status = str(status or "running").strip().lower()
@@ -168,11 +188,8 @@ def build_motion_event(
     if norm_source not in {"actual", "queued", "predicted"}:
         norm_source = "actual"
 
-    eid = str(event_id or "").strip()
-    if not eid:
-        tid_part = f"_{task_id}" if task_id else ""
-        att_part = f"_a{attempt}" if attempt is not None and attempt > 1 else ""
-        eid = f"evt_{seq:04d}_{norm_type}{tid_part}{att_part}"
+    eid = str(event_id or "").strip() or new_motion_event_id()
+    resolved_will_retry = bool(will_retry or (isinstance(extra, Mapping) and extra.get("will_retry")))
 
     now_iso = utc_iso_now()
     if started_at is None and norm_status in {"running", "retrying", "completed", "failed", "timed_out"}:
@@ -201,6 +218,7 @@ def build_motion_event(
         "handoff": dict(handoff) if isinstance(handoff, Mapping) else None,
         "detail": str(detail or "")[:240],
         "error": str(error)[:240] if error else None,
+        "will_retry": resolved_will_retry,
     }
     if extra:
         for k, v in extra.items():
@@ -215,11 +233,17 @@ def emit_motion_event(event: Mapping[str, Any], *, run_id: str | None = None) ->
     Never raises on listener errors so observability cannot disrupt research execution.
     """
     rid = str(run_id or event.get("run_id") or get_active_motion_run_id() or "").strip()
-    if isinstance(event, dict) and event.get("event_id") and event.get("sequence") is not None:
+    if isinstance(event, Mapping) and event.get("event_id") and event.get("event_type"):
         normalized = dict(event)
+        normalized["will_retry"] = bool(normalized.get("will_retry"))
         if rid and not normalized.get("run_id"):
             normalized["run_id"] = rid
     else:
+        extra_fields = {
+            k: v
+            for k, v in event.items()
+            if k not in _STANDARD_MOTION_EVENT_KEYS
+        } if isinstance(event, Mapping) else {}
         normalized = build_motion_event(
             run_id=rid or None,
             task_id=event.get("task_id"),
@@ -241,6 +265,8 @@ def emit_motion_event(event: Mapping[str, Any], *, run_id: str | None = None) ->
             round_index=int(event.get("round_index") or 0),
             detail=str(event.get("detail") or ""),
             error=event.get("error"),
+            will_retry=bool(event.get("will_retry")),
+            extra=extra_fields or None,
         )
 
     if not rid:

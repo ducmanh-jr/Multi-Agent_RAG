@@ -11,7 +11,12 @@ from __future__ import annotations
 from typing import Any
 
 from agents.agent5_writer.components.report_builder import build_academic_report
+from agents.agent5_writer.components.table_formatter import (
+    build_deterministic_verified_table,
+    should_format_as_table,
+)
 from core.base_agent import BaseAgent
+from core.citation_audit import _verified_table
 from core.provider_router import provider_router
 from core.state import AgentState
 from modes.gpu_finetune.writer import GPUFinetuneWriterAgent
@@ -26,6 +31,58 @@ class HybridWriterAgent(BaseAgent):
         super().__init__(name="HybridWriterAgent", max_internal_retry=max_internal_retry)
         self._gpu_finetune_writer = GPUFinetuneWriterAgent(max_internal_retry=max_internal_retry)
         self._gemini_writer = GeminiWriterAgent(max_internal_retry=max_internal_retry)
+
+    def _build_local_with_smart_table(
+        self,
+        *,
+        state: AgentState,
+        query: str,
+        verified_claims: list[dict[str, Any]],
+        rejected_claims: list[dict[str, Any]],
+        retrieved_docs: list[dict[str, Any]],
+        answer: str,
+        evidence_spans: list[dict[str, Any]],
+    ) -> tuple[str, dict[str, Any]]:
+        report_md, report_data = build_academic_report(
+            query=query,
+            verified_claims=verified_claims,
+            rejected_claims=rejected_claims,
+            retrieved_docs=retrieved_docs,
+            answer=answer,
+            answer_status=state.get("answer_status"),
+            evidence_spans=evidence_spans,
+            answer_language=state.get("answer_language"),
+            verification_status=state.get("verification_status"),
+            verification_summary=state.get("verification_summary"),
+            evidence_gaps=state.get("evidence_gaps") or [],
+            unverified_claims=state.get("unverified_claims") or [],
+        )
+        ans_text = str(report_data.get("answer") or "").strip()
+        finding_lines = [ln.strip() for ln in ans_text.split("\n\n") if ln.strip() and not ln.strip().startswith(">")]
+        decision = should_format_as_table(query, finding_lines, report_data)
+        if decision["should_table"]:
+            lang = str(report_data.get("answer_language") or state.get("answer_language") or "vi")
+            det_tbl = build_deterministic_verified_table(query, finding_lines, lang=lang)
+            if det_tbl:
+                probe = {**report_data, "has_verified_table": True, "answer": det_tbl + "\n\n" + ans_text}
+                if _verified_table(probe, list(report_data.get("verified_claims") or [])) is not None:
+                    report_md, report_data = build_academic_report(
+                        query=query,
+                        verified_claims=verified_claims,
+                        rejected_claims=rejected_claims,
+                        retrieved_docs=retrieved_docs,
+                        answer=answer,
+                        answer_status=state.get("answer_status"),
+                        evidence_spans=evidence_spans,
+                        answer_language=state.get("answer_language"),
+                        verified_table_md=det_tbl,
+                        verification_status=state.get("verification_status"),
+                        verification_summary=state.get("verification_summary"),
+                        evidence_gaps=state.get("evidence_gaps") or [],
+                        unverified_claims=state.get("unverified_claims") or [],
+                    )
+                    report_data["has_verified_table"] = True
+        return report_md, report_data
 
     def run(self, state: AgentState) -> dict[str, Any]:
         query = state.get("query") or state.get("question", "")
@@ -65,38 +122,28 @@ class HybridWriterAgent(BaseAgent):
                 except Exception as e:
                     self.logger.warning(f"[Hybrid Writer] GPU Finetune Writer failed ({e}), falling back...")
             elif key == "cpu_max":
-                final_report, report_data = build_academic_report(
+                final_report, report_data = self._build_local_with_smart_table(
+                    state=state,
                     query=query,
                     verified_claims=verified_claims,
                     rejected_claims=rejected_claims,
                     retrieved_docs=retrieved_docs,
                     answer=answer,
-                    answer_status=state.get("answer_status"),
                     evidence_spans=evidence_spans,
-                    answer_language=state.get("answer_language"),
-                    verification_status=state.get("verification_status"),
-                    verification_summary=state.get("verification_summary"),
-                    evidence_gaps=state.get("evidence_gaps") or [],
-                    unverified_claims=state.get("unverified_claims") or [],
                 )
                 writer_backend = "local_report_builder"
                 break
 
         # Guaranteed offline local fallback
         if not final_report:
-            final_report, report_data = build_academic_report(
+            final_report, report_data = self._build_local_with_smart_table(
+                state=state,
                 query=query,
                 verified_claims=verified_claims,
                 rejected_claims=rejected_claims,
                 retrieved_docs=retrieved_docs,
                 answer=answer,
-                answer_status=state.get("answer_status"),
                 evidence_spans=evidence_spans,
-                answer_language=state.get("answer_language"),
-                verification_status=state.get("verification_status"),
-                verification_summary=state.get("verification_summary"),
-                evidence_gaps=state.get("evidence_gaps") or [],
-                unverified_claims=state.get("unverified_claims") or [],
             )
             writer_backend = "local_academic_report_builder"
 

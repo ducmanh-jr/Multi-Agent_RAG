@@ -115,7 +115,7 @@ def run_dual_audit(mode: str = "cpu_min", limit_questions: int = 4):
             "category": cat,
             "is_unanswerable": is_unanswerable,
             "legacy": {
-                "groundedness": legacy_res["groundedness"],
+                "groundedness": legacy_res["legacy"]["groundedness"],
                 "citation_f1": legacy_res["citation_f1"],
                 "abstention_acc": legacy_res["abstention_accuracy"],
             },

@@ -22,14 +22,14 @@ if str(ROOT_DIR) not in sys.path:
 
 from core.config import RunConfig, settings, use_run_config
 from core.token_usage import TOKEN_USAGE_ACTION, capture_token_usage
-from core.tools import clear_pdf_cache, load_or_parse_selected_pdf
+from core.tools import _resolve_stable_doc_identity, clear_pdf_cache, load_or_parse_selected_pdf
 from core.worker_observations import (
     PROVIDER_INFERENCE_ACTION,
     WORKER_INFERENCE_ACTION,
     capture_worker_observations,
     drain_worker_observations,
 )
-from eval.metrics import evaluate_single_prediction
+from eval.metrics import _references, evaluate_single_prediction
 from modes.registry import MODE_MAP, normalize_mode
 
 ALL_MODES = list(dict.fromkeys(normalize_mode(mode) for mode in MODE_MAP))
@@ -54,7 +54,25 @@ def sample_by_category(questions: list[dict], limit: int) -> list[dict]:
 
 def load_benchmark(limit_per_cat: int = 0, dataset: Path = LEGACY_DATASET) -> list[dict]:
     lines = dataset.read_text(encoding="utf-8").splitlines()
-    return sample_by_category([json.loads(line) for line in lines if line.strip()], limit_per_cat)
+    rows = [json.loads(line) for line in lines if line.strip()]
+    if dataset.resolve() == LEGACY_DATASET.resolve():
+        for row in rows:
+            row["dataset_kind"] = "page_hinted"
+    return sample_by_category(rows, limit_per_cat)
+
+
+def attach_labels(questions: list[dict], labels_path: Path) -> list[dict]:
+    labels = {}
+    for line in labels_path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        label = json.loads(line)
+        if label["id"] in labels or any(k in label for k in ("question", "documents", "selected_doc")):
+            raise ValueError("Duplicate label ID or input fields in label file")
+        labels[label["id"]] = label
+    if set(labels) != {q["id"] for q in questions}:
+        raise ValueError("Question/label IDs differ")
+    return [{**q, **labels[q["id"]]} for q in questions]
 
 
 def load_pilot(folder: Path) -> list[dict]:
@@ -98,15 +116,49 @@ def validate_documents(questions: list[dict], folder: Path) -> dict[str, str]:
         labels = question.get("gold_sources", [])
         if not labels and question.get("gold_page"):
             labels = [{"document": question["selected_doc"], "page": question["gold_page"]}]
-        for label in labels:
+        for label in [*labels, *question.get("gold_regions", [])]:
             filename = label["document"]
             page = label["page"]
-            if filename not in selected or not isinstance(page, int) or not 1 <= page <= len(page_text[filename]):
+            if filename not in selected or type(page) is not int or not 1 <= page <= len(page_text[filename]):
                 raise ValueError(f"{question_id}: invalid labelled document or page: {filename}, {page}")
+            for key in ("sha256", "document_sha256"):
+                if key in label and label[key] != hashes[filename]:
+                    raise ValueError(f"{question_id}: wrong document SHA-256")
+            if "bbox" in label:
+                coords = label["bbox"]
+                system = label.get("coordinate_system")
+                if not (isinstance(coords, list) and len(coords) == 4 and
+                        all(type(x) in (int, float) and math.isfinite(x) for x in coords)
+                        and system in {"pdf", "relative"}):
+                    raise ValueError(f"{question_id}: invalid coordinates")
+                with fitz.open(root / filename) as doc:
+                    rect = doc[page - 1].rect
+                width, height = (1, 1) if system == "relative" else (rect.width, rect.height)
+                if not (0 <= coords[0] < coords[2] <= width and 0 <= coords[1] < coords[3] <= height):
+                    raise ValueError(f"{question_id}: region outside page")
             passage = label.get("passage")
             if passage and " ".join(passage.split()) not in page_text[filename][page - 1]:
                 raise ValueError(f"{question_id}: gold passage is absent from {filename}, page {page}")
     return hashes
+
+
+def bind_gold_sources(question: dict, hashes: dict[str, str]) -> dict:
+    """Map annotated filenames to versioned IDs using only the offline input manifest."""
+    def bind(label: dict) -> dict:
+        name = label["document"]
+        digest = hashes[name]
+        doc_id, _ = _resolve_stable_doc_identity(name, digest)
+        return {"document_id": doc_id, "document_sha256": digest, **label}
+
+    result = dict(question)
+    if question.get("gold_sources"):
+        result["gold_sources"] = [bind(label) for label in question["gold_sources"]]
+    elif question.get("gold_page") and question.get("selected_doc"):
+        result["gold_sources"] = [bind({"document": question["selected_doc"], "page": question["gold_page"],
+                                        "keywords": question.get("gold_keywords", [])})]
+    if question.get("gold_regions"):
+        result["gold_regions"] = [bind(label) for label in question["gold_regions"]]
+    return result
 
 
 def _summarize_records(records: list[dict[str, Any]]) -> dict[str, Any]:
@@ -115,18 +167,23 @@ def _summarize_records(records: list[dict[str, Any]]) -> dict[str, Any]:
         return round(statistics.mean(values), 4) if values else None
 
     latencies = sorted(row["latency_sec"] for row in records)
+    metrics = ("groundedness", "hallucination_rate", "citation_f1", "retrieval_recall",
+               "recall_at_5", "recall_at_10", "region_iou", "hit_at_0_5", "answer_exact_match",
+               "numeric_exactness", "abstention_accuracy", "citation_provenance_rate", "valid_citation_ratio")
+    def refusal_rate(unanswerable: bool):
+        rows = [r for r in records if r.get("is_unanswerable") is unanswerable]
+        return round(sum(bool(r.get("abstained")) for r in rows) / len(rows), 4) if rows else None
+
     return {
-        "scored_questions": len(records),
-        "groundedness": average("groundedness"),
-        "hallucination_rate": average("hallucination_rate"),
-        "retrieval_recall": average("retrieval_recall"),
-        "citation_f1": average("citation_f1"),
-        "citation_provenance_rate": average("citation_provenance_rate"),
-        "valid_citation_ratio": average("valid_citation_ratio"),
+        "scored_questions": sum(not row.get("error") for row in records),
+        "total_questions": len(records),
+        "scorable": {key: sum(row.get(key) is not None for row in records) for key in metrics},
+        "answer_coverage": round(sum(bool(r.get("answered")) for r in records) / len(records), 4) if records else None,
+        "correct_refusal_rate": refusal_rate(True),
+        "false_refusal_rate": refusal_rate(False),
+        **{key: average(key) for key in metrics},
         "orphan_citation_total": sum(int(row.get("orphan_citation_count", 0)) for row in records),
         "unit_mismatch_total": sum(int(row.get("unit_mismatch_count", 0)) for row in records),
-        "numeric_exactness": average("numeric_exactness"),
-        "abstention_accuracy": average("abstention_accuracy"),
         "p50_latency_s": round(statistics.median(latencies), 3) if latencies else None,
         "p95_latency_s": latencies[math.ceil(0.95 * len(latencies)) - 1] if latencies else None,
         "avg_retries": average("retry_count"),
@@ -179,11 +236,20 @@ def run_mode_evaluation(
     documents_dir: Path = ROOT_DIR / "uploads",
     *,
     cache_regime: str = "warm_no_cache",
+    supervisor_mode: str = "hub",
+    parallel_policy: str = "DISABLED",
+    predictions_path: Path | None = None,
 ) -> dict[str, Any]:
     from core.graph import build_research_rag_graph
 
     if cache_regime not in CACHE_REGIMES:
         raise ValueError(f"Unsupported cache_regime: {cache_regime!r}")
+
+    def make_graph():
+        return build_research_rag_graph(
+            mode, run_config=run_cfg, auto_scout=False, supervisor_mode=supervisor_mode,
+            parallel_retrieval=None, parallel_policy=parallel_policy,
+        )
 
     cache_enabled = cache_regime == "warm_cached"
     run_cfg = RunConfig.capture(llm_cache_enabled=cache_enabled)
@@ -197,7 +263,7 @@ def run_mode_evaluation(
             for name in question_documents(question):
                 load_or_parse_selected_pdf(str((documents_dir / name).resolve()))
 
-    app = build_research_rag_graph(mode, run_config=run_cfg, auto_scout=False)
+    app = None if cache_regime == "cold" else make_graph()
 
     # In warm_cached regime, execute one untimed priming pass so genuine model answers populate SQLite cache
     if cache_regime == "warm_cached":
@@ -215,12 +281,12 @@ def run_mode_evaluation(
                 except Exception:
                     pass
 
-    records = []
+    predictions = []
     errors = []
     for question in questions:
         if cache_regime == "cold":
             clear_pdf_cache()
-            app = build_research_rag_graph(mode, run_config=run_cfg, auto_scout=False)
+            app = make_graph()
         paths = [str((documents_dir / name).resolve()) for name in question_documents(question)]
         initial_state = {
             "query": question["question"],
@@ -239,18 +305,65 @@ def run_mode_evaluation(
                 obs_events = drain_worker_observations()
                 tok_events = ledger.drain()
         except Exception as exc:
-            errors.append({"id": question["id"], "error": type(exc).__name__})
-            continue
+            failure = {"id": question["id"], "error": type(exc).__name__}
+            errors.append(failure)
+            result, obs_events, tok_events = {"error": failure["error"]}, [], []
         elapsed = time.perf_counter() - start
         combined_trace = [*(result.get("reasoning_trace") or []), *obs_events, *tok_events]
-        result = {**result, "reasoning_trace": combined_trace}
-        scored = evaluate_single_prediction(question, result, elapsed)
+        observation = _extract_observation_summary(combined_trace)
+        prediction = {
+            "id": question["id"], "mode": mode, "cache_regime": cache_regime,
+            "supervisor_mode": supervisor_mode, "parallel_policy": parallel_policy,
+            "observed_supervisor_mode": result.get("supervisor_mode"),
+            "trace_actions": [event["action"] for event in combined_trace if isinstance(event, dict) and event.get("action")],
+            "peer_negotiation_rounds": result.get("peer_negotiation_rounds", 0),
+            "latency_sec": round(elapsed, 4), "execution_observation": observation,
+            "references": _references(result),
+            **{key: result[key] for key in (
+                "error", "answer", "final_report", "final_response", "answer_status", "verification_status",
+                "evidence_spans", "retrieved_docs", "cited_regions", "source_units", "claims",
+                "retry_count", "critic_iterations", "fact_check_label",
+            ) if key in result},
+        }
+        # Keep only public report fields and explicit references, never prompts or internal traces.
+        report = result.get("written_report_data") or {}
+        prediction["written_report_data"] = {
+            "answer": report.get("answer"), "status": report.get("status"),
+            "citation_references": prediction["references"],
+        }
+        predictions.append(prediction)
+
+    if predictions_path is not None:
+        predictions_path.parent.mkdir(parents=True, exist_ok=True)
+        with predictions_path.open("a", encoding="utf-8") as stream:
+            for prediction in predictions:
+                stream.write(json.dumps(prediction, ensure_ascii=False, default=str) + "\n")
+
+    records = []
+    for question, prediction in zip(questions, predictions, strict=True):
+        if prediction.get("error"):
+            scored = {
+                "id": question["id"], "category": question.get("category", "single_hop"),
+                "language": question.get("language", "vi"), "latency_sec": prediction["latency_sec"],
+                "error": prediction["error"], "answered": False, "abstained": False,
+                "is_unanswerable": bool(question.get("is_unanswerable") or
+                    question.get("category") in {"insufficient_evidence", "adversarial_trap"}),
+                "abstention_accuracy": 0.0,
+            }
+            if question.get("gold_regions"):
+                scored.update(region_iou=0.0, hit_at_0_5=0.0)
+            if question.get("gold_sources"):
+                scored.update(recall_at_5=0.0, recall_at_10=0.0, retrieval_recall=0.0, citation_f1=0.0)
+            if question.get("gold_answer") or question.get("gold_answers"):
+                scored["answer_exact_match"] = 0.0
+        else:
+            scored = evaluate_single_prediction(question, prediction, prediction["latency_sec"])
         scored["cache_regime"] = cache_regime
-        scored["execution_observation"] = _extract_observation_summary(combined_trace)
+        scored["execution_observation"] = prediction["execution_observation"]
         records.append(scored)
 
     overall = _summarize_records(records)
-    clean_records = [r for r in records if not (r.get("execution_observation") or {}).get("used_fallback")]
+    clean_records = [r for r in records if not r.get("error") and not (r.get("execution_observation") or {}).get("used_fallback")]
     degraded_records = [r for r in records if (r.get("execution_observation") or {}).get("used_fallback")]
     observed_models = sorted({
         m
@@ -267,7 +380,11 @@ def run_mode_evaluation(
     }
     return {
         "mode": mode,
+        "supervisor_mode": supervisor_mode,
+        "parallel_policy": parallel_policy,
         "cache_regime": cache_regime,
+        "mode_mismatches": [pred["id"] for pred in predictions if not pred.get("error")
+                            and pred.get("observed_supervisor_mode") != supervisor_mode],
         "num_questions": len(questions),
         **overall,
         "observed_models": observed_models,
@@ -291,7 +408,7 @@ def write_results(output: Path, config: dict, summaries: list[dict]) -> None:
     (output / "benchmark_results.json").write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
 
     headings = [
-        "Mode", "Scored", "Errors", "Retrieval recall", "Citation F1",
+        "Mode", "Cache", "Scored", "Errors", "Answered", "Recall@5", "Recall@10", "Citation F1",
         "Citation provenance", "Groundedness", "Hallucination", "Numeric exactness",
         "Abstention accuracy", "Orphan cites", "Unit mismatches", "p50 (s)", "p95 (s)",
     ]
@@ -304,8 +421,9 @@ def write_results(output: Path, config: dict, summaries: list[dict]) -> None:
 
     for summary in summaries:
         cells = [
-            summary["mode"], f"{summary['scored_questions']}/{summary['num_questions']}",
-            str(len(summary["errors"])), percentage(summary, "retrieval_recall"),
+            summary["mode"], summary.get("cache_regime", "—"), f"{summary['scored_questions']}/{summary['num_questions']}",
+            str(len(summary["errors"])), percentage(summary, "answer_coverage"),
+            percentage(summary, "recall_at_5"), percentage(summary, "recall_at_10"),
             percentage(summary, "citation_f1"), percentage(summary, "citation_provenance_rate"),
             percentage(summary, "groundedness"), percentage(summary, "hallucination_rate"),
             percentage(summary, "numeric_exactness"), percentage(summary, "abstention_accuracy"),
@@ -315,6 +433,14 @@ def write_results(output: Path, config: dict, summaries: list[dict]) -> None:
         lines.append("| " + " | ".join(cells) + " |")
 
     for summary in summaries:
+        lines.extend([
+            "", f"## {summary['mode']} / {summary.get('cache_regime', '—')}",
+            "", "| Metric | Mean | Scorable |", "| --- | ---: | ---: |",
+            *(f"| {key} | {percentage(summary, key)} | {n}/{summary['num_questions']} |"
+              for key, n in summary.get("scorable", {}).items()),
+            "", f"Correct refusal {percentage(summary, 'correct_refusal_rate')} · "
+            f"False refusal {percentage(summary, 'false_refusal_rate')}",
+        ])
         groups = {
             **{f"category:{k}": v for k, v in (summary.get("by_category") or {}).items()},
             **{f"language:{k}": v for k, v in (summary.get("by_language") or {}).items()},
@@ -355,6 +481,9 @@ def main() -> int:
         default=["warm_no_cache"],
         help="Cache regimes to evaluate separately (cold, warm_no_cache, warm_cached)",
     )
+    parser.add_argument("--supervisor-mode", choices=("pipeline", "hub", "hybrid_p2p"), default="hub")
+    parser.add_argument("--parallel-policy", type=str.upper, choices=("AUTO", "ENABLED", "DISABLED"), default="DISABLED")
+    parser.add_argument("--labels", type=Path, help="Separate JSONL annotations keyed by question ID")
     parser.add_argument("--live", action="store_true", help="Allow modes that can access configured model providers")
     datasets = parser.add_mutually_exclusive_group()
     datasets.add_argument("--pilot", action="store_true", help="Use the self-contained PDF pilot")
@@ -374,15 +503,23 @@ def main() -> int:
         try:
             questions = (
                 sample_by_category(load_pilot(folder), args.limit_per_cat)
-                if args.pilot else load_benchmark(args.limit_per_cat, dataset)
+                if args.pilot else load_benchmark(0, dataset)
             )
+            if args.labels:
+                questions = attach_labels(questions, args.labels)
+            questions = sample_by_category(questions, args.limit_per_cat)
             if not questions:
                 raise ValueError("The benchmark has no questions")
             hashes = validate_documents(questions, folder)
+            questions = [bind_gold_sources(q, hashes) for q in questions]
         except (OSError, ValueError, KeyError, TypeError) as exc:
             parser.error(str(exc))
         config = {
             "dataset": dataset.name,
+            "dataset_kind": questions[0].get("dataset_kind", "pilot" if args.pilot else "custom"),
+            "labels_sha256": hashlib.sha256(args.labels.read_bytes()).hexdigest() if args.labels else None,
+            "supervisor_mode": args.supervisor_mode,
+            "parallel_policy": args.parallel_policy,
             # Hash the UTF-8 dataset with normalized line endings across Git checkouts.
             "dataset_sha256": hashlib.sha256(dataset.read_text(encoding="utf-8").encode("utf-8")).hexdigest(),
             "document_sha256": hashes,
@@ -408,6 +545,9 @@ def main() -> int:
 
         original_corpus = settings.CORPUS_PATH
         settings.CORPUS_PATH = str(Path(temp) / "empty_corpus.jsonl")
+        args.output_dir.mkdir(parents=True, exist_ok=True)
+        predictions_path = args.output_dir / "predictions.jsonl"
+        predictions_path.write_text("", encoding="utf-8")
         summaries = []
         try:
             for regime in dict.fromkeys(args.cache_regimes):
@@ -417,7 +557,9 @@ def main() -> int:
                     db._db_initialized = False
                     db.init_db()
                     summaries.append(
-                        run_mode_evaluation(mode, questions, folder, cache_regime=regime)
+                        run_mode_evaluation(mode, questions, folder, cache_regime=regime,
+                                            supervisor_mode=args.supervisor_mode, parallel_policy=args.parallel_policy,
+                                            predictions_path=predictions_path)
                     )
         finally:
             db.DB_PATH = original_db_path

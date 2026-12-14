@@ -183,10 +183,55 @@ def build_benchmark_120() -> List[Dict[str, Any]]:
             "is_unanswerable": True,
         })
 
+    for item in benchmark:
+        item["dataset_kind"] = "page_hinted"
     return benchmark
 
 
+def prepare_blind_benchmark(annotations: list[dict], output: Path) -> None:
+    """Split reviewed annotations by document family, before emitting any question variants."""
+    by_family, by_document, seen = {}, {}, set()
+    splits = {}
+    for item in annotations:
+        split, families = item["split"], item["families"]
+        if split not in {"train", "dev", "test"} or not families or set(families) != set(item["documents"]):
+            raise ValueError("Each PDF requires a family and train/dev/test split")
+        for doc, family in families.items():
+            if not family or by_family.setdefault(family, split) != split or by_document.setdefault(doc, split) != split:
+                raise ValueError("Document or family leakage across splits")
+        if item["id"] in seen or re.search(r"\b(?:page|trang)\s*\d+", item["question"], re.I):
+            raise ValueError("Duplicate ID or question contains a page hint")
+        seen.add(item["id"])
+        if type(item.get("is_unanswerable")) is not bool:
+            raise ValueError("Missing answerability label")
+        if item["is_unanswerable"]:
+            if not item.get("refusal_reason"):
+                raise ValueError("Missing refusal reason")
+        elif not (item.get("gold_answers") and item.get("gold_sources")):
+            raise ValueError("Missing accepted answers or sources")
+        question = {key: item[key] for key in ("id", "documents", "question", "language", "category")}
+        labels = {k: v for k, v in item.items() if k not in question or k == "id"}
+        splits.setdefault(split, []).append((question, labels))
+    output.mkdir(parents=True, exist_ok=True)
+    for split, pairs in splits.items():
+        for column, name in enumerate(("questions", "labels")):
+            with (output / f"{split}.{name}.jsonl").open("w", encoding="utf-8") as stream:
+                for pair in pairs:
+                    stream.write(json.dumps(pair[column], ensure_ascii=False) + "\n")
+
+
 def main():
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--annotations", type=Path)
+    parser.add_argument("--output-dir", type=Path)
+    args = parser.parse_args()
+    if args.annotations:
+        if not args.output_dir:
+            parser.error("--annotations requires --output-dir")
+        rows = args.annotations.read_text(encoding="utf-8").splitlines()
+        prepare_blind_benchmark([json.loads(line) for line in rows if line.strip()], args.output_dir)
+        return
     out_path = Path(__file__).resolve().parent / "benchmark_120.jsonl"
     items = build_benchmark_120()
     with open(out_path, "w", encoding="utf-8") as f:

@@ -15,6 +15,8 @@ import operator
 from dataclasses import asdict, dataclass, field
 from typing import Annotated, Any, Literal, Mapping, Optional, TypedDict
 
+from core.document_identity import make_occurrence_id, physical_page, raw_offsets, valid_bbox
+
 
 VALID_UNIT_TYPES = frozenset({
     "text",
@@ -138,7 +140,7 @@ def infer_extraction_method_and_confidence(
     return method, conf
 
 
-def compute_context_hash(text: str, doc_id: str = "", page_no: int = 0) -> str:
+def compute_context_hash(text: str, doc_id: str = "", page_no: int | None = None) -> str:
     """Computes a SHA-256 fingerprint for a chunk/quote to guarantee citation provenance."""
     raw = f"{doc_id}:{page_no}:{text.strip()}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
@@ -156,9 +158,9 @@ class SourceUnit:
     id: str
     text: str
     doc_id: str = "unknown"
-    page_no: int = 1
+    page_no: int | None = None
     bbox: Optional[list[float]] = None
-    character_offset: int = 0
+    character_offset: int | None = None
     context_hash: str = ""
     provenance: list[dict[str, Any]] = field(default_factory=list)
     unit_type: str = "text"
@@ -171,7 +173,17 @@ class SourceUnit:
     confidence: Optional[float] = None
     metadata: dict[str, Any] = field(default_factory=dict)
 
+    text_raw: str | None = None
+    offset_map: list[int] | None = None
+    occurrence_id: str = ""
+
     def __post_init__(self):
+        self.page_no = physical_page(self.page_no)
+        if self.text_raw is None:
+            self.text_raw = self.text
+        if self.offset_map is None and self.text_raw != self.text:
+            self.offset_map = raw_offsets(self.text_raw, self.text)
+        self.occurrence_id = make_occurrence_id(vars(self))
         inferred_method, inferred_conf = infer_extraction_method_and_confidence(
             {
                 "unit_type": self.unit_type,
@@ -190,6 +202,12 @@ class SourceUnit:
             "doc_id": self.doc_id,
             "page_no": self.page_no,
             "unit_id": self.id,
+            "occurrence_id": self.occurrence_id,
+            "bbox": valid_bbox(self.bbox),
+            "character_offset": self.character_offset,
+            "extractor_version": self.extractor_version,
+            "coordinate_space": self.coordinate_space,
+            "page_rotation": self.page_rotation,
             "context_hash": self.context_hash,
             "extraction_method": self.extraction_method,
             "confidence": self.confidence,
@@ -201,40 +219,26 @@ class SourceUnit:
         if not self.provenance:
             self.provenance = [primary]
         else:
-            keys = {
-                (p.get("doc_id"), p.get("page_no"), p.get("unit_id"), p.get("source_path"))
-                for p in self.provenance
-                if isinstance(p, dict)
-            }
-            if (self.doc_id, self.page_no, self.id, self.source_path) not in keys:
+            self.provenance = [dict(p) for p in self.provenance if isinstance(p, Mapping)]
+            for entry in self.provenance:
+                if entry.get("occurrence_id") == self.occurrence_id:
+                    break
+                if not entry.get("occurrence_id") and (entry.get("doc_id"), entry.get("page_no"),
+                        entry.get("unit_id"), entry.get("source_path")) == (self.doc_id, self.page_no, self.id, self.source_path):
+                    entry.update(primary)
+                    break
+            else:
                 self.provenance.insert(0, primary)
 
     def merge_provenance(self, other: "SourceUnit") -> None:
-        """Retains provenance pointers from another identical-text SourceUnit without altering primary context_hash."""
-        existing_keys = {
-            (p.get("doc_id"), p.get("page_no"), p.get("unit_id"), p.get("source_path"))
-            for p in self.provenance
-            if isinstance(p, dict)
-        }
-        fallback_entry: dict[str, Any] = {
-            "doc_id": other.doc_id,
-            "page_no": other.page_no,
-            "unit_id": other.id,
-            "context_hash": other.context_hash,
-            "extraction_method": other.extraction_method,
-            "confidence": other.confidence,
-        }
-        if other.source_path:
-            fallback_entry["source_path"] = other.source_path
-        if other.document_sha256:
-            fallback_entry["document_sha256"] = other.document_sha256
-        other_entries = other.provenance or [fallback_entry]
-        for entry in other_entries:
-            if not isinstance(entry, dict):
-                continue
-            key = (entry.get("doc_id"), entry.get("page_no"), entry.get("unit_id"), entry.get("source_path"))
-            if key not in existing_keys:
-                existing_keys.add(key)
+        """Share normalized content while preserving every original location."""
+        if compute_content_hash(self.text) != compute_content_hash(other.text):
+            raise ValueError("Cannot merge distinct source texts")
+        known = {p.get("occurrence_id") or make_occurrence_id(p) for p in self.provenance}
+        for entry in other.provenance:
+            key = entry.get("occurrence_id") or make_occurrence_id(entry)
+            if key not in known:
+                known.add(key)
                 self.provenance.append(dict(entry))
 
     def to_dict(self) -> dict[str, Any]:
@@ -253,11 +257,7 @@ def normalize_evidence_unit(raw: Mapping[str, Any] | SourceUnit) -> dict[str, An
         return SourceUnit(id="unit_unknown", text=str(raw or "")).to_dict()
     text = str(raw.get("text") or raw.get("content") or "")
     doc_id = str(raw.get("doc_id") or raw.get("title") or "unknown")
-    raw_page = raw.get("page_no") if raw.get("page_no") is not None else raw.get("page", 1)
-    try:
-        page_no = int(raw_page) if raw_page is not None and not isinstance(raw_page, bool) else 1
-    except (TypeError, ValueError):
-        page_no = 1
+    page_no = physical_page(raw.get("page_no", raw.get("page")))
     unit_type = str(raw.get("unit_type") or "text")
     meta = dict(raw.get("metadata") or {}) if isinstance(raw.get("metadata"), Mapping) else {}
     for k in (
@@ -288,7 +288,9 @@ def normalize_evidence_unit(raw: Mapping[str, Any] | SourceUnit) -> dict[str, An
         doc_id=doc_id,
         page_no=page_no,
         bbox=list(raw["bbox"]) if isinstance(raw.get("bbox"), (list, tuple)) else None,
-        character_offset=int(raw.get("character_offset") or raw.get("start_offset") or 0),
+        character_offset=raw.get("character_offset", raw.get("start_offset")),
+        text_raw=raw.get("text_raw", text),
+        offset_map=raw.get("offset_map"),
         context_hash=str(raw.get("context_hash") or ""),
         provenance=list(raw.get("provenance") or []),
         unit_type=unit_type,
@@ -327,7 +329,7 @@ class EvidenceSpan:
         quote: str = "",
         source_unit_id: Optional[str] = None,
         doc_id: str = "doc",
-        page_no: int = 1,
+        page_no: int | None = None,
         context_hash: str = "",
         relevance_score: float = 1.0,
         bbox: Optional[list[float]] = None,
@@ -341,10 +343,11 @@ class EvidenceSpan:
         self.source_unit_id = source_unit_id or unit_id or kwargs.get("evidence_id") or "u1"
         self.unit_id = self.source_unit_id
         self.doc_id = doc_id or "doc"
-        try:
-            self.page_no = int(page_no)
-        except Exception:
-            self.page_no = 1
+        self.page_no = physical_page(page_no)
+        self.source_path = kwargs.get("source_path")
+        self.character_offset = kwargs.get("character_offset", kwargs.get("start_offset"))
+        self.extractor_version = kwargs.get("extractor_version") or ""
+        self.coordinate_space = kwargs.get("coordinate_space") or "pdf_points_top_left"
         self.context_hash = context_hash or compute_context_hash(self.quote, self.doc_id, self.page_no)
         self.relevance_score = float(relevance_score) if relevance_score is not None else 1.0
         self.bbox = bbox
@@ -373,6 +376,9 @@ class EvidenceSpan:
             "relevance_score": self.relevance_score,
             "bbox": self.bbox,
         }
+        for key in ("source_path", "character_offset", "coordinate_space", "extractor_version"):
+            if getattr(self, key) is not None:
+                payload[key] = getattr(self, key)
         if self.page_rotation:
             payload["page_rotation"] = self.page_rotation
         if self.unit_type and self.unit_type != "text":
@@ -385,6 +391,7 @@ class EvidenceSpan:
             payload["extraction_method"] = self.extraction_method
         if self.extraction_confidence is not None:
             payload["extraction_confidence"] = self.extraction_confidence
+        payload["occurrence_id"] = make_occurrence_id(payload)
         return payload
 
 

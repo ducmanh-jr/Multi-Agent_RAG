@@ -20,6 +20,34 @@ from typing import Any, Iterable, Literal, Mapping
 from core.coordination import ALLOWED_HANDOFF_TARGETS, AgentDecision
 
 
+# Raw specialist payloads are validated before the scheduler adds its own metadata.
+ROLE_RESULT_LISTS: dict[str, tuple[str, ...]] = {
+    "scout": ("pdf_paths",),
+    "retrieval": ("retrieved_docs",),
+    "reader": ("source_units",),
+    "summarizer": ("claims", "evidence_spans"),
+    "fact_checker": ("verified_claims", "rejected_claims", "unverified_claims", "evidence_gaps"),
+    "writer": (),
+}
+ROLE_REQUIRED_RESULTS = {
+    "retrieval": ("retrieved_docs",),
+    "reader": ("source_units",),
+    "summarizer": ("claims", "evidence_spans"),
+    "writer": ("final_report",),
+}
+CONTROLLED_RESULT_KEYS = frozenset({
+    "committed_task_commits", "last_result", "pending_tasks", "handoff_budgets", "handoff_budget_limits",
+    "retry_count", "peer_negotiation_outcome", "disabled_agent_handoffs", "supervisor_mode",
+})
+RESULT_WRITERS = {
+    "verified_claims": {"fact_checker"}, "rejected_claims": {"fact_checker"},
+    "unverified_claims": {"fact_checker"}, "fact_check_label": {"fact_checker"},
+    "final_report": {"writer"}, "written_report_data": {"writer"},
+    "retrieved_docs": {"retrieval"}, "source_units": {"reader"}, "claims": {"summarizer"},
+    "evidence_spans": {"summarizer", "fact_checker", "writer"},
+}
+
+
 MAX_FOCUS_ITEMS = 4
 MAX_FOCUS_LEN = 220
 MAX_SOURCE_IDS = 12
@@ -34,6 +62,7 @@ TERMINAL_RESULT_STATUS_MAP: dict[str, str] = {
     "error": "FAILED",
     "skipped": "SKIPPED",
     "blocked": "SKIPPED",
+    "insufficient": "SKIPPED",
     "cancelled": "CANCELLED",
 }
 
@@ -864,7 +893,7 @@ FORBIDDEN_EXTRA_STATE_KEYS: frozenset[str] = frozenset({
 
 ALLOWED_EXTRA_STATE_KEYS_BY_ROLE: dict[str, frozenset[str]] = {
     "scout": frozenset({"sub_queries", "evidence_gaps"}),
-    "retrieval": frozenset({"retrieved_docs", "chat_history", "enable_reader_handoff"}),
+    "retrieval": frozenset({"retrieved_docs", "chat_history", "enable_reader_handoff", "custom_hint"}),
     "reader": frozenset({"evidence_gaps", "seen_chunks", "top_k"}),
     "summarizer": frozenset({"retrieved_docs", "rejected_claims", "evidence_gaps", "chat_history"}),
     "fact_checker": frozenset({"retrieved_docs", "sub_queries", "document_schema"}),

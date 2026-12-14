@@ -10,6 +10,7 @@ from eval.run_benchmark import _summarize_records, write_results
 def test_pr05_hallucination_and_unit_mismatch_audit_on_holdout_schema():
     question = {
         "id": "holdout-numeric-sample",
+        "answer_labels": [{"text": "On DBPedia, BM25 achieves 20ms latency at 12 km/h conveyor speed.", "supported": True}],
         "category": "numeric",
         "language": "en",
         "documents": ["beir-2104.08663v4.pdf"],
@@ -124,7 +125,8 @@ def test_pr05_insufficient_evidence_category_abstention_vs_hallucination():
     )
     assert abstained["abstention_accuracy"] == 1.0
     assert abstained["hallucination_rate"] == 0.0
-    assert abstained["groundedness"] == 1.0
+    assert abstained["legacy"]["groundedness"] == 1.0
+    assert abstained["groundedness"] is None
     assert abstained["numeric_exactness"] is None
 
     hallucinated = evaluate_single_prediction(
