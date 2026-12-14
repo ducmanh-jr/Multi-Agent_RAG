@@ -423,8 +423,13 @@ def build_academic_report(
                 summary_narrative = conflict_banner + "\n\n" + "\n\n".join(dedup_summary)
             else:
                 if verified_table_md and verified_table_md.strip():
+                    details_hdr = (
+                        "**Verified Key Details:**"
+                        if lang == "en"
+                        else "**Chi tiết đã xác minh theo nguồn:**"
+                    )
                     bullet_notes = "\n".join(f"- {item}" for item in dedup_summary)
-                    summary_narrative = f"{verified_table_md.strip()}\n\n{bullet_notes}"
+                    summary_narrative = f"{verified_table_md.strip()}\n\n{details_hdr}\n{bullet_notes}"
                 else:
                     summary_narrative = "\n\n".join(dedup_summary)
     elif is_ood:
@@ -527,8 +532,9 @@ def build_academic_report(
     # 4. Disclaimers for ungrounded / contradicted assertions
     disclaimer_block = ""
     if rejected_claims or unlinked or truly_unverified:
+        unlinked_suffix = "*(Unverified citation)*" if lang == "en" else "*(Trích dẫn chưa xác minh)*"
         disclaimer_lines = [
-            f"- {_escape_raw_citations(get_claim_text(c))} *(Trích dẫn chưa xác minh)*"
+            f"- {_escape_raw_citations(get_claim_text(c))} {unlinked_suffix}"
             for c in unlinked
         ]
         for rc in contradicted_claims:
@@ -1047,10 +1053,10 @@ def build_academic_report(
             else "## 1. Ma trận Luận điểm Cốt lõi & Đối soát Bằng chứng"
         )
     cited_docs = [{**span, "text": evidence_quote(span)} for span in spans_by_id.values()]
-    matrix_md = build_cross_paper_matrix(query, cited_docs, verified_claims) if verified_claims else findings_str
-    raw_gaps = detect_research_gaps_and_hypotheses(query, verified_claims, cited_docs) if cited_docs else []
+    matrix_md = build_cross_paper_matrix(query, cited_docs, verified_claims, lang=lang) if verified_claims else findings_str
+    raw_gaps = detect_research_gaps_and_hypotheses(query, verified_claims, cited_docs, lang=lang) if cited_docs else []
     substantive_gaps = [g for g in raw_gaps if not g.get("is_boilerplate") and g.get("hypothesis_id") != "OBSERVATION-01"]
-    gaps_md = format_gap_radar_markdown(substantive_gaps) if substantive_gaps else ""
+    gaps_md = format_gap_radar_markdown(substantive_gaps, lang=lang) if substantive_gaps else ""
 
     display_summary = re.sub(r"\n{3,}", "\n\n", _polish_display_math(summary_narrative)).strip()
 
@@ -1168,6 +1174,7 @@ def build_academic_report(
         "rejected_claims": rejected_claims,
         "references": references,
         "citation_renderer": "academic_report",
+        "has_verified_table": bool(verified_table_md and verified_table_md.strip()),
         "published_claims": published_claims,
         "citation_references": citation_references,
         "statistical_audit": statistical_audit,

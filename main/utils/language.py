@@ -99,18 +99,32 @@ _ENGLISH_FUNCTION_WORDS = frozenset({
     "with", "from", "about", "into", "between", "within", "without", "through",
     "during", "before", "after", "above", "below", "than", "and", "for", "not",
     "reported", "paper", "document", "study", "trial", "results", "accuracy", "test",
+    "explain", "summarize", "summarise", "compare", "describe", "analyze", "analyse",
+    "define", "derive", "calculate", "compute", "evaluate", "identify", "outline",
+    "discuss", "contrast", "provide", "clarify", "show", "list", "find", "please",
+    "difference", "differences", "limitation", "limitations", "overview", "summary",
+    "versus", "against", "according", "proposed", "achieves", "achieve", "better",
+    "higher", "lower", "faster", "slower", "using", "used", "based", "shown", "given",
+    "also", "only", "each", "both", "many", "much", "more", "most", "some", "such",
+    "their", "there", "they", "them", "then", "while", "whether",
 })
 
 _EXPLICIT_ANSWER_EN_RE = re.compile(
-    r"(?:\b(?:answer|respond|reply|write|explain|summarize)\s+in\s+english\b"
-    r"|\bin\s+english\s+please\b"
+    r"(?:\b(?:answer|respond|reply|write|explain|summarize|describe|compare|present|translate|output)"
+    r"(?:\s+[^\s,.;:?!]+){0,8}\s+in\s+english\b"
+    r"|\b(?:giải\s+thích|trả\s+lời|viết|tóm\s+tắt|trình\s+bày|so\s+sánh|dịch)"
+    r"(?:\s+[^\s,.;:?!]+){0,8}\s+in\s+english\b"
+    r"|\(\s*in\s+english\s*\)|\bin\s+english\s+please\b"
     r"|\bbằng\s+tiếng\s+anh\b|\bbang\s+tieng\s+anh\b"
     r"|\btiếng\s+anh\s+nhé\b|\bdịch\s+sang\s+tiếng\s+anh\b|\bdich\s+sang\s+tieng\s+anh\b)",
     re.IGNORECASE,
 )
 _EXPLICIT_ANSWER_VI_RE = re.compile(
-    r"(?:\b(?:answer|respond|reply|write|explain|summarize)\s+in\s+vietnamese\b"
-    r"|\bin\s+vietnamese\s+please\b"
+    r"(?:\b(?:answer|respond|reply|write|explain|summarize|describe|compare|present|translate|output)"
+    r"(?:\s+[^\s,.;:?!]+){0,8}\s+in\s+vietnamese\b"
+    r"|\b(?:giải\s+thích|trả\s+lời|viết|tóm\s+tắt|trình\s+bày|so\s+sánh|dịch)"
+    r"(?:\s+[^\s,.;:?!]+){0,8}\s+in\s+vietnamese\b"
+    r"|\(\s*in\s+vietnamese\s*\)|\bin\s+vietnamese\s+please\b"
     r"|\bbằng\s+tiếng\s+việt\b|\bbang\s+tieng\s+viet\b"
     r"|\bdịch\s+sang\s+tiếng\s+việt\b|\bdich\s+sang\s+tieng\s+viet\b)",
     re.IGNORECASE,

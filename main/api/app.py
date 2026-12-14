@@ -52,7 +52,7 @@ from pydantic import BaseModel, Field
 
 
 from api import auth
-from api.citations import citation_references, format_run_evidence
+from api.citations import citation_references, format_run_evidence, hydrate_trace_pdf_targets
 from api.figures import answer_figures
 from api.research_runs import (
     ResearchRequest,
@@ -82,6 +82,7 @@ from core.tools import clear_pdf_cache
 from core import db
 from modes.registry import normalize_mode
 
+from utils.language import detect_language, normalize_language_code
 from utils.logger import attach_log_capture, logger, ring_buffer_handler
 
 
@@ -1294,7 +1295,7 @@ def get_document_file(doc_id: str, sha256: str | None = None):
     if sha256:
         content = _check_document_version(file_path, sha256, return_content=True)
         return Response(content, media_type=media_type,
-                        headers={"Cache-Control": "private, no-cache", "ETag": f'"{sha256.lower()}"'})
+                        headers={"Cache-Control": "private, max-age=3600", "ETag": f'"{sha256.lower()}"'})
     return FileResponse(
         file_path,
         filename=name or "document",
@@ -1701,7 +1702,10 @@ def get_run_status(run_id: str):
 
     from core.worker_observations import PROVIDER_INFERENCE_ACTION
 
-    traces = run_record.get("reasoning_trace") or []
+    raw_traces = run_record.get("reasoning_trace") or []
+    docs_for_run = db.list_documents() if (raw_traces or run_record.get("status") in ("completed", "failed")) else []
+    run_file_versions = {}
+    traces = hydrate_trace_pdf_targets(raw_traces, docs_for_run, file_versions=run_file_versions) if raw_traces else []
     review_round = 0
 
     agent_events = (
@@ -1778,7 +1782,7 @@ def get_run_status(run_id: str):
 
 
         audit = get_citation_audit(traces)
-        references = citation_references(traces, spans, db.list_documents()) if audit.get("references") else []
+        references = citation_references(traces, spans, docs_for_run, file_versions=run_file_versions) if audit.get("references") else []
         checks_list = []
         claims_list = []
         for i, claim in enumerate(v_claims, start=1):
@@ -1795,7 +1799,7 @@ def get_run_status(run_id: str):
             })
             claims_list.append({"id": claim_id, "text": claim_text(fields)})
 
-        evidence_list = format_run_evidence(spans, references)
+        evidence_list = format_run_evidence(spans, references, documents=docs_for_run, file_versions=run_file_versions)
         retrieved_list = [{"id": item["chunk_id"], "text": item["quote"]} for item in evidence_list]
 
         unresolved = any(t.get("action") == "unresolved_review" for t in traces)
@@ -1811,15 +1815,35 @@ def get_run_status(run_id: str):
             stop_reason = answer_status.lower()
         if unresolved:
             stop_reason = "unresolved_review"
+        run_lang = (
+            normalize_language_code(run_record.get("answer_language"))
+            or detect_language(str(run_record.get("question") or ""), default="vi")
+        )
         warnings_list: list[str] = []
         if verif_status == "CONTRADICTED":
-            warnings_list.append("Phát hiện nhận định mâu thuẫn với tài liệu nguồn.")
+            warnings_list.append(
+                "Conflicting assertion detected against the source documents."
+                if run_lang == "en"
+                else "Phát hiện nhận định mâu thuẫn với tài liệu nguồn."
+            )
         elif verif_status == "VERIFICATION_FAILED":
-            warnings_list.append("Không thể hoàn tất quy trình kiểm chứng hoặc đối chiếu trích dẫn.")
+            warnings_list.append(
+                "Unable to complete verification or citation auditing."
+                if run_lang == "en"
+                else "Không thể hoàn tất quy trình kiểm chứng hoặc đối chiếu trích dẫn."
+            )
         elif verif_status == "PARTIAL_EVIDENCE":
-            warnings_list.append("Chỉ một phần nhận định được xác minh; còn khía cạnh chưa đủ bằng chứng.")
+            warnings_list.append(
+                "Only part of the claims were verified; some aspects lacked sufficient evidence."
+                if run_lang == "en"
+                else "Chỉ một phần nhận định được xác minh; còn khía cạnh chưa đủ bằng chứng."
+            )
         elif unresolved:
-            warnings_list.append("Còn nhận định chưa được xác nhận.")
+            warnings_list.append(
+                "Some claims remain unconfirmed."
+                if run_lang == "en"
+                else "Còn nhận định chưa được xác nhận."
+            )
         outcome_ev = next(
             (ev for ev in reversed(traces) if isinstance(ev, dict) and ev.get("action") == "run_outcome"),
             None,
@@ -1913,6 +1937,8 @@ def get_run_status(run_id: str):
     return {
 
         **run_record,
+
+        "reasoning_trace": traces,
 
         "run_manifest": manifest,
         "execution_mode": resolved_mode,
