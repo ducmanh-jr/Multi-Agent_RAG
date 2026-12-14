@@ -7979,6 +7979,8 @@ function makeDeferred() {
   return { promise, resolve, reject, isSettled: () => settled };
 }
 
+// makeFakePdfJsDoc uses x=48..268, baseline y=160 in a 520x680 viewport.
+// Keep these successful render targets on that line; unrelated regions must be rejected.
 const evC2 = {
   event_id: 'ev_p1_c2',
   sequence: 1,
@@ -7993,7 +7995,7 @@ const evC2 = {
     doc_name: 'Paper C',
     page: 2,
     quote: 'Content of doc_c page 2',
-    bbox: [0.10, 0.25, 0.80, 0.35],
+    bbox: [0.08, 0.20, 0.54, 0.25],
   }],
 };
 const evA3 = {
@@ -8010,7 +8012,7 @@ const evA3 = {
     doc_name: 'Paper A',
     page: 3,
     quote: 'Content of doc_a page 3',
-    bbox: [0.10, 0.25, 0.80, 0.35],
+    bbox: [0.08, 0.20, 0.54, 0.25],
   }],
 };
 const evB5 = {
@@ -8027,7 +8029,7 @@ const evB5 = {
     doc_name: 'Paper B',
     page: 5,
     quote: 'Content of doc_b page 5',
-    bbox: [0.12, 0.40, 0.84, 0.50],
+    bbox: [0.08, 0.20, 0.54, 0.25],
   }],
 };
 

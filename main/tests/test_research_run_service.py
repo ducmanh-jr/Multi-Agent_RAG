@@ -51,7 +51,15 @@ def research_team(monkeypatch):
 
     monkeypatch.setattr(graph, "get_agent_runners", lambda mode: {
         "retrieval": retrieve,
-        "reader": lambda state: {"source_units": []},
+        "reader": lambda state: {
+            "source_units": [],
+            "agent_decision": {
+                "source_agent": "reader",
+                "action": "proceed",
+                "target_agent": "summarizer",
+                "reason": "stub_proceed",
+            },
+        },
         "summarizer": lambda state: {"claims": [], "evidence_spans": []},
         "fact_checker": lambda state: {"fact_check_label": "support"},
         "writer": lambda state: {"final_report": "Research complete."},

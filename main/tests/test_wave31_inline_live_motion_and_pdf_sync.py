@@ -24,9 +24,9 @@ def test_wave31_inline_live_motion_and_pdf_theatre_contracts():
     app_js = (WEB_DIR / "assets" / "js" / "app.js").read_text(encoding="utf-8")
 
     # 1. Cache-buster bumped cleanly to wave31+
-    assert re.search(r"agent-motion\.css\?v=202612\d+_wave3[1-9]", index_html)
-    assert re.search(r"agent-motion\.js\?v=202612\d+_wave3[1-9]", index_html)
-    assert re.search(r"app\.js\?v=202612\d+_wave3[1-9]", index_html)
+    assert re.search(r"agent-motion\.css\?v=202612\d+_wave(?:3[1-9]|[4-9]\d|\d{3,})", index_html)
+    assert re.search(r"agent-motion\.js\?v=202612\d+_wave(?:3[1-9]|[4-9]\d|\d{3,})", index_html)
+    assert re.search(r"app\.js\?v=202612\d+_wave(?:3[1-9]|[4-9]\d|\d{3,})", index_html)
 
     # 2. Inline stage & synchronized PDF theatre APIs wired end-to-end
     assert "function createInlineLiveMotionStage(" in motion_js
@@ -42,8 +42,9 @@ def test_wave31_inline_live_motion_and_pdf_theatre_contracts():
     assert "completedStage.loadCompletedRun(" in app_js
     assert "pdfAgentOverlay.playStep(" in app_js
     assert "computeExactHighlightRects: computeExactHighlightRectsForTheatre" in app_js
-    # Wave 38 precision guard: must read Wave 21's actual `.pdf-text-highlight-ribbon` class!
-    assert ".pdf-text-highlight-ribbon" in app_js
+    # Both viewers now consume the same measured rectangles, without DOM re-parsing.
+    assert '"pdf-text-highlight-ribbon"' in app_js
+    assert "const match = computeExactHighlightRectsForTheatre(" in app_js
 
     # 3. CSS visual styles for inline stage + PDF scanbeam & live extract ribbons
     for cls in (
@@ -154,7 +155,7 @@ def test_wave40_equation_2col_and_vietnamese_highlight_precision():
       1. Vietnamese CTU Page 4 Standard Scaler formula `(5)` with Cambria Math UTF-16 surrogate pairs
          (`𝑍𝑍 = (𝑋𝑋 − 𝜇𝜇) / 𝜎𝜎 (5)`) + full legend bullets (`● X...`, `● μ...`, `● σ là độ lệch chuẩn.`)
          — must highlight formula `(5)` + ALL 3 bullets completely, NEVER cutting off `lệch chuẩn.` or bleeding into `2.8.` / left column!
-      2. Interleaved 2-column PDF stream + Vietnamese decimal comma vs dot (`88.6%` matching `88,6%`).
+      2. Interleaved 2-column PDF stream, keeping the original Vietnamese decimal punctuation.
       3. Anti-false-positive Mode D guard: unrelated paragraph sharing only 2 common words must emit 0 ribbons.
     """
     app_js = (WEB_DIR / "assets" / "js" / "app.js").read_text(encoding="utf-8")
@@ -219,6 +220,13 @@ const p4Items = [
 const hlLayer1 = makeEl("div");
 const q1 = "Standard Scaler Z (5): $$Z = \\\\frac{{(X - \\\\mu)}}{{\\\\sigma}}$$ (X là giá trị gốc, \\\\mu là giá trị trung bình, \\\\sigma là độ lệch chuẩn.)";
 applyYellowHighlightOnTextLayer(makeEl("div"), q1, {{ textContent: {{ items: p4Items }}, viewport: vp, highlightLayer: hlLayer1, scale: 1.0 }});
+// A rewritten LaTeX string alone cannot authorize a formula or its legend.
+// Use exact native PDF fragments for the positive geometry assertions.
+if (hlLayer1.children.length) throw Error("Guessed formula from unverified LaTeX");
+for (const part of [p4Items[12].str, p4Items[13].str, p4Items[14].str, p4Items[15].str,
+                    p4Items[16].str, p4Items[17].str, p4Items[18].str + p4Items[19].str]) {{
+  applyYellowHighlightOnTextLayer(makeEl("div"), part, {{ textContent: {{ items: p4Items }}, viewport: vp, highlightLayer: hlLayer1, scale: 1.0 }});
+}}
 const ribs1 = hlLayer1.children.map(el => ({{
   left: parseFloat(el.style.left), top: parseFloat(el.style.top),
   width: parseFloat(el.style.width), height: parseFloat(el.style.height),
@@ -242,6 +250,10 @@ const p2Items = [
 const hlLayer2 = makeEl("div");
 const q2 = "Độ nhạy chung của ART là 88.6% và độ đặc hiệu là 100% với Kappa 0.8130.";
 applyYellowHighlightOnTextLayer(makeEl("div"), q2, {{ textContent: {{ items: p2Items }}, viewport: vp, highlightLayer: hlLayer2, scale: 1.0 }});
+if (hlLayer2.children.length) throw Error("Guessed translated passage in another column");
+for (const part of ["Do nhay chung cua ART la 88,6%", "va do dac hieu la 100% voi Kappa 0,8130."]) {{
+  applyYellowHighlightOnTextLayer(makeEl("div"), part, {{ textContent: {{ items: p2Items }}, viewport: vp, highlightLayer: hlLayer2, scale: 1.0 }});
+}}
 const ribs2 = hlLayer2.children.map(el => ({{
   left: parseFloat(el.style.left), top: parseFloat(el.style.top),
   width: parseFloat(el.style.width), height: parseFloat(el.style.height),
@@ -459,7 +471,7 @@ const sb = M.compileRunToStoryboard({
   status: "completed",
   question: "Compare LoRA Table 4",
   evidence_spans: [
-    { id: "ev_1", doc_id: "lora", page_no: 8, quote: "GPT-3 (LoRA) 4.7M 73.4 91.7 53.8/29.8/45.9" }
+    { id: "ev_1", doc_id: "lora", catalog_id: "doc_lora", page_no: 8, quote: "GPT-3 (LoRA) 4.7M 73.4 91.7 53.8/29.8/45.9" }
   ],
   reasoning_trace: [
     { action: "writer_node", agent: "writer", details: "Wrote answer" },
