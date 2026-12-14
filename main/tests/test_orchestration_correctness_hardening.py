@@ -5313,7 +5313,12 @@ def test_wave11_p0_booktabs_table_nli_escalation():
 
             return _Resp()
 
-    res = specialist_nli([{"claim_id": "c1", "claim": claim_ddpm, "evidence": premise}], _FakeClient(), finetuned=True)
+    res = specialist_nli(
+        [{"claim_id": "c1", "claim": claim_ddpm, "evidence": premise}],
+        _FakeClient(),
+        finetuned=True,
+        generator_model_family="gemini_flash",
+    )
     assert len(escalated_calls) == 1, "Expected booktabs table NOT_ENOUGH_INFO to escalate to Qwen3"
     assert res[0]["status"] == "SUPPORT"
 
@@ -6773,8 +6778,8 @@ def test_wave16_generalized_stress_remediation_guards(monkeypatch, tmp_path):
 
     fake_client = _FakeRemoteClient()
     nli_pair = [{"claim_id": "c_tbl", "claim": "Model-X achieved 84.3 on TaskA.", "evidence": "| Model | TaskA |\n| --- | --- |\n| Model-X | 84.3 |"}]
-    r1 = specialist_nli(nli_pair, fake_client, finetuned=True)
-    r2 = specialist_nli(nli_pair, fake_client, finetuned=True)
+    r1 = specialist_nli(nli_pair, fake_client, finetuned=True, generator_model_family="gemini_flash")
+    r2 = specialist_nli(nli_pair, fake_client, finetuned=True, generator_model_family="gemini_flash")
     assert r1[0]["status"] == "SUPPORT" and r2[0]["status"] == "SUPPORT"
     assert qwen_calls == [["c_tbl"]]
     assert worker_hits["n"] == 1  # Second identical call served from LRU cache!
