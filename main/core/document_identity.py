@@ -17,6 +17,29 @@ def physical_page(value: Any) -> int | None:
     return value if type(value) is int and value > 0 else None
 
 
+def _is_unset_page(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def resolve_item_page(item: Mapping[str, Any], meta: Mapping[str, Any] | None = None) -> int | None:
+    """Resolve physical page from `page_no` / `page` without dropping None placeholders or hiding conflicts."""
+    raw_page_no = item.get("page_no")
+    raw_page = item.get("page")
+    has_page_no = not _is_unset_page(raw_page_no)
+    has_page = not _is_unset_page(raw_page)
+    if has_page_no or has_page:
+        parsed_no = physical_page(raw_page_no) if has_page_no else None
+        parsed_page = physical_page(raw_page) if has_page else None
+        if (has_page_no and parsed_no is None) or (has_page and parsed_page is None):
+            return None
+        if parsed_no is not None and parsed_page is not None and parsed_no != parsed_page:
+            return None
+        return parsed_no if parsed_no is not None else parsed_page
+    if isinstance(meta, Mapping):
+        return resolve_item_page(meta)
+    return None
+
+
 def canonical_path(path: str) -> str:
     value = str(path or "").strip().replace("\\", "/")
     if not value:
@@ -109,7 +132,7 @@ def make_occurrence_id(item: Mapping[str, Any]) -> str:
         offset = None
     key = [
         item.get("document_id") or item.get("doc_id"), item.get("document_sha256") or item.get("sha256"),
-        canonical_path(item.get("source_path")), physical_page(item.get("page_no", item.get("page"))),
+        canonical_path(item.get("source_path")), resolve_item_page(item),
         box, offset, item.get("end_offset"), item.get("region_id"), item.get("coordinate_space") or "pdf_points_top_left",
         item.get("page_rotation", 0), item.get("extractor_version") or "",
         hashlib.sha256(text.encode("utf-8")).hexdigest(),

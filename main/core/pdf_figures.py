@@ -18,7 +18,7 @@ _CAPTION = re.compile(
     r"^\s*(?P<label>(?:fig(?:ure)?\.?|hình(?:\s+vẽ)?|biểu\s+đồ|sơ\s+đồ)"
     r"\s*(?:[A-Z]?\d+(?:[.-]\d+)*[a-z]?|[IVX]+))(?=\s|[:.()\-–—]|$)", re.I,
 )
-_FIGURE_ID = re.compile(r"fig-[0-9a-f]{24}-p[1-9]\d*-f[1-9]\d*")
+_FIGURE_ID = re.compile(r"fig-[0-9a-f]{24}-p([1-9]\d*)-f[1-9]\d*")
 
 
 _PDF_LIGATURE_MAP = str.maketrans({
@@ -384,6 +384,36 @@ def extract_pdf_figures(pdf_path: str | Path) -> list[dict]:
     ]
 
 
+@lru_cache(maxsize=256)
+def _page_figure_index(path: Path, version: str, page_no: int) -> dict[str, dict]:
+    """Index figures for a single requested page instead of scanning the entire PDF."""
+    digest = version[:24]
+    figures: dict[str, dict] = {}
+    with fitz.open(path) as doc:
+        if not doc.is_pdf or doc.needs_pass:
+            raise ValueError("The file must be an accessible PDF.")
+        if page_no < 1 or page_no > len(doc):
+            return figures
+        page = doc[page_no - 1]
+        for ordinal, item in enumerate(_page_figures(page), 1):
+            figure_id = f"fig-{digest}-p{page_no}-f{ordinal}"
+            figures[figure_id] = {
+                **item, "figure_id": figure_id, "page_no": page_no, "source_path": str(path),
+            }
+    if _file_version(path) != version:
+        raise ValueError("PDF changed while its figures were being indexed.")
+    return figures
+
+
+def indexed_figure_box(path: Path, version: str, page: int, figure_id: str) -> list[float] | None:
+    """Resolve the graphic by file version, page and ordinal, independently of caption coordinates."""
+    if not _FIGURE_ID.fullmatch(figure_id) or not figure_id.startswith(f"fig-{version[:24]}-p{page}-"):
+        return None
+    with _FIGURE_INDEX_LOCK:
+        figure = _page_figure_index(path, version, page).get(figure_id)
+    return list(figure["bbox"]) if figure and figure["page_no"] == page else None
+
+
 def figure_reference(figure: dict, query_terms: set[str]) -> dict | None:
     """Find an author's sentence that explicitly refers to this figure, with its own page and box."""
     label = _CAPTION.match(figure["label"])
@@ -413,11 +443,14 @@ def figure_reference(figure: dict, query_terms: set[str]) -> dict | None:
 
 def render_pdf_figure(pdf_path: str | Path, figure_id: str) -> bytes:
     """Render the catalogued region (including vector marks, overlays and image masks)."""
-    if not isinstance(figure_id, str) or not _FIGURE_ID.fullmatch(figure_id):
+    match = _FIGURE_ID.fullmatch(figure_id) if isinstance(figure_id, str) else None
+    if not match:
         raise KeyError(figure_id)
     path = Path(pdf_path).resolve()
     version = _file_version(path)
-    item = _figure_index(path, version)[figure_id]
+    page_no = int(match[1])
+    with _FIGURE_INDEX_LOCK:
+        item = _page_figure_index(path, version, page_no)[figure_id]
     with fitz.open(path) as doc:
         page = doc[item["page_no"] - 1]
         clip = fitz.Rect(item["bbox"]) * page.rotation_matrix

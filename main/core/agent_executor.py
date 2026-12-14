@@ -26,7 +26,8 @@ from typing import Any
 from copy import deepcopy
 
 from core.checkpoint_provenance import task_fingerprint
-from core.document_identity import canonical_path, physical_page, resolve_document, valid_bbox
+from core.document_identity import canonical_path, physical_page, resolve_document, resolve_item_page, valid_bbox
+from core.pdf_targets import compact_target_quote, pdf_target_fields, resolve_target_source
 from core.agent_protocol import (
     AgentResult,
     AgentTask,
@@ -953,6 +954,8 @@ class AgentTaskExecutor:
             if not isinstance(output_payload, Mapping):
                 return []
             refs: list[dict[str, Any]] = []
+            file_versions = {}
+            sources = state.get("document_scope") or []
             seen_keys: set[tuple] = set()
             for bucket_key in ("evidence_spans", "source_units", "retrieved_docs"):
                 items = output_payload.get(bucket_key)
@@ -962,12 +965,8 @@ class AgentTaskExecutor:
                     if not isinstance(item, Mapping):
                         continue
                     meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
-                    raw_p = item.get("page") or item.get("page_no") or meta.get("page") or meta.get("page_no")
-                    try:
-                        page_no = int(raw_p)
-                    except (TypeError, ValueError):
-                        continue
-                    if page_no < 1:
+                    page_no = resolve_item_page(item, meta)
+                    if page_no is None:
                         continue
                     doc_ref = str(
                         item.get("catalog_id")
@@ -977,10 +976,18 @@ class AgentTaskExecutor:
                         or _extract_task_doc_id(atask)
                         or ""
                     ).strip() or None
+                    source = None
+                    if sources:
+                        resolution = resolve_target_source(item, sources, doc_ref)
+                        if not resolution.document_id:
+                            continue
+                        source = resolution.document
+                        doc_ref = resolution.document_id
+                    geometry = pdf_target_fields(item, source, page_no, file_versions)
                     ev_id = str(item.get("evidence_id") or item.get("id") or "").strip() or None
                     unit_id = str(item.get("source_unit_id") or item.get("unit_id") or "").strip() or None
-                    quote = str(item.get("quote") or item.get("text") or item.get("content") or "").strip()[:220]
-                    k = (doc_ref or "", item.get("document_sha256"), page_no, ev_id, unit_id,
+                    quote = compact_target_quote(item.get("quote") or item.get("text") or item.get("content"), 220)
+                    k = (doc_ref or "", geometry["document_sha256"], page_no, ev_id, unit_id, geometry["occurrence_id"],
                          str(item.get("bbox")), str(item.get("quote") or item.get("text") or item.get("content") or ""))
                     if k in seen_keys:
                         continue
@@ -989,10 +996,9 @@ class AgentTaskExecutor:
                         "evidence_id": ev_id,
                         "source_unit_id": unit_id,
                         "document_id": doc_ref,
-                        "document_sha256": item.get("document_sha256"),
+                        **geometry,
                         "page": page_no,
                         "quote": quote,
-                        "bbox": item.get("bbox") if isinstance(item.get("bbox"), list) else None,
                         "unit_type": str(item.get("unit_type") or "text"),
                         "extraction_method": str(item.get("extraction_method") or ""),
                         "role": str(atask.role),
@@ -1003,16 +1009,6 @@ class AgentTaskExecutor:
                     }
                     if item.get("chunk_id"):
                         ref_rec["chunk_id"] = str(item["chunk_id"])
-                    if item.get("figure_id"):
-                        ref_rec["figure_id"] = str(item["figure_id"])
-                    if isinstance(item.get("regions"), list) and item["regions"]:
-                        ref_rec["regions"] = item["regions"]
-                    if isinstance(item.get("pdfjs_region"), dict):
-                        ref_rec["pdfjs_region"] = item["pdfjs_region"]
-                    if isinstance(item.get("normalized_bbox"), list) and len(item["normalized_bbox"]) >= 4:
-                        ref_rec["normalized_bbox"] = item["normalized_bbox"]
-                    if isinstance(item.get("visual_bbox"), list) and len(item["visual_bbox"]) >= 4:
-                        ref_rec["visual_bbox"] = item["visual_bbox"]
                     refs.append(ref_rec)
                     if len(refs) >= 6:
                         return refs

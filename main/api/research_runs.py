@@ -28,7 +28,8 @@ from core.comparison_plan import (
 )
 from core.checkpoint_provenance import fingerprint, verify_checkpoint
 from core.config import RunConfig
-from core.document_identity import physical_page, resolve_source
+from core.document_identity import physical_page, resolve_item_page, resolve_source
+from core.pdf_targets import compact_target_quote, pdf_target_fields, resolve_target_source
 from core.graph import build_research_rag_graph, resolve_next_node_after_checkpoint
 from core.motion_events import (
     bind_motion_event_emitter,
@@ -365,7 +366,7 @@ def _sanitize_live_quote(raw_text: Any, *, max_chars: int = 240) -> str:
     stripped = _LIVE_RUNNING_HEADER_RE.sub("", txt).strip()
     if len(stripped) >= 24:
         txt = stripped
-    return " ".join(txt.split())[:max_chars]
+    return compact_target_quote(txt, max_chars)
 
 
 def _collect_claim_evidence_ids(claims: Any) -> tuple[set[str], set[str]]:
@@ -443,9 +444,10 @@ def _extract_live_pdf_targets(
              (type(ref.get("ref_id")) is int and ref["ref_id"] > 0))
     }
     targets: list[dict[str, Any]] = []
+    file_versions = {}
     seen: set[tuple] = set()
     for item, source_origin in pool:
-        page = physical_page(item.get("page_no", item.get("page")))
+        page = resolve_item_page(item)
         if page is None:
             continue
         ev_id = str(item.get("evidence_id") or item.get("id") or "").strip()
@@ -455,7 +457,7 @@ def _extract_live_pdf_targets(
         raw_q = item.get("quote") or item.get("text") or item.get("content") or ""
         quote = _sanitize_live_quote(raw_q, max_chars=320 if is_cited else 240)
         doc_ref = item.get("source_path") or item.get("doc_id") or item.get("document_id") or item.get("title") or ""
-        resolution = resolve_source(item, sources)
+        resolution = resolve_target_source(item, sources)
         cat_id = resolution.document_id
         if sources and not cat_id:
             continue
@@ -463,25 +465,12 @@ def _extract_live_pdf_targets(
         doc_name = source_name_by_id.get(str(cat_id or ""), "") or str(
             item.get("source_name") or item.get("document_name") or item.get("title") or os.path.basename(str(doc_ref)) or doc_id
         )
-        sha = (resolution.document or {}).get("sha256") or item.get("document_sha256")
-        sig = (page, str(cat_id or doc_id or doc_ref), sha, ev_id, unit_id, chunk_id,
-               str(item.get("region_id") or item.get("occurrence") or ""), str(raw_q), str(item.get("bbox")))
+        geometry = pdf_target_fields(item, resolution.document, page, file_versions)
+        sig = (page, str(cat_id or doc_id or doc_ref), geometry["document_sha256"], ev_id, unit_id,
+               chunk_id, geometry["occurrence_id"], str(raw_q), str(item.get("bbox")))
         if sig in seen:
             continue
         seen.add(sig)
-        raw_bbox = item.get("bbox")
-        bbox = None
-        if isinstance(raw_bbox, (list, tuple)) and len(raw_bbox) >= 4:
-            try:
-                nums = [round(float(raw_bbox[i]), 2) for i in range(4)]
-                if nums[2] > nums[0] and nums[3] > nums[1]:
-                    h = nums[3] - nums[1]
-                    is_norm = max(abs(v) for v in nums) <= 1.5
-                    # Reject giant full-page chunk bboxes so frontend never paints an entire page!
-                    if (is_norm and h <= 0.36) or (not is_norm and h <= 300.0):
-                        bbox = nums
-            except (TypeError, ValueError):
-                bbox = None
         verification_state = "retrieved"
         if (ev_id and ev_id in rejected_ev_ids) or (unit_id and unit_id in rejected_unit_ids):
             verification_state = "rejected"
@@ -493,15 +482,14 @@ def _extract_live_pdf_targets(
             "page": page,
             "doc_id": doc_id,
             "document_id": str(cat_id or doc_id or ""),
-            "document_sha256": sha,
+            **geometry,
             "doc_name": doc_name,
             "catalog_id": cat_id,
             "evidence_id": ev_id or None,
             "source_unit_id": unit_id or None,
             "quote": quote,
-            "bbox": bbox,
-            "unit_type": str(item.get("unit_type") or "text"),
-            "extraction_method": str(item.get("extraction_method") or ""),
+            "unit_type": str(item.get("unit_type") or geometry.get("unit_type") or "text"),
+            "extraction_method": str(item.get("extraction_method") or geometry.get("extraction_method") or ""),
             "role": str(item.get("origin_role") or item.get("role") or role),
             "origin_role": str(item.get("origin_role") or "") or (role if source_origin == "output" and role != "supervisor" else None),
             "origin_task_id": str(item.get("origin_task_id") or "").strip() or None,
@@ -511,16 +499,6 @@ def _extract_live_pdf_targets(
         }
         if chunk_id:
             target_rec["chunk_id"] = chunk_id
-        if item.get("figure_id"):
-            target_rec["figure_id"] = str(item.get("figure_id"))
-        if isinstance(item.get("regions"), list) and item.get("regions"):
-            target_rec["regions"] = item["regions"]
-        if isinstance(item.get("pdfjs_region"), dict):
-            target_rec["pdfjs_region"] = item["pdfjs_region"]
-        if isinstance(item.get("normalized_bbox"), list) and len(item["normalized_bbox"]) >= 4:
-            target_rec["normalized_bbox"] = item["normalized_bbox"]
-        if isinstance(item.get("visual_bbox"), list) and len(item["visual_bbox"]) >= 4:
-            target_rec["visual_bbox"] = item["visual_bbox"]
         targets.append(target_rec)
         if len(targets) >= limit:
             break

@@ -34,6 +34,7 @@ from typing import Any, Optional
 
 
 from core.config import settings
+from core.pdf_targets import compact_target_quote
 
 from utils.logger import logger
 
@@ -873,6 +874,7 @@ def _sanitize_motion_payload_for_db(ev: dict[str, Any]) -> dict[str, Any]:
         out: dict[str, Any] = {}
         allowed = (
             "evidence_id", "source_unit_id", "chunk_id", "document_id", "catalog_id",
+            "document_sha256", "occurrence_id", "figure_box", "region_verified",
             "doc_id", "doc_name", "page", "bbox", "normalized_bbox", "visual_bbox",
             "regions", "pdfjs_region", "figure_id", "unit_type", "extraction_method",
             "role", "origin_role", "origin_task_id", "is_cited", "verification_state",
@@ -880,14 +882,14 @@ def _sanitize_motion_payload_for_db(ev: dict[str, Any]) -> dict[str, Any]:
         )
         for k in allowed:
             if k in ref and ref[k] is not None:
-                out[k] = ref[k]
+                out[k] = _clean_nested(ref[k])
         if "evidence_id" not in out and ref.get("id") is not None:
             out["evidence_id"] = str(ref["id"])
         if "page" not in out and ref.get("page_no") is not None:
             out["page"] = ref["page_no"]
         q = ref.get("quote") or ref.get("text")
         if isinstance(q, str) and q.strip():
-            out["quote"] = q.strip()[:400]
+            out["quote"] = compact_target_quote(q, 400) if len(q.strip()) > 400 else q.strip()
         return out
 
     def _clean_nested(val: Any, depth: int = 0) -> Any:

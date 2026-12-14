@@ -2,11 +2,14 @@
 
 import hashlib
 import os
+import re
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from core.citation_audit import citation_location, citation_source_units, evidence_quote, get_citation_audit
+from core.document_identity import valid_bbox
+from core.pdf_targets import is_equation_target, pdf_target_fields, region_hints
 from core.state import AgentState, compute_context_hash
 
 
@@ -45,20 +48,11 @@ def _document_aliases(documents: list[dict[str, Any]]) -> dict[str, set[str]]:
     return aliases
 
 
-def _valid_bbox(raw: Any) -> list[float] | None:
-    if not isinstance(raw, (list, tuple)) or len(raw) < 4:
-        return None
-    try:
-        x0, y0, x1, y1 = (float(raw[0]), float(raw[1]), float(raw[2]), float(raw[3]))
-    except (TypeError, ValueError):
-        return None
-    if x1 <= x0 or y1 <= y0:
-        return None
-    return [round(x0, 2), round(y0, 2), round(x1, 2), round(y1, 2)]
-
-
 def citation_references(
-    trace: list[dict[str, Any]], spans: list[dict[str, Any]], documents: list[dict[str, Any]]
+    trace: list[dict[str, Any]],
+    spans: list[dict[str, Any]],
+    documents: list[dict[str, Any]],
+    file_versions: dict[Path, str] | None = None,
 ) -> list[dict[str, Any]]:
     references = get_citation_audit(trace).get("references") or []
     if not references:
@@ -74,6 +68,8 @@ def citation_references(
     }
     locations = {sid: citation_location(sp) for sid, sp in spans_by_id.items()}
     resolved = []
+    if file_versions is None:
+        file_versions = {}
     for ref in references:
         if not isinstance(ref, dict) or type(ref.get("ref_id")) is not int or ref["ref_id"] < 1:
             continue
@@ -102,23 +98,30 @@ def citation_references(
                 entry["document_sha256"] = version
             if span_obj.get("quote"):
                 entry["quote"] = span_obj["quote"]
-            bbox = _valid_bbox(ref.get("bbox") or span_obj.get("bbox"))
+            # The original evidence owns the occurrence, even when the audit also carries a box.
+            raw = {**span_obj, "bbox": span_obj.get("bbox") or ref.get("bbox")}
+            unit_id_str = str(span_obj.get("source_unit_id") or span_obj.get("unit_id") or "").strip()
+            if not raw.get("figure_id") and unit_id_str.endswith(":embedded_text"):
+                fig_match = re.fullmatch(r"(fig-[0-9a-f]{24}-p([1-9]\d*)-f[1-9]\d*):embedded_text", unit_id_str)
+                if fig_match and int(fig_match[2]) == page:
+                    raw["figure_id"] = fig_match[1]
+                    raw["unit_type"] = "figure"
+                    raw["extraction_method"] = raw.get("extraction_method") or "vision"
+            if is_equation_target(raw) or any(raw.get(key) for key in ("bbox", "pdfjs_region", "figure_id", "normalized_bbox", "visual_bbox")):
+                fields = pdf_target_fields(raw, docs_by_id[document_id], page, file_versions)
+                entry.update({k: v for k, v in fields.items() if v is not None})
+                for key in ("unit_type", "extraction_method", "source_unit_id"):
+                    if span_obj.get(key):
+                        entry[key] = span_obj[key]
+            elif span_obj.get("occurrence_id"):
+                entry["occurrence_id"] = span_obj["occurrence_id"]
+            # The crop endpoint expects unrotated point coordinates, never normalized fractions.
+            bbox = (entry.get("pdfjs_region") or {}).get("bbox")
             if bbox is not None:
-                entry["bbox"] = bbox
-                bbox_q = ",".join(f"{v:.2f}" for v in bbox)
+                bbox_q = ",".join(str(v) for v in bbox)
                 entry["crop_url"] = f"/api/documents/{document_id}/crop?page={page}&bbox={bbox_q}"
-                if version:
-                    entry["crop_url"] += f"&sha256={version}"
-                doc_path = (docs_by_id.get(document_id) or {}).get("path")
-                if doc_path and Path(doc_path).exists():
-                    try:
-                        from core.pdf_ingest import build_pdfjs_region_descriptor
-
-                        region_desc = build_pdfjs_region_descriptor(doc_path, page, bbox)
-                        if region_desc:
-                            entry["pdfjs_region"] = region_desc
-                    except Exception:
-                        pass
+                if entry.get("document_sha256"):
+                    entry["crop_url"] += f"&sha256={entry['document_sha256']}"
             resolved.append(entry)
     return resolved
 
@@ -234,7 +237,12 @@ def republish_valid_claims(trace: list[dict], state: AgentState, documents: list
     return result
 
 
-def format_run_evidence(spans: list[Any], references: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def format_run_evidence(
+    spans: list[Any],
+    references: list[dict[str, Any]],
+    documents: list[dict[str, Any]] | None = None,
+    file_versions: dict[Path, str] | None = None,
+) -> list[dict[str, Any]]:
     spans_by_id = {s["id"]: s for s in spans if isinstance(s, dict) and isinstance(s.get("id"), str)}
     refs_by_ev_id = {
         ref["evidence_id"]: ref
@@ -257,6 +265,12 @@ def format_run_evidence(spans: list[Any], references: list[dict[str, Any]]) -> l
         for stem, cat_ids in canonical_by_doc.items()
         if len(cat_ids) == 1
     }
+    docs_by_id = {
+        d["id"]: d for d in (documents or []) if isinstance(d, dict) and d.get("id")
+    }
+    aliases = _document_aliases(documents) if documents else {}
+    if file_versions is None:
+        file_versions = {}
     evidence = []
     for i, raw in enumerate(spans, start=1):
         span = raw if isinstance(raw, dict) else {"quote": str(raw)}
@@ -270,13 +284,34 @@ def format_run_evidence(spans: list[Any], references: list[dict[str, Any]]) -> l
             or unique_doc_catalog.get(doc_id)
             or doc_id
         )
-        regions = list(span.get("regions") or [])
-        if not regions:
-            if isinstance(matched_ref.get("pdfjs_region"), dict):
-                regions = [matched_ref["pdfjs_region"]]
-            else:
-                bbox = _valid_bbox(span.get("bbox") or matched_ref.get("bbox"))
-                if bbox is not None:
+        # Resolve geometry for unreferenced spans (especially Vision equations & figures) when catalog docs are provided
+        resolved_fields: dict[str, Any] = {}
+        if not matched_ref and page and docs_by_id:
+            doc_obj = docs_by_id.get(resolved_doc_id)
+            if doc_obj is None and doc_id:
+                cands = aliases.get(doc_id, set())
+                if len(cands) == 1:
+                    cid = next(iter(cands))
+                    doc_obj = docs_by_id.get(cid)
+                    if doc_obj is not None:
+                        resolved_doc_id = cid
+            if doc_obj is not None and (
+                is_equation_target(span)
+                or any(span.get(k) for k in ("bbox", "pdfjs_region", "figure_id", "normalized_bbox", "visual_bbox"))
+            ):
+                resolved_fields = pdf_target_fields(span, doc_obj, page, file_versions)
+
+        geom_src = matched_ref if matched_ref else resolved_fields
+        regions = region_hints(span, page) if page else []
+        if isinstance(geom_src.get("pdfjs_region"), dict):
+            regions = [geom_src["pdfjs_region"]]
+        elif not regions:
+            bbox = valid_bbox(geom_src.get("bbox") or span.get("bbox"))
+            if bbox is not None:
+                is_fig = bool(span.get("figure_id") or span.get("unit_type") in ("figure", "chart", "diagram"))
+                box_h = bbox[3] - bbox[1]
+                is_norm = max(bbox) <= 1.0
+                if not ((is_norm and box_h > (0.78 if is_fig else 0.36)) or (not is_norm and box_h > (620 if is_fig else 300))):
                     regions = [{"page": page, "bbox": bbox}]
         ev_entry: dict[str, Any] = {
             "id": ev_id,
@@ -290,13 +325,127 @@ def format_run_evidence(spans: list[Any], references: list[dict[str, Any]]) -> l
             "chunk_id": span.get("source_unit_id") or span.get("unit_id") or f"legacy_ch_{i}",
             "regions": regions,
         }
-        if span.get("unit_type"):
-            ev_entry["unit_type"] = span["unit_type"]
-        if span.get("extraction_method"):
-            ev_entry["extraction_method"] = span["extraction_method"]
+        for key in ("document_sha256", "occurrence_id", "source_unit_id", "figure_id"):
+            value = geom_src.get(key) or span.get(key)
+            if value:
+                ev_entry[key] = value
+        for key in ("region_verified", "figure_box", "pdfjs_region", "bbox", "normalized_bbox", "visual_bbox"):
+            if key in geom_src and geom_src[key] is not None:
+                ev_entry[key] = geom_src[key]
+        unit_type = span.get("unit_type") or geom_src.get("unit_type")
+        if unit_type:
+            ev_entry["unit_type"] = unit_type
+        ext_method = span.get("extraction_method") or geom_src.get("extraction_method")
+        if ext_method:
+            ev_entry["extraction_method"] = ext_method
         if span.get("extraction_confidence") is not None:
             ev_entry["confidence"] = span["extraction_confidence"]
         elif span.get("confidence") is not None:
             ev_entry["confidence"] = span["confidence"]
         evidence.append(ev_entry)
     return evidence
+
+
+def hydrate_trace_pdf_targets(
+    traces: list[Any],
+    documents: list[dict[str, Any]],
+    file_versions: dict[Path, str] | None = None,
+) -> list[Any]:
+    """Hydrate historical trace PDF targets: attach verified equation boxes & purge stale unverified chunk boxes."""
+    if not traces or not documents:
+        return traces
+    from core.pdf_ingest import bbox_matches_quote_on_page, compute_file_sha256
+
+    docs_by_id = {d["id"]: d for d in documents if isinstance(d, dict) and d.get("id")}
+    aliases = _document_aliases(documents)
+    if file_versions is None:
+        file_versions = {}
+
+    def resolve_doc(target: dict[str, Any]) -> dict[str, Any] | None:
+        for key in ("catalog_id", "document_id", "doc_id", "doc_name"):
+            val = target.get(key)
+            if not val:
+                continue
+            s = str(val).strip()
+            if s in docs_by_id:
+                return docs_by_id[s]
+            cands = aliases.get(s, set())
+            if len(cands) == 1:
+                return docs_by_id.get(next(iter(cands)))
+        return None
+
+    def hydrate_one(t: Any) -> Any:
+        if not isinstance(t, dict):
+            return t
+        page = t.get("page") or t.get("page_no")
+        try:
+            page_no = int(page)
+        except (TypeError, ValueError):
+            return t
+        if page_no < 1:
+            return t
+        doc_obj = resolve_doc(t)
+        if not doc_obj:
+            return t
+
+        if is_equation_target(t) and t.get("region_verified") is not True:
+            fields = pdf_target_fields(t, doc_obj, page_no, file_versions)
+            if fields.get("region_verified") is True:
+                updated = dict(t)
+                updated.update({k: v for k, v in fields.items() if v is not None})
+                updated.setdefault("document_id", doc_obj["id"])
+                updated.setdefault("catalog_id", doc_obj["id"])
+                return updated
+            return t
+
+        # Purge stale or oversized unverified chunk bboxes on prose/table trace targets so they never block exact PDF.js hits
+        if t.get("region_verified") is not True and t.get("bbox") and not t.get("figure_id"):
+            ut = str(t.get("unit_type") or "text").strip().lower()
+            if ut in ("", "text", "table"):
+                box = valid_bbox(t.get("bbox"))
+                quote = str(t.get("quote") or t.get("text") or "").strip()
+                stale = False
+                if box is None:
+                    stale = True
+                else:
+                    h = box[3] - box[1]
+                    is_norm = max(box) <= 1.0
+                    if (is_norm and h > 0.36) or (not is_norm and h > 300):
+                        stale = True
+                    elif not is_norm and len(quote) >= 24 and doc_obj.get("path"):
+                        src = Path(doc_obj["path"]).resolve()
+                        if src.suffix.lower() == ".pdf" and src.is_file():
+                            if src not in file_versions:
+                                file_versions[src] = compute_file_sha256(src)
+                            if not bbox_matches_quote_on_page(src, file_versions[src], page_no, box, quote):
+                                stale = True
+                if stale:
+                    updated = dict(t)
+                    for k in ("bbox", "normalized_bbox", "visual_bbox", "pdfjs_region", "regions"):
+                        updated.pop(k, None)
+                    return updated
+        return t
+
+    out = []
+    for entry in traces:
+        if not isinstance(entry, dict):
+            out.append(entry)
+            continue
+        changed = False
+        new_entry = entry
+        snap = entry.get("live_pdf_snapshot")
+        if isinstance(snap, dict) and isinstance(snap.get("targets"), list) and snap["targets"]:
+            new_targets = [hydrate_one(t) for t in snap["targets"]]
+            if any(a is not b for a, b in zip(new_targets, snap["targets"])):
+                new_entry = dict(new_entry)
+                new_entry["live_pdf_snapshot"] = {**snap, "targets": new_targets}
+                changed = True
+        ev_refs = entry.get("evidence_refs")
+        if isinstance(ev_refs, list) and ev_refs:
+            new_refs = [hydrate_one(t) for t in ev_refs]
+            if any(a is not b for a, b in zip(new_refs, ev_refs)):
+                if not changed:
+                    new_entry = dict(new_entry)
+                new_entry["evidence_refs"] = new_refs
+        out.append(new_entry)
+    return out

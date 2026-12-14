@@ -6,7 +6,7 @@ from typing import Any
 
 from fastapi import APIRouter, HTTPException
 
-from api.citations import citation_references, format_run_evidence
+from api.citations import citation_references, format_run_evidence, hydrate_trace_pdf_targets
 from api.figures import answer_figures
 from api.run_manifest import get_run_manifest, resolve_run_execution_mode
 from api.schemas import RenameSessionRequest
@@ -57,10 +57,12 @@ def get_chat_session(session_id: str):
         raise HTTPException(status_code=404, detail="Session not found.")
     runs = db.get_session_runs(session_id)
     documents = db.list_documents() if runs else []
+    docs_by_id = {d["id"]: d for d in documents if isinstance(d, dict) and d.get("id")}
+    file_versions = {}
     for run in runs:
         spans = run.get("evidence_spans") or []
         traces = run.get("reasoning_trace") or []
-        references = citation_references(traces, spans, documents)
+        references = citation_references(traces, spans, documents, file_versions=file_versions)
         manifest = get_run_manifest(run)
         resolved_mode = resolve_run_execution_mode(run, manifest)
         run["citation_references"] = references
@@ -69,12 +71,13 @@ def get_chat_session(session_id: str):
         if resolved_mode:
             run["execution_mode"] = resolved_mode
             run["mode"] = resolved_mode
-        run["figures"] = answer_figures(traces)
-        run["evidence"] = format_run_evidence(spans, references)
+        run["figures"] = answer_figures(traces, documents_by_id=docs_by_id, file_versions=file_versions)
+        run["evidence"] = format_run_evidence(spans, references, documents=documents, file_versions=file_versions)
+        hydrated_traces = hydrate_trace_pdf_targets(traces, documents, file_versions=file_versions)
         run["reasoning_trace"] = [
             {**entry, "message": format_handoff_trace_message(entry)}
             if isinstance(entry, dict) and entry.get("action") in HANDOFF_ACTIONS else entry
-            for entry in traces
+            for entry in hydrated_traces
         ]
     return {"session": sess, "runs": runs}
 

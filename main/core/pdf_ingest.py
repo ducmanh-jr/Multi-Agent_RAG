@@ -14,6 +14,8 @@ import shutil
 import subprocess
 import threading
 from collections import OrderedDict
+from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Optional
 
@@ -36,6 +38,9 @@ def clear_ingest_caches() -> None:
     with _INGEST_LOCK:
         _SCAN_OCR_CACHE.clear()
         _INGEST_MANIFEST_CACHE.clear()
+        _page_geometry.cache_clear()
+        _locate_equation_bbox_cached.cache_clear()
+        _page_words_cached.cache_clear()
     try:
         from agents.agent1_retrieval.tools.semantic_pipeline import clear_figure_chunks_cache
 
@@ -2568,8 +2573,353 @@ def extract_page_diagrams_graph(
 # 5. Rotated PDF.js Region Descriptor & On-Demand Region Crop Renderer
 # =====================================================================
 
+@dataclass(frozen=True)
+class _PageGeometry:
+    rect: fitz.Rect
+    cropbox: fitz.Rect
+    rotation: int
+    rotation_matrix: fitz.Matrix
+    derotation_matrix: fitz.Matrix
+
+
+@lru_cache(maxsize=256)
+def _page_geometry(path: Path, digest: str, page_no: int) -> _PageGeometry | None:
+    """Cache transforms by file version and page. No PDF handles or target boxes are shared."""
+    with fitz.open(path) as doc:
+        if not doc.is_pdf or doc.needs_pass or not 1 <= page_no <= len(doc):
+            return None
+        page = doc[page_no - 1]
+        return _PageGeometry(page.rect, page.cropbox, page.rotation, page.rotation_matrix, page.derotation_matrix)
+
+
+def region_for_version(path: Path, digest: str, page_no: int, box: list[float], space: str) -> dict | None:
+    sheet = _page_geometry(path, digest, page_no)
+    if sheet is None:
+        return None
+    raw = box
+    if space in ("normalized", "visual"):
+        visual = fitz.Rect(box)
+        if space == "normalized":
+            visual *= fitz.Matrix(sheet.rect.width, sheet.rect.height)
+        raw = list(visual * sheet.derotation_matrix)
+    result = compute_pdfjs_region_From_page(sheet, raw)
+    if result and space == "normalized":
+        result["normalized_bbox"] = list(box)
+    return result
+
+
+_EQ_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "are", "was", "were",
+    "equation", "formula", "rule", "công", "thức", "của", "cho", "với", "một",
+    "các", "trong", "khi", "nếu", "được", "theo", "như", "sau", "trên", "giữa",
+})
+_EQ_MATH_HINT_RE = re.compile(r"[=←→≈∝≤≥±∑∏∫√∂∇αβγδϵεθλμνπρστφψω·/×]")
+_EQ_NUM_TAG_RE = re.compile(r"\((\d{1,3}[a-z]?)\)")
+_EQ_TRAILING_NUM_RE = re.compile(r"(?:^|\s)\((\d{1,3}[a-z]?)\)\s*$")
+
+
+def _extract_eq_context_words(text: str) -> list[str]:
+    clean = re.sub(r"\$\$.*?\$\$", " ", str(text or ""), flags=re.DOTALL)
+    clean = re.sub(r"\\[a-zA-Z]+", " ", clean)
+    words = []
+    seen = set()
+    for w in re.findall(r"[^\W\d_]{2,}(?:-[^\W\d_]{2,})?", clean.lower(), flags=re.UNICODE):
+        if len(w) < 3 or w in _EQ_STOPWORDS or w in seen:
+            continue
+        seen.add(w)
+        words.append(w)
+    return words
+
+
+@lru_cache(maxsize=512)
+def _locate_equation_bbox_cached(
+    path_str: str,
+    digest: str,
+    page_no: int,
+    quote_norm: str,
+    equation_number: str,
+    equation_name: str,
+) -> tuple[float, float, float, float] | None:
+    """Strictly locate a single verified visual/LaTeX equation bbox on a verified PDF page."""
+    try:
+        with fitz.open(path_str) as doc:
+            if not doc.is_pdf or doc.needs_pass or not 1 <= page_no <= len(doc):
+                return None
+            page = doc[page_no - 1]
+            vis_rect = page.rect
+            vw, vh = float(vis_rect.width), float(vis_rect.height)
+            if vw <= 10 or vh <= 10:
+                return None
+            pdict = page.get_text("dict")
+            raw_blocks = pdict.get("blocks") or []
+
+            lines: list[dict[str, Any]] = []
+            img_boxes: list[fitz.Rect] = []
+            left_cnt = 0
+            right_cnt = 0
+            cross_cnt = 0
+            mid_x = vw * 0.50
+            for bi, blk in enumerate(raw_blocks):
+                btype = blk.get("type")
+                if btype == 1:
+                    r = fitz.Rect(blk["bbox"]) & vis_rect
+                    if r.width >= 16 and 6 <= r.height <= min(130.0, vh * 0.24):
+                        img_boxes.append(r)
+                    continue
+                if btype != 0:
+                    continue
+                b_rect = fitz.Rect(blk["bbox"]) & vis_rect
+                for ln in blk.get("lines") or []:
+                    txt = "".join(sp.get("text", "") for sp in (ln.get("spans") or [])).strip()
+                    if not txt:
+                        continue
+                    lr = fitz.Rect(ln["bbox"]) & vis_rect
+                    if lr.is_empty:
+                        continue
+                    lines.append({
+                        "bi": bi,
+                        "bbox": lr,
+                        "block_bbox": b_rect,
+                        "text": txt,
+                        "text_l": txt.lower(),
+                    })
+                    if lr.x1 < mid_x - 4:
+                        left_cnt += 1
+                    elif lr.x0 > mid_x + 4:
+                        right_cnt += 1
+                    elif (lr.x1 - lr.x0) > vw * 0.35:
+                        cross_cnt += 1
+
+            if not lines:
+                return None
+
+            is_two_col = left_cnt >= 6 and right_cnt >= 6 and (left_cnt + right_cnt) >= cross_cnt * 2
+
+            def col_bounds_for(rect: fitz.Rect) -> tuple[float, float]:
+                if not is_two_col:
+                    return (0.0, vw)
+                cx = (rect.x0 + rect.x1) * 0.5
+                return (0.0, mid_x + 8.0) if cx < mid_x else (mid_x - 8.0, vw)
+
+            def finalize_visual_rect(vr: fitz.Rect) -> tuple[float, float, float, float] | None:
+                padded = fitz.Rect(vr.x0 - 3.0, vr.y0 - 3.0, vr.x1 + 3.0, vr.y1 + 3.0) & vis_rect
+                if padded.width < 20.0 or padded.height < 8.0:
+                    return None
+                if padded.height > min(145.0, vh * 0.26):
+                    return None
+                unrot = padded * page.derotation_matrix
+                unrot_bounds = vis_rect * page.derotation_matrix
+                clamped = unrot & unrot_bounds
+                if clamped.is_empty or clamped.width < 12.0 or clamped.height < 6.0:
+                    return None
+                return (round(clamped.x0, 2), round(clamped.y0, 2), round(clamped.x1, 2), round(clamped.y1, 2))
+
+            header_part = quote_norm.split(":", 1)[0] if ":" in quote_norm else ""
+            ctx_words = _extract_eq_context_words(f"{equation_name} {quote_norm}")
+
+            # Strategy A: Explicit equation number tag `(N)` aligned to column/page right margin
+            eq_num = ""
+            m_num = _EQ_NUM_TAG_RE.search(equation_number or "") or _EQ_NUM_TAG_RE.search(header_part)
+            if m_num:
+                eq_num = m_num.group(1)
+
+            if eq_num:
+                candidates: list[tuple[int, dict[str, Any], tuple[float, float]]] = []
+                for ln in lines:
+                    tm = _EQ_TRAILING_NUM_RE.search(ln["text"])
+                    if not tm or tm.group(1) != eq_num:
+                        continue
+                    lr = ln["bbox"]
+                    col_l, col_r = col_bounds_for(lr)
+                    col_w = max(col_r - col_l, 1.0)
+                    # Equation tags sit near the right margin of their column/page
+                    if lr.x1 < col_l + col_w * 0.62:
+                        continue
+                    # Count nearby distinctive context words in the same column within +-95pt vertically
+                    near_txt = " ".join(
+                        other["text_l"]
+                        for other in lines
+                        if other["bbox"].x0 >= col_l - 6.0
+                        and other["bbox"].x1 <= col_r + 6.0
+                        and abs(((other["bbox"].y0 + other["bbox"].y1) * 0.5) - ((lr.y0 + lr.y1) * 0.5)) <= 95.0
+                    )
+                    ctx_hits = sum(1 for w in ctx_words if w in near_txt)
+                    candidates.append((ctx_hits, ln, (col_l, col_r)))
+
+                chosen = None
+                if len(candidates) == 1:
+                    if candidates[0][0] >= 1 or not ctx_words:
+                        chosen = candidates[0]
+                elif len(candidates) > 1:
+                    candidates.sort(key=lambda c: c[0], reverse=True)
+                    if candidates[0][0] >= 2 and candidates[0][0] >= candidates[1][0] + 2:
+                        chosen = candidates[0]
+
+                if chosen is not None:
+                    _, tag_ln, (col_l, col_r) = chosen
+                    tr = tag_ln["bbox"]
+                    band = fitz.Rect(tr)
+                    # Include same block if it's a compact equation block
+                    if tag_ln["block_bbox"].height <= 90.0 and tag_ln["block_bbox"].x0 >= col_l - 8.0 and tag_ln["block_bbox"].x1 <= col_r + 8.0:
+                        band |= tag_ln["block_bbox"]
+                    # Include sibling math lines & equation images sharing this horizontal band
+                    for other in lines:
+                        ob = other["bbox"]
+                        if ob.x0 < col_l - 8.0 or ob.x1 > col_r + 8.0:
+                            continue
+                        if ob.y1 >= tr.y0 - 16.0 and ob.y0 <= tr.y1 + 16.0:
+                            # Skip long prose lines above/below the formula
+                            prose_w = re.findall(r"[^\W\d_]{4,}", other["text"], flags=re.UNICODE)
+                            if len(prose_w) <= 5 or other["bi"] == tag_ln["bi"]:
+                                band |= ob
+                    for ir in img_boxes:
+                        if ir.x0 >= col_l - 8.0 and ir.x1 <= col_r + 8.0 and ir.y1 >= tr.y0 - 20.0 and ir.y0 <= tr.y1 + 20.0:
+                            band |= ir
+                    res = finalize_visual_rect(band)
+                    if res is not None:
+                        return res
+
+            # Strategy B: Unique inline / algorithm equation line anchor (no `(N)` tag)
+            # Build horizontal line bands within the same column (joins split left formula + right comment!)
+            sorted_lines = sorted(lines, key=lambda l: ((l["bbox"].y0 + l["bbox"].y1) * 0.5, l["bbox"].x0))
+            bands: list[dict[str, Any]] = []
+            for ln in sorted_lines:
+                lr = ln["bbox"]
+                cy = (lr.y0 + lr.y1) * 0.5
+                col_l, col_r = col_bounds_for(lr)
+                placed = False
+                for b in reversed(bands[-6:]):
+                    if b["col"] == (col_l, col_r) and abs(b["cy"] - cy) <= 9.5:
+                        b["rect"] |= lr
+                        b["texts"].append(ln["text"])
+                        b["cy"] = (b["rect"].y0 + b["rect"].y1) * 0.5
+                        placed = True
+                        break
+                if not placed:
+                    bands.append({"col": (col_l, col_r), "cy": cy, "rect": fitz.Rect(lr), "texts": [ln["text"]]})
+            for b in bands:
+                b["text"] = " ".join(b["texts"])
+                b["text_l"] = b["text"].lower()
+
+            # Check B1: Distinct multi-digit decimal constants (e.g. `0.001`, `0.9`, `0.999` in Adam p.2)
+            num_consts = list(dict.fromkeys(re.findall(r"\b\d+[.,]\d+\b", quote_norm)))
+            if len(num_consts) >= 2:
+                num_hits: list[fitz.Rect] = []
+                for idx_b, b in enumerate(bands):
+                    win_txt = b["text"]
+                    win_rect = fitz.Rect(b["rect"])
+                    if all(c in win_txt for c in num_consts):
+                        num_hits.append(win_rect)
+                    elif idx_b + 1 < len(bands) and bands[idx_b + 1]["col"] == b["col"] and (bands[idx_b + 1]["rect"].y0 - b["rect"].y1) <= 16.0:
+                        pair_txt = win_txt + " " + bands[idx_b + 1]["text"]
+                        if all(c in pair_txt for c in num_consts) and any(c in win_txt for c in num_consts):
+                            num_hits.append(win_rect | bands[idx_b + 1]["rect"])
+                if len(num_hits) == 1:
+                    res = finalize_visual_rect(num_hits[0])
+                    if res is not None:
+                        return res
+
+            # Check B2: Unique distinctive prose label on a math line (e.g. "Bias-corrected first moment estimate", "Parameter update rule")
+            label_words = _extract_eq_context_words(equation_name or header_part)
+            if len(label_words) >= 2:
+                scored_bands: list[tuple[int, dict[str, Any]]] = []
+                for b in bands:
+                    has_math = bool(_EQ_MATH_HINT_RE.search(b["text"]))
+                    if not has_math:
+                        continue
+                    # Allow stem prefix match for singular/plural (`parameter` <-> `parameters`)
+                    hits = sum(
+                        1 for w in label_words
+                        if (w in b["text_l"]) or (len(w) >= 5 and w[:5] in b["text_l"])
+                    )
+                    if hits >= 2:
+                        scored_bands.append((hits, b))
+                if scored_bands:
+                    scored_bands.sort(key=lambda item: item[0], reverse=True)
+                    top_hits, top_band = scored_bands[0]
+                    second_hits = scored_bands[1][0] if len(scored_bands) > 1 else 0
+                    min_needed = len(label_words) if len(label_words) <= 3 else max(3, len(label_words) - 1)
+                    if top_hits >= min_needed and top_hits > second_hits:
+                        res = finalize_visual_rect(top_band["rect"])
+                        if res is not None:
+                            return res
+            return None
+    except Exception:
+        return None
+
+
+def locate_equation_bbox_on_page(
+    path: str | Path,
+    digest: str,
+    page_no: int,
+    quote: str,
+    equation_number: str = "",
+    equation_name: str = "",
+) -> list[float] | None:
+    q_norm = " ".join(str(quote or "").split())[:220]
+    if not q_norm or not digest:
+        return None
+    hit = _locate_equation_bbox_cached(
+        str(Path(path).resolve()),
+        str(digest),
+        int(page_no),
+        q_norm,
+        str(equation_number or ""),
+        str(equation_name or ""),
+    )
+    return list(hit) if hit is not None else None
+
+
+@lru_cache(maxsize=256)
+def _page_words_cached(path_str: str, digest: str, page_no: int) -> tuple[tuple[float, float, float, float, str], ...] | None:
+    try:
+        with fitz.open(path_str) as doc:
+            if not doc.is_pdf or doc.needs_pass or not 1 <= page_no <= len(doc):
+                return None
+            page = doc[page_no - 1]
+            words = page.get_text("words") or []
+            return tuple((float(w[0]), float(w[1]), float(w[2]), float(w[3]), str(w[4]).lower()) for w in words if len(w) >= 5 and w[4])
+    except Exception:
+        return None
+
+
+def bbox_matches_quote_on_page(
+    path: str | Path,
+    digest: str,
+    page_no: int,
+    bbox: list[float] | tuple[float, ...],
+    quote: str,
+) -> bool:
+    """True when a raw top-left point bbox actually overlaps distinctive tokens from `quote` on `page_no`."""
+    if not bbox or len(bbox) < 4 or not quote or not digest:
+        return True
+    words = _page_words_cached(str(Path(path).resolve()), str(digest), int(page_no))
+    if not words:
+        return True
+    try:
+        x0, y0, x1, y1 = float(bbox[0]) - 12.0, float(bbox[1]) - 12.0, float(bbox[2]) + 12.0, float(bbox[3]) + 12.0
+    except (TypeError, ValueError):
+        return False
+    q_low = str(quote).lower()
+    # Prefer numeric tokens first (highest precision), then distinctive >=4-char alphanumeric tokens
+    q_nums = list(dict.fromkeys(re.findall(r"\d+[.,]\d+%?|\d+%", q_low)))
+    q_words = [w for w in dict.fromkeys(re.findall(r"[^\W_]{4,}", q_low, flags=re.UNICODE)) if w not in _EQ_STOPWORDS][:12]
+    probes = q_nums[:6] if len(q_nums) >= 2 else (q_nums + q_words)[:10]
+    if not probes:
+        return True
+    in_box_text = " ".join(w[4] for w in words if w[2] >= x0 and w[0] <= x1 and w[3] >= y0 and w[1] <= y1)
+    if not in_box_text:
+        return False
+    hits = sum(1 for p in probes if p in in_box_text)
+    if q_nums and len(q_nums) >= 2:
+        need_num = max(1, (len(probes) + 1) // 2)
+        return hits >= need_num
+    need_words = max(2, math.ceil(len(probes) * 0.55)) if len(probes) >= 3 else len(probes)
+    return hits >= need_words
+
+
 def compute_pdfjs_region_From_page(
-    page: fitz.Page,
+    page: fitz.Page | _PageGeometry,
     bbox: Optional[list[float] | tuple[float, ...]],
 ) -> Optional[dict[str, Any]]:
     if not bbox or len(bbox) < 4:
@@ -2597,25 +2947,19 @@ def compute_pdfjs_region_From_page(
     uh = max(float(unrot_rect.height), 1.0)
 
     return {
-        "bbox": [round(ux0, 2), round(uy0, 2), round(ux1, 2), round(uy1, 2)],
-        "visual_bbox": [round(float(vis_box.x0), 2), round(float(vis_box.y0), 2), round(float(vis_box.x1), 2), round(float(vis_box.y1), 2)],
+        "bbox": [ux0, uy0, ux1, uy1],
+        "visual_bbox": list(vis_box),
         "normalized_bbox": [
-            round(float(vis_box.x0) / vw, 4),
-            round(float(vis_box.y0) / vh, 4),
-            round(float(vis_box.x1) / vw, 4),
-            round(float(vis_box.y1) / vh, 4),
+            vis_box.x0 / vw, vis_box.y0 / vh, vis_box.x1 / vw, vis_box.y1 / vh,
         ],
         # Standard PDF bottom-left user space for #page=P&zoom=auto,left,top
         "pdf_points_bottom_left": [
-            round(ux0, 2),
-            round(uh - uy1, 2),
-            round(ux1, 2),
-            round(uh - uy0, 2),
+            ux0, uh - uy1, ux1, uh - uy0,
         ],
-        "crop_box": [round(v, 2) for v in page.cropbox],
+        "crop_box": list(page.cropbox),
         "page_rotation": rotation,
-        "page_size": [round(vw, 2), round(vh, 2)],
-        "unrotated_page_size": [round(uw, 2), round(uh, 2)],
+        "page_size": [vw, vh],
+        "unrotated_page_size": [uw, uh],
         "coordinate_space": "pdf_points_top_left",
     }
 
@@ -2629,7 +2973,7 @@ def build_pdfjs_region_descriptor(
         return None
     if not pdf_path or not os.path.isfile(str(pdf_path)):
         return {
-            "bbox": [round(float(v), 2) for v in bbox[:4]],
+            "bbox": [float(v) for v in bbox[:4]],
             "page_rotation": 0,
             "coordinate_space": "pdf_points_top_left",
         }
@@ -2640,7 +2984,7 @@ def build_pdfjs_region_descriptor(
             return compute_pdfjs_region_From_page(doc[page_no - 1], bbox)
     except Exception:
         return {
-            "bbox": [round(float(v), 2) for v in bbox[:4]],
+            "bbox": [float(v) for v in bbox[:4]],
             "page_rotation": 0,
             "coordinate_space": "pdf_points_top_left",
         }
