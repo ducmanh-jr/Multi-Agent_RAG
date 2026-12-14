@@ -742,35 +742,124 @@ def _verify_post_writer_prose(
     return True, "ok"
 
 
+_TABLE_PLACEHOLDER_CELLS = {
+    "", "—", "–", "-", "--", "n/a", "na", "none",
+    "không nêu", "chưa nêu", "không báo cáo", "chưa báo cáo", "not reported",
+}
+
+
 def _verified_table(data: dict, approved: list[dict]) -> str | None:
     if not data.get("has_verified_table"):
         return None
     table = str(data.get("answer") or "").partition("\n\n")[0].strip()
-    rows = [[cell.strip() for cell in line.strip().strip("|").split("|")] for line in table.splitlines()]
-    if len(rows) < 3 or any(len(row) != len(rows[0]) or len(row) < 3 for row in rows):
+    raw_lines = [ln.strip() for ln in table.splitlines() if ln.strip()]
+    if len(raw_lines) < 3:
+        return None
+    rows = [
+        [cell.strip() for cell in re.split(r"(?<!\\)\|", line.strip("|"))]
+        for line in raw_lines
+    ]
+    if any(len(row) != len(rows[0]) or len(row) < 3 for row in rows):
         return None
     if not all(re.fullmatch(r":?-{2,}:?", cell) for cell in rows[1]):
         return None
-    def compact(value):
-        return re.sub(r"[^\w%±.]+|_", "", value.replace(r"\text", "")).casefold()
+
+    def _norm_dec(text: str) -> str:
+        return re.sub(r"(?<=\d),(?=\d)", ".", text or "")
+
+    def _compact(value: str) -> str:
+        cleaned = _norm_dec(value.replace(r"\text", "").replace(r"\|", "|"))
+        return re.sub(r"[^\w%±.]+|_", "", cleaned).casefold()
+
+    def _tokens(value: str) -> list[str]:
+        cleaned = _norm_dec(value.replace(r"\text", "").replace(r"\|", "|"))
+        return [t for t in re.findall(r"[a-z0-9à-ỹ]+(?:[.%][a-z0-9]+)*", cleaned.casefold()) if len(t) >= 2]
+
+    def _cell_grounded_in_claim(cell: str, c_text: str, c_compact: str, c_nums: set[str]) -> bool:
+        c_strip = cell.strip()
+        if c_strip.casefold() in _TABLE_PLACEHOLDER_CELLS:
+            return True
+        val_compact = _compact(c_strip)
+        if not val_compact:
+            return True
+        # Numeric literals inside the cell MUST be strictly grounded in this exact claim
+        cell_nums = _numeric_literals(c_strip)
+        if cell_nums and _missing_numeric_literals(cell_nums, c_nums, c_strip, c_text):
+            return False
+        if val_compact in c_compact:
+            return True
+        toks = _tokens(c_strip)
+        if not toks:
+            return bool(cell_nums)
+        c_tok_set = set(_tokens(c_text))
+        hits = sum(1 for t in toks if t in c_tok_set or t in c_compact)
+        return (hits / len(toks)) >= 0.60
+
     by_ref = {r.get("ref_id"): r.get("evidence_id") for r in data.get("citation_references", [])}
+    claim_cache = [
+        (
+            c,
+            set(_link_ids(c)),
+            claim_text(c),
+            _compact(claim_text(c)),
+            _numeric_literals(claim_text(c), for_source=True),
+        )
+        for c in approved
+    ]
+
     for row in rows[2:]:
         if not re.fullmatch(r"(?:\[\d+\]\s*)+", row[-1]):
             return None
         links = {by_ref.get(int(num)) for num in re.findall(r"\d+", row[-1])}
-        for claim in approved:
-            if set(_link_ids(claim)) != links:
+        if not links or None in links:
+            return None
+
+        # Row-level strict numeric audit across claims bound to `links`
+        linked_claims = [entry for entry in claim_cache if entry[1] and entry[1] <= links]
+        if not linked_claims:
+            return None
+        row_body = " | ".join(row[:-1])
+        combined_claim_text = "\n".join(entry[2] for entry in linked_claims)
+        row_nums = _numeric_literals(row_body)
+        if row_nums and _missing_numeric_literals(
+            row_nums, _numeric_literals(combined_claim_text, for_source=True), row_body, combined_claim_text
+        ):
+            return None
+
+        # Path A: Single approved claim supplies all non-placeholder cells for this exact citation set
+        single_ok = False
+        for _, c_links, c_text, c_compact, c_nums in linked_claims:
+            if c_links != links:
                 continue
-            # A single approved statement must supply the subject and all cells in column order.
-            remainder = compact(claim_text(claim))
-            for cell in row[:-1]:
-                value = compact(cell)
-                if not value or value not in remainder:
-                    break
-                remainder = remainder.partition(value)[2]
-            else:
+            if all(_cell_grounded_in_claim(cell, c_text, c_compact, c_nums) for cell in row[:-1]):
+                single_ok = True
                 break
-        else:
+        if single_ok:
+            continue
+
+        # Path B: Multi-claim row for the SAME subject — subject (col 0) MUST appear in every
+        # contributing claim so values from two different entities can NEVER be cross-swapped!
+        subj_cell = row[0].strip()
+        if subj_cell.casefold() in _TABLE_PLACEHOLDER_CELLS or not _compact(subj_cell):
+            return None
+        subj_claims = [
+            entry for entry in linked_claims
+            if _cell_grounded_in_claim(subj_cell, entry[2], entry[3], entry[4])
+        ]
+        if not subj_claims:
+            return None
+        used_links: set[Any] = set()
+        for cell in row[1:-1]:
+            if cell.strip().casefold() in _TABLE_PLACEHOLDER_CELLS:
+                continue
+            matched_entry = next(
+                (entry for entry in subj_claims if _cell_grounded_in_claim(cell, entry[2], entry[3], entry[4])),
+                None,
+            )
+            if matched_entry is None:
+                return None
+            used_links.update(matched_entry[1])
+        if used_links != links:
             return None
     return table
 
