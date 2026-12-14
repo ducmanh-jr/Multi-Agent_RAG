@@ -4,7 +4,7 @@ from typing import Any
 
 from core.base_agent import BaseAgent
 from core.state import AgentState
-from core.verifier import nli_prompt, review_claims
+from core.verifier import NLI_INSTRUCTION, nli_payload, review_claims
 from utils.llm_client import llm_client
 
 
@@ -14,7 +14,13 @@ class GPUMaxFactCheckerAgent(BaseAgent):
 
     def _review(self, pairs):
         response = llm_client.call_gpu_max_32b(
-            prompt=nli_prompt(pairs), enable_thinking=False, temperature=0.1, max_tokens=2048, json_mode=True)
+            prompt=nli_payload(pairs),
+            system_instruction=NLI_INSTRUCTION,
+            enable_thinking=False,
+            temperature=0.0,
+            max_tokens=2048,
+            json_mode=True,
+        )
         data = response.get("parsed") if isinstance(response, dict) else None
         if isinstance(data, dict):
             res = data.get("results")

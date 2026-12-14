@@ -235,11 +235,17 @@ def orchestrator_router_node(
             and bool(getattr(run_settings, "GEMINI_API_KEY", ""))
         )
         if should_refine_gemini:
+            from core.supervisor import SUPERVISOR_PLANNER_SYSTEM_PROMPT
             from utils.llm_client import llm_client
 
             def _planner_llm(prompt: str) -> Any:
                 with agent_inference_mode("gemini"):
-                    return llm_client.generate_json(prompt, temperature=0.0, agent="retrieval")
+                    return llm_client.generate_json(
+                        prompt,
+                        system_instruction=SUPERVISOR_PLANNER_SYSTEM_PROMPT,
+                        temperature=0.0,
+                        agent="planner",
+                    )
 
             refined = supervisor_planner.plan_query_with_llm(
                 query=resolved_query,

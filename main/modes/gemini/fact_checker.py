@@ -7,7 +7,7 @@ from core.state import AgentState
 import json
 import re
 
-from core.verifier import nli_prompt, review_claims
+from core.verifier import NLI_INSTRUCTION, nli_payload, review_claims
 from utils.llm_client import llm_client
 
 
@@ -16,7 +16,13 @@ class GeminiFactCheckerAgent(BaseAgent):
         super().__init__(name="GeminiFactCheckerAgent", max_internal_retry=max_internal_retry)
 
     def _review(self, pairs):
-        raw = llm_client._call_gemini(prompt=nli_prompt(pairs), temperature=0.1, max_tokens=2048, json_mode=True)
+        raw = llm_client._call_gemini(
+            prompt=nli_payload(pairs),
+            system_instruction=NLI_INSTRUCTION,
+            temperature=0.0,
+            max_tokens=2048,
+            json_mode=True,
+        )
         clean = re.sub(r"^```(?:json)?\s*|\s*```$", "", (raw or "").strip(), flags=re.I)
         try:
             data = json.loads(clean)
