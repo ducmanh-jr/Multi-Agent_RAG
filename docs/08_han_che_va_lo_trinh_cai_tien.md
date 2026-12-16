@@ -26,6 +26,11 @@ Chương này trình bày thẳng thắn **5 lỗ hổng kỹ thuật thực t�
 ### Gap 5 — Ngưỡng cắt cứng `max_seq_length = 512` trên các trang 2 cột dày đặc
 - **Bằng chứng:** `generate_rich_doclaynet_data.py` cắt `tokens[:510]` và `data_loader.py` đặt `truncation=True, max_length=512`. Các trang bài báo khoa học 2 cột nhiều chữ hoặc bảng biểu có thể vượt 512 subword tokens, làm mất phần nửa cuối của cột phải khi huấn luyện lẫn suy luận.
 
+### Gap 6 — Lệch Hợp đồng Báo lỗi giữa `parse_pdf_document()` và `ReaderAgent.run()`
+- **Bằng chứng phát hiện qua kiểm thử thực tế:**
+  - Tại [`src/agents/agent2_reader/tools/pdf_parser.py`](../src/agents/agent2_reader/tools/pdf_parser.py#L208-L224), `parse_pdf_document()` bắt trọn `(ImportError, Exception)` và **trả về** `({"parse_status": "PARSING_FAILED", "error": ...}, [])` thay vì ném exception.
+  - Trong khi đó, [`src/agents/agent2_reader/node.py`](../src/agents/agent2_reader/node.py#L134-L158) lại bọc `parse_pdf_document(p)` trong `try ... except Exception` để ghi nhận `failed_pdfs`. Hệ quả là khi truyền trực tiếp 1 tệp `.pdf` hỏng, `ReaderAgent.run()` không lọt vào nhánh `except` nên vẫn trả `processing_status = "SUCCESS"` với `error_code = None` thay vì `PARTIAL_EXTRACTION_FAILURE` / `EXTRACTION_FAILED`.
+
 ---
 
 ## 8.2. Lộ trình Cải tiến Đề xuất (Roadmap)
@@ -35,6 +40,7 @@ Chương này trình bày thẳng thắn **5 lỗ hổng kỹ thuật thực t�
 | **P0** | Sửa lỗi Warmup & tái huấn luyện `02_agent2_reader` | Bỏ `warmup_steps=10` cứng trong `trainer.py`, thay bằng `warmup_ratio=0.08`; bổ sung dữ liệu **DocLayNet chuẩn (IBM DocLayNet)** tối thiểu 2.000–5.000 trang cân bằng cả 11 lớp (gồm `Picture`, `Formula`, `Caption`); thêm trọng số lớp $\alpha_c \propto 1/\sqrt{f_c}$ vào `FocalLossLayoutTrainer`. | `eval_macro_f1 >= 0.70` trên tập validation chuẩn DocLayNet, không có lớp nào `F1 = 0.0`. |
 | **P1** | Hiện thực hóa `/api/reader/layout` trên GPU 1 | Viết loader `load_layout_reader()` nạp `02_agent2_reader` vào `_models["reader"]` trên `GPU_1`; đổi payload request sang gửi ảnh render PNG (hoặc base64 của tối đa 3 trang) thay vì chỉ `basename(pdf_path)`. | `POST /api/reader/layout` trả vùng `Table`/`Formula`/`Caption` thật kèm tọa độ; `GPUFinetuneReaderAgent` không rơi vào stub `{"layouts": []}`. |
 | **P1** | Hợp nhất hợp đồng nhãn bằng `label_map.json` | Đồng bộ toàn bộ tài liệu, docstring và parser theo đúng 11 nhãn `DOCLAYNET_LABELS` trong `config.py`, tải trực tiếp từ `label_map.json` lúc runtime. | Không còn sai khác tên lớp giữa `training/` và `src/modes/gpu_finetune/reader.py`. |
+| **P1** | Đồng bộ báo lỗi `PARSING_FAILED` trong `ReaderAgent` | Trong `ReaderAgent.run()`, kiểm tra thêm `if schema.get("parse_status") == "PARSING_FAILED": failed_pdfs.append(...)` (ngoài nhánh `except Exception`). | Truyền tệp `.pdf` hỏng thật vào `ReaderAgent.run()` trả đúng `EXTRACTION_FAILED` hoặc `PARTIAL_EXTRACTION_FAILURE` không cần mock. |
 | **P2** | Cửa sổ trượt (Sliding Window) > 512 tokens | Kích hoạt `return_overflowing_tokens=True, stride=128` trong `data_loader.py` và suy luận theo từng cửa sổ ghép kết quả. | 100% token trên các trang > 512 subwords đều được gán nhãn bố cục. |
 | **P2** | Tích hợp OCR fallback cho `scanned_image` | Khi `parse_pdf_document` gặp trang `scanned_image` và chế độ cho phép local OCR, gọi bộ đọc OCR (hoặc đọc từ `.ocr_cache.json`) để sinh `SourceUnit` gắn nhãn nguồn OCR. | File PDF scan thuần ảnh không còn trả `parse_status = "NO_TEXT"` rỗng khi đọc trực tiếp. |
 

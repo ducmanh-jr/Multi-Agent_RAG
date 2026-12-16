@@ -41,7 +41,7 @@ Khi PDF tiếng Việt được trích xuất bằng PyMuPDF hoặc OCR, rất h
 
 1. **Gỡ thẻ HTML:** Chuyển `<br>`, `<br/>` thành dấu cách và xóa thẻ `<...>`.
 2. **Làm sạch dấu gạch dưới Markdown bọc từ:** Gỡ `_` ở rìa từ (như `_Báo Thủ đô_`), nhưng dùng lookaround `(?<![A-Za-z0-9])_+|_+(?![A-Za-z0-9])` để **bảo toàn `snake_case`** trong code/cấu hình (như `proxy_pass`, `worker_connections`).
-3. **Tách từ dính chữ thường–hoa tiếng Việt:** Áp dụng `([à-ỹ])([A-ZĐ])` và `([a-z])([Đ])` để tách `BáoThủ` → `Báo Thủ` mà **vẫn bảo toàn `camelCase` tiếng Anh** của định danh code (như `generateHosts`).
+3. **Tách từ dính chữ thường–hoa tiếng Việt:** Áp dụng `([à-ỹ])([A-ZĐ])` và `([a-z])([Đ])` để tách `ThủĐô` → `Thủ Đô` hoặc `báoĐiện` → `báo Điện` mà **vẫn bảo toàn `camelCase` tiếng Anh** của định danh code (như `generateHosts`). *(Lưu ý từ kiểm thử thực tế: khi chữ thường đứng trước thuộc ASCII không dấu và chữ hoa kế tiếp không phải `Đ`, ví dụ `BáoThủ`, regex cố ý không tách để tránh làm hỏng `camelCase`.)*
 4. **Tách từ dính sau dấu câu:** Sửa dấu `.`, `,`, `;`, `:` bị dính chữ cái đứng sau, có ngoại lệ negative lookbehind `(?<!http)(?<!https)` trước `:` và yêu cầu chữ hoa sau dấu `.` để **bảo toàn đuôi file (`.conf`), tên miền (`.org`), URL (`http://...`), cổng (`:8080`) và số thập phân**.
 5. **Chuẩn hóa khoảng trắng:** Gom `[ \t]+` về 1 dấu cách và `.strip()`.
 

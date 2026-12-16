@@ -100,8 +100,12 @@ Toàn bộ tài liệu được biên soạn trực tiếp từ kết quả đ�
 
 ## 5. Bộ Kiểm thử & Benchmark (`benchmarks/`)
 
-*(Sẽ được điền đầy đủ trong Phase 2 & Phase 5.)*
+Bộ kiểm thử độc lập chạy ngoại tuyến (`$env:PYTHONPATH = "src"; .venv\Scripts\python.exe -m pytest benchmarks/tests -v` — **`19 passed` in `1.87s`**):
 
-| Tệp trên nhánh `final/agent/2/ims` | Nguồn / Loại | Ghi chú |
-| :--- | :--- | :--- |
-| *(Chờ Phase 2 & 5)* | — | — |
+| Tệp trên `final/agent/2/ims` | Nguồn / Loại | Số test | Ghi chú |
+| :--- | :--- | :---: | :--- |
+| [`benchmarks/tests/test_pdf_parser_and_columns.py`](../benchmarks/tests/test_pdf_parser_and_columns.py) | Tự viết (`final/agent/2/ims`) | `5` | Kiểm thử `sort_blocks_column_aware`, `is_boilerplate`, `.md`/missing, PDF 2 cột & trang scan/trống |
+| [`benchmarks/tests/test_reader_provenance_resilience.py`](../benchmarks/tests/test_reader_provenance_resilience.py) | Tự viết (`final/agent/2/ims`) | `4` | Kiểm thử khử trùng đa nguồn giữ full provenance, `PARTIAL_EXTRACTION_FAILURE`, `EXTRACTION_FAILED`, `PARSING_FAILED` |
+| [`benchmarks/tests/test_modes_and_sanitization.py`](../benchmarks/tests/test_modes_and_sanitization.py) | Tự viết (`final/agent/2/ims`) | `4` | Kiểm thử `clean_source_text`, `sanitize_unit_text`, `build_source_units_from_chunks`, 5 mode offline & fallback `GPUFinetuneReaderAgent` |
+| [`benchmarks/tests/test_booktabs_and_tables.py`](../benchmarks/tests/test_booktabs_and_tables.py) | Tự viết (`final/agent/2/ims`) | `2` | Kiểm thử trích bảng LaTeX booktabs không kẻ dọc & `extract_table_or_equations_tool` |
+| [`benchmarks/tests/test_doclaynet_schema.py`](../benchmarks/tests/test_doclaynet_schema.py) | Tự viết (`final/agent/2/ims`) | `4` | Kiểm thử toàn vẹn `layout_doclaynet_144.jsonl`, `doclaynet_144_stats.json`, `classify_block`, `compute_layout_metrics` |

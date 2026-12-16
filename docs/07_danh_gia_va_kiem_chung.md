@@ -46,15 +46,15 @@ Trên nhánh gốc `final/multi` (`main/tests/test_retrieval_benchmark.py` dòng
 
 ## 7.5. Bằng chứng 4 — Bộ Kiểm thử Độc lập trên Nhánh `final/agent/2/ims` (`benchmarks/tests/`)
 
-Để kiểm chứng tự động 100% các thành phần Agent 2 chạy ngoại tuyến (không cần GPU, không cần mạng, không cần API key), nhánh này bổ sung bộ `pytest` gồm 5 tệp trong [`benchmarks/tests/`](../benchmarks/tests/):
+Để kiểm chứng tự động 100% các thành phần Agent 2 chạy ngoại tuyến (không cần GPU, không cần mạng, không cần API key), nhánh này bổ sung bộ `pytest` gồm **5 tệp / 19 test cases** trong [`benchmarks/tests/`](../benchmarks/tests/) (đã chạy qua `$env:PYTHONPATH = "src"; .venv\Scripts\python.exe -m pytest benchmarks/tests -v` — kết quả **`19 passed` in `1.87s`**):
 
 | Tệp kiểm thử | Phạm vi kiểm chứng | Số test case | Trạng thái (`pytest`) |
 | :--- | :--- | :---: | :--- |
-| [`test_pdf_parser_and_columns.py`](../benchmarks/tests/test_pdf_parser_and_columns.py) | Sắp xếp 2 cột (`sort_blocks_column_aware`), 1 cột, lọc `is_boilerplate`, `.md`/`.txt`, PDF 2 cột tổng hợp, trang scan không text, đường dẫn không tồn tại | *(Cập nhật sau Phase 5)* | *(Chờ chạy Phase 5)* |
-| [`test_reader_provenance_resilience.py`](../benchmarks/tests/test_reader_provenance_resilience.py) | Hợp nhất PDF + `retrieved_docs`, khử trùng giữ đa provenance (`merge_provenance`), lỗi cục bộ (`PARTIAL_EXTRACTION_FAILURE`) vs lỗi toàn bộ (`EXTRACTION_FAILED`) | *(Cập nhật sau Phase 5)* | *(Chờ chạy Phase 5)* |
-| [`test_modes_and_sanitization.py`](../benchmarks/tests/test_modes_and_sanitization.py) | `clean_source_text` (tách `BáoThủ`, giữ `proxy_pass`, `generateHosts`, `nginx.conf`, URL), `sanitize_unit_text`, `build_source_units_from_chunks`, chạy ngoại tuyến các mode Reader & fallback `GPUFinetuneReaderAgent` | *(Cập nhật sau Phase 5)* | *(Chờ chạy Phase 5)* |
-| [`test_booktabs_and_tables.py`](../benchmarks/tests/test_booktabs_and_tables.py) | Trích bảng LaTeX booktabs không kẻ dọc từ PDF tổng hợp, bảng Markdown trong `.md`, kiểm tra trang ngoài phạm vi | *(Cập nhật sau Phase 5)* | *(Chờ chạy Phase 5)* |
-| [`test_doclaynet_schema.py`](../benchmarks/tests/test_doclaynet_schema.py) | Toàn vẹn `layout_doclaynet_144.jsonl` (144 trang, khớp độ dài `tokens/bboxes/ner_tags`, bbox 4 số, nhãn `0..10`), 11 nhãn `DOCLAYNET_LABELS` & `compute_layout_metrics` bỏ qua `-100` | *(Cập nhật sau Phase 5)* | *(Chờ chạy Phase 5)* |
+| [`test_pdf_parser_and_columns.py`](../benchmarks/tests/test_pdf_parser_and_columns.py) | Sắp xếp 2 cột (`sort_blocks_column_aware`), 1 cột, lọc `is_boilerplate`, `.md`/`.txt`, PDF 2 cột tổng hợp, trang scan có ảnh (`layout_type="scanned_image"`) vs trang trống (`is_simple`), đường dẫn không tồn tại | **5** | **PASSED (`5/5`)** |
+| [`test_reader_provenance_resilience.py`](../benchmarks/tests/test_reader_provenance_resilience.py) | Hợp nhất PDF + `retrieved_docs`, khử trùng giữ đa provenance (`merge_provenance`), lỗi cục bộ (`PARTIAL_EXTRACTION_FAILURE`) vs lỗi toàn bộ (`EXTRACTION_FAILED`), và kiểm chứng `parse_pdf_document` trả `PARSING_FAILED` khi gặp PDF hỏng | **4** | **PASSED (`4/4`)** |
+| [`test_modes_and_sanitization.py`](../benchmarks/tests/test_modes_and_sanitization.py) | `clean_source_text` (tách `ThủĐô`, `trênĐường`, `báoĐiện`, giữ `proxy_pass`, `generateHosts`, `nginx.conf`, URL), `sanitize_unit_text`, `build_source_units_from_chunks`, chạy ngoại tuyến các mode Reader & fallback `GPUFinetuneReaderAgent` | **4** | **PASSED (`4/4`)** |
+| [`test_booktabs_and_tables.py`](../benchmarks/tests/test_booktabs_and_tables.py) | Trích bảng LaTeX booktabs không kẻ dọc từ PDF tổng hợp, bảng Markdown trong `.md`, kiểm tra trang ngoài phạm vi | **2** | **PASSED (`2/2`)** |
+| [`test_doclaynet_schema.py`](../benchmarks/tests/test_doclaynet_schema.py) | Toàn vẹn `layout_doclaynet_144.jsonl` (144 trang, khớp độ dài `tokens/bboxes/ner_tags`, bbox 4 số `[0, 1000]`, nhãn `0..10`), khớp thống kê `doclaynet_144_stats.json`, heuristic `classify_block`, và `compute_layout_metrics` bỏ qua `-100` *(dùng shim pure-Python cho `sklearn.metrics` khi `.venv` gặp lệch ABI `numpy 1.26.4` / `scipy`)* | **4** | **PASSED (`4/4`)** |
 
 ---
 

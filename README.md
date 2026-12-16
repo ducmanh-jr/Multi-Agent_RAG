@@ -72,7 +72,7 @@ Yêu cầu môi trường `.venv` có `pymupdf` (`fitz`) và `pytest` (không c�
 
 ```powershell
 # 1. Chạy toàn bộ unit tests kiểm chứng Agent 2 (Production + 6 modes + Booktabs + DocLayNet schema)
-$env:PYTHONPATH = "src"; .venv\Scripts\pytest.exe benchmarks/tests -v
+$env:PYTHONPATH = "src"; .venv\Scripts\python.exe -m pytest benchmarks/tests -v
 
 # 2. Chạy lại script thống kê phân bố 11 nhãn trên layout_doclaynet_144.jsonl
 .venv\Scripts\python.exe training/data_engineering/analyze_doclaynet_distribution.py
