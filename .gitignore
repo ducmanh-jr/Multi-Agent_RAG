@@ -1,0 +1,34 @@
+# Local environment & secrets (NEVER commit)
+.env
+.env.*
+!.env.example
+/.venv/
+/venv/
+
+# Untracked runtime data/models/uploads left from dev/ducmanh-conti
+/main/
+
+# Python & test caches
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+*.egg-info/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Large model weights / archives (keep repo lean)
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.ckpt
+*.zip
