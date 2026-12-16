@@ -82,11 +82,19 @@ Các tệp huấn luyện Round 1 được tải chọn lọc qua raw GitHub HTT
 
 ## 4. Tài liệu Chuyên sâu (`docs/` & `README.md`)
 
-*(Sẽ được điền đầy đủ trong Phase 3 & Phase 4.)*
+Toàn bộ tài liệu được biên soạn trực tiếp từ kết quả đọc mã nguồn, kiểm toán log Colab và số liệu thực đo từ `doclaynet_144_stats.json`:
 
 | Tài liệu | Phạm vi nội dung | Nguồn đối chiếu chính |
 | :--- | :--- | :--- |
-| *(Chờ Phase 3–4)* | — | — |
+| [`README.md`](../README.md) | Trang chủ tổng quan Agent 2, sơ đồ 3 tầng, thông số thực đo & hướng dẫn chạy kiểm thử | S1 + S2 + S3 |
+| [`docs/01_tong_quan_va_vai_tro.md`](../docs/01_tong_quan_va_vai_tro.md) | Vị trí trong `StateGraph`, kiến trúc 3 tầng `_reader_node`, hợp đồng `AgentState` & `SourceUnit` | S1 (`graph.py`, `state.py`, `figure_qa.py`) |
+| [`docs/02_kien_truc_doc_bo_cuc_pdf.md`](../docs/02_kien_truc_doc_bo_cuc_pdf.md) | Thuật toán 2 cột `sort_blocks_column_aware`, bộ lọc boilerplate, khử trùng giữ provenance & lỗi cục bộ | S1 (`pdf_parser.py`, `node.py`, `state.py`) |
+| [`docs/03_he_sinh_thai_bang_hinh_anh.md`](../docs/03_he_sinh_thai_bang_hinh_anh.md) | Trích bảng LaTeX Booktabs + `find_tables()`, hệ sinh thái hình ảnh/công thức & ranh giới trong `figure_qa` | S1 (`pdf_booktabs.py`, `tools.py`, `pdf_figures.py`, `figure_reader.py`, `figure_geometry.py`, `figure_qa.py`) |
+| [`docs/04_ma_tran_6_che_do_thuc_thi.md`](../docs/04_ma_tran_6_che_do_thuc_thi.md) | So sánh 6 chế độ thực thi, chuỗi fallback `HybridReaderAgent` & thuật toán `clean_source_text` | S1 (`modes/*/reader.py`, `model_gateway.py`) |
+| [`docs/05_huan_luyen_vong_1_layoutlmv3.md`](../docs/05_huan_luyen_vong_1_layoutlmv3.md) | Sinh dữ liệu weak-supervision, thống kê 144 trang, LayoutLMv3 + Focal Loss & phân tích log Colab | S2 (`agent2_reader/*`, `generate_rich_doclaynet_data.py`, `colab_agent1-agent2-agent4.ipynb`) |
+| [`docs/06_vong_2_va_ha_tang_kaggle.md`](../docs/06_vong_2_va_ha_tang_kaggle.md) | Giải trình phạm vi Round 2, đặc tả `weights_manifest v2.1.0` (`GPU_1`) & thực tế endpoint `/api/reader/layout` | S1 + S3 (`weights_manifest.json`, `finetune_server.py`, `retrain_lora_t4x2.py`) |
+| [`docs/07_danh_gia_va_kiem_chung.md`](../docs/07_danh_gia_va_kiem_chung.md) | Tổng hợp đánh giá tách đúng phạm vi Agent 2, log Colab, thống kê dataset & bộ test `pytest` | S1 + S2 + `benchmarks/tests/` |
+| [`docs/08_han_che_va_lo_trinh_cai_tien.md`](../docs/08_han_che_va_lo_trinh_cai_tien.md) | Kiểm toán 5 gap kỹ thuật thực tế & lộ trình khắc phục P0–P2 | S1 + S2 + S3 |
 
 ---
 
