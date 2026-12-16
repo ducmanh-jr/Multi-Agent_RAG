@@ -1,4 +1,4 @@
-"""Standalone schema, statistics, heuristic, and metric tests for Agent 2 LayoutLMv3 Round 1."""
+"""Standalone schema, class-distribution, heuristic, and metric tests for Agent 2 LayoutLMv3."""
 
 from __future__ import annotations
 
@@ -6,14 +6,15 @@ import importlib
 import json
 import sys
 import types
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
-ROUND1_ROOT = REPO_ROOT / "training" / "round1_layoutlmv3"
-DATA_ENG_ROOT = REPO_ROOT / "training" / "data_engineering"
-for _p in (str(ROUND1_ROOT), str(DATA_ENG_ROOT)):
+REPO_ROOT = Path(__file__).resolve().parents[1]
+LAYOUT_ROOT = REPO_ROOT / "training" / "layoutlmv3"
+DATASET_ROOT = REPO_ROOT / "training" / "dataset"
+for _p in (str(LAYOUT_ROOT), str(DATASET_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
@@ -22,7 +23,7 @@ from src.config import DOCLAYNET_LABELS, Agent2TrainingConfig  # noqa: E402
 
 
 def test_doclaynet_144_jsonl_schema_integrity():
-    ds_path = DATA_ENG_ROOT / "layout_doclaynet_144.jsonl"
+    ds_path = DATASET_ROOT / "layout_doclaynet_144.jsonl"
     assert ds_path.is_file()
 
     lines = [l for l in ds_path.read_text(encoding="utf-8").splitlines() if l.strip()]
@@ -41,14 +42,30 @@ def test_doclaynet_144_jsonl_schema_integrity():
         assert all(isinstance(t, int) and 0 <= t < len(DOCLAYNET_LABELS) for t in tags)
 
 
-def test_doclaynet_stats_json_matches_dataset():
-    stats_path = DATA_ENG_ROOT / "doclaynet_144_stats.json"
-    stats = json.loads(stats_path.read_text(encoding="utf-8"))
-    assert stats["total_pages"] == 144
-    assert stats["total_tokens"] == 53896
-    by_label = {item["label"]: item for item in stats["per_label_breakdown"]}
-    assert by_label["Text"]["token_count"] == 32939
-    assert by_label["Picture"]["token_count"] == 0
+def test_doclaynet_144_class_distribution_and_bbox_bounds():
+    ds_path = DATASET_ROOT / "layout_doclaynet_144.jsonl"
+    lines = [l for l in ds_path.read_text(encoding="utf-8").splitlines() if l.strip()]
+    assert len(lines) == 144
+
+    total_tokens = 0
+    tag_counts: Counter[int] = Counter()
+    min_coord, max_coord = 1000, 0
+
+    for line in lines:
+        row = json.loads(line)
+        total_tokens += len(row["tokens"])
+        tag_counts.update(int(t) for t in row["ner_tags"])
+        for box in row["bboxes"]:
+            for coord in box:
+                c = int(coord)
+                assert 0 <= c <= 1000
+                min_coord = min(min_coord, c)
+                max_coord = max(max_coord, c)
+
+    assert total_tokens == 53896
+    assert tag_counts[9] == 32939  # Text
+    assert tag_counts[6] == 0      # Picture
+    assert 0 <= min_coord <= max_coord <= 1000
 
 
 def test_doclaynet_config_and_classify_block_heuristics():

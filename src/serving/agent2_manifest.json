@@ -1,7 +1,4 @@
 {
-  "source_branch": "final/multi",
-  "source_commit": "100dde0eab29aa36049636a09d7f4331a27da92e",
-  "source_path": "kaggle/config/weights_manifest.json",
   "manifest_version": "2.1.0",
   "bundle_name": "Multi-Agent RAG Authoritative Weights Specification",
   "checkpoint": {
