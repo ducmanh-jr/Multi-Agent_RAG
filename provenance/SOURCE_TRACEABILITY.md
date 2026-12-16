@@ -55,11 +55,28 @@ Tất cả mã nguồn dưới `src/` được trích nguyên văn từ **`final
 
 ## 3. Training & Data Engineering (`training/`)
 
-*(Sẽ được điền đầy đủ trong Phase 2.)*
+Các tệp huấn luyện Round 1 được tải chọn lọc qua raw GitHub HTTPS từ **`experiment/model-training`** (commit `b356ac7cca5bdae04479f17b728be7aa987cec00`), còn đặc tả Round 2 lấy từ **`experiment/training-round-2`** (commit `04473c671db0fa65d7e3396f9fee564bf09`) để giữ nguyên `.git` gọn nhẹ.
 
-| Tệp trên nhánh `final/agent/2/ims` | Nguồn | Commit SHA | Đường dẫn gốc | Ghi chú |
-| :--- | :--- | :--- | :--- | :--- |
-| *(Chờ Phase 2)* | — | — | — | — |
+> **Lưu ý chống trùng lặp dữ liệu:** Trong nhánh `experiment/model-training`, hai tệp `training_lab/agent2_reader/dataset/layout_doclaynet_sample.jsonl` và `training_lab/data/doclaynet_real/layout_doclaynet_clean.jsonl` có cùng SHA-256 `f0fdf1c2647cec0be5789e8658859a9ab1d17e2cfe775f70748ea65c3dea50fb` (`144` dòng, `1,861,499` bytes). Nhánh `final/agent/2/ims` chỉ lưu duy nhất một bản tại `training/data_engineering/layout_doclaynet_144.jsonl`.
+>
+> **Lưu ý phạm vi Benchmark:** `training_lab/experiments/results/ablation_benchmark_results.json` đo **Agent 1 Retrieval** (`BM25 → BGE-M3 → Reranker`) và `world_class_benchmark_results.json` đo chỉ số NLI cấp hệ thống, nên **không** gán làm benchmark riêng của Agent 2.
+
+| Tệp trên `final/agent/2/ims` | Nguồn | Commit SHA | Đường dẫn gốc / Vai trò |
+| :--- | :--- | :--- | :--- |
+| `training/round1_layoutlmv3/train_agent2_t4x2.py` | S2 (`experiment/model-training`) | `b356ac7` | `training_lab/agent2_reader/train_agent2_t4x2.py` — Script huấn luyện T4x2 + `patch_environment` |
+| `training/round1_layoutlmv3/src/__init__.py` | S2 (`experiment/model-training`) | `b356ac7` | `training_lab/agent2_reader/src/__init__.py` |
+| `training/round1_layoutlmv3/src/config.py` | S2 (`experiment/model-training`) | `b356ac7` | `training_lab/agent2_reader/src/config.py` — `DOCLAYNET_LABELS` (11 nhãn) & `Agent2TrainingConfig` |
+| `training/round1_layoutlmv3/src/data_loader.py` | S2 (`experiment/model-training`) | `b356ac7` | `training_lab/agent2_reader/src/data_loader.py` — Tokenizer + clamp `[0, 1000]` + split `90/10` |
+| `training/round1_layoutlmv3/src/model_builder.py` | S2 (`experiment/model-training`) | `b356ac7` | `training_lab/agent2_reader/src/model_builder.py` — `microsoft/layoutlmv3-base` (`num_labels=11`) |
+| `training/round1_layoutlmv3/src/trainer.py` | S2 (`experiment/model-training`) | `b356ac7` | `training_lab/agent2_reader/src/trainer.py` — `FocalLossLayoutTrainer(gamma=2.0)` |
+| `training/round1_layoutlmv3/src/evaluator.py` | S2 (`experiment/model-training`) | `b356ac7` | `training_lab/agent2_reader/src/evaluator.py` — `compute_layout_metrics` (Accuracy, Macro F1, per-class F1) |
+| `training/data_engineering/generate_rich_doclaynet_data.py` | S2 (`experiment/model-training`) | `b356ac7` | `training_lab/data_engineering/generate_rich_doclaynet_data.py` — Heuristic weak-supervision generator |
+| `training/data_engineering/layout_doclaynet_144.jsonl` | S2 (`experiment/model-training`) | `b356ac7` | `training_lab/agent2_reader/dataset/layout_doclaynet_sample.jsonl` (trùng SHA với `layout_doclaynet_clean.jsonl`) |
+| `training/data_engineering/analyze_doclaynet_distribution.py` | Tự viết (`final/agent/2/ims`) | — | Script kiểm toán định lượng phân bố 11 nhãn, độ dài token và tọa độ bbox |
+| `training/data_engineering/doclaynet_144_stats.json` | Tự sinh (`final/agent/2/ims`) | — | Kết quả thống kê JSON thực đo từ `layout_doclaynet_144.jsonl` |
+| `training/notebooks/colab_agent1-agent2-agent4.ipynb` | S2 (`experiment/model-training`) | `b356ac7` | `training_lab/finish-lab/colab_agent1-agent2-agent4.ipynb` — Notebook kèm log huấn luyện thực tế (Cell 2–3) |
+| `training/round2_context/weights_manifest_v2.1.0.json` | S3 (`experiment/training-round-2`) | `04473c6` | `kaggle/weights_manifest.json` — Manifest v2.1.0 chuẩn hóa `02_agent2_reader` |
+| `training/round2_context/round2_scope_note.md` | Tổng hợp S3 | `04473c6` | Giải trình phạm vi Round 2 (`retrain_lora_t4x2.py` không retrain Agent 2) |
 
 ---
 
