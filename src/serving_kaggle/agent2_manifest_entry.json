@@ -1,0 +1,30 @@
+{
+  "source_branch": "final/multi",
+  "source_commit": "100dde0eab29aa36049636a09d7f4331a27da92e",
+  "source_path": "kaggle/config/weights_manifest.json",
+  "manifest_version": "2.1.0",
+  "bundle_name": "Multi-Agent RAG Authoritative Weights Specification",
+  "checkpoint": {
+    "id": "02_agent2_reader",
+    "role": "layout_reader",
+    "capability": "layout_reader",
+    "artifact_type": "document_layout_model",
+    "base_model": "microsoft/layoutlmv3-base",
+    "sub_path": "02_agent2_reader",
+    "target_gpu": 1,
+    "target_endpoint": "/api/reader/layout",
+    "is_mandatory": false,
+    "required_files": [
+      "config.json",
+      "model.safetensors",
+      "processor_config.json",
+      "tokenizer.json"
+    ],
+    "primary_file": {
+      "filename": "model.safetensors",
+      "size_bytes": 503730436,
+      "sha256": "69e08c29275a6335f893de4f6a9a3a1be9527755e289022ececb28d0a52113c1"
+    },
+    "description": "Agent 2 Reader: LayoutLMv3 Base 11-Class Document Layout & Table Analyzer"
+  }
+}

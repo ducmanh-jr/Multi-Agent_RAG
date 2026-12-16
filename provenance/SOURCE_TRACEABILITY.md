@@ -16,11 +16,40 @@ Tài liệu này ghi nhận ánh xạ 1-1 toàn bộ tệp, mã nguồn, cấu h
 
 ## 2. Production Code (`src/`)
 
-*(Sẽ được điền đầy đủ trong Phase 1.)*
+Tất cả mã nguồn dưới `src/` được trích nguyên văn từ **`final/multi`** (commit `100dde0eab29aa36049636a09d7f4331a27da92e`) và giữ nguyên Python package namespace (`agents.*`, `modes.*`, `core.*`, `utils.*`) để có thể import và chạy kiểm thử trực tiếp với `PYTHONPATH=src`.
 
-| Tệp trên nhánh `final/agent/2/ims` | Nguồn | Commit SHA | Đường dẫn gốc | Ghi chú |
+> **Lưu ý thích ứng tối thiểu (Standalone Scope):** 7 tệp `src/modes/**/__init__.py` được rút gọn để chỉ export lớp `*ReaderAgent` của Agent 2 (tránh kéo theo `modes.registry` và các Agent 1/3/4/5 nằm ngoài phạm vi nhánh). Toàn bộ các tệp logic `reader.py`, `node.py`, `pdf_parser.py` và các module `core/*` đều giữ nguyên 100% nguyên văn.
+
+### 2.1. Thành phần cốt lõi Agent 2, 6 Chế độ & Multimodal
+
+| Tệp trên `final/agent/2/ims` | Nguồn | Commit SHA | Đường dẫn gốc | Vai trò |
 | :--- | :--- | :--- | :--- | :--- |
-| *(Chờ Phase 1)* | — | — | — | — |
+| `src/agents/agent2_reader/node.py` | S1 (`final/multi`) | `100dde0` | `main/agents/agent2_reader/node.py` | Lõi `ReaderAgent`, `build_source_units_from_chunks`, `extract_local_tables_for_pages` |
+| `src/agents/agent2_reader/tools/pdf_parser.py` | S1 (`final/multi`) | `100dde0` | `main/agents/agent2_reader/tools/pdf_parser.py` | `parse_pdf_document`, `sort_blocks_column_aware`, `is_boilerplate` |
+| `src/modes/gpu_finetune/reader.py` | S1 (`final/multi`) | `100dde0` | `main/modes/gpu_finetune/reader.py` | `GPUFinetuneReaderAgent` (LayoutLMv3 `/api/reader/layout` + local fallback) |
+| `src/modes/gpu_max/reader.py` | S1 (`final/multi`) | `100dde0` | `main/modes/gpu_max/reader.py` | `GPUMaxReaderAgent` |
+| `src/modes/gemini/reader.py` | S1 (`final/multi`) | `100dde0` | `main/modes/gemini/reader.py` | `GeminiReaderAgent` |
+| `src/modes/cpu_max/reader.py` | S1 (`final/multi`) | `100dde0` | `main/modes/cpu_max/reader.py` | `CPUMaxReaderAgent` & `clean_source_text` |
+| `src/modes/cpu_min/reader.py` | S1 (`final/multi`) | `100dde0` | `main/modes/cpu_min/reader.py` | `CPUMinReaderAgent` & `sanitize_unit_text` |
+| `src/modes/hybrid/reader.py` | S1 (`final/multi`) | `100dde0` | `main/modes/hybrid/reader.py` | `HybridReaderAgent` (`gpu_finetune` → `cpu_max`) |
+| `src/core/pdf_booktabs.py` | S1 (`final/multi`) | `100dde0` | `main/core/pdf_booktabs.py` | Trích bảng LaTeX booktabs không kẻ dọc |
+| `src/core/pdf_figures.py` | S1 (`final/multi`) | `100dde0` | `main/core/pdf_figures.py` | Định vị & cắt ảnh hình minh họa trong PDF |
+| `src/core/figure_reader.py` | S1 (`final/multi`) | `100dde0` | `main/core/figure_reader.py` | Đọc hình & công thức (RapidOCR, LaTeX OCR, Vision) |
+| `src/core/figure_geometry.py` | S1 (`final/multi`) | `100dde0` | `main/core/figure_geometry.py` | Đo hình học pixel biểu đồ cột |
+| `src/core/figure_qa.py` | S1 (`final/multi`) | `100dde0` | `main/core/figure_qa.py` | `add_figure_evidence` & `add_vision_equation_evidence` (gọi trong `_reader_node`) |
+| `src/core/tools.py` | S1 (`final/multi`) | `100dde0` | `main/core/tools.py` | `extract_table_or_equations_tool`, `load_or_parse_selected_pdf` |
+| `src/core/state.py` | S1 (`final/multi`) | `100dde0` | `main/core/state.py` | `AgentState`, `SourceUnit`, `compute_content_hash`, `deduplicate_and_merge_source_units` |
+
+### 2.2. Runtime Dependency Closure & Kaggle Serving Specs
+
+| Tệp / Nhóm tệp | Nguồn | Commit SHA | Đường dẫn gốc | Vai trò |
+| :--- | :--- | :--- | :--- | :--- |
+| `src/core/{base_agent,claim_semantics,config,db,model_gateway,schemas,verifier}.py` | S1 (`final/multi`) | `100dde0` | `main/core/*.py` | Closure phụ thuộc runtime cho `ReaderAgent`, config & gateway |
+| `src/agents/agent3_summarizer/components/prose_style.py` | S1 (`final/multi`) | `100dde0` | `main/agents/agent3_summarizer/components/prose_style.py` | Closure import từ `core/verifier.py` / `figure_qa.py` |
+| `src/utils/{bilingual,domain_guard,json_repair,language,llm_client,local_vulkan_setup,logger,number_drift}.py` | S1 (`final/multi`) | `100dde0` | `main/utils/*.py` | Tiện ích runtime (logger, LLM client, capability probe, số liệu/ngôn ngữ) |
+| `src/{agents,core,modes,utils}/**/__init__.py` | S1 (`final/multi`) | `100dde0` | `main/**/__init__.py` | Package markers (riêng `src/modes/**/__init__.py` thu gọn theo phạm vi Agent 2) |
+| `src/serving_kaggle/agent2_manifest_entry.json` | S1 (`final/multi`) | `100dde0` | `kaggle/config/weights_manifest.json` | Khai báo checkpoint `02_agent2_reader` |
+| `src/serving_kaggle/finetune_server_reader_excerpt.py` | S1 (`final/multi`) | `100dde0` | `kaggle/workers/finetune_server.py` | Trích đoạn `LayoutRequest`, `capabilities["layout_reader"]`, `/api/reader/layout` (L572–576, L690–695, L899–906) |
 
 ---
 
