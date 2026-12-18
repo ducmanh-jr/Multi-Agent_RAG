@@ -8,15 +8,15 @@
 
 | Thư mục | Mục đích sử dụng | Nội dung chính |
 | :--- | :--- | :--- |
-| **[`report/`](./report/agent2_tng_report_2pages.md)** | **Bản nộp báo cáo (đúng 2 mặt giấy A4)** | Trình bày cô đọng kiến trúc 3 công cụ + Self-Critique, `PdfReader` adapter, huấn luyện `LayoutLMv3` cấp dòng trên `DocLayNet-base`, chính sách an toàn API và kết quả kiểm chứng. |
+| **`report/`** *(lưu cục bộ, không commit)* | **Bản nộp báo cáo (đúng 2 mặt giấy A4)** | Trình bày cô đọng kiến trúc 3 công cụ + Self-Critique, `PdfReader` adapter, huấn luyện `LayoutLMv3` cấp dòng trên `DocLayNet-base`, chính sách an toàn API và kết quả kiểm chứng. |
 | **[`docs/`](./docs/01_bai_toan_va_kien_truc_reader_agent.md)** | **Bộ tài liệu học sâu & bảo vệ đồ án** | Giải thích cặn kẽ từng thuật toán, ngưỡng Guardrails, cách xử lý `stride=64`, bẫy tọa độ `original_width/height`, cơ chế `reader_policy` và **Sổ tay Vấn đáp 1-1** ([Chương 6](./docs/06_so_tay_van_dap_va_anh_xa_bao_cao.md)). |
 
 ---
 
 ## 2. Mục lục Đọc & Ôn tập
 
-### A. Báo cáo Nộp 2 Mặt
-- [`report/agent2_tng_report_2pages.md`](./report/agent2_tng_report_2pages.md) — Bản báo cáo hoàn chỉnh đúng 2 mặt A4 (`Mặt 1`: Kiến trúc 3 công cụ, Guardrails & `PdfReader`; `Mặt 2`: Huấn luyện `LayoutLMv3`, Chính sách API & Kiểm chứng).
+### A. Báo cáo Nộp 2 Mặt *(lưu cục bộ)*
+- `report/agent2_tng_report_2pages.md` — Bản báo cáo hoàn chỉnh đúng 2 mặt A4 (`Mặt 1`: Kiến trúc 3 công cụ, Guardrails & `PdfReader`; `Mặt 2`: Huấn luyện `LayoutLMv3`, Chính sách API & Kiểm chứng; không commit lên Git).
 
 ### B. Bộ Tài liệu Học & Bảo vệ Đầy đủ (`docs/`)
 1. [Chương 1 — Bài toán, Kiến trúc 3 Công cụ & Vòng lặp Self-Critique (`ReaderAgent`)](./docs/01_bai_toan_va_kien_truc_reader_agent.md)
@@ -33,8 +33,7 @@
 ```text
 .
 ├── README.md
-├── report/
-│   └── agent2_tng_report_2pages.md            # Báo cáo nộp giới hạn 2 mặt A4
+├── report/                                    # Báo cáo nộp giới hạn 2 mặt A4 (lưu cục bộ, gitignored)
 ├── docs/                                      # 6 chương tài liệu học sâu & sổ tay vấn đáp 1-1
 ├── src/
 │   ├── train_agent2_reader/                   # ReaderAgent, reader_policy, eval_reader & 3 tools

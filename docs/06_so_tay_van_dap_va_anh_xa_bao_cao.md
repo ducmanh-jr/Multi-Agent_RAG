@@ -1,6 +1,6 @@
 # Chương 6: Sổ tay Vấn đáp & Ánh xạ 1-1 từ Báo cáo 2 Mặt (`report/`)
 
-Tài liệu này ánh xạ trực tiếp **từng mục, sơ đồ, bảng biểu và con số** trên bản báo cáo 2 mặt [`report/agent2_tng_report_2pages.md`](../report/agent2_tng_report_2pages.md) về phần giải thích chi tiết trong `docs/`, giúp bạn trả lời nhanh và chắc chắn mọi câu hỏi bảo vệ.
+Tài liệu này ánh xạ trực tiếp **từng mục, sơ đồ, bảng biểu và con số** trên bản báo cáo 2 mặt (`report/agent2_tng_report_2pages.md`, lưu cục bộ) về phần giải thích chi tiết trong `docs/`, giúp bạn trả lời nhanh và chắc chắn mọi câu hỏi bảo vệ.
 
 ---
 
@@ -70,4 +70,4 @@ Tài liệu này ánh xạ trực tiếp **từng mục, sơ đồ, bảng biể
 
 ---
 
-⬅️ [Chương 5: Đánh giá, Kiểm chứng & Cải tiến](./05_danh_gia_kiem_chung_va_cai_tien.md) | 📄 [Mở Báo cáo 2 Mặt (`report/`)](../report/agent2_tng_report_2pages.md)
+⬅️ [Chương 5: Đánh giá, Kiểm chứng & Cải tiến](./05_danh_gia_kiem_chung_va_cai_tien.md) | 📑 [Trang chủ Agent 2](../README.md)

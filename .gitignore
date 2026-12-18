@@ -4,6 +4,7 @@
 !.env.example
 /.venv/
 /venv/
+/report/
 
 # Python & test caches
 __pycache__/
