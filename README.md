@@ -8,15 +8,15 @@
 
 | Thư mục | Mục đích sử dụng | Nội dung chính |
 | :--- | :--- | :--- |
-| **[`report/`](./report/agent2_gpu_finetune_report_2pages.md)** | **Bản nộp báo cáo (đúng 2 mặt giấy A4)** | Tóm gọn tinh hoa kiến trúc `GPUFinetuneReaderAgent`, `LayoutLMv3`, Focal Loss, Dual T4 GPU 1, kết quả kiểm chứng & hướng phát triển. |
+| **`report/`** *(lưu cục bộ, không commit)* | **Bản nộp báo cáo (đúng 2 mặt giấy A4)** | Tóm gọn tinh hoa kiến trúc `GPUFinetuneReaderAgent`, `LayoutLMv3`, Focal Loss, Dual T4 GPU 1, kết quả kiểm chứng & hướng phát triển. |
 | **[`docs/`](./docs/01_bai_toan_va_kien_truc_gpu_finetune.md)** | **Bộ tài liệu học sâu & bảo vệ đồ án** | Trình bày trọn vẹn bài toán, từng ngưỡng thuật toán hình học, cơ sở toán học, phân tích nguyên nhân thực nghiệm và **Sổ tay Vấn đáp 1-1** ([Chương 6](./docs/06_so_tay_van_dap_va_anh_xa_bao_cao.md)). |
 
 ---
 
 ## 2. Mục lục Đọc & Ôn tập
 
-### A. Báo cáo Nộp 2 Mặt
-- [`report/agent2_gpu_finetune_report_2pages.md`](./report/agent2_gpu_finetune_report_2pages.md) — Bản báo cáo hoàn chỉnh đúng 2 mặt A4 (`Mặt 1`: Kiến trúc & LayoutLMv3; `Mặt 2`: Focal Loss, Dual T4 GPU 1 & Kiểm chứng).
+### A. Báo cáo Nộp 2 Mặt *(lưu cục bộ)*
+- `report/agent2_gpu_finetune_report_2pages.md` — Bản báo cáo hoàn chỉnh đúng 2 mặt A4 (`Mặt 1`: Kiến trúc & LayoutLMv3; `Mặt 2`: Focal Loss, Dual T4 GPU 1 & Kiểm chứng; không commit lên Git).
 
 ### B. Bộ Tài liệu Học & Bảo vệ Đầy đủ (`docs/`)
 1. [Chương 1 — Bài toán, Vai trò & Kiến trúc `GPUFinetuneReaderAgent`](./docs/01_bai_toan_va_kien_truc_gpu_finetune.md)
@@ -33,8 +33,7 @@
 ```text
 .
 ├── README.md
-├── report/
-│   └── agent2_gpu_finetune_report_2pages.md   # Báo cáo nộp giới hạn 2 mặt A4
+├── report/                                    # Báo cáo nộp giới hạn 2 mặt A4 (lưu cục bộ, gitignored)
 ├── docs/                                      # 6 chương tài liệu học sâu & sổ tay vấn đáp 1-1
 ├── src/
 │   ├── modes/gpu_finetune/reader.py           # GPUFinetuneReaderAgent (remote GPU 1 + Booktabs fallback)

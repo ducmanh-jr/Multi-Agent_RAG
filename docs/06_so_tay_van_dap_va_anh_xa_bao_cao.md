@@ -1,6 +1,6 @@
 # Chương 6: Sổ tay Vấn đáp & Ánh xạ 1-1 từ Báo cáo 2 Mặt (`report/`)
 
-Tài liệu này giúp bạn **trả lời ngay lập tức mọi câu hỏi khi giảng viên chỉ vào bất kỳ dòng, hình, công thức hay con số nào** trên bản báo cáo 2 mặt tại [`report/agent2_gpu_finetune_report_2pages.md`](../report/agent2_gpu_finetune_report_2pages.md).
+Tài liệu này giúp bạn **trả lời ngay lập tức mọi câu hỏi khi giảng viên chỉ vào bất kỳ dòng, hình, công thức hay con số nào** trên bản báo cáo 2 mặt (`report/agent2_gpu_finetune_report_2pages.md`, lưu cục bộ).
 
 ---
 
@@ -77,4 +77,4 @@ Tài liệu này giúp bạn **trả lời ngay lập tức mọi câu hỏi khi
 
 ---
 
-⬅️ [Chương 5: Thực nghiệm, Kiểm chứng & Cải tiến](./05_thuc_nghiem_kiem_chung_va_cai_tien.md) | 📄 [Mở Báo cáo 2 Mặt (`report/`)](../report/agent2_gpu_finetune_report_2pages.md)
+⬅️ [Chương 5: Thực nghiệm, Kiểm chứng & Cải tiến](./05_thuc_nghiem_kiem_chung_va_cai_tien.md) | 📑 [Trang chủ Agent 2](../README.md)
