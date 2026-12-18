@@ -1,1 +1,3 @@
-"""Agent 2 Reader implementations across all 6 canonical execution modes (standalone package scope)."""
+from modes.gpu_finetune.reader import GPUFinetuneReaderAgent
+
+__all__ = ["GPUFinetuneReaderAgent"]
