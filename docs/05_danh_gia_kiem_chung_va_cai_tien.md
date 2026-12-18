@@ -52,10 +52,11 @@ Toàn bộ bộ kiểm thử trong thư mục `tests/` chạy ngoại tuyến ho
 ## 4. Minh bạch Giới hạn Thực nghiệm (Không tô hồng số liệu)
 
 > [!WARNING]
-> **Nguyên tắc trung thực khoa học:** Trong quá trình tổng hợp nhánh độc lập `final/agent/2/tng`, các khoảng trống sau được ghi nhận thẳng thắn để người đọc và hội đồng nắm rõ:
-> 1. **Chưa đính kèm trọng số `.safetensors` vào Git:** Kho lưu trữ Git chỉ chứa mã nguồn huấn luyện, điều phối và kiểm thử; tệp trọng số `model.safetensors` của LayoutLMv3 không được commit vào lịch sử Git để giữ kho nhẹ.
-> 2. **Trạng thái thăm dò Kaggle HTTP 503:** Khi kiểm tra điểm cuối dịch vụ từ xa trong giai đoạn xác minh hạ tầng Kaggle, yêu cầu thăm dò ghi nhận mã `HTTP 503` (dịch vụ tạm thời chưa sẵn sàng), do đó chưa công bố điểm benchmark suy luận trực tiếp trên GPU từ môi trường này.
-> 3. **Số liệu kiểm chứng hiện có:** Đã xác thực đầy đủ **31 test cases + 23 subtests** của bộ kiểm thử đơn vị và luồng `reader_smoke.py` nội bộ; chỉ số `Router Accuracy` và `overall_exact_span_rate` trên bộ PDF đầy đủ phụ thuộc vào môi trường có sẵn trọng số LayoutLMv3 và khóa API Gemini hợp lệ.
+> **Nguyên tắc trung thực khoa học & Hạn chế thực chất trong mã nguồn `tng`:** Khi kiểm toán sâu mã nguồn của nhánh `final/agent/2/tng` (và đối chiếu repo gốc `tricong142/multi-agent-research-rag`), cần ghi nhận thẳng thắn **4 vấn đề thiếu chuyên nghiệp / khoảng trống lớn**:
+> 1. **Trọng số `LayoutLMv3` bị "treo" (Dead Path) trong luồng chạy mặc định:** Dù `adapters.py` (dòng 112–113) có truyền đường dẫn `layoutlmv3_doclaynet_model`, nó không bật `allow_remote = True`. Tại `reader_agent.py` (dòng 130, 230, 282), `allow_remote = False` **khóa chết không bao giờ gọi `layoutlmv3`**, biến mô hình fine-tune thành mã chết khi chạy RAG mặc định; ngay cả repo gốc (`cpu_preflight.py`, `compose.remote.yaml`) cũng xác nhận LayoutLMv3 không được dùng trong chế độ mặc định.
+> 2. **Bỏ qua kiểm tra thứ tự cột và bảng ở chế độ mặc định (`reader_agent.py`, dòng 196–198):** Hàm `_critique` trả thẳng `True` với ghi chú `# shortcut: extraction guards do not certify reading order or table semantics` — không kiểm chứng đọc đúng 2 cột (trong khi `tool_alt_segmentation.py` chỉ đọc `get_text("blocks")` thô).
+> 3. **Chưa đính kèm trọng số `.safetensors` trên Git:** Repo gốc lưu `model.safetensors` (`503,730,412` bytes) trong gói ZIP transfer riêng ngoài GitHub; nhánh `tng` chỉ giữ mã nguồn, chưa kèm file trọng số hay `label_map.json`.
+> 4. **Thăm dò Kaggle `HTTP 503` & thiếu số liệu benchmark thực tế:** Lần thăm dò hạ tầng Kaggle ghi nhận mã `HTTP 503`; chỉ có **31 test cases + 23 subtests** ngoại tuyến (mock API), chưa có bảng đo `Router Accuracy` hay `overall_exact_span_rate` trên PDF thực tế có trọng số `LayoutLMv3` hoạt động.
 
 ---
 

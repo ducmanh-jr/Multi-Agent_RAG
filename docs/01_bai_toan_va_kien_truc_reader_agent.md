@@ -41,8 +41,8 @@ Lớp adapter [`PdfReader`](../src/research_rag/adapters.py) nhận các khối 
 
 | Chế độ | Khi nào dùng? | Cách hoạt động thực tế |
 | :--- | :--- | :--- |
-| **`allow_remote = False`** *(Mặc định)* | Chạy sản xuất ổn định, không tốn tiền API, không cần mạng | Trang không có lớp chữ số → chạy OCR; trang có lớp chữ số → chạy PyMuPDF. Nếu lỗi hoặc rỗng thì dự phòng 1 lần sang OCR. **Không bao giờ gọi Gemini.** |
-| **`allow_remote = True`** *(Tùy chọn)* | Chẩn đoán hoặc xử lý PDF học thuật bố cục rối | Các trang rõ ràng vẫn tự quyết bằng luật nhanh (tiết kiệm API); chỉ những trang **mơ hồ** mới hỏi Gemini Router chọn công cụ và Gemini Critique chấm lại kết quả. |
+| **`allow_remote = False`** *(Mặc định)* | Chạy ngoại tuyến không gọi Gemini (`adapters.py` mặc định chế độ này) | Trang không có chữ số → chạy OCR; trang có chữ số → chạy PyMuPDF. **Lưu ý thiết kế quan trọng:** tại `reader_agent.py` (dòng 130, 230, 282), khi `allow_remote = False` hệ thống **khóa cứng không bao giờ chuyển sang `layoutlmv3`** (kể cả khi `adapters.py` đã truyền `layoutlmv3_model_dir`), đồng thời `_critique` (dòng 196–198) bỏ qua kiểm tra thứ tự cột và ngữ nghĩa bảng. |
+| **`allow_remote = True`** *(Tùy chọn)* | Chẩn đoán hoặc xử lý PDF học thuật bố cục rối | Phải bật cờ này **và** có khóa API Gemini + thư mục trọng số `layoutlmv3_doclaynet_model/` thì nhánh `layoutlmv3` mới có thể được Router hoặc fallback gọi tới. |
 
 ---
 

@@ -61,5 +61,5 @@
 ### Câu 11: Nếu một tệp PDF trong lô bị hỏng hoàn toàn thì hệ thống phản ứng ra sao?
 > **Trả lời ngắn:** Tầng `adapters.py` bắt và gói lỗi vào `ReaderBatchError` kèm định danh tệp để các tài liệu khác vẫn chạy bình thường. Với các trang chỉ bị hỏng một phần hoặc thiếu đoạn cần thiết cho câu hỏi, `recover_for_question` kích hoạt luồng cứu hộ `pdf_native_recovery` đọc tuần tự `blocks(sort=True)` với giới hạn `20` trang.
 
-### Câu 12: Điểm trung thực quan trọng nhất cần nhấn mạnh về kết quả thực nghiệm là gì?
-> **Trả lời ngắn:** Bộ kiểm thử tự động `31` test cases và `23` subtests đã khóa chặt toàn bộ logic cửa sổ trượt, Guardrails, chính sách API và đánh giá độ tin cậy. Tuy nhiên, kho Git không lưu tệp trọng số `.safetensors` và lần thăm dò dịch vụ Kaggle gặp mã `HTTP 503`, nên báo cáo ghi nhận minh bạch ranh giới này thay vì suy diễn số liệu chưa chạy trên GPU.
+### Câu 12: Điểm trung thực quan trọng nhất cần nhấn mạnh về kết quả thực nghiệm và hạn chế của nhánh `tng` là gì?
+> **Trả lời ngắn:** Ngoài việc kho Git không lưu trọng số `.safetensors` và thăm dò Kaggle gặp `HTTP 503`, lỗ hổng lớn nhất ngay trong code `tng` là **`adapters.py` truyền `layoutlmv3_model_dir` nhưng lại để `allow_remote=False` mặc định**. Tại `reader_agent.py` (dòng 130, 197, 230, 282), cờ này **khóa cứng không cho fallback sang `layoutlmv3`** và bỏ qua kiểm tra thứ tự đọc 2 cột, khiến mô hình LayoutLMv3 thực tế không chạy trong luồng mặc định của hệ thống RAG.
