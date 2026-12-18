@@ -1,53 +1,90 @@
-# Chương 5: Đánh giá, Kiểm chứng & Lộ trình Cải tiến
+# Chương 5: Đánh giá, Kiểm chứng & Cải tiến
+
+⬅️ [Chương 4: Điều phối Chính sách & Dự phòng](./04_dieu_phoi_chinh_sach_va_du_phong.md) | ➡️ [Chương 6: Sổ tay Vấn đáp & Ánh xạ Báo cáo](./06_so_tay_van_dap_va_anh_xa_bao_cao.md)
 
 ---
 
-## 5.1. Hai Bộ Đánh giá Chuyên biệt cho Agent 2
-
-Khác với đánh giá chung toàn hệ thống RAG, nhánh `final/agent/2/tng` có hai công cụ đo lường độc lập dành riêng cho Agent 2:
-
-1. **Đánh giá Định tuyến & Tự sửa lỗi ([`eval_reader.py`](../src/train_agent2_reader/eval_reader.py)):**
-   - **Router Accuracy:** Tỷ lệ lần chọn công cụ đầu tiên khớp với `expected_tool` trên tập PDF có gán nhãn thủ công (`alt_segmentation` / `ocr_fallback` / `layoutlmv3`).
-   - **Critique Recovery Rate:** Trong các ca công cụ đầu tiên bị chọn sai hoặc thất bại, tỷ lệ mà vòng Self-Critique tự động chuyển sang công cụ dự phòng và thu được kết quả đạt chuẩn (`success = True`).
-2. **Đánh giá Độ phủ Ngữ cảnh & Giám sát Kỷ luật API ([`reader_reliability.py`](../src/research_rag/evaluation/reader_reliability.py) & [`reader_smoke.py`](../src/research_rag/evaluation/reader_smoke.py)):**
-   - Ghi nhận trước tiêu chí nghiệm thu (`criteria.json`, `recorded_before_inference = True`) và kiểm tra mã băm SHA-256 của từng tệp PDF đầu vào.
-   - Tính `overall_exact_span_rate`, `mean_token_recall`, thống kê theo bố cục `by_layout`, và `summarize_attempts` (xác nhận tuân thủ `max_attempts <= 3`, timeout $\le 30\text{s}$ và `call_budget_seconds`).
-   - Hỗ trợ **kiểm chứng phát lại ngoại tuyến (`replay_diagnostic`)**: có khả năng phát hiện mọi hành vi chỉnh sửa lén dữ liệu trích xuất hoặc điểm số sau khi chạy.
+> [!IMPORTANT]
+> **Tóm tắt 30 giây:** Việc kiểm chứng Agent 2 được thực hiện trên **hai tầng độc lập**: kiểm thử đơn vị tự động (**31 test cases** cộng **23 subtests**) và khung đo độ tin cậy đọc tài liệu (`eval_reader.py` + `reader_reliability.py`). Báo cáo này trình bày trung thực cả phần đã kiểm chứng cục bộ lẫn các giới hạn hạ tầng thực tế như lỗi Kaggle HTTP 503 khi thăm dò và việc chưa đưa file trọng số nhị phân `.safetensors` lên Git.
 
 ---
 
-## 5.2. Kết quả Kiểm chứng Tự động (`tests/` — `31 passed, 23 subtests passed`)
+## 1. Kiến trúc Kiểm thử 2 Tầng của Nhánh `tng`
 
-Chạy kiểm thử độc lập toàn bộ mã nguồn Agent 2 trong môi trường ngoại tuyến:
+Thay vì chỉ chạy thử một vài đoạn PDF mẫu rồi kết luận bằng mắt thường, mã nguồn tổ chức việc đánh giá theo hai tầng rõ ràng:
 
-```powershell
-$env:PYTHONPATH = "src"; C:\Users\Admin\.ng\.m\repositories\.Multi-Agent_RAG\.venv\Scripts\python.exe -m pytest tests -v
+```mermaid
+flowchart LR
+    T1["Tầng 1: Kiểm thử tự động pytest - 31 test cases + 23 subtests"] --> V1["Khóa cứng thuật toán cửa sổ trượt 512, retry API và fallback"]
+    T2["Tầng 2: Khung đánh giá chuyên biệt eval_reader + reader_reliability"] --> V2["Đo Router Accuracy, Critique Recovery Rate và Exact Span Rate"]
+
+    V1 --> GATE["Báo cáo trung thực: Phân tách phần đã chạy và giới hạn chưa đo thực tế"]
+    V2 --> GATE
+
+    classDef t1 fill:#2563eb,stroke:#1e40af,color:#ffffff
+    classDef t2 fill:#0f766e,stroke:#134e4a,color:#ffffff
+    classDef out fill:#16a34a,stroke:#14532d,color:#ffffff,font-weight:bold
+
+    class T1,V1 t1
+    class T2,V2 t2
+    class GATE out
 ```
 
-| Tệp kiểm thử | Số test / subtest | Nội dung xác minh | Kết quả |
-| :--- | :---: | :--- | :---: |
-| [`test_layout_windowing.py`](../tests/test_layout_windowing.py) | `1` | Cửa sổ trượt `LayoutLMv3Tool` (`return_overflowing_tokens=True`) giữ nguyên dòng cuối trang trên trang dài vượt 512 tokens, khử trùng qua `seen_word_idx` và không truyền `overflow_to_sample_mapping` vào model | **PASSED** |
-| [`test_reader_local.py`](../tests/test_reader_local.py) | `7` (+ 5 subtests) | Đọc PDF text bằng `alt_segmentation` (0 gọi cloud), fallback sang `ocr_fallback` khi parser rỗng/lỗi (không lộ thông tin nhạy cảm), chặn block OCR confidence thấp/NaN/tọa độ ngoài trang, ném `ReaderBatchError` khi thiếu binary Tesseract, và gom đoạn OCR giữ tọa độ | **7/7 PASSED** |
-| [`test_reader_api_retry.py`](../tests/test_reader_api_retry.py) | `14` (+ 6 subtests) | Phục hồi `503 -> 200` với 1 retry owner và timeout `30s`, dừng sau `3` attempts khi `503` kéo dài, tuân thủ `Retry-After` & `429` trong `budget`, dừng ngay với `400/401/403/404`, pacing giữa Router & Critique, lọc sạch API key/secret trong log | **14/14 PASSED** |
-| [`test_reader_reliability.py`](../tests/test_reader_reliability.py) | `9` (+ 4 subtests) | Lọc trang đơn, ghi `criteria.json`, cấm ghi đè run cũ, replay ngoại tuyến không cần PDF/model, phát hiện sửa lén artifact/điểm số, và kiểm tra cổng thất bại khi lỗi API hoặc thiếu trace | **9/9 PASSED** |
+---
 
-*(Ghi chú kỹ thuật: Trong môi trường chưa cài `pytesseract` và `google-genai`, tệp [`tests/conftest.py`](../tests/conftest.py) cung cấp shim tương thích dùng `httpx.MockTransport` thật để kiểm tra toàn bộ logic transport và guardrails.)*
+## 2. Kết quả Bộ Kiểm thử Tự động (`pytest`)
+
+Toàn bộ bộ kiểm thử trong thư mục `tests/` chạy ngoại tuyến hoàn toàn (dùng mock cho API Gemini và giả lập các trường hợp lỗi PDF) để bảo đảm tính lặp lại:
+
+| Tệp kiểm thử | Trọng tâm kiểm tra | Quy mô thực tế |
+| :--- | :--- | :--- |
+| [test_layout_windowing.py](../tests/test_layout_windowing.py) | Cửa sổ trượt `max_length=512`, `stride=64`, chống gán nhãn lặp `seen_word_idx`, cắt `[0, 1000]` | Nằm trong tổng `31` test cases |
+| [test_reader_local.py](../tests/test_reader_local.py) | Vòng lặp `ReaderAgent`, heuristic chọn tool, guardrails và chuỗi hạ cấp | Nằm trong tổng `31` test cases |
+| [test_reader_api_retry.py](../tests/test_reader_api_retry.py) | Retry mã `408/429/5xx`, backoff `1.0s..4.0s`, cắt budget `240s`, lọc `safe_error_details` | Nằm trong tổng `31` test cases |
+| [test_reader_reliability.py](../tests/test_reader_reliability.py) | Tóm tắt lượt thử, so sánh `overall_exact_span_rate`, `mean_token_recall`, phân nhóm `by_layout` | Bao gồm thêm `23` subtests |
+
+> [!TIP]
+> **Mục đích của `conftest.py`:** Tệp [conftest.py](../tests/conftest.py) bảo đảm môi trường kiểm thử chạy sạch mà không đòi hỏi khóa API Gemini thật hay GPU cục bộ, giúp kiểm tra hồi quy logic thuật toán trong vài giây sau mỗi lần sửa mã.
 
 ---
 
-## 5.3. Thực trạng Chạy Trực tiếp & Lộ trình Cải tiến (P0–P2)
+## 3. Hai Bộ Thước đo ở Tầng Đánh giá Chuyên biệt
 
-- **Thực trạng khách quan từ nguồn gốc:**
-  - Chế độ cục bộ (`PyMuPDF` + `Tesseract` + `PdfReader`) và toàn bộ 31 bài kiểm thử ngoại tuyến đã được xác minh hoàn chỉnh.
-  - Ở nhánh điều phối từ xa (`allow_remote=True`), nhật ký kiểm tra trên Kaggle ghi nhận dịch vụ Gemini từng trả lỗi `HTTP 503` ở bước Router; ngoài ra, bộ trọng số `layoutlmv3_doclaynet_model` cần được sinh bằng 3 script trong `training/notebooks/` trên Kaggle T4 chứ không đóng gói file `.safetensors` nặng trực tiếp vào Git.
+### 3.1. Đánh giá Quyết định Điều phối ([eval_reader.py](../src/train_agent2_reader/eval_reader.py))
+- **`Router Accuracy`:** Đo tỷ lệ Router chọn đúng công cụ phù hợp ngay từ lượt đầu tiên trên tập trang gắn nhãn mẫu.
+- **`Critique Recovery Rate`:** Đo tỷ lệ Critic cứu thành công một trang sau khi lượt đầu thất bại và kích hoạt đúng nhánh dự phòng (`alt_segmentation` → `ocr_fallback` → `layoutlmv3`).
 
-| Ưu tiên | Hạng mục cải tiến | Giải pháp cụ thể |
-| :---: | :--- | :--- |
-| **P0** | Hoàn thiện vòng huấn luyện `LayoutLMv3` trên Kaggle T4 | Chạy trọn bộ `00_inspect → 01_process → 01_train` trên `DocLayNet-base`, xuất `layoutlmv3_doclaynet_model` kèm `label_map.json` và đo `eval_reader.py` trên tập PDF chuẩn có gán nhãn thật. |
-| **P1** | Mở rộng OCR đa ngôn ngữ (Tiếng Việt) | Bổ sung `lang="vie+eng"` và gói `tesseract-ocr-vie` trong `tool_ocr_fallback.py` (hiện mặc định `eng` của Tesseract). |
-| **P1** | Giảm phụ thuộc vào `allow_remote` khi mạng không ổn định | Tích hợp trực tiếp mô hình `LayoutLMv3` cục bộ vào nhánh fallback `allow_remote=False` cho các trang PDF có bảng/nhiều cột phức tạp (`avg_block_count > 15`). |
-| **P2** | Đánh giá độ chính xác cấp ô bảng & thứ tự đọc | Bổ sung tập benchmark có ground-truth cấp ô bảng và thứ tự đọc (vượt ra ngoài kiểm tra sự hiện diện cụm từ của `reader_smoke.py`). |
+### 3.2. Đánh giá Độ tin cậy Trích xuất Văn bản ([reader_reliability.py](../src/research_rag/evaluation/reader_reliability.py))
+- **Quy trình chuẩn:** Dùng `run_diagnostic` chạy qua tập tài liệu kiểm chuẩn, lưu nhật ký chi tiết và có thể phát lại bằng `replay_diagnostic` mà không cần gọi lại mô hình.
+- **Chỉ số cốt lõi theo `criteria.json`:**
+  - `overall_exact_span_rate`: Tỷ lệ trích xuất khớp chính xác từng đoạn văn bản gốc.
+  - `mean_token_recall`: Độ phủ trung bình số từ gốc giữ lại được (không bị cắt xén hay mất đoạn).
+  - `by_layout`: Phân rã kết quả theo từng kiểu bố cục (1 cột, 2 cột, bảng biểu, tài liệu scan) kết hợp cùng `summarize_attempts`.
 
 ---
 
-⬅️ [Chương 4: Điều phối Chính sách Gemini & Dự phòng](./04_dieu_phoi_chinh_sach_va_du_phong.md) | ➡️ [Chương 6: Sổ tay Vấn đáp & Ánh xạ Báo cáo](./06_so_tay_van_dap_va_anh_xa_bao_cao.md)
+## 4. Minh bạch Giới hạn Thực nghiệm (Không tô hồng số liệu)
+
+> [!WARNING]
+> **Nguyên tắc trung thực khoa học:** Trong quá trình tổng hợp nhánh độc lập `final/agent/2/tng`, các khoảng trống sau được ghi nhận thẳng thắn để người đọc và hội đồng nắm rõ:
+> 1. **Chưa đính kèm trọng số `.safetensors` vào Git:** Kho lưu trữ Git chỉ chứa mã nguồn huấn luyện, điều phối và kiểm thử; tệp trọng số `model.safetensors` của LayoutLMv3 không được commit vào lịch sử Git để giữ kho nhẹ.
+> 2. **Trạng thái thăm dò Kaggle HTTP 503:** Khi kiểm tra điểm cuối dịch vụ từ xa trong giai đoạn xác minh hạ tầng Kaggle, yêu cầu thăm dò ghi nhận mã `HTTP 503` (dịch vụ tạm thời chưa sẵn sàng), do đó chưa công bố điểm benchmark suy luận trực tiếp trên GPU từ môi trường này.
+> 3. **Số liệu kiểm chứng hiện có:** Đã xác thực đầy đủ **31 test cases + 23 subtests** của bộ kiểm thử đơn vị và luồng `reader_smoke.py` nội bộ; chỉ số `Router Accuracy` và `overall_exact_span_rate` trên bộ PDF đầy đủ phụ thuộc vào môi trường có sẵn trọng số LayoutLMv3 và khóa API Gemini hợp lệ.
+
+---
+
+## 5. Lộ trình Cải tiến Ưu tiên (P0 → P2)
+
+| Mức độ | Hạng mục cải tiến | Vấn đề hiện tại giải quyết |
+| :--- | :--- | :--- |
+| **P0 (Khẩn cấp)** | Đóng gói và công bố artifact trọng số LayoutLMv3 kèm checksum `SHA-256` | Giúp bất kỳ máy nào clone nhánh `tng` cũng kích hoạt được nhánh `layoutlmv3` thực thụ thay vì dừng ở 2 công cụ nhẹ |
+| **P1 (Quan trọng)** | Ghi lại báo cáo baseline đầy đủ từ `reader_reliability.py` và `eval_reader.py` | Bổ sung bảng số liệu `overall_exact_span_rate` và `by_layout` trên tập PDF chuẩn có kiểm chứng |
+| **P2 (Mở rộng)** | Giảm ngưỡng lệ thuộc OCR toàn trang khi phát hiện bảng kẻ khung đơn giản | Tối ưu độ trễ cho tài liệu dài bằng cách chuyển thẳng sang `pdf_ruled_table` trước khi dựng ảnh `200 DPI` |
+
+---
+
+**Liên kết mã nguồn liên quan:**
+- Đánh giá Router/Critic: [eval_reader.py](../src/train_agent2_reader/eval_reader.py)
+- Đánh giá độ tin cậy theo bố cục: [reader_reliability.py](../src/research_rag/evaluation/reader_reliability.py)
+- Kiểm tra khói đầu-cuối: [reader_smoke.py](../src/research_rag/evaluation/reader_smoke.py)
+- Bộ kiểm thử tự động: [test_reader_reliability.py](../tests/test_reader_reliability.py)

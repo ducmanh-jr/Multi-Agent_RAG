@@ -1,73 +1,65 @@
-# Chương 6: Sổ tay Vấn đáp & Ánh xạ 1-1 từ Báo cáo 2 Mặt (`report/`)
+# Chương 6: Sổ tay Vấn đáp & Ánh xạ 1-1 với Báo cáo 2 Mặt
 
-Tài liệu này ánh xạ trực tiếp **từng mục, sơ đồ, bảng biểu và con số** trên bản báo cáo 2 mặt (`report/agent2_tng_report_2pages.md`, lưu cục bộ) về phần giải thích chi tiết trong `docs/`, giúp bạn trả lời nhanh và chắc chắn mọi câu hỏi bảo vệ.
+⬅️ [Chương 5: Đánh giá, Kiểm chứng & Cải tiến](./05_danh_gia_kiem_chung_va_cai_tien.md) | 📑 [Trang chủ Dự án](../README.md)
 
 ---
 
-## 6.1. Bảng Ánh xạ 1-1: Thầy Chỉ Vào Đâu → Mở Đọc Ở Đâu
+> [!IMPORTANT]
+> **Cách dùng sổ tay này khi bảo vệ:** Khi giám khảo chỉ vào bất kỳ số liệu, thuật toán hay sơ đồ nào trên bản in 2 mặt `report/agent2_tng_report_2pages.md` (lưu cục bộ), bảng ánh xạ dưới đây giúp bạn chỉ ra ngay **tệp code chính xác** và **câu giải thích tự nhiên trong 15 giây**.
 
-| Vị trí trên Báo cáo 2 Mặt (`report/`) | Nội dung tóm tắt trên báo cáo | Mở phần `docs/` để giải thích sâu |
+---
+
+## 1. Bảng Ánh xạ 1-1 từ Báo cáo 2 Mặt sang Tài liệu & Mã nguồn
+
+| Nội dung trên Báo cáo 2 Mặt | Tài liệu chi tiết | Tệp mã nguồn chứng minh |
 | :--- | :--- | :--- |
-| **Mặt 1 — Mục 1 & Hình 1** | Kiến trúc 3 công cụ (`alt_segmentation`, `ocr_fallback`, `layoutlmv3`), `ExtractedBlock`, `SourceChunk`, `PdfReader` | [Chương 1 — Toàn bộ chương](./01_bai_toan_va_kien_truc_reader_agent.md) |
-| **Mặt 1 — Mục 2** | Cửa sổ trượt `LayoutLMv3` (`stride=64`, line-level), OCR gom đoạn `(block_num, par_num)`, Guardrails (`15` blocks, `0.1`, `0.15`), IDF ranking & `pdf_ruled_table` | [Chương 2 — Toàn bộ chương](./02_thuat_toan_trich_xuat_va_kiem_soat_loi.md) |
-| **Mặt 2 — Mục 3 & Bảng 1** | Quy trình 3 bước trên `DocLayNet-base` (`refs/convert/parquet`), `original_width/height` vs `1025×1025`, `bboxes_line`, double-defense clamping & siêu tham số T4 | [Chương 3 — Toàn bộ chương](./03_huan_luyen_layoutlmv3_doclaynet.md) |
-| **Mặt 2 — Mục 4 & Bảng 2** | Chính sách an toàn `google-genai` (`max_attempts=3`, `30s`, `240s` budget, secret redaction), `_DEFAULT_FALLBACK_CHAIN` & `ReaderBatchError` | [Chương 4 — Toàn bộ chương](./04_dieu_phoi_chinh_sach_va_du_phong.md) |
-| **Mặt 2 — Mục 5** | `eval_reader.py` (`Router Accuracy`, `Critique Recovery Rate`), `reader_reliability.py`, `31/31` unit tests (`23` subtests), thực trạng & lộ trình P0–P2 | [Chương 5 — Toàn bộ chương](./05_danh_gia_kiem_chung_va_cai_tien.md) |
+| Kiến trúc **3 công cụ + Router + Critic** | [Chương 1](./01_bai_toan_va_kien_truc_reader_agent.md) | [reader_agent.py](../src/train_agent2_reader/reader_agent.py) |
+| Thuật toán chia cột **Y-X (`alt_segmentation`)** | [Chương 2](./02_thuat_toan_trich_xuat_va_kiem_soat_loi.md) | [tool_alt_segmentation.py](../src/train_agent2_reader/tools/tool_alt_segmentation.py) |
+| **OCR Dự phòng `200 DPI`**, `60s`, ánh xạ `72 DPI` | [Chương 2](./02_thuat_toan_trich_xuat_va_kiem_soat_loi.md) | [tool_ocr_fallback.py](../src/train_agent2_reader/tools/tool_ocr_fallback.py) |
+| **Cửa sổ trượt `512 / 64`** & chống lặp `seen_word_idx` | [Chương 2](./02_thuat_toan_trich_xuat_va_kiem_soat_loi.md) | [tool_layoutlmv3.py](../src/train_agent2_reader/tools/tool_layoutlmv3.py) |
+| **3 Guardrails** (`≤ 15`, `< 0.1`, `< 0.15`) & trích bảng | [Chương 2](./02_thuat_toan_trich_xuat_va_kiem_soat_loi.md) | [reader_agent.py](../src/train_agent2_reader/reader_agent.py) |
+| Sửa lỗi tọa độ **`original_width/height` vs `1025x1025`** | [Chương 3](./03_huan_luyen_layoutlmv3_doclaynet.md) | [01_process_doclaynet.py](../training/notebooks/01_process_doclaynet.py) |
+| Siêu tham số **T4 16GB** (`batch 4×4`, `lr 2e-5`, `fp16`) | [Chương 3](./03_huan_luyen_layoutlmv3_doclaynet.md) | [01_train_layoutlmv3.py](../training/notebooks/01_train_layoutlmv3.py) |
+| **5 lớp bảo vệ API** (`30s`, `240s`, `sdk_attempts=1`) | [Chương 4](./04_dieu_phoi_chinh_sach_va_du_phong.md) | [reader_policy.py](../src/train_agent2_reader/reader_policy.py) |
+| **Cô lập lỗi RAG** (`recover_for_question`, `ReaderBatchError`) | [Chương 4](./04_dieu_phoi_chinh_sach_va_du_phong.md) | [adapters.py](../src/research_rag/adapters.py) |
+| **31 test cases + 23 subtests** & minh bạch giới hạn | [Chương 5](./05_danh_gia_kiem_chung_va_cai_tien.md) | [reader_reliability.py](../src/research_rag/evaluation/reader_reliability.py) |
 
 ---
 
-## 6.2. Bộ 12 Câu hỏi Vấn đáp Trọng tâm & Gợi ý Trả lời Chuẩn
+## 2. Bộ 12 Câu hỏi Vấn đáp Trọng tâm & Trả lời Mẫu
 
-### Nhóm A — Kiến trúc 3 Công cụ & `PdfReader` Adapter
+### Câu 1: Vì sao phải dùng tới 3 công cụ trích xuất thay vì chạy LayoutLMv3 cho mọi trang?
+> **Trả lời ngắn:** Vì chạy mô hình AI sâu trên mọi trang vừa chậm vừa thừa thãi. Với trang văn bản thuần sạch sẽ, phân cụm hình học (`alt_segmentation`) cho kết quả gần như tức thì với chi phí bằng `0`. Chỉ khi gặp trang bị lỗi font, scan ảnh hoặc bố cục rối mà Guardrails bắt được, Agent 2 mới nâng cấp dần lên `ocr_fallback` hoặc `layoutlmv3`.
 
-1. **Hỏi: Vì sao Agent 2 không dùng một bộ parser duy nhất mà phải tách thành 3 công cụ (`alt_segmentation`, `ocr_fallback`, `layoutlmv3`)?**
-   - **Trả lời:** Mỗi loại PDF có bản chất khác nhau: PDF text đơn giản dùng PyMuPDF rất nhanh và độ tin cậy tuyệt đối (`1.0`); PDF scan ảnh không có text layer bắt buộc phải chạy OCR Tesseract; còn PDF học thuật phức tạp nhiều cột/bảng cần `LayoutLMv3` phân loại 11 nhãn cấu trúc. Gộp 3 công cụ dưới cùng chuẩn `ExtractedBlock` giúp cân bằng tốc độ, chi phí và độ chính xác. *(Xem [Chương 1](./01_bai_toan_va_kien_truc_reader_agent.md)).*
+### Câu 2: `alt_segmentation` tránh lỗi đọc ngang qua hai cột bằng cách nào?
+> **Trả lời ngắn:** Nó xếp các khối theo trục dọc (`y0`) và kiểm tra xem hai khối kế tiếp có gối nhau theo chiều dọc và lệch hẳn sang trái/phải hay không. Nếu phát hiện phân tách 2 cột rõ rệt, nó nhóm tất cả các khối thuộc cột trái để đọc hết từ trên xuống dưới trước, rồi mới sang cột phải.
 
-2. **Hỏi: Khi chạy mặc định `allow_remote=False`, hệ thống có gọi Gemini không?**
-   - **Trả lời:** Tuyệt đối **không**. Ở chế độ mặc định (`allow_remote=False`), mọi trang có text layer đi thẳng `alt_segmentation`, trang không có text layer đi thẳng `ocr_fallback`, chỉ tự kiểm tra biên bằng Heuristic Guardrails (`local_extraction_guards`) và hoàn toàn không gọi Gemini API. *(Xem [Chương 1 — Mục 1.4](./01_bai_toan_va_kien_truc_reader_agent.md)).*
+### Câu 3: Vì sao OCR phải dùng `200 DPI` rồi lại chia tọa độ về hệ `72 DPI`?
+> **Trả lời ngắn:** Ảnh ở `72 DPI` quá mờ khiến Tesseract đọc sai chữ và dính dấu câu, nên phải render ở `200 DPI` để nhận dạng nét chữ sắc nét. Nhưng sau khi OCR trả về tọa độ theo pixel ảnh lớn, hệ thống phải nhân ngược với tỷ lệ `72 / 200` để hộp bao (`bbox`) khớp trở lại hệ tọa độ chuẩn `72 DPI` của PDF gốc.
 
-3. **Hỏi: `PdfReader` chọn trang nào để đọc trước trên một tài liệu PDF dài?**
-   - **Trả lời:** `PdfReader` đọc lướt text nhẹ trên từng trang và xếp hạng theo 4 tầng ưu tiên: (1) trang chứa caption `Table N`/`Bảng N` trùng với bảng được hỏi; (2) mục `Abstract` nếu câu hỏi hỏi mục tiêu; (3) bộ ưu tiên bằng chứng trực tiếp; và (4) tổng trọng số **IDF** các từ khóa truy vấn trên trang. Trang scan trống text vẫn được giữ làm ứng viên cho các lượt sau chứ không bị loại nhầm. *(Xem [Chương 2 — Mục 2.3](./02_thuat_toan_trich_xuat_va_kiem_soat_loi.md)).*
+### Câu 4: Cơ chế cửa sổ trượt `max_length=512`, `stride=64` giải quyết bài toán gì?
+> **Trả lời ngắn:** LayoutLMv3 chỉ nhận tối đa `512` token mỗi lượt, trong khi một trang báo cáo khoa học dày chữ thường có `800–1200` token. Cửa sổ trượt cắt trang thành nhiều lát chồng lấn `64` token để câu văn ở rìa lát trước vẫn còn ngữ cảnh ở lát sau, đồng thời dùng tập `seen_word_idx` để mỗi từ chỉ được gán nhãn đúng `1` lần duy nhất.
 
----
+### Câu 5: Lỗi tọa độ `original_width/height` vs `1025x1025` khi train DocLayNet nghiêm trọng thế nào?
+> **Trả lời ngắn:** DocLayNet cung cấp hộp `bboxes_line` chuẩn hóa theo khung ảnh `1025x1025`, nhưng ảnh trả về hoặc thông số lại có `original_width/height` khác kích thước đó. Nếu chia cho nhầm kích thước khi quy về thang `[0, 1000]`, tọa độ sẽ vượt ngưỡng `1000`, làm bảng nhúng vị trí `1024` của LayoutLMv3 bắn lỗi `CUDA device-side assert` chết ngay giữa quá trình train.
 
-### Nhóm B — Thuật toán Line-Level, Cửa sổ Trượt & Guardrails
+### Câu 6: Nhánh `tng` chống lỗi `CUDA assert` ở tọa độ bằng cách nào?
+> **Trả lời ngắn:** Bằng hai lớp phòng thủ trong [01_process_doclaynet.py](../training/notebooks/01_process_doclaynet.py) và [01_train_layoutlmv3.py](../training/notebooks/01_train_layoutlmv3.py): lớp 1 quy đổi chuẩn theo hệ quy chiếu `1025x1025` thay vì nhầm kích thước gốc; lớp 2 kẹp cứng mọi tọa độ vào đoạn `[0, 1000]` trước khi đưa vào bộ tokenize.
 
-4. **Hỏi: Cửa sổ trượt `stride=64` trong `tool_layoutlmv3.py` giải quyết vấn đề gì?**
-   - **Trả lời:** `LayoutLMv3` chỉ nhận tối đa `512` tokens. Một trang bài báo 2 cột nhiều chữ thường vượt ngưỡng này; nếu cắt thẳng sẽ mất sạch đoạn cuối trang. `tool_layoutlmv3.py` bật `return_overflowing_tokens=True` với `stride=64`, chạy inference lần lượt từng cửa sổ, dùng `seen_word_idx` khử trùng các dòng ở vùng giao thoa và kiểm tra `len(seen_word_idx) == len(texts)` để đảm bảo 100% dòng đều được phủ. *(Xem [Chương 2 — Mục 2.1](./02_thuat_toan_trich_xuat_va_kiem_soat_loi.md)).*
+### Câu 7: Guardrails kiểm tra những gì sau mỗi lượt công cụ chạy xong?
+> **Trả lời ngắn:** Guardrails chặn 3 lỗi điển hình: (1) công cụ `alt_segmentation` chạy trên trang rối hơn `15` khối, (2) trang có quá nhiều ký tự trắng hoặc lỗi mã font dẫn đến tỷ lệ từ sạch quá thấp (`< 0.1`), và (3) điểm tin cậy tổng thể nhỏ hơn ngưỡng `0.15`. Khi chạm bất kỳ điều kiện nào, hệ thống tự động hạ cấp sang công cụ kế tiếp.
 
-5. **Hỏi: Tại sao `tool_ocr_fallback.py` lại gom các từ lại thay vì trả từng từ từ Tesseract?**
-   - **Trả lời:** Trả từng từ rời rạc sẽ làm vỡ ngữ cảnh khi chunking và không thể trích dẫn nguyên câu. `tool_ocr_fallback.py` nhóm các từ theo `(block_num, par_num)`, hợp nhất bounding box ngoài cùng rồi quy đổi ngược từ pixel DPI sang point PDF gốc (`scale = 72 / dpi`), giữ được cả đoạn văn bản lẫn tọa độ trích dẫn chính xác.
+### Câu 8: Tại sao phải tắt cơ chế retry mặc định của SDK `google-genai` (`sdk_attempts=1`)?
+> **Trả lời ngắn:** Nếu để SDK tự retry ngầm trong khi tầng điều phối của mình cũng có vòng retry `3` lần, tổng số request bắn ra có thể nhân lên `9` lần hoặc nhiều hơn khi gặp lỗi `429`/`503`. Đặt `sdk_attempts=1` giúp tầng `reader_policy.py` kiểm soát chính xác số lần thử, backoff `1s..4s` và ngân sách trần `240s`.
 
-6. **Hỏi: Heuristic Guardrails chặn những lỗi gì của OCR?**
-   - **Trả lời:** Guardrails kiểm tra tính hữu hạn (`math.isfinite`), giới hạn tọa độ trong kích thước trang `(0 <= x0 < x1 <= width + 1)`, tính không rỗng của text, và độ tin cậy trung bình `>= MIN_ACCEPTABLE_CONFIDENCE (0.15)`. Nếu vi phạm, khối lỗi bị loại bỏ hoàn toàn chứ không bao giờ lọt xuống tầng RAG. *(Xem [Chương 2 — Mục 2.2](./02_thuat_toan_trich_xuat_va_kiem_soat_loi.md)).*
+### Câu 9: `allow_remote=False` có làm mất khả năng chọn công cụ thông minh không?
+> **Trả lời ngắn:** Không mất mà chuyển về chế độ tất định dựa trên heuristic (`_extract_heuristic_features` và `_decide_tool`). Chế độ này chạy nhanh, không cần khóa API hay mạng, lý tưởng cho kiểm thử CI/CD (`31` test cases) và triển khai môi trường đóng.
 
----
+### Câu 10: Bảng biểu và ngữ cảnh ô trong nhánh `tng` được giữ lại bằng cách nào?
+> **Trả lời ngắn:** Khi gặp bảng có đường kẻ (`pdf_ruled_table`), hệ thống gom từ theo hàng và cột kẻ để tái tạo cấu trúc bảng giữ nguyên vị trí cột. Sau đó `pdf_cell_context` và xếp hạng trang theo `IDF` giúp công cụ RAG phía sau tìm đúng đoạn chứa đáp án mà không bị trộn chữ giữa các ô cạnh nhau.
 
-### Nhóm C — Huấn luyện `LayoutLMv3` trên `DocLayNet-base`
+### Câu 11: Nếu một tệp PDF trong lô bị hỏng hoàn toàn thì hệ thống phản ứng ra sao?
+> **Trả lời ngắn:** Tầng `adapters.py` bắt và gói lỗi vào `ReaderBatchError` kèm định danh tệp để các tài liệu khác vẫn chạy bình thường. Với các trang chỉ bị hỏng một phần hoặc thiếu đoạn cần thiết cho câu hỏi, `recover_for_question` kích hoạt luồng cứu hộ `pdf_native_recovery` đọc tuần tự `blocks(sort=True)` với giới hạn `20` trang.
 
-7. **Hỏi: Điểm bẫy tọa độ lớn nhất khi xử lý `pierreguillou/DocLayNet-base` là gì và em xử lý thế nào?**
-   - **Trả lời:** Ảnh `image` trong `DocLayNet-base` đã resize về chuẩn COCO `1025 × 1025`, nhưng `bboxes_line` và `bboxes_block` lại tính trên kích thước trang gốc `(original_width, original_height)`. Nếu chia cho `1025` tọa độ sẽ sai hoàn toàn. Vì vậy `01_process_doclaynet.py` bắt buộc chuẩn hóa bằng `original_width` và `original_height` về `[0, 1000]` và chọn `bboxes_line` để khớp inference line-level. *(Xem [Chương 3 — Mục 3.1](./03_huan_luyen_layoutlmv3_doclaynet.md)).*
-
-8. **Hỏi: "Phòng thủ kép tọa độ" (`double-defense clamping`) trong `01_train_layoutlmv3.py` nghĩa là gì?**
-   - **Trả lời:** Bảng embedding tọa độ 2D của `LayoutLMv3` có đúng `1024` phần tử (`0..1023`); chỉ 1 tọa độ âm hoặc $\ge 1024$ sẽ gây lỗi chết GPU `CUDA ScatterGatherKernel out of bounds`. Em clamp bbox về `[0, 1000]` cả **trước** khi gọi `processor` lẫn **sau** khi `processor` encode xong. *(Xem [Chương 3 — Mục 3.2](./03_huan_luyen_layoutlmv3_doclaynet.md)).*
-
-9. **Hỏi: Vì sao trong `01_train_layoutlmv3.py` lại đặt `batch=4, grad_accum=4, fp16=True, epochs=5`?**
-   - **Trả lời:** Trên GPU Kaggle T4 16GB, `fp16=True` là bắt buộc để không OOM; `batch=4 × grad_accum=4` giữ effective batch = `16` (hoặc `32` trên 2 GPU) giúp tận dụng Tensor Cores nhanh hơn batch 2 mà vẫn vừa VRAM; và `5 epochs` là điểm hội tụ tối ưu cho transfer learning pretrained LayoutLMv3 mà không overfit. *(Xem [Chương 3 — Mục 3.3](./03_huan_luyen_layoutlmv3_doclaynet.md)).*
-
----
-
-### Nhóm D — Điều phối API, Đánh giá & Kiểm chứng
-
-10. **Hỏi: Tại sao trong `reader_policy.py` lại đặt `sdk_attempts = 1`?**
-    - **Trả lời:** Để tránh hiện tượng "retry nhân đôi" (nếu SDK tự retry 3 lần và policy ngoài retry 3 lần sẽ thành 9 lần gọi khi lỗi `503`/`429`). Đặt `sdk_attempts = 1` giúp `reader_policy` làm **chủ sở hữu duy nhất** của ngân sách `max_attempts = 3`, `call_budget_seconds = 240` và khoảng chờ `pacing`. *(Xem [Chương 4 — Mục 4.1](./04_dieu_phoi_chinh_sach_va_du_phong.md)).*
-
-11. **Hỏi: Hai chỉ số `Router Accuracy` và `Critique Recovery Rate` trong `eval_reader.py` khác nhau thế nào?**
-    - **Trả lời:** `Router Accuracy` đo tỷ lệ lần chọn tool **đầu tiên** đúng ngay lập tức. Còn `Critique Recovery Rate` đo khả năng "tự sửa lỗi" của vòng Self-Critique — tức là trong những trường hợp tool đầu tiên bị chọn sai hoặc lỗi, có bao nhiêu phần trăm ca vẫn được vòng critique chuyển sang công cụ dự phòng và thành công ở kết quả cuối. *(Xem [Chương 5 — Mục 5.1](./05_danh_gia_kiem_chung_va_cai_tien.md)).*
-
-12. **Hỏi: Em đã kiểm chứng độ tin cậy của nhánh này như thế nào?**
-    - **Trả lời:** Toàn bộ bộ test gồm **`31` test cases (`23` subtests)** chạy ngoại tuyến đạt **100% pass**: kiểm thử cửa sổ trượt `LayoutLMv3` (`stride=64`), đường chạy cục bộ PyMuPDF/OCR + fallback + chặn block lỗi, toàn bộ chính sách retry/budget/secret-redaction của `reader_policy` qua `httpx.MockTransport`, và cổng phát lại chống giả mạo của `reader_reliability.py`. *(Xem [Chương 5 — Mục 5.2](./05_danh_gia_kiem_chung_va_cai_tien.md)).*
-
----
-
-⬅️ [Chương 5: Đánh giá, Kiểm chứng & Cải tiến](./05_danh_gia_kiem_chung_va_cai_tien.md) | 📑 [Trang chủ Agent 2](../README.md)
+### Câu 12: Điểm trung thực quan trọng nhất cần nhấn mạnh về kết quả thực nghiệm là gì?
+> **Trả lời ngắn:** Bộ kiểm thử tự động `31` test cases và `23` subtests đã khóa chặt toàn bộ logic cửa sổ trượt, Guardrails, chính sách API và đánh giá độ tin cậy. Tuy nhiên, kho Git không lưu tệp trọng số `.safetensors` và lần thăm dò dịch vụ Kaggle gặp mã `HTTP 503`, nên báo cáo ghi nhận minh bạch ranh giới này thay vì suy diễn số liệu chưa chạy trên GPU.

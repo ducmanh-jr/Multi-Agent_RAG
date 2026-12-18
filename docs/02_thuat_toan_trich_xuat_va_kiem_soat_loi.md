@@ -1,67 +1,74 @@
-# Chương 2: Thuật toán Trích xuất, Cửa sổ Trượt `LayoutLMv3`, Guardrails & Bảng Biểu
+# Chương 2: Thuật toán Trích xuất, Cửa sổ Trượt, Guardrails & Bảng Biểu
 
-Chương này đi sâu vào **cơ chế bên trong của 3 công cụ trích xuất**, **bộ lọc Guardrails**, và **tầng trích bảng / xếp hạng trang** của `PdfReader`.
+> [!IMPORTANT]
+> **3 điểm kỹ thuật sáng giá nhất trong chương này:**
+> 1. **Gom dòng + Cửa sổ trượt `stride = 64`:** Giúp `LayoutLMv3` không bị cắt mất các dòng cuối trên những trang bài báo 2 cột quá dài (> 512 tokens), và không bị nhận lặp dòng ở đoạn giao nhau.
+> 2. **Gom đoạn OCR thông minh:** Thay vì trả từng từ rời rạc từ Tesseract, hệ thống gom các từ thành đoạn hoàn chỉnh và quy đổi ngược tọa độ về đúng điểm ảnh trang PDF gốc.
+> 3. **Bộ lọc Guardrails nghiêm ngặt:** Chặn sạch các kết quả OCR rác (chữ rỗng, điểm tin cậy `< 0.15`, tọa độ âm/NaN/vượt khổ trang).
 
 ---
 
-## 2.1. Ba Công cụ Trích xuất Chuyên biệt (`src/train_agent2_reader/tools/`)
+## 1. Bên trong 3 Công cụ Trích xuất (`src/train_agent2_reader/tools/`)
 
-### 1. `tool_alt_segmentation.py` — Đọc trực tiếp PDF Text Layer
-- Dùng `fitz` (`PyMuPDF`) gọi `page.get_text("blocks")` để trích xuất từng khối `(x0, y0, x1, y1, text)` trên các trang có lớp text sạch (`confidence = 1.0`).
-- Hàm `has_native_text_layer(pdf_path, min_chars=20)` quét nhanh toàn tài liệu và dừng ngay khi tổng ký tự vượt `20`, làm cơ sở cho Guardrail nhận diện PDF scan.
+### Công cụ 1 — PyMuPDF ([`tool_alt_segmentation.py`](../src/train_agent2_reader/tools/tool_alt_segmentation.py))
+- Đọc thẳng các khối chữ có sẵn trong lớp văn bản số của PDF (`page.get_text("blocks")`), gán luôn độ tin cậy `1.0` vì chữ lấy trực tiếp từ file gốc chứ không qua nhận dạng ảnh.
+- Cung cấp hàm kiểm tra nhanh `has_native_text_layer` (đọc lướt tối đa `20` ký tự để biết ngay đây là PDF chữ số hay PDF scan).
 
-### 2. `tool_ocr_fallback.py` — Tesseract OCR Gom Đoạn Bảo toàn Tọa độ
-- Render trang PDF sang ảnh PNG ở **`DEFAULT_DPI = 200`** (tỉ lệ phóng `zoom = dpi / 72.0`), gọi `pytesseract.image_to_data(..., output_type=Output.DICT, timeout=60)`.
-- **Gom từ thành đoạn có thể trích dẫn:** Thay vì trả từng từ rời rạc, các từ được nhóm theo khóa `(block_num, par_num)`, hợp nhất hộp bao ngoài `[min(x0), min(y0), max(x1), max(y1)]`, quy đổi ngược từ pixel ảnh về **hệ point PDF gốc** qua `scale = 72.0 / dpi`, và tính độ tin cậy trung bình của đoạn.
-- Khi thiếu binary `tesseract`, hàm ném rõ `TesseractNotFoundError` để `PdfReader` ghi nhận lỗi tường minh (`ReaderBatchError`) thay vì im lặng trả rỗng.
+### Công cụ 2 — Tesseract OCR ([`tool_ocr_fallback.py`](../src/train_agent2_reader/tools/tool_ocr_fallback.py))
+- Render trang PDF thành ảnh PNG ở độ phân giải **`200 DPI`**, rồi gọi `pytesseract.image_to_data` với giới hạn thời gian **`60` giây**.
+- **Gom từ thành đoạn:** Các từ có cùng `(block_num, par_num)` được ghép lại thành 1 đoạn văn bản có nghĩa, khung tọa độ được mở rộng để bao trọn cả đoạn và quy đổi ngược về hệ `72 DPI` của PDF gốc (`scale = 72 / dpi`), kèm điểm tin cậy trung bình.
+- Nếu máy chưa cài phần mềm Tesseract, hệ thống báo thẳng lỗi `TesseractNotFoundError` thay vì im lặng trả rỗng.
 
-### 3. `tool_layoutlmv3.py` — Đọc Line-Level & Cửa sổ Trượt (*Sliding Window*)
-Đây là thành phần chứa hai thiết kế kỹ thuật quan trọng nhất của `tricong142`:
+### Công cụ 3 — LayoutLMv3 Cấp Dòng & Cửa sổ Trượt ([`tool_layoutlmv3.py`](../src/train_agent2_reader/tools/tool_layoutlmv3.py))
 
 ```mermaid
 flowchart LR
-    W["page.get_text('words')"] --> GRP["Gom từ theo (block_no, line_no) -> Line-Level texts + boxes"]
-    IMG["Render ảnh trang (DPI=150) + Normalize bbox [0, 1000]"] --> PROC
-    GRP --> PROC["LayoutLMv3Processor(max_length=512, stride=64, return_overflowing_tokens=True)"]
-    PROC --> WIN["Duyệt từng window -> Softmax(logits) -> Khử trùng qua seen_word_idx"]
-    WIN --> CHK{"len(seen_word_idx) == len(texts)?"}
-    CHK -->|"Đúng"| RET["Xuất ExtractedBlock kèm label 11 lớp + confidence"]
-    CHK -->|"Sai"| ERR["Raise RuntimeError (chống mất dòng cuối trang)"]
+    W["Tách từng từ trên trang PDF"] --> L["Gom thành từng dòng theo vị trí"]
+    IMG["Chụp ảnh trang ở 150 DPI"] --> P["Cắt nhiều cửa sổ trượt tối đa 512 token với bước trượt 64"]
+    L --> P
+    P --> RUN["Chạy LayoutLMv3 lấy nhãn 11 lớp và độ tự tin"]
+    RUN --> DEDUP["Lọc trùng dòng giao nhau bằng danh sách đã thấy"]
+    DEDUP --> VER{"Đã phủ 100 phần trăm số dòng chưa?"}
+    VER -->|"Đủ"| OUT["Trả về danh sách ExtractedBlock sạch"]
+    VER -->|"Thiếu"| ERR["Báo lỗi ngay để tránh mất dữ liệu cuối trang"]
+
+    classDef step fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
+    classDef check fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef out fill:#dcfce7,stroke:#16a34a,color:#14532d
+    classDef err fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
+
+    class W,IMG,L,P,RUN,DEDUP step
+    class VER check
+    class OUT out
+    class ERR err
 ```
 
-- **Đồng bộ Line-Level với dữ liệu huấn luyện (`_extract_lines`):** Do `DocLayNet-base` gán nhãn theo từng dòng, inference gom `page.get_text("words")` theo cặp `(block_no, line_no)` sắp theo `word_no`, hợp nhất thành chuỗi text của cả dòng và bounding box bao quanh dòng đó.
-- **Cửa sổ trượt chống mất dòng cuối trang (`max_length=512, stride=64, return_overflowing_tokens=True`):** Một trang báo 2 cột nhiều chữ thường vượt quá 512 subword tokens. Thay vì cắt bỏ (`truncation` thông thường), `tool_layoutlmv3.py` sinh nhiều cửa sổ chồng lấn (`stride = 64`), chạy suy luận từng cửa sổ một (loại `overflow_to_sample_mapping` trước khi đưa vào `model(**model_inputs)`), lấy dự đoán sub-token đầu tiên của mỗi `word_idx` và dùng `seen_word_idx` để **chống lặp** các dòng nằm trong vùng chồng lấn, đồng thời kiểm tra `len(seen_word_idx) == len(texts)` để đảm bảo **100% dòng trên trang đều được phủ**.
+- **Tại sao phải gom thành từng dòng (`_extract_lines`)?** Vì tập huấn luyện `DocLayNet-base` đánh nhãn theo từng **dòng** chứ không phải từng **từ**. Gom từ trên PDF theo `(block_no, line_no)` giúp đầu vào lúc chạy khớp hoàn toàn với lúc học.
+- **Tại sao cần cửa sổ trượt (`max_length = 512`, `stride = 64`)?** Nếu một trang 2 cột dài hơn 512 token mà chỉ cắt bỏ phần thừa, toàn bộ đoạn văn ở cuối cột phải sẽ biến mất. Nhờ `return_overflowing_tokens = True` kết hợp `seen_word_idx`, mô hình đọc hết nhiều cửa sổ gối đầu nhau mà mỗi dòng vẫn chỉ xuất hiện đúng 1 lần.
 
 ---
 
-## 2.2. Hệ thống Heuristic Guardrails trong `ReaderAgent` ([`reader_agent.py`](../src/train_agent2_reader/reader_agent.py))
+## 2. Luật Guardrails Chặn Lỗi & Rác ([`reader_agent.py`](../src/train_agent2_reader/reader_agent.py))
 
-1. **Đặc trưng trang (`_extract_heuristic_features`):**
-   - `has_text_layer = len(page.get_text("text").strip()) > 20`
-   - `avg_block_count = len(page.get_text("blocks"))`
-   - `image_area_ratio`: tổng diện tích ảnh nhúng chia diện tích trang, kẹp trong `[0.0, 1.0]`.
-2. **Ngưỡng định tuyến (`_decide_tool`):**
-   - `SIMPLE_LAYOUT_BLOCK_THRESHOLD = 15`: nếu có text layer, `avg_block_count <= 15` và `image_area_ratio < 0.1` → chọn ngay `alt_segmentation`.
-3. **Ngưỡng tự kiểm tra (`_critique`):**
-   - Từ chối ngay kết quả rỗng (`not blocks`) hoặc `avg_conf < MIN_ACCEPTABLE_CONFIDENCE` (`0.15`).
-   - Trong chế độ cục bộ (`allow_remote = False`), kiểm tra từng block: text phải khác rỗng, `len(box) == 4`, mọi giá trị phải hữu hạn (`math.isfinite`), nằm trong kích thước trang `(0 <= x0 < x1 <= width + 1 and 0 <= y0 < y1 <= height + 1)`, và `0 <= confidence <= 1` nếu có. Vi phạm bất kỳ điều kiện nào → từ chối và chuyển sang tool dự phòng kế tiếp.
+Trước và sau khi chạy công cụ, `ReaderAgent` kiểm tra tự động qua 3 nhóm ngưỡng:
+- **Ngưỡng nhận diện trang đơn giản:** Có text layer, tổng số khối `≤ 15` (`SIMPLE_LAYOUT_BLOCK_THRESHOLD`), và diện tích ảnh chiếm dưới `10%` trang (`image_area_ratio < 0.1`).
+- **Ngưỡng chặn kết quả kém (`_critique`):** Loại bỏ ngay nếu không trích được khối nào hoặc điểm tin cậy trung bình dưới **`0.15`** (`MIN_ACCEPTABLE_CONFIDENCE`).
+- **Kiểm tra hình học cục bộ (`allow_remote = False`):** Từ chối bất kỳ khối nào có chữ rỗng, tọa độ không phải số hữu hạn (`NaN`/`Inf`), tọa độ ngược hoặc vọt ra ngoài kích thước trang (`x1 > width + 1` hoặc `y1 > height + 1`).
 
 ---
 
-## 2.3. Tầng `PdfReader` Adapter: Xếp hạng Trang IDF & Bóc Bảng (`research_rag/`)
+## 3. Xếp hạng Trang Bằng IDF & Bóc Bảng Kẻ Ngang (`research_rag/`)
 
-### Xếp hạng Trang bằng Lexical Preview + IDF ([`adapters.py`](../src/research_rag/adapters.py))
-Trước khi chạy `ReaderAgent` (tốn chi phí OCR/LayoutLMv3), `PdfReader._read` đọc lướt text nhẹ trên từng trang ứng viên và tính điểm ưu tiên theo thứ tự:
-1. Khớp tên bảng được hỏi trực tiếp trong truy vấn (`named_tables(question)` so với caption `Table N` / `Bảng N`).
-2. Khớp mục `Abstract` nếu câu hỏi hỏi về mục tiêu/mục đích (`objective`, `aim`, `goal`, `mục tiêu`).
-3. Điểm ưu tiên bằng chứng trực tiếp (`corpus_annotation_page_priority`, `corroborating_page_priority`, `explanation_page_priority`).
-4. Tổng trọng số **IDF** các từ khóa truy vấn xuất hiện trên trang:
-   $$w(t) = 1 + \ln\left(\frac{1 + N_{\text{pages}}}{1 + \text{df}(t)}\right)$$
-   *(Trang scan trống text vẫn được giữ trong danh sách ứng viên ở các lượt đọc tiếp theo chứ không bao giờ bị loại bỏ nhầm là không liên quan.)*
+### Chọn trang thông minh trong `PdfReader` ([`adapters.py`](../src/research_rag/adapters.py))
+Với một tài liệu dài, đọc OCR hay LayoutLMv3 hết mọi trang sẽ rất chậm. `PdfReader` đọc lướt lớp text nhẹ trên từng trang và xếp hạng trang cần đọc trước theo 4 cấp ưu tiên:
+1. Trang có tiêu đề bảng khớp tên bảng trong câu hỏi (ví dụ hỏi `Table 2` / `Bảng 2`).
+2. Trang chứa mục `Abstract` nếu câu hỏi hỏi về mục tiêu bài báo.
+3. Trang khớp các dấu hiệu bằng chứng trực tiếp (`corpus_annotation`, `corroborating`, `explanation`).
+4. Tổng trọng số **IDF** các từ khóa truy vấn xuất hiện trên trang (những từ khóa hiếm xuất hiện ở ít trang được cộng điểm cao hơn). *(Trang scan chưa có text vẫn được giữ làm ứng viên để đọc ở các lượt tiếp theo).*
 
-### Trích xuất Bảng Có Đường kẻ Ngang & Tọa độ Kiểm toán
-- **[`pdf_ruled_table.py`](../src/research_rag/pdf_ruled_table.py) (`ruled_numeric_rows`):** Bóc tách các hàng số từ bảng có đường kẻ ngang không có lưới dọc: tìm vùng quy tắc gắn duy nhất với caption (khoảng cách `gap <= 24 pt`, đồng nhất chiều ngang `± 1 pt`), phát hiện cột số thưa hoặc đầy đủ, tính tâm cột bằng **`median`** và ranh giới cột bằng trung điểm các tâm liên tiếp kết hợp **`bisect_right`**, đồng thời liên kết nhãn nhóm trên cùng (`group_rules`) xuống đúng cột lá.
-- **[`pdf_cell_context.py`](../src/research_rag/pdf_cell_context.py) (`coordinate_chunks`):** Đọc chính xác từng ô dữ liệu theo bảng tọa độ đã đăng ký, xác thực tên bảng (`Table N`) và tính duy nhất của header cột trước khi phát sinh `SourceChunk`.
+### Bóc tách bảng có đường kẻ ngang không lưới dọc ([`pdf_ruled_table.py`](../src/research_rag/pdf_ruled_table.py) & [`pdf_cell_context.py`](../src/research_rag/pdf_cell_context.py))
+- Khi câu hỏi nhắc tới bảng cụ thể, `ruled_numeric_rows` tìm vùng bảng có đường kẻ ngang gắn duy nhất với tiêu đề `Table N` (khoảng cách `≤ 24 pt`), tính tâm từng cột số bằng **trung vị (`median`)**, chia ranh giới cột bằng trung điểm kết hợp tìm kiếm nhị phân **`bisect_right`**, và nối nhãn tiêu đề nhóm phía trên xuống đúng cột số bên dưới.
+- Ngoài ra, `coordinate_chunks` cho phép đọc trực tiếp từng ô dữ liệu theo tọa độ đã đăng ký và kiểm định trước (`Table N`, kiểm tra tiêu đề cột không trùng lặp).
 
 ---
 
