@@ -9,25 +9,8 @@ Nhánh này tập trung trọn vẹn vào **chế độ `gpu_finetune`**: kết 
 
 ## 1. Bức tranh Tổng thể
 
-```mermaid
-flowchart LR
-    IN["Tài liệu PDF + Đoạn tìm kiếm từ Agent 1"] --> A2["Agent 2: Bộ đọc tài liệu"]
-    A2 --> REMOTE["Nhánh 1: Gọi LayoutLMv3 trên GPU 1"]
-    A2 --> LOCAL["Nhánh 2: Bóc bảng Booktabs cục bộ (dự phòng)"]
-    REMOTE --> MERGE["Gộp kết quả, bỏ trùng và giữ nguyên nguồn trang"]
-    LOCAL --> MERGE
-    MERGE --> OUT["Dữ liệu sạch chuyển sang Agent 3 tổng hợp"]
-
-    classDef core fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff
-    classDef branch fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
-    classDef fallback fill:#fef3c7,stroke:#d97706,color:#78350f
-    classDef done fill:#dcfce7,stroke:#16a34a,color:#14532d
-
-    class A2 core
-    class IN,REMOTE,MERGE branch
-    class LOCAL fallback
-    class OUT done
-```
+![Kiến trúc tổng quan Agent 2 nhánh gpu_finetune](./docs/assets/fig00_ims_overview.png)
+*Hình 1: Hai nhánh trích xuất song song của `GPUFinetuneReaderAgent` — ưu tiên `LayoutLMv3` trên GPU 1 và tự động dự phòng sang Booktabs cục bộ.*
 
 ---
 

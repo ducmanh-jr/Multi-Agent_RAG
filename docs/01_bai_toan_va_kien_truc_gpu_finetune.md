@@ -26,41 +26,13 @@ Câu trả lời nằm ở **3 sự cố thực tế rất hay gặp** khi đọ
 
 Agent 2 (`GPUFinetuneReaderAgent`) đứng ngay giữa khâu tìm kiếm (Agent 1) và khâu tóm tắt (Agent 3):
 
-```mermaid
-flowchart LR
-    A1["Agent 1: Tìm kiếm đoạn liên quan"] --> A2["Agent 2: Đọc cấu trúc và bóc bảng"]
-    A2 --> A3["Agent 3: Tổng hợp câu trả lời"]
-    A3 --> A4["Agent 4: Kiểm chứng sự thật"]
-    A4 --> A5["Agent 5: Viết báo cáo"]
-
-    classDef focus fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff
-    classDef other fill:#f1f5f9,stroke:#64748b,color:#1e293b
-    class A2 focus
-    class A1,A3,A4,A5 other
-```
+![Vị trí Agent 2 trong hệ thống Multi-Agent RAG](./assets/fig01_ims_rag_chain.png)
+*Hình 1.1: Agent 2 đóng vai trò cầu nối chuẩn hóa ngữ liệu giữa khâu tìm kiếm (Agent 1) và các khâu suy luận (Agent 3–5).*
 
 Khi nhận yêu cầu, bên trong `GPUFinetuneReaderAgent` ([`src/modes/gpu_finetune/reader.py`](../src/modes/gpu_finetune/reader.py)) chạy lần lượt **4 bước rõ ràng**:
 
-```mermaid
-flowchart TD
-    B1["Bước 1: Lấy tối đa 14 đoạn văn bản tốt nhất từ Agent 1"] --> B2{"Bước 2: Có kết nối tới worker GPU 1 không?"}
-    B2 -->|"Có"| REM["Gửi 3 trang trọng tâm tới LayoutLMv3 trên GPU 1"]
-    B2 -->|"Không"| CHK{"Đã lấy được bảng nào chưa?"}
-    REM --> CHK
-    CHK -->|"Chưa hoặc trả rỗng"| B3["Bước 3: Dự phòng tự bóc bảng cục bộ (tối đa 6 trang)"]
-    CHK -->|"Đã có"| B4
-    B3 --> B4["Bước 4: Chọn tối đa 4 bảng đẹp nhất, gộp nguồn và bỏ trùng"]
-
-    classDef step fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
-    classDef decision fill:#fef3c7,stroke:#d97706,color:#78350f
-    classDef fallback fill:#fff7ed,stroke:#ea580c,color:#7c2d12
-    classDef out fill:#dcfce7,stroke:#16a34a,color:#14532d
-
-    class B1,REM step
-    class B2,CHK decision
-    class B3 fallback
-    class B4 out
-```
+![Quy trình 4 bước bên trong GPUFinetuneReaderAgent](./assets/fig02_ims_4step_flow.png)
+*Hình 1.2: Luồng thực thi 4 bước bên trong `GPUFinetuneReaderAgent` (`src/modes/gpu_finetune/reader.py`).*
 
 ### Ý nghĩa của các con số giới hạn (hay được hỏi khi bảo vệ)
 - **Tối đa `14` đoạn đầu vào:** Đủ thông tin phong phú nhưng không làm quá tải ngữ cảnh của mô hình `Qwen2.5-7B` phía sau.

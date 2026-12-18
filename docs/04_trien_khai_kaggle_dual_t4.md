@@ -34,24 +34,8 @@ Mọi thông số kiểm tra trước khi nạp model lên Kaggle được khóa
 
 ## 3. Luồng Giao tiếp Thực tế & Cơ chế Tự cứu
 
-```mermaid
-sequenceDiagram
-    participant App as Máy trạm Local
-    participant Tun as Cloudflare Tunnel
-    participant W as Worker Kaggle (GPU 1)
-    participant Local as Bộ bóc bảng Booktabs
-
-    App->>App: Chuẩn hóa 14 đoạn văn bản từ Agent 1
-    App->>Tun: Gửi POST /api/reader/layout cho 3 trang đầu
-    Tun->>W: Chuyển tiếp yêu cầu
-    alt Server có sẵn model và trả bảng
-        W-->>App: Trả về danh sách bảng và cấu trúc
-    else Server chưa nạp model (501) hoặc mất mạng hoặc rỗng
-        W-->>App: Báo chưa sẵn sàng hoặc trả rỗng
-        App->>Local: Tự chuyển sang quét tối đa 6 trang cục bộ
-        Local-->>App: Trả bảng Booktabs sạch gắn vào SourceUnit
-    end
-```
+![Luồng giao tiếp Kaggle Dual T4 qua Cloudflare Tunnel](./assets/fig04_ims_kaggle_sequence.png)
+*Hình 4.1: Giao tiếp giữa máy trạm Local, Worker Kaggle GPU 1 và đường dự phòng Booktabs cục bộ.*
 
 ### Ba điểm chốt an toàn trong [`src/modes/gpu_finetune/reader.py`](../src/modes/gpu_finetune/reader.py)
 1. **Không gửi đường dẫn nội bộ:** Chỉ gửi tên file ngắn (`basename`) và tối đa `3` số trang liên quan.

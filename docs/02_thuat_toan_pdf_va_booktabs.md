@@ -23,29 +23,8 @@
 
 ### Quy tắc chia vùng hình học ([`pdf_parser.py`](../src/agents/agent2_reader/tools/pdf_parser.py))
 
-```mermaid
-flowchart TD
-    IN["Từng khối chữ trên trang PDF"] --> W{"Chiều rộng khối lớn hơn 75% bề rộng trang?"}
-    W -->|"Có"| FS["Khối toàn chiều ngang"]
-    W -->|"Không"| POS{"Khối nằm bên trái hay phải trục giữa trang?"}
-    POS -->|"Bên trái (lệch tối đa 25 pt)"| L["Nhóm cột trái"]
-    POS -->|"Bên phải (lệch tối đa 25 pt)"| R["Nhóm cột phải"]
-
-    FS --> CHK{"Trang có cả 2 cột trái và phải không?"}
-    L --> CHK
-    R --> CHK
-
-    CHK -->|"Có (Trang 2 cột)"| OUT2["Thứ tự chuẩn: Tiêu đề → Hết cột trái → Hết cột phải → Chân trang"]
-    CHK -->|"Không (Trang 1 cột)"| OUT1["Thứ tự chuẩn: Xếp đơn giản từ trên xuống dưới"]
-
-    classDef q fill:#fef3c7,stroke:#d97706,color:#78350f
-    classDef grp fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
-    classDef out fill:#dcfce7,stroke:#16a34a,color:#14532d
-
-    class W,POS,CHK q
-    class IN,FS,L,R grp
-    class OUT2,OUT1 out
-```
+![Thuật toán xếp thứ tự đọc theo cột](./assets/fig03_ims_column_sort.png)
+*Hình 2.1: Quy tắc phân vùng hình học theo ngưỡng bề rộng `75%` và trục giữa `± 25 pt` trong `sort_blocks_column_aware`.*
 
 - **Tại sao chọn ngưỡng `75%` chiều rộng trang?** Mỗi cột của bài báo khoa học thường chỉ rộng khoảng 40–45% trang. Một khối rộng trên 75% chắc chắn là tiêu đề lớn, tóm tắt trải ngang hoặc chú thích cuối trang.
 - **Tại sao cho phép dung sai `± 25 pt` quanh tâm trang?** Đôi khi một công thức hoặc từ dài ở cột trái hơi nhô nhẹ vào khoảng trống giữa hai cột. Cộng thêm `25 pt` giúp khối đó không bị nhận nhầm sang cột phải.
