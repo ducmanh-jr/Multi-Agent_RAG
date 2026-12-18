@@ -1,80 +1,78 @@
-# Chương 6: Sổ tay Vấn đáp & Ánh xạ 1-1 từ Báo cáo 2 Mặt (`report/`)
+# Chương 6: Sổ tay Vấn đáp & Bảng Tra Nhanh cho Báo cáo 2 Mặt
 
-Tài liệu này giúp bạn **trả lời ngay lập tức mọi câu hỏi khi giảng viên chỉ vào bất kỳ dòng, hình, công thức hay con số nào** trên bản báo cáo 2 mặt (`report/agent2_gpu_finetune_report_2pages.md`, lưu cục bộ).
+> [!TIP]
+> **Cách dùng sổ tay này khi bảo vệ:** Khi thầy chỉ vào bất kỳ mục, hình hay con số nào trên tờ báo cáo 2 mặt (`report/agent2_gpu_finetune_report_2pages.md`, lưu ở máy), hãy liếc bảng dưới để biết mở chương nào và trả lời theo đúng mẫu ngắn gọn bên dưới.
 
 ---
 
-## 6.1. Bảng Ánh xạ 1-1: Thầy Chỉ Vào Đâu → Mở Đọc Ở Đâu
+## 1. Bảng Tra Nhanh 1-1 Từ Báo cáo 2 Mặt
 
-| Vị trí trên Báo cáo 2 Mặt (`report/`) | Nội dung tóm tắt trên báo cáo | Mở phần `docs/` để giải thích chi tiết |
+| Thầy chỉ vào mục nào trên Báo cáo? | Nội dung nằm trên mặt báo cáo | Mở đọc chi tiết ở đâu? |
 | :--- | :--- | :--- |
-| **Mặt 1 — Mục 1 & Hình 1** | Vai trò Agent 2 giữa Agent 1 & Agent 3; `SourceUnit` (`context_hash`, `provenance`) | [Chương 1 — Mục 1.1, 1.2, 1.4](./01_bai_toan_va_kien_truc_gpu_finetune.md) |
-| **Mặt 1 — Mục 2** | Quy trình 4 bước: `top 14` chunks → `/api/reader/layout` (`top 3` trang) → fallback (`top 6` trang, `max 4` bảng) → `dedup` | [Chương 1 — Mục 1.3](./01_bai_toan_va_kien_truc_gpu_finetune.md#13-luồng-xử-lý-4-bước-bên-trong-gpufinetunereaderagent) |
-| **Mặt 1 — Mục 2 (Fallback Booktabs)** | Thuật toán đọc 2 cột & bóc bảng LaTeX Booktabs không kẻ dọc | [Chương 2 — Mục 2.1, 2.2, 2.3](./02_thuat_toan_pdf_va_booktabs.md) |
-| **Mặt 1 — Mục 3** | `microsoft/layoutlmv3-base`, 11 nhãn DocLayNet, bbox `[0, 1000]`, tập `144` trang (`53,896` tokens, chia `130/14`) | [Chương 3 — Mục 3.1, 3.2](./03_huan_luyen_layoutlmv3_focal_loss.md) |
-| **Mặt 2 — Mục 4 & Công thức** | Mất cân bằng lớp (`Text 61.12%` vs `Formula 0.07%`), công thức Multi-Class Focal Loss ($\gamma=2.0$) & Bảng 1 | [Chương 3 — Mục 3.3, 3.4](./03_huan_luyen_layoutlmv3_focal_loss.md) |
-| **Mặt 2 — Mục 5 & Bảng 2** | Phân bổ VRAM bất đối xứng (`GPU 1` tách `GPU 0`), `503.73 MB`, SHA-256, `is_mandatory=false` | [Chương 4 — Toàn bộ chương](./04_trien_khai_kaggle_dual_t4.md) |
-| **Mặt 2 — Mục 6** | Kết quả `59.92% Acc` / `8.46% Macro F1`, kiểm thử `19/19`, và 3 hướng nâng cấp | [Chương 5 — Toàn bộ chương](./05_thuc_nghiem_kiem_chung_va_cai_tien.md) |
+| **Mặt 1 — Mục 1 & Hình 1** | Vai trò Agent 2 giữa Agent 1 & Agent 3; thẻ `SourceUnit` | [Chương 1 — Mục 1 & 3](./01_bai_toan_va_kien_truc_gpu_finetune.md) |
+| **Mặt 1 — Mục 2** | Luồng 4 bước: `14` chunks → `/api/reader/layout` (`3` trang) → fallback (`6` trang, `4` bảng) → `dedup` | [Chương 1 — Mục 2 & 4](./01_bai_toan_va_kien_truc_gpu_finetune.md) |
+| **Mặt 1 — Mục 2 (Booktabs & 2 cột)** | Đọc hết cột trái rồi sang cột phải; bóc bảng không có đường kẻ dọc | [Chương 2 — Mục 1, 2 & 3](./02_thuat_toan_pdf_va_booktabs.md) |
+| **Mặt 1 — Mục 3** | `LayoutLMv3-base`, 11 nhãn DocLayNet, tọa độ `0..1000`, tập `144` trang (`130/14`) | [Chương 3 — Mục 1 & 2](./03_huan_luyen_layoutlmv3_focal_loss.md) |
+| **Mặt 2 — Mục 4 & Công thức** | Mất cân bằng `Text 61.12%` vs `Formula 0.07%`; Focal Loss ($\gamma = 2.0$) & Bảng 1 | [Chương 3 — Mục 3 & 4](./03_huan_luyen_layoutlmv3_focal_loss.md) |
+| **Mặt 2 — Mục 5 & Bảng 2** | Chia tải `GPU 1` tách `GPU 0`, `503.73 MB`, SHA-256, `is_mandatory = false` | [Chương 4 — Mục 1, 2 & 3](./04_trien_khai_kaggle_dual_t4.md) |
+| **Mặt 2 — Mục 6** | Kết quả `59.92% Acc` / `8.46% Macro F1`, `19/19` tests, 3 hướng nâng cấp | [Chương 5 — Mục 1, 2 & 3](./05_thuc_nghiem_kiem_chung_va_cai_tien.md) |
 
 ---
 
-## 6.2. Bộ 12 Câu hỏi Vấn đáp Trọng tâm & Gợi ý Trả lời Chuẩn
+## 2. 12 Câu hỏi Thầy Hay Hỏi Nhất & Cách Trả lời Tự nhiên, Trúng Trọng tâm
 
-### Nhóm A — Kiến trúc & Dữ liệu đầu vào (`GPUFinetuneReaderAgent`)
+### Nhóm 1 — Kiến trúc & Dữ liệu đầu vào
 
-1. **Hỏi: Vì sao đã có bước Retrieval (Agent 1) trả về chunks rồi mà còn cần Agent 2?**
-   - **Trả lời ngắn:** Retrieval trả về các đoạn văn rời rạc, dễ bị lẫn thứ tự cột trên PDF 2 cột và thường mất sạch cấu trúc bảng biểu LaTeX. Agent 2 chuẩn hóa chúng thành `SourceUnit` kèm số trang, bbox, mã băm `context_hash`, bổ sung bảng Markdown nguyên vẹn (qua LayoutLMv3 hoặc Booktabs) và hợp nhất dấu vết `provenance` để Agent 3/4 trích dẫn chính xác. *(Xem [Chương 1](./01_bai_toan_va_kien_truc_gpu_finetune.md)).*
+1. **Hỏi: Agent 1 tìm ra văn bản rồi, sao không gửi thẳng cho Agent 3 mà phải qua Agent 2?**
+   - **Trả lời tự nhiên:** Vì Agent 1 trả về các đoạn chữ cắt rời nên gặp 3 lỗi lớn: đọc lộn dòng giữa 2 cột bài báo, làm vỡ nát số liệu trong bảng biểu, và trùng lặp đoạn trích giữa nhiều file làm mất tên file gốc. Agent 2 xử lý sạch 3 lỗi đó rồi đóng gói vào `SourceUnit` có số trang và mã băm SHA-256 để tầng sau trích dẫn chính xác.
 
-2. **Hỏi: Điểm khác biệt giữa `context_hash` và `content_hash` trong hệ thống của em là gì?**
-   - **Trả lời ngắn:** `compute_context_hash` băm `doc_id:page_no:text` (16 ký tự đầu SHA-256) để gắn định danh bất biến cho một trích dẫn gắn với đúng tài liệu và đúng trang. Còn `compute_content_hash` chỉ băm `text.strip()` (bỏ qua tên file) để phát hiện hai tài liệu khác nhau có cùng đoạn văn bản giống hệt nhau; khi trùng, hệ thống giữ 1 `SourceUnit` nhưng gọi `merge_provenance` để lưu đủ xuất xứ của cả hai tài liệu. *(Xem [Chương 1 — Mục 1.4](./01_bai_toan_va_kien_truc_gpu_finetune.md)).*
+2. **Hỏi: `context_hash` và `content_hash` khác nhau chỗ nào?**
+   - **Trả lời ngắn:** `context_hash` băm cả **tên file + số trang + chữ** để khẳng định đoạn này đến từ đúng trang đó. Còn `content_hash` **chỉ băm nội dung chữ** để phát hiện 2 file khác nhau chép cùng 1 câu — khi trùng thì gộp lại thành 1 đoạn nhưng nối thêm xuất xứ của cả 2 file vào `provenance`.
 
-3. **Hỏi: Tại sao lại chọn ngưỡng `limit=14` chunks, remote `3` trang, fallback `6` trang và tối đa `4` bảng?**
-   - **Trả lời ngắn:** Các ngưỡng này cân bằng giữa độ bao phủ bằng chứng và ngân sách ngữ cảnh/độ trễ trên Dual T4: `14` chunks đủ ngữ cảnh cho `Qwen2.5-7B-Instruct` trên GPU 0; gửi `3` trang qua mạng giữ độ trễ thấp; khi fallback cục bộ bằng C-engine PyMuPDF rất nhanh nên mở rộng quét lên `6` trang (ưu tiên trang có từ khóa `"table"`, `"bảng"`, `"bleu"`), và giới hạn `4` bảng để không làm loãng prompt sinh câu trả lời.
+3. **Hỏi: Sao lại giới hạn `14` đoạn, gửi `3` trang remote, fallback `6` trang và tối đa `4` bảng?**
+   - **Trả lời ngắn:** `14` đoạn vừa đủ ngữ cảnh cho Qwen 7B mà không tràn prompt; gửi `3` trang qua mạng tránh nghẽn đường truyền; fallback ở máy cục bộ rất nhanh nên quét rộng lên `6` trang (ưu tiên trang có chữ `table`/`bảng`/`bleu`), nhưng chỉ giữ tối đa `4` bảng đẹp nhất để không làm loãng câu trả lời.
 
 ---
 
-### Nhóm B — Thuật toán Đọc PDF 2 Cột & Bảng Booktabs
+### Nhóm 2 — Đọc 2 Cột & Bóc Bảng Booktabs
 
-4. **Hỏi: Thuật toán `sort_blocks_column_aware` xử lý bài báo 2 cột có tiêu đề lớn ở trên và chân trang ở dưới như thế nào?**
-   - **Trả lời ngắn:** Đầu tiên thuật toán tách các block rộng hơn `0.75 * page_width` vào nhóm `full_span_blocks`. Các block còn lại phân vào cột trái/phải quanh tâm `x_mid = page_width / 2` với dung sai `± 25 pt`. Nếu có cả hai cột, nó lấy `min_col_y` (đỉnh cao nhất của 2 cột) để tách `full_span` thành `headers` (trên `min_col_y`) và `footers` (từ `min_col_y` trở xuống), rồi xuất đúng thứ tự `headers → cột trái → cột phải → footers`. *(Xem [Chương 2 — Mục 2.1](./02_thuat_toan_pdf_va_booktabs.md)).*
+4. **Hỏi: Làm sao thuật toán tách được tiêu đề lớn ở trên, cột trái, cột phải và chân trang?**
+   - **Trả lời ngắn:** Khối nào rộng hơn **75% trang** được xếp vào nhóm toàn chiều ngang (`full_span`). Các khối hẹp hơn chia sang trái/phải quanh tâm trang (nới biên `± 25 pt`). Lấy đỉnh cao nhất của hai cột làm mốc cắt: phần ở trên là tiêu đề (đọc trước), phần ở dưới là chân trang (đọc sau cùng), ở giữa đọc hết cột trái rồi mới sang cột phải.
 
-5. **Hỏi: Bảng LaTeX Booktabs không có đường kẻ dọc thì hệ thống tách cột bằng cách nào? Nếu 2 bảng đặt cạnh nhau trên cùng 1 trang thì sao?**
+5. **Hỏi: Bảng LaTeX Booktabs không có kẻ dọc, vậy tách cột và tách 2 bảng cạnh nhau kiểu gì?**
    - **Trả lời ngắn:**
-     - **Tách 2 bảng cạnh nhau:** `_group_booktabs_rules` gom các đường kẻ ngang có cùng biên trái–phải `(x0, x1)` trong sai số `± 14.0 pt`. Hai bảng đặt cạnh nhau có `(x0, x1)` khác hẳn nhau nên tự động tách thành 2 vùng bảng riêng biệt.
-     - **Tách cột không có đường dọc:** Trước hết tính ngưỡng khoảng cách chữ-trong-cùng-ô dựa trên trung vị `med_space` ($\text{gap\_thr} = \max(3.8, \min(6.2, 1.75 \times \text{med\_space}))$) để gom từ thành ô; sau đó **tạm loại các ô tiêu đề gộp** (ô trùm $\ge 2$ ô ở hàng khác) trước khi chiếu tọa độ X thành các dải cột `bands`. *(Xem [Chương 2 — Mục 2.3](./02_thuat_toan_pdf_va_booktabs.md)).*
+     - **Tách 2 bảng cạnh nhau:** Gom các nét gạch ngang có cùng mép trái–phải `(x0, x1)` trong sai số `± 14 pt`; hai bảng đứng cạnh nhau có mép X khác hẳn nhau nên tách riêng ngay lập tức.
+     - **Tách cột không có kẻ dọc:** Đo trung vị khoảng cách chữ bình thường trong ô để tính ngưỡng tách cột tự động $\text{gap\_thr} = \max(3.8, \min(6.2, 1.75 \times \text{med\_space}))$, đồng thời **tạm gác các ô tiêu đề gộp nhiều cột** trước khi chiếu lên trục hoành để hai cột con không bị dính làm một.
 
-6. **Hỏi: Tại sao `find_tables()` của PyMuPDF đã có sẵn mà em vẫn phải viết thêm `pdf_booktabs.py`?**
-   - **Trả lời ngắn:** PyMuPDF `find_tables()` gặp bảng Booktabs (thiếu kẻ dọc hoặc có tiêu đề gộp 2–3 tầng) hay tạo ra ký tự `<br>` ghép nhiều hàng vào 1 ô hoặc sinh tên cột giả `|Col1|`. Vì vậy hệ thống chạy `pdf_booktabs` **trước**, làm phẳng tiêu đề 2–3 tầng thành `Nhóm (Cột con)`, rồi mới dùng `find_tables()` bổ sung và tự động bỏ qua bản từ `find_tables()` nếu chứa `<br>` hoặc `|ColN|`.
-
----
-
-### Nhóm C — Mô hình LayoutLMv3, Focal Loss & Thực nghiệm
-
-7. **Hỏi: Tại sao lại chọn `LayoutLMv3` thay vì dùng thẳng Qwen 7B hay ViT/ResNet ảnh thuần?**
-   - **Trả lời ngắn:** `Qwen2.5-7B` chỉ nhận chuỗi văn bản 1D, không thấy tọa độ 2D trên trang. Còn CNN/ViT thuần ảnh tốn nhiều chi phí OCR lại. `LayoutLMv3-base` (~503 MB) kết hợp trực tiếp **text token + tọa độ hộp bao 2D `[0, 1000]`**, gọn nhẹ đủ chạy trên **GPU 1** mà không đụng cụm Qwen 7B ở GPU 0. *(Xem [Chương 3 — Mục 3.1](./03_huan_luyen_layoutlmv3_focal_loss.md)).*
-
-8. **Hỏi: Giải thích ý nghĩa các biến và hệ số $\gamma = 2.0$ trong công thức Focal Loss trên báo cáo?**
-   - **Trả lời ngắn:** Trong công thức $\mathcal{L}_{\text{focal}} = \frac{1}{|M|} \sum_{i \in M} (1 - p_{t,i})^{2.0} \cdot \text{CE}_i$: $M$ là tập token hợp lệ (bỏ qua padding `-100`), $\text{CE}_i = -\log p_{t,i}$ là Cross-Entropy, $p_{t,i}$ là xác suất dự đoán đúng nhãn thật. Hệ số $(1 - p_{t,i})^{2.0}$ tự động giảm mạnh trọng số của các token dễ thuộc lớp đa số `Text` (ví dụ $p_t = 0.9 \Rightarrow$ trọng số còn $0.01$) để dồn gradient cho các lớp hiếm như `Table`, `Formula`, `Caption`. *(Xem [Chương 3 — Mục 3.3](./03_huan_luyen_layoutlmv3_focal_loss.md)).*
-
-9. **Hỏi: Tại sao đã dùng Focal Loss mà `eval_macro_f1` vòng đầu vẫn chỉ đạt `8.46%` (`0.0846`) trong khi `eval_accuracy` là `59.92%`?**
-   - **Trả lời ngắn (rất ghi điểm về tính trung thực khoa học):** Có 3 nguyên nhân đo được trực tiếp từ log và dữ liệu:
-     1. `trainer.py` đặt cứng `warmup_steps = 10` trong khi toàn bộ quá trình train trên `130` trang (`batch=32`) chỉ có **`12` steps** — mô hình mất 83% thời gian cho warmup.
-     2. Dữ liệu `144` trang sinh tự động từ `block_type == 0` bị lệch nặng (`Text = 61.12%`, `Formula = 0.07%`, **`Picture = 0.00%`**).
-     3. Focal Loss chưa gắn trọng số lớp nghịch đảo $\alpha_c$, nên ở 12 bước đầu gradient từ `Text` vẫn áp đảo 10 lớp còn lại. *(Xem [Chương 5 — Mục 5.1](./05_thuc_nghiem_kiem_chung_va_cai_tien.md)).*
+6. **Hỏi: Thư viện PyMuPDF có hàm `find_tables()` sẵn rồi, sao phải viết thêm `pdf_booktabs.py`?**
+   - **Trả lời ngắn:** `find_tables()` sinh ra để bắt bảng có lưới kẻ ô. Khi gặp bảng Booktabs thiếu nét dọc và có tiêu đề gộp 2–3 tầng, nó rất hay đẻ ra thẻ `<br>` hoặc cột giả `|Col1|`. Vì vậy em chạy `pdf_booktabs` trước, làm phẳng tiêu đề 2–3 tầng thành `Nhóm (Cột con)`, rồi mới dùng `find_tables()` bổ sung những bảng lưới bị sót.
 
 ---
 
-### Nhóm D — Triển khai Dual T4 & Kiểm chứng
+### Nhóm 3 — LayoutLMv3, Focal Loss & Thực nghiệm
 
-10. **Hỏi: Tại sao trong `agent2_manifest.json` lại đặt `is_mandatory = false` và có fallback cục bộ?**
-    - **Trả lời ngắn:** Vì hai lý do thực tế: (1) mô hình `02_agent2_reader` vòng đầu mới đạt `Macro F1 = 8.46%`, chưa đủ độ tin cậy để thay thế hoàn toàn bộ bóc bảng thuật toán `pdf_booktabs`; (2) trong kiến trúc `GPUFinetuneReaderAgent`, nếu worker GPU 1 tắt, chưa nạp model (`HTTP 501`), hoặc gặp lỗi mạng, hệ thống tự động fallback tức thì về `pdf_booktabs + find_tables()` giúp pipeline RAG vẫn vận hành ổn định 100%. *(Xem [Chương 4](./04_trien_khai_kaggle_dual_t4.md)).*
+7. **Hỏi: Sao không dùng Qwen 7B đọc luôn bố cục mà lại ghép thêm `LayoutLMv3`?**
+   - **Trả lời ngắn:** Qwen 7B chỉ đọc chữ theo 1 chiều nên không nhìn thấy vị trí trên–dưới–trái–phải của trang. `LayoutLMv3-base` (~503 MB) đọc đồng thời chữ và tọa độ 2D `[0, 1000]`, lại nhẹ nên đặt riêng sang **GPU 1** mà không đụng cụm Qwen ở GPU 0.
 
-11. **Hỏi: Trong `GPUFinetuneReaderAgent`, `POST /api/reader/layout` hiện tại truyền gì lên server? Hạn chế là gì?**
-    - **Trả lời ngắn:** Hiện tại payload gửi `{"pdf_path": os.path.basename(pdf_path), "pages": list(pages_covered)[:3]}`. Hạn chế là nếu người dùng vừa upload một tệp PDF mới ở máy local mà worker Kaggle chưa có bản sao tệp đó trên đĩa thì worker không thể mở file để render trang; hướng cải tiến P1 là gửi trực tiếp ảnh trang PNG/base64 đã render từ local lên GPU 1. *(Xem [Chương 5 — Mục 5.3](./05_thuc_nghiem_kiem_chung_va_cai_tien.md)).*
+8. **Hỏi: Giải thích công thức Focal Loss $\mathcal{L}_{\text{focal}}$ bằng ví dụ dễ hiểu?**
+   - **Trả lời ngắn:** Hệ số $(1 - p_{t,i})^{2.0}$ giúp "hạ âm lượng" các chữ `Text` dễ đoán. Nếu mô hình đã đoán đúng chữ `Text` tới $90\%$ ($p_t = 0.9$), hệ số chỉ còn $(1 - 0.9)^2 = 0.01$ — lực phạt giảm **100 lần**, buộc mô hình dồn sức học các lớp khó và hiếm như `Table` hay `Formula`.
 
-12. **Hỏi: Em đã kiểm chứng Agent 2 như thế nào mà không cần bật cụm Kaggle?**
-    - **Trả lời ngắn:** Em xây dựng bộ kiểm thử ngoại tuyến `tests/` gồm `5` module với **`19` test cases (`19/19 PASSED`)**, kiểm chứng cả nhánh gọi remote `/api/reader/layout` (giả lập HTTP 200), nhánh fallback bảng Booktabs cục bộ, thuật toán sắp xếp 2 cột trên PDF tổng hợp, khử trùng giữ `provenance`, cô lập lỗi tệp hỏng, kiểm tra toàn vẹn `144` mẫu DocLayNet (`53,896` tokens) và hàm `compute_layout_metrics`. *(Xem [Chương 5 — Mục 5.2](./05_thuc_nghiem_kiem_chung_va_cai_tien.md)).*
+9. **Hỏi: Đã dùng Focal Loss sao `Macro F1` vẫn chỉ đạt `8.46%` (`0.0846`)?**
+   - **Trả lời thẳng thắn (rất ghi điểm trung thực khoa học):** Do 3 lỗi phối hợp trong đợt chạy thử: (1) gán cứng `warmup_steps = 10` trong khi tổng số bước trên 130 trang chỉ có **`12` steps** (hết 83% thời gian cho warmup); (2) tập `144` trang sinh tự động bị lệch nặng (`Text = 61.12%`, **`Picture = 0%`**); và (3) Focal Loss chưa gắn thêm trọng số nghịch đảo tần suất từng lớp.
 
 ---
 
-⬅️ [Chương 5: Thực nghiệm, Kiểm chứng & Cải tiến](./05_thuc_nghiem_kiem_chung_va_cai_tien.md) | 📑 [Trang chủ Agent 2](../README.md)
+### Nhóm 4 — Triển khai GPU 1 & Kiểm thử
+
+10. **Hỏi: Vì sao đặt `is_mandatory = false` trong `agent2_manifest.json`?**
+    - **Trả lời ngắn:** Thứ nhất, bản train vòng đầu mới đạt `Macro F1 = 8.46%`, chưa đủ tin cậy để thay thế hoàn toàn bộ bóc bảng Booktabs. Thứ hai, đặt tùy chọn giúp hệ thống vẫn vận hành mượt 100% nhờ đường fallback cục bộ ngay cả khi GPU 1 tắt hoặc gặp lỗi mạng.
+
+11. **Hỏi: Đường gọi `/api/reader/layout` hiện tại còn điểm yếu gì?**
+    - **Trả lời ngắn:** Hiện tại máy trạm mới gửi tên file (`basename`) lên worker GPU 1, nên nếu người dùng vừa upload một PDF mới ở máy local thì worker từ xa sẽ không có file đó trên đĩa. Hướng sửa ở giai đoạn tiếp theo là render tối đa 3 trang thành ảnh PNG/base64 gửi thẳng lên GPU 1.
+
+12. **Hỏi: Em chứng minh Agent 2 chạy đúng bằng cách nào khi không bật Kaggle?**
+    - **Trả lời ngắn:** Em chạy bộ kiểm thử độc lập gồm `5` file với **`19/19` test cases đạt PASSED** ở chế độ ngoại tuyến, kiểm tra đủ cả: cắt `14` chunks, fallback Booktabs, nhận bảng mock từ `/api/reader/layout`, đọc đúng 2 cột PDF tổng hợp, khử trùng giữ nguồn đa file, cô lập file hỏng và kiểm tra schema `144` trang (`53,896` tokens).
+
+---
+
+⬅️ [Chương 5: Kết quả Thực nghiệm & Cải tiến](./05_thuc_nghiem_kiem_chung_va_cai_tien.md) | 📑 [Trang chủ Dự án](../README.md)

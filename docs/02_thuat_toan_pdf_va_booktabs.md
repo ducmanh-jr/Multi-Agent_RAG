@@ -1,107 +1,97 @@
-# Chương 2: Thuật toán Đọc Bố cục PDF 2 Cột, Trích Bảng Booktabs & Đọc Hình
+# Chương 2: Thuật toán Đọc PDF 2 Cột & Bóc Tách Bảng Booktabs
 
-Chương này đi sâu vào **cơ sở hình học và thuật toán xử lý tài liệu** nằm phía dưới `GPUFinetuneReaderAgent` — giúp bạn hiểu và giải thích tường tận từng con số ngưỡng trong mã nguồn.
+> [!IMPORTANT]
+> **3 điểm đắt giá nhất trong chương này:**
+> 1. **Đọc đúng cột báo khoa học:** Tự động tách tiêu đề trải dài toàn trang, đọc hết cột trái rồi mới sang cột phải (không bao giờ trộn dòng 2 cột).
+> 2. **Bóc được bảng LaTeX "khó tính" (Booktabs):** Những bảng chỉ có 3 đường kẻ ngang mà **không có đường kẻ dọc** vẫn được dựng lại thành bảng Markdown chuẩn, tách được cả 2 bảng đặt cạnh nhau.
+> 3. **Làm phẳng tiêu đề gộp nhiều tầng:** Những tiêu đề nhóm kiểu *BLEU → EN-DE / EN-FR* được tự động ghép thành *BLEU (EN-DE)* và *BLEU (EN-FR)* để không mất ngữ nghĩa.
 
 ---
 
-## 2.1. Thuật toán Phục hồi Thứ tự Đọc 2 Cột (`sort_blocks_column_aware`)
+## 1. Cách Xếp Thứ tự Đọc Cho Bài báo 2 Cột (`sort_blocks_column_aware`)
 
-Cài đặt tại [`src/agents/agent2_reader/tools/pdf_parser.py`](../src/agents/agent2_reader/tools/pdf_parser.py).
+### Minh họa trực quan vấn đề
 
-### Tại sao đọc tuần tự block từ PyMuPDF bị sai?
-Trong nhiều tệp PDF xuất từ LaTeX hoặc phần mềm DTP, thứ tự lưu trữ object văn bản trong stream không đảm bảo đi hết cột trái rồi mới sang cột phải; hơn nữa, tiêu đề bài báo và phần chân trang thường trải dài toàn chiều ngang trang. Nếu chỉ sort theo `y0` (từ trên xuống dưới), hệ thống sẽ **trộn dòng cột trái với dòng cột phải cùng tung độ**.
+```text
+[   Tiêu đề bài báo trải rộng toàn trang (Header)   ]   <-- Đọc thứ 1
 
-### Cơ sở Hình học của Thuật toán
-Với mỗi block `(x0, y0, x1, y1, text, ...)` trên trang có bề rộng `page_width`, đặt tâm ngang `x_mid = page_width / 2.0`:
+[ Cột trái - Đoạn A ]    |    [ Cột phải - Đoạn C ]     <-- Đọc sai: A -> C -> B -> D
+[ Cột trái - Đoạn B ]    |    [ Cột phải - Đoạn D ]     <-- Đọc đúng: A -> B -> C -> D
+
+[       Chú thích cuối trang rộng (Footer)          ]   <-- Đọc cuối cùng
+```
+
+### Quy tắc chia vùng hình học ([`pdf_parser.py`](../src/agents/agent2_reader/tools/pdf_parser.py))
 
 ```mermaid
 flowchart TD
-    B["Block (x0, y0, x1, y1)"] --> W{"width = x1 - x0 > 0.75 * page_width?"}
-    W -->|"Đúng"| FS["full_span_blocks (Tiêu đề / Abstract / Footer rộng)"]
-    W -->|"Sai"| L{"x1 <= x_mid + 25?"}
-    L -->|"Đúng"| LB["left_blocks (Cột trái)"]
-    L -->|"Sai"| R{"x0 >= x_mid - 25?"}
-    R -->|"Đúng"| RB["right_blocks (Cột phải)"]
-    R -->|"Cắt ngang tâm nhẹ"| C{"x0 < x_mid?"}
-    C -->|"Đúng"| LB
-    C -->|"Sai"| RB
+    IN["Từng khối chữ trên trang PDF"] --> W{"Chiều rộng khối lớn hơn 75% bề rộng trang?"}
+    W -->|"Có"| FS["Khối toàn chiều ngang"]
+    W -->|"Không"| POS{"Khối nằm bên trái hay phải trục giữa trang?"}
+    POS -->|"Bên trái (lệch tối đa 25 pt)"| L["Nhóm cột trái"]
+    POS -->|"Bên phải (lệch tối đa 25 pt)"| R["Nhóm cột phải"]
 
-    FS & LB & RB --> TWO{"Cả left_blocks và right_blocks khác rỗng?"}
-    TWO -->|"Đúng (Trang 2 cột)"| ORD["min_col_y = min(left[0].y0, right[0].y0) -> headers + left_blocks + right_blocks + footers"]
-    TWO -->|"Sai (Trang 1 cột)"| SGL["Sort toàn bộ block thuần theo y0 tăng dần"]
+    FS --> CHK{"Trang có cả 2 cột trái và phải không?"}
+    L --> CHK
+    R --> CHK
+
+    CHK -->|"Có (Trang 2 cột)"| OUT2["Thứ tự chuẩn: Tiêu đề → Hết cột trái → Hết cột phải → Chân trang"]
+    CHK -->|"Không (Trang 1 cột)"| OUT1["Thứ tự chuẩn: Xếp đơn giản từ trên xuống dưới"]
+
+    classDef q fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef grp fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
+    classDef out fill:#dcfce7,stroke:#16a34a,color:#14532d
+
+    class W,POS,CHK q
+    class IN,FS,L,R grp
+    class OUT2,OUT1 out
 ```
 
-- **Ngưỡng `0.75 * page_width`:** Một block chiếm trên 75% bề rộng trang chắc chắn không thuộc riêng một cột nào (vì mỗi cột chỉ chiếm ~45% bề rộng trang sau khi trừ lề và khoảng cách giữa 2 cột).
-- **Dung sai `± 25 pt` quanh `x_mid`:** Cho phép một từ dài hoặc ký hiệu tràn nhẹ vào khoảng trống giữa hai cột (*gutter*) mà không bị phân loại nhầm sang cột đối diện.
-- **Tách `headers` và `footers` bằng `min_col_y`:** Mọi block toàn chiều ngang nằm phía trên đỉnh cao nhất của hai cột (`y0 < min_col_y`) là tiêu đề/abstract (đọc đầu tiên); mọi block toàn chiều ngang từ `min_col_y` trở xuống được xếp đọc sau khi đọc hết cả cột trái và cột phải.
+- **Tại sao chọn ngưỡng `75%` chiều rộng trang?** Mỗi cột của bài báo khoa học thường chỉ rộng khoảng 40–45% trang. Một khối rộng trên 75% chắc chắn là tiêu đề lớn, tóm tắt trải ngang hoặc chú thích cuối trang.
+- **Tại sao cho phép dung sai `± 25 pt` quanh tâm trang?** Đôi khi một công thức hoặc từ dài ở cột trái hơi nhô nhẹ vào khoảng trống giữa hai cột. Cộng thêm `25 pt` giúp khối đó không bị nhận nhầm sang cột phải.
 
 ---
 
-## 2.2. Lọc Boilerplate & Phân loại Trạng thái Trang (`parse_pdf_document`)
+## 2. Lọc Rác Ngữ cảnh & Nhận diện Trang Scan
 
-### Bộ lọc rác (`is_boilerplate`)
-Loại bỏ 5 nhóm nhiễu làm bẩn ngữ cảnh RAG:
-1. Thông báo cookie/quyền riêng tư (`"quyền riêng tư"` kết hợp `"cookie"` hoặc `"chúng tôi sử dụng"`).
-2. Nút giao diện web in thành PDF (`"từ chối"`, `"đồng ý tất cả"`).
-3. Đường dẫn URL đứng riêng (`http://...`, `https://...`).
-4. Chỉ số đánh số trang dạng phân số (`\d+/\d+`, ví dụ `3/15`).
-5. Dấu thời gian in tài liệu (`\d{1,2}:\d{2}\s+\d{1,2}/\d{1,2}/\d{2,4}`).
+Trước khi lưu thành bằng chứng, mọi đoạn văn bản đều đi qua 2 bộ lọc trong `pdf_parser.py`:
 
-### Phân loại Trang (`simple` / `complex` / `scanned_image`)
-Với mỗi trang, hệ thống tính:
-- `has_text_layer = len(page_text) > 20`
-- `image_area_ratio = round(min(sum(img_area) / page_area, 1.0), 3)`
-- `is_simple = len(raw_blocks) <= 15 and image_area_ratio < 0.1`
-- Nhãn `layout_type`:
-  - `"simple"` nếu `is_simple` đúng;
-  - `"complex"` nếu không đơn giản nhưng `has_text_layer` đúng;
-  - `"scanned_image"` nếu không đơn giản và `has_text_layer` sai (ghi log cảnh báo cần OCR).
+- **Bộ lọc rác (`is_boilerplate`):** Tự động bỏ qua những dòng vô nghĩa khi đưa vào RAG như: thông báo cookie/quyền riêng tư, nút bấm web (`"Từ chối"`, `"Đồng ý tất cả"`), đường link URL đứng trơ trọi, số trang kiểu `3/15` và dấu giờ in trang.
+- **Phân loại trạng thái trang:** Hệ thống kiểm tra trang có lớp chữ số hay không (`has_text_layer`: dài trên `20` ký tự) và tỷ lệ diện tích ảnh (`image_area_ratio`). Từ đó gắn nhãn `simple` (đơn giản), `complex` (phức tạp nhiều khối/ảnh), hoặc `scanned_image` (trang scan cần OCR).
 
-*(Lưu ý kỹ thuật: Do `is_simple` được kiểm tra trước `has_text_layer`, một trang trắng hoàn toàn không có ảnh lẫn chữ sẽ mang `has_text_layer = False` và `layout_type = "simple"`, còn trang PDF scan chứa ảnh phủ $\ge 10\%$ diện tích và không có text sẽ mang `layout_type = "scanned_image"`.)*
+> [!WARNING]
+> **Bẫy logic nhỏ trong code thực tế:** Trong `pdf_parser.py`, điều kiện `is_simple` (ít khối chữ và ít hơn 10% ảnh) được xét **trước** điều kiện `has_text_layer`. Vì vậy, một trang trắng trơn hoàn toàn (0 chữ, 0 ảnh) sẽ mang nhãn `simple` chứ không phải `scanned_image`; chỉ trang có ảnh phủ từ `10%` diện tích trở lên và không có chữ mới mang nhãn `scanned_image`.
 
 ---
 
-## 2.3. Thuật toán Bóc Bảng LaTeX Booktabs (`pdf_booktabs.py` & `tools.py`)
+## 3. Thuật toán Bóc Bảng LaTeX Booktabs (`pdf_booktabs.py`)
 
-Cài đặt tại [`src/core/pdf_booktabs.py`](../src/core/pdf_booktabs.py) và [`src/core/tools.py`](../src/core/tools.py).
+### Tại sao `find_tables()` có sẵn của thư viện PDF hay bị thua bảng khoa học?
+Hầu hết bài báo AI/CS viết bằng LaTeX dùng kiểu bảng **Booktabs**: chỉ có 3 nét gạch ngang (`\toprule` ở đỉnh, `\midrule` dưới tiêu đề, `\bottomrule` ở đáy) và **tuyệt đối không có nét gạch dọc chia cột**. Khi gặp loại bảng này, hàm `find_tables()` mặc định rất hay sinh ra thẻ `<br>` hoặc tên cột rác kiểu `|Col1|`.
 
-### 4 Giai đoạn trong `extract_booktabs_tables_from_page`
+### Cách thuật toán tự viết giải quyết theo 4 bước ([`src/core/pdf_booktabs.py`](../src/core/pdf_booktabs.py))
 
-1. **Trích xuất đường kẻ vector (`_extract_horizontal_and_vertical_rules`):**
-   - Quét toàn bộ `page.get_drawings()`, nhận diện đường kẻ ngang (độ dày theo trục Y $\le 3.5\text{ pt}$, chiều rộng $> 24\text{ pt}$) và khử trùng các nét vẽ chồng nhau trong sai số $1.5\text{ pt}$.
-   - Thu thập thêm đường kẻ dọc để phân biệt bảng lưới truyền thống với bảng Booktabs.
-
-2. **Nhóm vùng bảng Booktabs (`_group_booktabs_rules`):**
-   - Nhóm các đường ngang có cùng biên trái–phải `(x0, x1)` trong sai số **`± 14.0 pt`**. Nhờ bước này, **hai bảng đặt cạnh nhau trên cùng một trang** (cột trái và cột phải) sẽ có `(x0, x1)` hoàn toàn khác nhau và được tách thành 2 bảng độc lập!
-   - Nếu hai bảng đặt **xếp chồng dọc** có cùng bề rộng cột, thuật toán tách tiếp khi khoảng trống dọc giữa hai đường ngang vượt **`180.0 pt`**.
-   - Yêu cầu một vùng Booktabs hợp lệ phải có tối thiểu **`3` đường ngang** (tương ứng `\toprule`, `\midrule`, `\bottomrule`), chiều cao $\ge 22.0\text{ pt}$, chiều rộng $\ge 95.0\text{ pt}$, và có **ít hơn `2` đường dọc cao** ($\ge 60\%$ chiều cao bảng — nếu có $\ge 2$ đường dọc cao thì nhường cho bộ lưới `find_tables()` xử lý).
-
-3. **Gom hàng & Tách ô thích ứng (`_reconstruct_table_from_region`):**
-   - Lấy các từ nằm trong hộp bao bảng (`[rx0 - 5, rx1 + 5] × [ry0 - 2, ry1 + 2]`), sort theo `(y_mid, x0)`.
-   - Gom từ thành hàng trực quan nếu `abs(wy_mid - prev_y) <= 4.2 pt` **với điều kiện nghiêm ngặt không cắt ngang bất kỳ đường kẻ ngang `rule_ys` nào** (ngăn dòng tiêu đề dính vào dòng dữ liệu đầu tiên).
-   - **Tính ngưỡng tách cột thích ứng (`gap_thr`):** Thu thập các khoảng trống giữa các từ liền kề trong khoảng `[0.4, 4.5] pt` (đặc trưng cho khoảng cách chữ trong cùng một ô), lấy trung vị `med_space`, rồi tính:
+1. **Gom nhóm đường kẻ ngang để tách từng bảng:**
+   - Các đường ngang có chung mép trái–phải `(x0, x1)` trong sai số **`± 14 pt`** được gom thành 1 bảng.
+   - Nhờ vậy, nếu trang có **2 bảng đặt cạnh nhau** (mép X hoàn toàn khác nhau), hệ thống tách thành 2 bảng độc lập; nếu 2 bảng **xếp chồng dọc** nhưng cách nhau hơn **`180 pt`**, hệ thống cũng tách làm đôi.
+   - Một bảng Booktabs hợp lệ cần ít nhất **`3` đường ngang** và ít hơn **`2` đường dọc cao** (nếu có lưới dọc đầy đủ thì nhường lại cho `find_tables()`).
+2. **Gom từ thành hàng mà không cắt qua đường kẻ:**
+   - Các từ có tung độ gần nhau (`≤ 4.2 pt`) được gom vào cùng 1 hàng, **với điều kiện tuyệt đối không vượt qua bất kỳ đường kẻ ngang nào** — đảm bảo dòng tiêu đề không bao giờ bị trộn với dòng số liệu đầu tiên.
+3. **Tự tính khoảng cách để tách cột (không cần vạch dọc):**
+   - Trong một ô, khoảng cách giữa các chữ thường chỉ `2.0 – 3.5 pt`; còn khoảng cách giữa hai cột luôn rộng hơn. Thuật toán đo trung vị khoảng trắng bình thường (`med_space`) rồi đặt ngưỡng tách ô tự động:
      $$\text{gap\_thr} = \max\left(3.8,\; \min\left(6.2,\; 1.75 \times \text{med\_space}\right)\right)$$
-     (mặc định `4.5 pt` nếu không đủ mẫu). Các từ cách nhau $\le \text{gap\_thr}$ được ghép thành cùng một ô (`_cluster_row_cells`).
-
-4. **Suy luận dải cột & Loại bỏ ô gộp (`_infer_column_bands`):**
-   - Các ô tiêu đề gộp nhiều cột (ví dụ tiêu đề nhóm `"BLEU"` hoặc `"Training Cost"` trùm lên $\ge 2$ ô ở hàng dưới, hoặc rộng $> \max(0.58 \times \text{table\_width}, 60.0)$) bị **loại tạm thời** trước khi chiếu lên trục X để tránh làm dính 2 cột con lại với nhau.
-   - Chiếu các ô đơn lên trục X và gộp các khoảng chồng lấn hoặc chạm nhau trong **`1.5 pt`** thành danh sách `bands`, sau đó ánh xạ từng ô vào cột có độ chồng lấn ngang lớn nhất (hoặc tâm gần nhất).
-
-### Hậu xử lý trong `extract_table_or_equations_tool` (`src/core/tools.py`)
-- **Làm phẳng header gộp 2–3 tầng:** Nếu hàng 0 có ô trống do ô nhóm phía trên trùm sang hoặc hàng 1 là nhãn cột con (`EN-DE`, `EN-FR` nằm dưới `BLEU`), hệ thống tự động ghép thành `"BLEU (EN-DE)"`, `"BLEU (EN-FR)"` để bảng Markdown xuất ra đầy đủ ý nghĩa từng cột.
-- **Kết hợp với `page.find_tables()`:** Sau khi chạy Booktabs, hàm chạy thêm `page.find_tables()` để thu thập bảng có kẻ lưới; tuy nhiên, nếu Booktabs đã trích thành công trên trang đó và kết quả của `find_tables()` chứa dấu hiệu vỡ cấu trúc (`<br>` hoặc `|Col\d+|`), bản lỗi đó bị loại bỏ. Mọi bảng đều khử trùng theo chữ ký `re.sub(r"\s+", "", md)[:120]`.
+4. **Khám phá cột & Làm phẳng tiêu đề gộp nhiều tầng:**
+   - Các ô tiêu đề nhóm (ví dụ ô `"BLEU"` trải rộng đè lên cả 2 cột `"EN-DE"` và `"EN-FR"`) được **tạm gác sang một bên** khi chiếu lên trục hoành để hai cột con không bị dính làm một.
+   - Sau đó, hàm [`extract_table_or_equations_tool`](../src/core/tools.py) ghép hàng tiêu đề nhóm với hàng con bên dưới thành `BLEU (EN-DE)` và `BLEU (EN-FR)` rồi xuất ra bảng Markdown sạch đẹp.
 
 ---
 
-## 2.4. Hỗ trợ Đọc Hình ảnh, Biểu đồ & Công thức (`figure_reader.py`, `figure_geometry.py`)
+## 4. Hỗ trợ Đọc Biểu đồ & Công thức Toán (`figure_reader.py`, `figure_geometry.py`)
 
-Dù trọng tâm của `GPUFinetuneReaderAgent` là cấu trúc văn bản và bảng, hai module hỗ trợ trong `src/core/` giúp hệ thống không mù thông tin trước biểu đồ và công thức toán học:
-- **[`figure_reader.py`](../src/core/figure_reader.py):**
-  - `_resolve_vision_provider`: Khi ở chế độ `gpu_finetune`, ưu tiên `settings.FIGURE_VISION_MODEL` (nếu cấu hình) hoặc `kaggle_vlm` (nếu có `REMOTE_INFERENCE_URL`); hỗ trợ fallback OCR cục bộ bằng **`RapidOCR`** (`_recognize_rapidocr`) và **`LaTeX OCR`** (`_get_latexocr`, `extract_page_latex_equations`) khi không gọi VLM.
-  - `_parse_structured_vision`: Chuẩn hóa đầu ra VLM thành cặp quan sát + JSON có cấu trúc.
-- **[`figure_geometry.py`](../src/core/figure_geometry.py):**
-  - `read_bar_comparison(png, question)`: Đo trực tiếp chiều cao cột theo pixel trên biểu đồ cột đứng không xếp chồng (nhận diện trục, baseline, dò cột và so sánh độ cao thuần hình học mà không bị ảo giác từ LLM).
+Bên cạnh chữ và bảng, chế độ `gpu_finetune` còn có sẵn 2 công cụ phụ trợ khi cần đọc sâu:
+- **[`figure_reader.py`](../src/core/figure_reader.py):** Điều phối đọc ảnh hình minh họa hoặc phiên âm công thức LaTeX qua VLM từ xa (`kaggle_vlm`) hoặc bộ OCR cục bộ (`RapidOCR`, `LaTeX OCR`).
+- **[`figure_geometry.py`](../src/core/figure_geometry.py):** Đo trực tiếp chiều cao từng cột bằng pixel trên biểu đồ cột đứng, giúp đối chiếu số liệu thuần hình học mà không phụ thuộc suy đoán của mô hình ngôn ngữ.
 
 ---
 
-⬅️ [Chương 1: Kiến trúc GPUFinetuneReaderAgent](./01_bai_toan_va_kien_truc_gpu_finetune.md) | ➡️ [Chương 3: Mô hình LayoutLMv3 & Huấn luyện Focal Loss](./03_huan_luyen_layoutlmv3_focal_loss.md)
+⬅️ [Chương 1: Bài toán & Kiến trúc](./01_bai_toan_va_kien_truc_gpu_finetune.md) | ➡️ [Chương 3: Mô hình LayoutLMv3 & Focal Loss](./03_huan_luyen_layoutlmv3_focal_loss.md)

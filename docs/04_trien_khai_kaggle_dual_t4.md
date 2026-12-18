@@ -1,66 +1,63 @@
-# Chương 4: Kiến trúc Triển khai trên Cụm Kaggle Dual Tesla T4
+# Chương 4: Triển khai trên Cụm Kaggle Dual Tesla T4
+
+> [!IMPORTANT]
+> **3 điểm cần nắm khi triển khai:**
+> 1. **Chia đôi tải 2 GPU:** Mô hình ngôn ngữ 7B nằm trên **GPU 0**, còn mô hình đọc bố cục `02_agent2_reader` (`503.73 MB`) đặt riêng ở **GPU 1** để không tranh chấp VRAM.
+> 2. **Cờ an toàn `is_mandatory = false`:** Cho phép cụm worker vẫn khởi động bình thường ngay cả khi chưa nạp LayoutLMv3.
+> 3. **Fallback tức thì (*Graceful Fallback*):** Dù server GPU 1 bận, mất mạng hay trả danh sách rỗng, Agent 2 vẫn tự động bóc bảng tại máy local bằng Booktabs nên người dùng không bao giờ thấy lỗi.
 
 ---
 
-## 4.1. Bài toán Phân bổ VRAM Bất đối xứng (`2 × 15 GB`)
+## 1. Bài toán Chia Tài nguyên trên 2 Card Tesla T4
 
-Trên hạ tầng miễn phí **Kaggle Dual NVIDIA Tesla T4** (mỗi GPU có ~`15.0 GB` VRAM khả dụng, tổng `30.0 GB`), hệ thống `gpu_finetune` vận hành **7 mô hình chuyên biệt** cùng lúc. Trong đó, xương sống sinh ngôn ngữ `Qwen/Qwen2.5-7B-Instruct` lượng tử hóa 4-bit NF4 cùng các adapter LoRA (`Router`, `Generator`, `Critic`, `Writer`) chiếm phần lớn bộ nhớ trên **GPU 0**.
+Một cụm Kaggle Dual T4 chỉ có **2 GPU × 15 GB VRAM** (`30 GB` tổng cộng). Trên đó, xương sống `Qwen/Qwen2.5-7B-Instruct` 4-bit và các adapter LoRA sinh câu trả lời đã chiếm phần lớn bộ nhớ của **GPU 0**.
 
-Để tránh tràn VRAM (*Out-Of-Memory*) hoặc tranh chấp bộ nhớ GPU khi xử lý song song, kiến trúc hệ thống áp dụng **phân bổ phần cứng bất đối xứng**:
-- **`GPU 0`:** Giữ mô hình nền `Qwen/Qwen2.5-7B-Instruct` (4-bit NF4) và hoán đổi động các adapter sinh ngôn ngữ.
-- **`GPU 1`:** Đảm nhận các mô hình encoder / phân loại nhẹ hơn, bao gồm **`02_agent2_reader` (`microsoft/layoutlmv3-base`)** phục vụ endpoint `POST /api/reader/layout`.
+Để tránh tràn VRAM (*Out-Of-Memory*), hệ thống phân bổ **bất đối xứng**:
+- **GPU 0:** Gánh mô hình sinh ngôn ngữ `Qwen2.5-7B-Instruct` và các adapter LoRA.
+- **GPU 1:** Đảm nhận các mô hình phân loại nhẹ hơn, trong đó có **`02_agent2_reader` (`microsoft/layoutlmv3-base`)** phục vụ API `POST /api/reader/layout`.
 
 ---
 
-## 4.2. Đặc tả Checkpoint trong `agent2_manifest.json` (`v2.1.0`)
+## 2. Hồ sơ Đóng gói `agent2_manifest.json` (`v2.1.0`)
 
-Định nghĩa chính thức tại [`src/serving/agent2_manifest.json`](../src/serving/agent2_manifest.json):
+Mọi thông số kiểm tra trước khi nạp model lên Kaggle được khóa trong [`src/serving/agent2_manifest.json`](../src/serving/agent2_manifest.json):
 
-| Thuộc tính Manifest | Giá trị chính thức | Ý nghĩa kỹ thuật |
+| Thuộc tính | Giá trị quy định | Ý nghĩa thực tế |
 | :--- | :--- | :--- |
-| `id` | `02_agent2_reader` | Định danh checkpoint Agent 2 trong cụm 7 mô hình. |
-| `role` / `capability` | `layout_reader` | Tên năng lực quảng bá qua `/health` của worker. |
-| `artifact_type` | `document_layout_model` | Mô hình phân tích bố cục tài liệu độc lập (không phải PEFT LoRA trên Qwen). |
-| `base_model` | `microsoft/layoutlmv3-base` | Kiến trúc xương sống encoder 2D. |
-| `target_gpu` | `1` | Gắn cố định vào GPU T4 thứ hai. |
-| `target_endpoint` | `/api/reader/layout` | API suy luận cấu trúc trang. |
-| `is_mandatory` | **`false`** | Worker vẫn khởi động và phục vụ bình thường nếu chưa nạp checkpoint này. |
-| `required_files` | `config.json`, `model.safetensors`, `processor_config.json`, `tokenizer.json` | 4 tệp bắt buộc để dựng model + tokenizer + processor. |
-| `primary_file.filename` | `model.safetensors` | Trọng số chính đã huấn luyện. |
-| `primary_file.size_bytes` | **`503,730,436` bytes** (`≈ 480.4 MiB`) | Kích thước kiểm chứng trước khi nạp. |
-| `primary_file.sha256` | `69e08c29275a6335f893de4f6a9a3a1be9527755e289022ececb28d0a52113c1` | Mã băm SHA-256 kiểm tra toàn vẹn artifact. |
+| **Tên định danh** | `02_agent2_reader` (`layout_reader`) | Định danh checkpoint và năng lực quảng bá qua `/health`. |
+| **GPU đích & Đường dẫn API** | `GPU 1` — `POST /api/reader/layout` | Tách hẳn khỏi GPU 0 đang chạy LLM 7B. |
+| **Tệp trọng số chính** | `model.safetensors` (**`503,730,436` bytes ≈ `480.4 MiB`**) | Kích thước nhẹ, nạp nhanh trên GPU 1. |
+| **Mã kiểm toàn vẹn (SHA-256)** | `69e08c29275a6335f893de4f6a9a3a1be9527755e289022ececb28d0a52113c1` | Bảo đảm file tải về không bị hỏng hay sai lệch. |
+| **Cờ bắt buộc (`is_mandatory`)** | **`false`** | Tùy chọn — cụm server không bị chặn khởi động nếu tắt module này. |
 
 ---
 
-## 4.3. Giao thức Giao tiếp & Cơ chế *Graceful Fallback*
+## 3. Luồng Giao tiếp Thực tế & Cơ chế Tự cứu
 
 ```mermaid
 sequenceDiagram
-    participant App as Local GPUFinetuneReaderAgent
-    participant Tun as Cloudflare Tunnel + Gateway
-    participant W as Kaggle Worker (GPU 1)
-    participant Local as Local extract_table_or_equations_tool
+    participant App as Máy trạm Local
+    participant Tun as Cloudflare Tunnel
+    participant W as Worker Kaggle (GPU 1)
+    participant Local as Bộ bóc bảng Booktabs
 
-    App->>App: build_source_units_from_chunks(retrieved_docs, limit=14)
-    alt REMOTE_INFERENCE_URL được cấu hình & pdf_path tồn tại
-        App->>Tun: POST /api/reader/layout {"pdf_path": basename, "pages": top 3}
-        Tun->>W: Chuyển tiếp request
-        alt Worker đã nạp 02_agent2_reader & có kết quả
-            W-->>App: 200 OK {"extracted_tables": [...], "document_schema": {...}}
-        else Worker chưa nạp (HTTP 501) / Lỗi mạng / Trả rỗng
-            W-->>App: Lỗi hoặc {"layouts": []} (extracted_tables = [])
-        end
+    App->>App: Chuẩn hóa 14 đoạn văn bản từ Agent 1
+    App->>Tun: Gửi POST /api/reader/layout cho 3 trang đầu
+    Tun->>W: Chuyển tiếp yêu cầu
+    alt Server có sẵn model và trả bảng
+        W-->>App: Trả về danh sách bảng và cấu trúc
+    else Server chưa nạp model (501) hoặc mất mạng hoặc rỗng
+        W-->>App: Báo chưa sẵn sàng hoặc trả rỗng
+        App->>Local: Tự chuyển sang quét tối đa 6 trang cục bộ
+        Local-->>App: Trả bảng Booktabs sạch gắn vào SourceUnit
     end
-    Note over App,Local: Khi extracted_tables rỗng hoặc remote không khả dụng
-    App->>Local: Duyệt tối đa 6 trang (ưu tiên trang có 'table'/'bảng'/'bleu')
-    Local-->>App: Trích bảng LaTeX Booktabs + find_tables() -> gắn tối đa 4 bảng
 ```
 
-### Ba lớp an toàn trong `GPUFinetuneReaderAgent` ([`src/modes/gpu_finetune/reader.py`](../src/modes/gpu_finetune/reader.py))
-1. **Không gửi đường dẫn nội bộ máy trạm:** Payload chỉ gửi `os.path.basename(pdf_path)` cùng tối đa `3` số trang liên quan nhất (`pages[:3]`).
-2. **Bảo vệ Timeout:** Đặt `timeout = float(self.settings.REMOTE_TIMEOUT_SECONDS) * 2` và bọc toàn bộ lời gọi HTTP trong `try ... except Exception` để lỗi mạng hoặc `HTTP 501` không bao giờ làm ngắt luồng RAG.
-3. **Fallback tức thì tại máy cục bộ:** Ngay khi `extracted_tables` rỗng, agent tự quét tối đa `6` trang (ưu tiên trang chứa từ khóa bảng) qua `extract_table_or_equations_tool`, đóng gói tối đa `4` bảng sạch vào `source_units` với tiền tố `[LayoutLMv3 Extracted Table]:`.
+### Ba điểm chốt an toàn trong [`src/modes/gpu_finetune/reader.py`](../src/modes/gpu_finetune/reader.py)
+1. **Không gửi đường dẫn nội bộ:** Chỉ gửi tên file ngắn (`basename`) và tối đa `3` số trang liên quan.
+2. **Bảo vệ Timeout:** Đặt thời gian chờ bằng `2 × REMOTE_TIMEOUT_SECONDS` và bọc toàn bộ trong `try / except` để lỗi mạng không bao giờ làm chết luồng hỏi đáp.
+3. **Ưu tiên đúng trang có bảng khi Fallback:** Tự động đẩy các trang có nhắc tới `"table"`, `"bảng"`, `"bleu"` lên đầu danh sách quét cục bộ (tối đa `6` trang, giữ tối đa `4` bảng).
 
 ---
 
-⬅️ [Chương 3: Mô hình LayoutLMv3 & Huấn luyện](./03_huan_luyen_layoutlmv3_focal_loss.md) | ➡️ [Chương 5: Thực nghiệm, Kiểm chứng & Cải tiến](./05_thuc_nghiem_kiem_chung_va_cai_tien.md)
+⬅️ [Chương 3: Mô hình LayoutLMv3 & Focal Loss](./03_huan_luyen_layoutlmv3_focal_loss.md) | ➡️ [Chương 5: Thực nghiệm, Kiểm chứng & Cải tiến](./05_thuc_nghiem_kiem_chung_va_cai_tien.md)

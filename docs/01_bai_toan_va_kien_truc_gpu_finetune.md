@@ -1,91 +1,94 @@
-# Chương 1: Bài toán Nghiên cứu, Vai trò & Kiến trúc `GPUFinetuneReaderAgent`
+# Chương 1: Bài toán Thực tế & Kiến trúc của Agent 2 (`gpu_finetune`)
+
+> [!IMPORTANT]
+> **3 ý quan trọng nhất cần nhớ trong chương này:**
+> 1. **Mục tiêu sống còn:** Agent 2 biến dữ liệu PDF thô (hay bị lộn cột, vỡ bảng) thành các đoạn bằng chứng sạch có **số trang** và **dấu vết nguồn gốc** rõ ràng.
+> 2. **Chiến lược thông minh:** Ưu tiên gọi AI phân tích bố cục từ xa (`LayoutLMv3` trên GPU 1), nhưng **luôn có phương án dự phòng cục bộ** (bóc bảng bằng thuật toán) nên không bao giờ làm chết luồng trả lời.
+> 3. **Khử trùng không mất nguồn:** Nếu hai tài liệu cùng chứa một câu giống hệt nhau, hệ thống gộp lại thành 1 đoạn để tiết kiệm bộ nhớ cho LLM nhưng **vẫn giữ danh sách xuất xứ của cả hai tài liệu**.
 
 ---
 
-## 1.1. Bối cảnh & Bài toán Cốt lõi Agent 2 Phải Giải quyết
+## 1. Vì sao Hệ thống Cần Có Agent 2?
 
-Trong một hệ thống RAG học thuật, bộ truy xuất (`Agent 1 — Retrieval`) chỉ trả về các đoạn văn bản thô (*chunks*) rời rạc theo điểm tương đồng ngữ nghĩa/từ khóa. Nếu đưa thẳng các chunk này vào mô hình ngôn ngữ tổng hợp (`Agent 3 — Summarizer`), hệ thống đối mặt với **5 vấn đề nghiêm trọng**:
+Nhiều người mới tìm hiểu thường hỏi: *"Agent 1 đã tìm được các đoạn văn bản liên quan rồi, sao không đưa thẳng cho Agent 3 tóm tắt luôn mà phải qua Agent 2?"*
 
-1. **Vỡ thứ tự đọc trên bài báo 2 cột:** Trích xuất PDF thô thường đọc cắt ngang từ cột trái sang cột phải theo từng dòng, làm ghép lẫn hai câu thuộc hai mục khác nhau.
-2. **Hỏng bảng biểu LaTeX (Booktabs):** Các bài báo khoa học chuẩn NeurIPS/ICML/arXiv dùng gói `booktabs` (`\toprule`, `\midrule`, `\bottomrule`) chỉ có đường kẻ ngang, **không có đường kẻ dọc**. Các bộ tách bảng dựa trên lưới truyền thống thường bỏ sót hoàn toàn hoặc làm vỡ cột (`<br>`, `|Col1|`).
-3. **Trùng lặp nội dung đa nguồn làm mất xuất xứ:** Cùng một đoạn văn bản có thể xuất hiện cả trong kết quả truy xuất (`retrieved_docs`) lẫn trong một hoặc nhiều tệp PDF đầu vào. Nếu xóa trùng ngây thơ mà không gộp dấu vết nguồn, hệ thống sẽ mất khả năng trích dẫn chính xác về một trong các tài liệu gốc.
-4. **Rác định dạng (Boilerplate) & Lỗi hỏng tệp cục bộ:** Chân trang, đường dẫn URL, thông báo cookie hoặc một tệp PDF bị lỗi cấu trúc có thể làm sập cả luồng đọc nếu không được cô lập.
-5. **Thiếu cấu trúc ngữ nghĩa 2D:** Văn bản thuần không phân biệt được đâu là `Title`, `Section-header`, `Caption`, `Table`, `Formula` hay `Footnote`.
+Câu trả lời nằm ở **3 sự cố thực tế rất hay gặp** khi đọc tài liệu khoa học PDF:
 
-**Agent 2 (`GPUFinetuneReaderAgent`)** ra đời để giải quyết đồng bộ cả 5 bài toán trên, biến đầu vào thô thành tập **`SourceUnit`** chuẩn hóa có cấu trúc, tọa độ không gian và chứng thực xuất xứ SHA-256.
+| Vấn đề của PDF thô | Hậu quả nếu đưa thẳng cho LLM | Cách Agent 2 xử lý |
+| :--- | :--- | :--- |
+| **Bài báo chia 2 cột** | Máy đọc cắt ngang từ cột trái sang cột phải, ghép hai câu không liên quan thành một câu vô nghĩa. | Sắp xếp lại khối chữ theo đúng thứ tự cột: hết cột trái mới sang cột phải. |
+| **Bảng biểu bị vỡ** | Các con số trong bảng bị dính liền thành một hàng dài, LLM đọc nhầm cột này sang cột khác. | Bóc tách bảng riêng thành định dạng Markdown có cột ngay ngắn. |
+| **Trùng đoạn trích từ nhiều file** | Đưa lặp nhiều lần gây tốn token, hoặc xóa bừa một bản làm mất dấu vết tài liệu gốc. | Chỉ giữ 1 bản nội dung, nhưng gộp toàn bộ danh sách file và số trang gốc vào chung một thẻ nguồn. |
 
 ---
 
-## 1.2. Vị trí trong Kiến trúc Multi-Agent RAG (`gpu_finetune`)
+## 2. Vị trí trong Hệ thống & Luồng Chạy 4 Bước
+
+Agent 2 (`GPUFinetuneReaderAgent`) đứng ngay giữa khâu tìm kiếm (Agent 1) và khâu tóm tắt (Agent 3):
 
 ```mermaid
 flowchart LR
-    A1["Agent 1: Retrieval (BGE-M3 + Reranker)"] -->|"retrieved_docs (top chunks)"| A2
-    PDF["Tài liệu đầu vào (pdf_path / pdf_paths)"] --> A2["Agent 2: GPUFinetuneReaderAgent"]
-    A2 -->|"source_units + document_schema + extracted_tables"| A3["Agent 3: Summarizer (Generator + Critic)"]
-    A3 --> A4["Agent 4: Fact-Checker (NLI)"]
-    A4 --> A5["Agent 5: Writer"]
+    A1["Agent 1: Tìm kiếm đoạn liên quan"] --> A2["Agent 2: Đọc cấu trúc và bóc bảng"]
+    A2 --> A3["Agent 3: Tổng hợp câu trả lời"]
+    A3 --> A4["Agent 4: Kiểm chứng sự thật"]
+    A4 --> A5["Agent 5: Viết báo cáo"]
+
+    classDef focus fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff
+    classDef other fill:#f1f5f9,stroke:#64748b,color:#1e293b
+    class A2 focus
+    class A1,A3,A4,A5 other
 ```
 
-- **Tại sao tách thành một Agent độc lập?** Để tuân thủ nguyên tắc *Single Responsibility* và *Evidence Grounding*: Agent 2 **không tự suy diễn hay viết lại nội dung**, chỉ trích xuất, làm sạch cấu trúc và gắn nhãn xuất xứ nguyên bản nhằm phục vụ kiểm chứng nguyên văn ở Agent 3 và Agent 4.
-
----
-
-## 1.3. Luồng Xử lý 4 Bước bên trong `GPUFinetuneReaderAgent`
-
-Cài đặt tại [`src/modes/gpu_finetune/reader.py`](../src/modes/gpu_finetune/reader.py):
+Khi nhận yêu cầu, bên trong `GPUFinetuneReaderAgent` ([`src/modes/gpu_finetune/reader.py`](../src/modes/gpu_finetune/reader.py)) chạy lần lượt **4 bước rõ ràng**:
 
 ```mermaid
 flowchart TD
-    S1["Bước 1: build_source_units_from_chunks(retrieved_docs, limit=14)"] --> S2{"Bước 2: Có pdf_path & REMOTE_INFERENCE_URL?"}
-    S2 -->|"Có"| REM["POST /api/reader/layout (top 3 pages, timeout = 2x REMOTE_TIMEOUT_SECONDS)"]
-    S2 -->|"Không"| CHK{"extracted_tables rỗng?"}
-    REM -->|"HTTP 200"| CHK
-    REM -->|"Lỗi / Timeout"| CHK
-    CHK -->|"Có (Fallback)"| FB["Bước 3: Sắp xếp ưu tiên trang chứa 'table'/'bảng'/'bleu' -> extract_table_or_equations_tool (tối đa 6 trang)"]
-    CHK -->|"Không"| AUG["Đóng gói tối đa 4 bảng thành SourceUnit (id: table_layoutlmv3_*)"]
-    FB --> AUG
-    AUG --> S4["Bước 4: deduplicate_and_merge_source_units() -> SourceUnit[]"]
+    B1["Bước 1: Lấy tối đa 14 đoạn văn bản tốt nhất từ Agent 1"] --> B2{"Bước 2: Có kết nối tới worker GPU 1 không?"}
+    B2 -->|"Có"| REM["Gửi 3 trang trọng tâm tới LayoutLMv3 trên GPU 1"]
+    B2 -->|"Không"| CHK{"Đã lấy được bảng nào chưa?"}
+    REM --> CHK
+    CHK -->|"Chưa hoặc trả rỗng"| B3["Bước 3: Dự phòng tự bóc bảng cục bộ (tối đa 6 trang)"]
+    CHK -->|"Đã có"| B4
+    B3 --> B4["Bước 4: Chọn tối đa 4 bảng đẹp nhất, gộp nguồn và bỏ trùng"]
+
+    classDef step fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
+    classDef decision fill:#fef3c7,stroke:#d97706,color:#78350f
+    classDef fallback fill:#fff7ed,stroke:#ea580c,color:#7c2d12
+    classDef out fill:#dcfce7,stroke:#16a34a,color:#14532d
+
+    class B1,REM step
+    class B2,CHK decision
+    class B3 fallback
+    class B4 out
 ```
 
-### Chi tiết từng bước & Lý do thiết kế các ngưỡng tham số
-1. **Bước 1 — `limit = 14` chunks:** Lấy tối đa `14` đoạn văn bản xếp hạng cao nhất từ Agent 1. Ngưỡng `14` cân bằng giữa độ bao phủ ngữ cảnh đa đoạn cho mô hình sinh 7B trên GPU 0 (`Qwen2.5-7B-Instruct`) và giới hạn độ dài prompt. Đồng thời thu thập tập hợp các trang xuất hiện (`pages_covered`).
-2. **Bước 2 — `POST /api/reader/layout` (tối đa `3` trang đầu):** Chỉ gửi `list(pages_covered)[:3]` lên worker GPU 1 với timeout `REMOTE_TIMEOUT_SECONDS * 2` để tránh nghẽn mạng làm chậm toàn bộ pipeline suy luận.
-3. **Bước 3 — Fallback trích bảng cục bộ (tối đa `6` trang, giữ tối đa `4` bảng):**
-   - Nếu worker từ xa chưa nạp mô hình `02_agent2_reader` hoặc trả rỗng, hệ thống tự động tìm các trang có từ khóa gợi ý bảng (`"table"`, `"bảng"`, `"bleu"`), đặt lên trước các trang còn lại trong `pages_covered`, và quét tối đa **`6` trang** bằng [`extract_table_or_equations_tool`](../src/core/tools.py).
-   - Mỗi bảng hợp lệ (chứa ký tự phân cột `|`, không bắt đầu bằng `"Không phát hiện"`) được gắn nhãn `[LayoutLMv3 Extracted Table]:\n{tbl_str}` với `id = f"table_layoutlmv3_{t_idx + 1}"`, giới hạn tối đa **`4` bảng** để tránh làm loãng ngữ cảnh.
-4. **Bước 4 — Khử trùng & Gộp xuất xứ:** Gọi [`deduplicate_and_merge_source_units`](../src/core/state.py) đảm bảo các đoạn văn bản hoặc bảng giống hệt nhau chỉ xuất hiện 1 lần nhưng giữ đầy đủ mọi bản ghi `provenance`.
+### Ý nghĩa của các con số giới hạn (hay được hỏi khi bảo vệ)
+- **Tối đa `14` đoạn đầu vào:** Đủ thông tin phong phú nhưng không làm quá tải ngữ cảnh của mô hình `Qwen2.5-7B` phía sau.
+- **Gửi `3` trang lên GPU 1:** Tránh nghẽn mạng khi gọi từ xa qua Internet/Tunnel.
+- **Quét dự phòng `6` trang & giữ tối đa `4` bảng:** Khi chạy ở máy cục bộ rất nhanh nên mở rộng lên 6 trang, ưu tiên các trang có nhắc tới chữ `"table"`, `"bảng"`, hoặc `"bleu"`, và giữ tối đa 4 bảng để câu trả lời không bị loãng.
 
 ---
 
-## 1.4. Hợp đồng Dữ liệu `SourceUnit` & Cô lập Lỗi Đa tệp
+## 3. Thẻ Bằng chứng `SourceUnit` — "Chứng minh thư" của Mọi Trích dẫn
 
-### Cấu trúc `SourceUnit` ([`src/core/state.py`](../src/core/state.py))
+Mỗi đoạn văn bản hoặc bảng sau khi đi qua Agent 2 được đóng gói thành một **`SourceUnit`** ([`src/core/state.py`](../src/core/state.py)). Bạn có thể hình dung nó như một tấm thẻ gồm 2 phần:
+- **Phần nội dung:** `text` (văn bản sạch hoặc bảng Markdown) và `id`.
+- **Phần định vị & chống giả mạo:** `doc_id` (tên tài liệu), `page_no` (số trang), `bbox` (tọa độ khung chữ nhật trên trang), `character_offset` (vị trí ký tự), mã băm `context_hash` và danh sách `provenance`.
 
-| Trường | Kiểu | Cơ chế khởi tạo & ý nghĩa bảo vệ bằng chứng |
-| :--- | :--- | :--- |
-| `id` | `str` | Định danh đơn vị bằng chứng (ví dụ `doc_p3_b12`, `table_layoutlmv3_1`). |
-| `text` | `str` | Văn bản nguyên bản hoặc bảng Markdown chuẩn. |
-| `doc_id` | `str` | Tên/ID tài liệu nguồn. |
-| `page_no` | `int` | Số trang gốc (kiểm tra số nguyên không âm). |
-| `bbox` | `Optional[list[float]]` | Tọa độ hộp bao `[x0, y0, x1, y1]` làm tròn 2 chữ số thập phân (khi trích từ PDF). |
-| `character_offset` | `int` | Vị trí ký tự tích lũy trong dòng nội dung đọc được. |
-| `context_hash` | `str` | **16 ký tự đầu SHA-256** của chuỗi `f"{doc_id}:{page_no}:{text.strip()}"` (`compute_context_hash`). Dùng để nhận diện bất biến một đoạn thuộc đúng tài liệu và đúng trang. |
-| `provenance` | `list[dict]` | Danh sách các bản ghi `{"doc_id", "page_no", "unit_id", "character_offset"}` được kiểm tra hợp lệ qua `normalize_provenance_entry`. |
-
-### Khử trùng Bảo toàn Xuất xứ vs `context_hash`
-- **Điểm tinh tế cần nắm khi bảo vệ:** Dự án dùng **2 loại mã băm khác nhau**:
-  1. `compute_context_hash(text, doc_id, page_no)`: phụ thuộc cả tên tài liệu và số trang — dùng để định danh duy nhất một trích dẫn cụ thể.
-  2. `compute_content_hash(text)`: **chỉ băm nội dung `text.strip()`** (độc lập tên tài liệu) — dùng để phát hiện hai tài liệu khác nhau chứa cùng một đoạn trích giống hệt nhau. Khi trùng `content_hash`, hàm `existing.merge_provenance(unit)` gộp thêm bản ghi nguồn của tài liệu mới vào `existing.provenance` mà không tạo bản sao `SourceUnit`.
-
-### Cơ chế Cô lập Lỗi Cục bộ trong `ReaderAgent` ([`src/agents/agent2_reader/node.py`](../src/agents/agent2_reader/node.py))
-Khi chạy lõi `ReaderAgent.run(state)` trên nhiều tệp PDF (`pdf_path` + `pdf_paths`) + `retrieved_docs`:
-- Mỗi tệp PDF được xử lý trong khối `try ... except` riêng; nếu một tệp hỏng, đường dẫn và lỗi được ghi vào `failed_pdfs` nhưng **các tệp hợp lệ khác và `retrieved_docs` vẫn được giữ nguyên**.
-- Quy tắc gán trạng thái:
-  - `failed_pdfs` có phần tử **và** `source_units` rỗng → `processing_status = "EXTRACTION_FAILED"`, `error_code = "PDF_EXTRACTION_FAILED"`.
-  - `failed_pdfs` có phần tử **nhưng** vẫn có `source_units` → `processing_status = "SUCCESS"`, `error_code = "PARTIAL_EXTRACTION_FAILURE"` (cảnh báo lỗi một phần nhưng không làm sập luồng).
-  - Không có lỗi → `processing_status = "SUCCESS"`, `error_code = None`.
+> [!TIP]
+> **Phân biệt nhanh 2 loại mã băm (rất dễ nhầm khi trả lời thầy):**
+> - **`context_hash`** (`băm Tên tài liệu + Số trang + Nội dung`): Dùng để khẳng định đoạn trích này **chính xác nằm ở trang này của tài liệu này**.
+> - **`content_hash`** (`chỉ băm Nội dung`): Dùng để phát hiện **2 tài liệu khác nhau nhưng chép cùng 1 câu giống hệt nhau**. Khi thấy trùng `content_hash`, hệ thống giữ 1 thẻ `SourceUnit` nhưng nối thêm tên và số trang của tài liệu thứ hai vào danh sách `provenance` (`merge_provenance`).
 
 ---
 
-⬅️ [Trang chủ Dự án](../README.md) | ➡️ [Chương 2: Thuật toán Đọc PDF 2 Cột & Trích Bảng Booktabs](./02_thuat_toan_pdf_va_booktabs.md)
+## 4. Cô lập Lỗi Khi Đọc Nhiều Tài liệu Cùng Lúc
+
+Nếu người dùng tải lên 3 file PDF mà 1 file bị hỏng định dạng, phần lõi [`ReaderAgent`](../src/agents/agent2_reader/node.py) sẽ không sập cả hệ thống:
+- Mỗi file chạy trong khối kiểm soát lỗi riêng (`try / except`).
+- **Hỏng 1 file, còn file khác hợp lệ:** Hệ thống vẫn trả trạng thái thành công (`SUCCESS`), giữ trọn dữ liệu của các file tốt và gắn thêm cờ cảnh báo `PARTIAL_EXTRACTION_FAILURE`.
+- **Hỏng toàn bộ, không thu được gì:** Hệ thống mới báo thất bại hoàn toàn (`EXTRACTION_FAILED` / `PDF_EXTRACTION_FAILED`).
+
+---
+
+⬅️ [Trang chủ Dự án](../README.md) | ➡️ [Chương 2: Thuật toán Đọc PDF 2 Cột & Bảng Booktabs](./02_thuat_toan_pdf_va_booktabs.md)
