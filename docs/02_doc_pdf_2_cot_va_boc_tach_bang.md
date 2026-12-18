@@ -65,4 +65,4 @@ Trong các bài báo AI/CS viết bằng LaTeX (NeurIPS, ACL, CVPR), **trên 80%
 ---
 
 > [!WARNING]
-> **Ranh giới đánh giá công bằng:** Ở chiều ngược lại, nếu một tài liệu dài bị ép chạy `LayoutLMv3` cho trang quá dày chữ (`> 512` token), nhánh `ims` hiện chưa cài cửa sổ trượt ở lớp inference như `tng`. Đây chính là mảnh ghép mà nhánh `tng` làm tốt và sẽ được đưa vào bản hợp nhất ở Chương 5.
+> **Ranh giới đánh giá công bằng:** Ở chiều ngược lại, khi trang PDF quá dài (`> 512` token), nhánh `tng` có cơ chế cửa sổ trượt (`stride = 64`) lúc suy luận mà `ims` chưa bật. Tuy nhiên, ưu điểm cục bộ này không bù đắp được khoảng trống của `tng` ở khả năng tách báo 2 cột, lọc rác boilerplate, bóc bảng Booktabs không kẻ dọc và đọc biểu đồ — những năng lực quyết định trực tiếp chất lượng văn bản đầu vào cho hệ thống RAG.

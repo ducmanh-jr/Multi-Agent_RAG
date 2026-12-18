@@ -1,6 +1,6 @@
 # Chương 4: So sánh Độ tin cậy Vận hành, Bảo vệ API & Kiểm chứng Phần mềm
 
-⬅️ [Chương 3: Huấn luyện LayoutLMv3 & Dữ liệu](./03_huan_luyen_layoutlmv3_va_du_lieu.md) | ➡️ [Chương 5: Kiến trúc Hợp nhất & Luận điểm Bảo vệ](./05_kien_truc_hop_nhat_va_luan_diem_bao_ve.md)
+⬅️ [Chương 3: Huấn luyện LayoutLMv3 & Dữ liệu](./03_huan_luyen_layoutlmv3_va_du_lieu.md) | ➡️ [Chương 5: Kết luận Ưu thế IMS & Luận điểm Bảo vệ](./05_ket_luan_uu_the_ims_va_luan_diem_bao_ve.md)
 
 ---
 

@@ -4,7 +4,7 @@
 > **Kết luận cốt lõi trong 20 giây:**
 > Khi soi trực tiếp mã nguồn của cả hai nhánh, **nhánh `final/agent/2/ims` vượt trội rõ rệt về độ hoàn thiện ở cấp độ hệ thống sản phẩm**: sở hữu lõi xử lý PDF `7,375` dòng code (`25` tệp Python), thuật toán **đọc 2 cột** (`sort_blocks_column_aware`), bộ **bóc bảng LaTeX Booktabs không kẻ dọc** (`pdf_booktabs.py`), đọc **hình ảnh & biểu đồ** (`figure_reader.py`, `figure_geometry.py`), cơ chế **khử trùng đa nguồn bảo toàn xuất xứ** (`content_hash` + `merge_provenance`), và gói **serving Dual-T4 + manifest SHA-256** sẵn sàng vận hành.
 >
-> Trong khi đó, **nhánh `final/agent/2/tng`** nhẹ hơn (`4,594` dòng code), thiên về vai trò bộ khung điều phối 3 công cụ tại chỗ và bổ trợ 3 điểm phòng thủ kỹ thuật đáng giá: **cửa sổ trượt `512/64` chống mất chữ cuối trang dài**, **sửa bẫy tọa độ `DocLayNet-base` `[0, 1000]`**, và **chính sách API Gemini 5 lớp (`sdk_attempts = 1`)**.
+> Trong khi đó, **nhánh `final/agent/2/tng`** nhẹ hơn (`4,594` dòng code), mới dừng ở mức bộ khung điều phối 3 công cụ tại chỗ và chỉ có một vài kỹ thuật phòng thủ cục bộ (cửa sổ trượt `512/64`, kẹp tọa độ `[0, 1000]` trên notebook rời, policy retry Gemini), **chưa đủ độ hoàn thiện sản xuất và chưa có trọng số `.safetensors` phát hành**.
 
 ---
 
@@ -34,15 +34,15 @@
 ## 3. Lộ trình Đọc Hệ thống So sánh Chuyên sâu (`docs/`)
 
 > [!TIP]
-> Nhánh `final/agent/2/ult` được tổ chức thành **5 chương phân tích đối chiếu thẳng vào mã nguồn** — không lặp lại lý thuyết chung chung, chỉ tập trung trả lời *"nhánh nào mạnh hơn ở đâu, bằng chứng nằm ở dòng code nào, và hợp nhất ra sao"*.
+> Nhánh `final/agent/2/ult` được tổ chức thành **5 chương phân tích đối chiếu thẳng vào mã nguồn** — không lặp lại lý thuyết chung chung, không hợp nhất hai nhánh, chỉ tập trung làm rõ **vì sao `ims` vượt trội áp đảo `tng` ở từng lớp kỹ thuật** kèm bằng chứng cụ thể để bảo vệ trước hội đồng.
 
 | Chương | Trọng tâm so sánh chuyên sâu | Tài liệu |
 | :---: | :--- | :--- |
 | **01** | Kiến trúc tổng thể, quy mô mã nguồn (`7,375` vs `4,594`), `SourceUnit` vs `SourceChunk` & Dual-T4 | [Chương 1 — Kiến trúc & Phạm vi Hệ thống](./docs/01_kien_truc_va_pham_vi_he_thong.md) |
 | **02** | Thuật toán đọc 2 cột, lọc rác `is_boilerplate`, bóc bảng Booktabs vs `pdf_ruled_table` & đọc biểu đồ | [Chương 2 — Đọc PDF 2 Cột & Bóc tách Bảng](./docs/02_doc_pdf_2_cot_va_boc_tach_bang.md) |
-| **03** | Pipeline huấn luyện LayoutLMv3: Package Focal Loss (`ims`) vs Notebook DocLayNet + Cửa sổ trượt `512/64` (`tng`) | [Chương 3 — Huấn luyện LayoutLMv3 & Dữ liệu](./docs/03_huan_luyen_layoutlmv3_va_du_lieu.md) |
+| **03** | Pipeline huấn luyện LayoutLMv3: Package Focal Loss (`ims`) vs Notebook DocLayNet rời (`tng`) | [Chương 3 — Huấn luyện LayoutLMv3 & Dữ liệu](./docs/03_huan_luyen_layoutlmv3_va_du_lieu.md) |
 | **04** | Serving, chính sách API 5 lớp, cô lập lỗi lô, bảng so sánh `pytest` (`19` vs `31+23`) & minh bạch thực nghiệm | [Chương 4 — Độ tin cậy, Kiểm thử & Vận hành](./docs/04_do_tin_cay_kiem_thu_va_van_hanh.md) |
-| **05** | Thiết kế **Bản Hợp nhất Ultimate (`ims` nòng cốt + 3 tinh hoa `tng`)** & 10 câu hỏi phản biện vấn đáp | [Chương 5 — Kiến trúc Hợp nhất & Luận điểm Bảo vệ](./docs/05_kien_truc_hop_nhat_va_luan_diem_bao_ve.md) |
+| **05** | **5 Trụ cột khẳng định ưu thế của `ims`** & 10 câu hỏi phản biện khi bảo vệ | [Chương 5 — Kết luận Ưu thế IMS & Luận điểm Bảo vệ](./docs/05_ket_luan_uu_the_ims_va_luan_diem_bao_ve.md) |
 
 ---
 
@@ -58,5 +58,5 @@
     ├── 02_doc_pdf_2_cot_va_boc_tach_bang.md      # So sánh thuật toán PDF 2 cột, Booktabs & VLM
     ├── 03_huan_luyen_layoutlmv3_va_du_lieu.md    # So sánh Focal Loss, DocLayNet & Cửa sổ trượt
     ├── 04_do_tin_cay_kiem_thu_va_van_hanh.md     # So sánh Serving, API Policy & kết quả pytest
-    └── 05_kien_truc_hop_nhat_va_luan_diem_bao_ve.md # Blueprint hợp nhất ims + tng & 10 Q&A
+    └── 05_ket_luan_uu_the_ims_va_luan_diem_bao_ve.md # 5 lợi thế chiến lược của ims & 10 Q&A
 ```
