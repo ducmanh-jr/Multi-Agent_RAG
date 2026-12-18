@@ -17,40 +17,8 @@ Khi xử lý tài liệu khoa học, hai tình huống đối nghịch thường
   1. **Router (`get_router_decision`):** Chọn công cụ trích xuất phù hợp nhất dựa trên tín hiệu heuristic của trang.
   2. **Critic (`get_critique`):** Chấm điểm chất lượng và gợi ý công cụ tiếp theo nếu kết quả đạt thấp.
 
-```mermaid
-flowchart TD
-    START(["Bắt đầu xử lý trang PDF"]) --> FEAT["Đo đặc trưng Heuristic trên trang"]
-    FEAT --> ROUTE{"Chế độ allow_remote?"}
-
-    ROUTE -- "False: Nội bộ" --> LOC["Router Heuristic chọn công cụ đầu"]
-    ROUTE -- "True: Có Gemini" --> REM["Router Gemini gợi ý công cụ đầu"]
-
-    LOC --> RUN["Thực thi công cụ và ghi nhận điểm tin cậy"]
-    REM --> RUN
-
-    RUN --> CRIT["Critic kiểm tra độ tin cậy và Guardrails"]
-    CRIT --> OK{"Đạt ngưỡng tin cậy ≥ 0.15 và hợp lệ?"}
-
-    OK -- "Đạt" --> DONE(["Trả về danh sách ExtractedBlock"])
-    OK -- "Không đạt và số lần thử < 3" --> NEXT{"Còn công cụ dự phòng?"}
-    OK -- "Đạt trần 3 lần thử" --> BEST(["Trả về kết quả tốt nhất đã ghi nhận"])
-
-    NEXT -- "alt_segmentation → ocr_fallback" --> RUN
-    NEXT -- "ocr_fallback → layoutlmv3" --> RUN
-    NEXT -- "Hết chuỗi dự phòng" --> BEST
-
-    classDef io fill:#0f766e,stroke:#134e4a,color:#ffffff,font-weight:bold
-    classDef router fill:#2563eb,stroke:#1e40af,color:#ffffff
-    classDef critic fill:#7c3aed,stroke:#5b21b6,color:#ffffff
-    classDef check fill:#f59e0b,stroke:#b45309,color:#111827,font-weight:bold
-    classDef output fill:#16a34a,stroke:#14532d,color:#ffffff,font-weight:bold
-
-    class START io
-    class FEAT,LOC,REM,RUN router
-    class CRIT critic
-    class ROUTE,OK,NEXT check
-    class DONE,BEST output
-```
+![Điều phối chính sách API và chuỗi hạ cấp 3 lượt](./assets/fig03_tng_policy_fallback.png)
+*Hình 4.1: Vòng lặp `ReaderAgent` giữa chế độ nội bộ (`allow_remote=False`) và Gemini (`True`), kiểm soát Guardrails và hạ cấp tuần tự.*
 
 ---
 

@@ -21,31 +21,8 @@ Do đó, [`ReaderAgent`](../src/train_agent2_reader/reader_agent.py) đóng vai 
 
 ## 2. Luồng Chạy Thực tế Giữa `PdfReader` và `ReaderAgent`
 
-```mermaid
-flowchart TD
-    Q["Câu hỏi + Tệp PDF"] --> RANK["PdfReader: Đọc lướt và xếp hạng trang quan trọng nhất"]
-    RANK --> FEAT["Đo đặc trưng trang: Có chữ số không, bao nhiêu khối, nhiều ảnh không"]
-    FEAT --> DEC{"Quyết định công cụ"}
-    DEC -->|"Không có chữ số"| OCR["Tesseract OCR"]
-    DEC -->|"Đơn giản hoặc chạy local"| PYM["PyMuPDF"]
-    DEC -->|"Mơ hồ và bật Gemini"| GEM["Hỏi Gemini Router chọn 1 trong 3 công cụ"]
-    GEM --> LMV["LayoutLMv3"]
-    PYM --> CHK{"Tự kiểm tra chất lượng (tối đa 3 vòng)"}
-    OCR --> CHK
-    LMV --> CHK
-    CHK -->|"Đạt chuẩn"| OK["Đóng gói thành SourceChunk chuyển cho RAG"]
-    CHK -->|"Lỗi hoặc rỗng và còn vòng thử"| DEC
-
-    classDef main fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff
-    classDef dec fill:#fef3c7,stroke:#d97706,color:#78350f
-    classDef tool fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
-    classDef ok fill:#dcfce7,stroke:#16a34a,color:#14532d
-
-    class RANK,FEAT main
-    class DEC,CHK dec
-    class Q,OCR,PYM,GEM,LMV tool
-    class OK ok
-```
+![Cơ chế Router và Self-Critique của ReaderAgent](./assets/fig01_tng_router_flow.png)
+*Hình 1.1: Luồng định tuyến trang theo IDF, đánh giá đặc trưng và vòng tự phê bình (`≤ 3` lượt).*
 
 ---
 

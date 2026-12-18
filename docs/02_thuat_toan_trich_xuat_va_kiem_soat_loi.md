@@ -21,27 +21,8 @@
 
 ### Công cụ 3 — LayoutLMv3 Cấp Dòng & Cửa sổ Trượt ([`tool_layoutlmv3.py`](../src/train_agent2_reader/tools/tool_layoutlmv3.py))
 
-```mermaid
-flowchart LR
-    W["Tách từng từ trên trang PDF"] --> L["Gom thành từng dòng theo vị trí"]
-    IMG["Chụp ảnh trang ở 150 DPI"] --> P["Cắt nhiều cửa sổ trượt tối đa 512 token với bước trượt 64"]
-    L --> P
-    P --> RUN["Chạy LayoutLMv3 lấy nhãn 11 lớp và độ tự tin"]
-    RUN --> DEDUP["Lọc trùng dòng giao nhau bằng danh sách đã thấy"]
-    DEDUP --> VER{"Đã phủ 100 phần trăm số dòng chưa?"}
-    VER -->|"Đủ"| OUT["Trả về danh sách ExtractedBlock sạch"]
-    VER -->|"Thiếu"| ERR["Báo lỗi ngay để tránh mất dữ liệu cuối trang"]
-
-    classDef step fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
-    classDef check fill:#fef3c7,stroke:#d97706,color:#78350f
-    classDef out fill:#dcfce7,stroke:#16a34a,color:#14532d
-    classDef err fill:#fee2e2,stroke:#dc2626,color:#7f1d1d
-
-    class W,IMG,L,P,RUN,DEDUP step
-    class VER check
-    class OUT out
-    class ERR err
-```
+![Cơ chế cửa sổ trượt 512 token với bước trượt 64](./assets/fig02_tng_sliding_window.png)
+*Hình 2.1: Cắt trang dài qua cửa sổ `max_length = 512`, gối đầu `stride = 64` và khử trùng bằng `seen_word_idx`.*
 
 - **Tại sao phải gom thành từng dòng (`_extract_lines`)?** Vì tập huấn luyện `DocLayNet-base` đánh nhãn theo từng **dòng** chứ không phải từng **từ**. Gom từ trên PDF theo `(block_no, line_no)` giúp đầu vào lúc chạy khớp hoàn toàn với lúc học.
 - **Tại sao cần cửa sổ trượt (`max_length = 512`, `stride = 64`)?** Nếu một trang 2 cột dài hơn 512 token mà chỉ cắt bỏ phần thừa, toàn bộ đoạn văn ở cuối cột phải sẽ biến mất. Nhờ `return_overflowing_tokens = True` kết hợp `seen_word_idx`, mô hình đọc hết nhiều cửa sổ gối đầu nhau mà mỗi dòng vẫn chỉ xuất hiện đúng 1 lần.

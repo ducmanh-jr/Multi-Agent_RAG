@@ -7,28 +7,8 @@
 
 ## 1. Bức tranh Tổng thể
 
-```mermaid
-flowchart LR
-    IN["Tài liệu PDF + Câu hỏi"] --> AD["PdfReader: Chấm điểm chọn trang ưu tiên"]
-    AD --> RA["ReaderAgent: Chọn công cụ phù hợp nhất"]
-    RA --> T1["PyMuPDF: PDF chữ số đơn giản"]
-    RA --> T2["Tesseract OCR: Trang scan ảnh"]
-    RA --> T3["LayoutLMv3: Trang bố cục phức tạp"]
-    T1 --> CHK["Tự kiểm tra chất lượng tối đa 3 vòng"]
-    T2 --> CHK
-    T3 --> CHK
-    CHK --> OUT["Khối văn bản và bảng sạch cho RAG"]
-
-    classDef core fill:#1d4ed8,stroke:#1e3a8a,color:#ffffff
-    classDef sub fill:#eff6ff,stroke:#3b82f6,color:#1e3a8a
-    classDef check fill:#fef3c7,stroke:#d97706,color:#78350f
-    classDef done fill:#dcfce7,stroke:#16a34a,color:#14532d
-
-    class RA core
-    class IN,AD,T1,T2,T3 sub
-    class CHK check
-    class OUT done
-```
+![Kiến trúc tổng quan Agent 2 nhánh tng](./docs/assets/fig00_tng_overview.png)
+*Hình 1: Kiến trúc đa công cụ của `ReaderAgent` với vòng lặp tự kiểm tra và hạ cấp tối đa 3 lượt.*
 
 ---
 

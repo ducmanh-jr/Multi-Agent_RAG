@@ -13,22 +13,8 @@
 
 Thay vì chỉ chạy thử một vài đoạn PDF mẫu rồi kết luận bằng mắt thường, mã nguồn tổ chức việc đánh giá theo hai tầng rõ ràng:
 
-```mermaid
-flowchart LR
-    T1["Tầng 1: Kiểm thử tự động pytest - 31 test cases + 23 subtests"] --> V1["Khóa cứng thuật toán cửa sổ trượt 512, retry API và fallback"]
-    T2["Tầng 2: Khung đánh giá chuyên biệt eval_reader + reader_reliability"] --> V2["Đo Router Accuracy, Critique Recovery Rate và Exact Span Rate"]
-
-    V1 --> GATE["Báo cáo trung thực: Phân tách phần đã chạy và giới hạn chưa đo thực tế"]
-    V2 --> GATE
-
-    classDef t1 fill:#2563eb,stroke:#1e40af,color:#ffffff
-    classDef t2 fill:#0f766e,stroke:#134e4a,color:#ffffff
-    classDef out fill:#16a34a,stroke:#14532d,color:#ffffff,font-weight:bold
-
-    class T1,V1 t1
-    class T2,V2 t2
-    class GATE out
-```
+![Kiến trúc kiểm chứng hai tầng nhánh tng](./assets/fig04_tng_eval_tiers.png)
+*Hình 5.1: Tách biệt hai tầng kiểm chứng (`31 test cases + 23 subtests` và khung `eval_reader` / `reader_reliability`) cùng ranh giới minh bạch.*
 
 ---
 
