@@ -22,7 +22,7 @@
 | **2. Bảng LaTeX Booktabs (3 gạch ngang, 0 gạch dọc) nhiều tầng tiêu đề** | `pdf_booktabs.py` gom đường ngang (`±14 pt`), tách cột bằng `gap_thr` và ghép `BLEU (EN-DE)`. | Luồng `ReaderAgent` không tự xuất Booktabs; `pdf_ruled_table.py` phụ thuộc truy vấn đúng `Table N`. | **`ims` thắng tuyệt đối** |
 | **3. Câu hỏi cần đọc số trên biểu đồ cột hoặc công thức LaTeX** | Có sẵn `figure_reader.py` (`37 KB`) + `figure_geometry.py` đo pixel chiều cao cột. | Chưa có mô-đun đọc hình ảnh hay đo biểu đồ. | **`ims` có, `tng` không** |
 | **4. Hai bài báo trích cùng 1 câu hoặc 1 số liệu chuẩn** | Băm `content_hash` + `merge_provenance` gộp thành 1 `SourceUnit` nhưng **giữ đủ xuất xứ cả 2 file**. | Truy vết `SourceChunk` riêng lẻ, không gộp đa nguồn. | **`ims` vượt trội cho RAG** |
-| **5. Triển khai hệ thống nhiều GPU không nghẽn LLM chính** | Tách **GPU 0 (LLM)** — **GPU 1 (`02_agent2_reader`)**, kèm `agent2_manifest.json` (`480.4 MiB`, `SHA-256`, `is_mandatory=false`). | Chạy đồng bộ cùng tiến trình; chưa có artifact `.safetensors` trên Git; thăm dò Kaggle lỗi `HTTP 503`. | **`ims` sẵn sàng sản xuất** |
+| **5. Dùng thật trọng số & Không "làm màu" cấu hình** | Tách **GPU 0 (LLM)** — **GPU 1 (`02_agent2_reader`)**, kèm `agent2_manifest.json` (`480.4 MiB`, `SHA-256`, `is_mandatory=false`). | `adapters.py` truyền `layoutlmv3_model_dir` nhưng để `allow_remote=False`, làm **`L282` khóa chết `layoutlmv3`**; `compose.remote.yaml` không mount model Agent 2; `cpu_preflight.py` L71 thừa nhận không dùng khi chạy mặc định. | **`ims` dùng thật & minh bạch** |
 
 ---
 
@@ -40,8 +40,11 @@ Dựa trên phân tích thẳng thắn tại Chương 3 và Chương 4, bản th
 ### Câu 1: Vì sao khẳng định nhánh `ims` tốt vượt trội hơn nhánh `tng`?
 > **Trả lời:** Vì `ims` giải quyết trọn vẹn cả **3 bài toán sống còn của đọc tài liệu khoa học PDF** (xếp cột 2-column, bóc bảng Booktabs không kẻ dọc kèm gộp tiêu đề, quản trị xuất xứ đa nguồn bằng `content_hash` + `merge_provenance`) và đã đóng gói đầy đủ cho vận hành thực tế (`7,375` dòng `src/`, `Dual-T4`, `agent2_manifest.json` + `SHA-256`, `19/19` test thật PASS). Nhánh `tng` gọn hơn nhưng còn thiếu tất cả các lớp xử lý PDF chuyên biệt trên và chưa có tệp trọng số phát hành.
 
-### Câu 2: Điểm yếu lớn nhất của nhánh `tng` nếu đem xử lý trực tiếp bài báo khoa học là gì?
-> **Trả lời:** `tool_alt_segmentation.py` đọc thẳng `page.get_text("blocks")` mà **không phân tách 2 cột** và không lọc boilerplate web; còn trích bảng dựa vào bảng kẻ ngang theo truy vấn `Table N` thay vì tự động dựng bảng Booktabs Markdown sạch ngay ở pha đọc tài liệu như `ims`.
+### Câu 2: Điểm yếu thiếu chuyên nghiệp lớn nhất ngay trong mã nguồn nhánh `tng` là gì?
+> **Trả lời:** Có 3 lỗi thiết kế nặng nề khi soi trực tiếp mã nguồn:
+> 1. **Trọng số `LayoutLMv3` bị "treo" thành mã chết trong luồng mặc định:** `adapters.py` (dòng 112–113) vẫn gán đường dẫn `layoutlmv3_doclaynet_model` vào `ReaderAgent`, nhưng giữ mặc định `allow_remote=False`. Kết quả là tại `reader_agent.py` (dòng 130, 230, 282), nhánh `layoutlmv3` bị chặn đứng hoàn toàn (`if not self.allow_remote and next_tool == 'layoutlmv3': break`). Chính repo gốc (`cpu_preflight.py` L71, `compose.remote.yaml`) cũng xác nhận LayoutLMv3 không được dùng và không được mount ở chế độ mặc định.
+> 2. **Kiểm tra đầu ra kiểu "cho qua" (`# shortcut` tại dòng 196–198):** Khi `allow_remote=False`, hàm `_critique` trả về `True` ngay với dòng chú thích thừa nhận *không kiểm chứng thứ tự đọc hay cấu trúc bảng*.
+> 3. **Lõi đọc PDF cơ sở thô sơ:** `tool_alt_segmentation.py` chỉ đọc thẳng `page.get_text("blocks")`, không tách 2 cột và không lọc boilerplate hay bóc Booktabs như `ims`.
 
 ### Câu 3: Còn về phần nhánh `tng` có điểm gì đáng chú ý trong thiết kế kỹ thuật?
 > **Trả lời:** Điểm sáng hiếm hoi của `tng` nằm ở phần phòng thủ biên (`edge guards`): dùng cửa sổ trượt `512/64` + `seen_word_idx` để không rớt chữ cuối trang dài, vá bẫy `original_width/height` vs `1025×1025` trên `DocLayNet-base`, và chặn retry ngầm SDK (`sdk_attempts = 1`) khi gọi API Gemini. Tuy nhiên, đây chỉ là lớp phòng thủ vệ tinh, không thay thế được lõi đọc 2 cột, Booktabs và hạ tầng serving của `ims`.

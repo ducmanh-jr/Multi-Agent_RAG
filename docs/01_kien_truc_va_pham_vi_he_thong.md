@@ -19,10 +19,9 @@
   - Agent 2 đóng vai trò `GPUFinetuneReaderAgent` (`ims: src/modes/gpu_finetune/reader.py`), nhận tối đa **`14` đoạn văn bản** do Agent 1 tìm được (`limit=14`).
   - Thay vì để máy trạm yếu phải gánh mô hình Deep Learning `LayoutLMv3`, `ims` gửi tối đa **`3` trang trọng tâm** qua `POST /api/reader/layout` tới **GPU 1** trên Kaggle (tách riêng khỏi **GPU 0** đang chạy `Qwen2.5-7B`).
   - Nếu GPU 1 chưa nạp mô hình hoặc mạng chập chờn, `ims` lập tức hạ cánh sang quét **`6` trang cục bộ** (ưu tiên các trang có chữ `"table"`, `"bảng"`, `"bleu"`) bằng thuật toán Booktabs và chọn tối đa **`4` bảng** đẹp nhất.
-- **Nhánh `tng` (Kiến trúc Điều phối Tuần tự 1 Tiến trình):**
-  - `PdfReader` (`tng: src/research_rag/adapters.py`) xếp hạng trang theo **IDF** (giới hạn `max_pages = 20`), rồi giao cho `ReaderAgent` (`tng: src/train_agent2_reader/reader_agent.py`) chạy tuần tự tối đa **`3` lượt** qua chuỗi `_DEFAULT_FALLBACK_CHAIN`:
-    `alt_segmentation` → `ocr_fallback` → `layoutlmv3`.
-  - Mô hình `LayoutLMv3Tool` (`tng: src/train_agent2_reader/tools/tool_layoutlmv3.py`) phải nạp thẳng vào RAM/GPU của chính tiến trình đang chạy (`torch.cuda.is_available()` hoặc CPU), chưa có kiến trúc tách microservice từ xa.
+- **Nhánh `tng` (Kiến trúc Điều phối Tuần tự 1 Tiến trình — Lệch giữa Khai báo & Chạy Mặc định):**
+  - `PdfReader` (`tng: src/research_rag/adapters.py`) xếp hạng trang theo **IDF** (giới hạn `max_pages = 20`), khởi tạo `ReaderAgent(layoutlmv3_model_dir=str(model_dir))` ở dòng 112–113 nhưng **không bật `allow_remote = True`**.
+  - Trớ trêu là tại `reader_agent.py` (dòng 130, 230, 282), khi `allow_remote = False`, hệ thống **khóa cứng không cho phép gọi hay fallback sang `layoutlmv3`**, còn dòng 196–198 bỏ qua kiểm tra thứ tự đọc/bảng (`# shortcut`). Do đó, mô hình `LayoutLMv3Tool` thực chất bị vô hiệu hóa hoàn toàn ở luồng chạy mặc định, dù repo gốc có đóng gói trọng số trong ZIP riêng (`cpu_preflight.py` L71 cũng xác nhận LayoutLMv3 không được dùng trong chế độ mặc định).
 
 ---
 

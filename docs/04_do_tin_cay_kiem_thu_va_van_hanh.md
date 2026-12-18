@@ -6,8 +6,7 @@
 
 > [!IMPORTANT]
 > **Tóm tắt đối chiếu vận hành:**
-> - **Môi trường Sản xuất & Phục hồi Lỗi (`ims` thắng rõ nét):** Có `agent2_manifest.json` (`v2.1.0`), checksum `SHA-256` khớp tới từng byte (`503,730,436` bytes), cờ an toàn `is_mandatory: false`, phân rã lỗi từng phần PDF (`PARTIAL_EXTRACTION_FAILURE`) và đường dự phòng Booktabs cục bộ chạy tức thì.
-> - **Kiểm soát Gọi API Gemini Từ xa (`tng` làm bài bản):** Thiết kế 5 lớp bảo vệ đồng bộ trong `reader_policy.py` (`sdk_attempts = 1`, `30s/request`, ngân sách `240s`, backoff `1.0s → 4.0s`, allowlist log lỗi) và khung kiểm chứng 2 tầng (`31` tests + `23` subtests với Mock API).
+> - **Môi trường Sản xuất & Thực chất Vận hành (`ims` thắng áp đảo):** Có `agent2_manifest.json` (`v2.1.0`), `SHA-256`, tách GPU 1 rõ ràng và đường Booktabs cục bộ chạy thật. Ngược lại, **nhánh `tng` lộ rõ sự thiếu đồng bộ giữa thiết kế và vận hành**: `adapters.py` truyền đường dẫn `layoutlmv3_doclaynet_model` (L112–113) nhưng để `allow_remote=False` khiến `reader_agent.py` (L282) **khóa chết không bao giờ gọi `layoutlmv3`**, còn L197 cho qua kết quả mà **không kiểm tra đọc đúng cột hay bảng**.
 
 ---
 
@@ -24,7 +23,7 @@
 | :--- | :--- | :--- | :--- |
 | **Thiếu model / Server GPU bận (`501`/`503`)** | Cờ `is_mandatory: false` không chặn cụm khởi động; timeout `2 × REMOTE_TIMEOUT_SECONDS` chuyển thẳng sang **bóc bảng Booktabs cục bộ (`6` trang, giữ `4` bảng)**. | Chuỗi `_DEFAULT_FALLBACK_CHAIN` hạ từ `alt_segmentation` → `ocr_fallback` → `layoutlmv3`. Nhưng nếu chạy `layoutlmv3` không có weights sẽ phụ thuộc hoàn toàn vào 2 công cụ cơ sở (chưa có Booktabs không kẻ dọc). | **`ims` giữ chất lượng bảng biểu ổn định hơn hẳn khi mất GPU** |
 | **1 file PDF hỏng trong lô nhiều file** | Khối `try / except` riêng từng file → trả `SUCCESS` kèm cờ `PARTIAL_EXTRACTION_FAILURE` giữ trọn file tốt; hỏng hết mới trả `EXTRACTION_FAILED`. | Tầng `adapters.py` gói lỗi vào ngoại lệ `ReaderBatchError` để tách biệt tệp lỗi, kết hợp `recover_for_question` (`pdf_native_recovery` đọc `blocks(sort=True)`). | Cả hai đều cô lập lỗi tốt; `ims` có phân loại trạng thái chuẩn cho Pipeline 5 Agent |
-| **Rủi ro nghẽn mạng / Bội retry API LLM** | Gọi HTTP từ xa tới worker riêng qua `llm_client.http_client.post` với timeout cứng `2 × REMOTE_TIMEOUT_SECONDS`. | Có **5 lớp bảo vệ API Gemini** (`sdk_attempts = 1`, `30.0s` timeout, `240.0s` budget `ReaderApiBudgetExceeded`, lọc log `safe_error_details`). | **`tng` mẫu mực ở tầng kỷ luật gọi API Gemini** |
+| **Trọng số AI bị "treo" (Dead Weight) ở luồng chạy mặc định** | Nói rõ khi nào dùng GPU 1 (`/api/reader/layout`), khi nào hạ cấp Booktabs; `is_mandatory: false` minh bạch. | **`adapters.py` (L112–113) truyền `layoutlmv3_model_dir` nhưng giữ `allow_remote=False`**. Tại `reader_agent.py` (L130, L230, L282) khóa cứng `layoutlmv3`, còn L196–198 bỏ qua kiểm tra thứ tự cột (`# shortcut`). Repo gốc (`cpu_preflight.py` L71) cũng xác nhận không dùng LayoutLMv3 ở chế độ mặc định. | **`ims` minh bạch & dùng thật; `tng` nửa vời, biến weights thành mã chết** |
 
 ---
 
