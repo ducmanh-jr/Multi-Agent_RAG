@@ -1,70 +1,57 @@
 # Agent 2 — Document Reader (`gpu_finetune`)
 
-> **Mô-đun Phân tích Cấu trúc Tài liệu, Trích xuất Bảng Booktabs & Huấn luyện LayoutLMv3 cho Chế độ `gpu_finetune`**
-
-Agent 2 (**`GPUFinetuneReaderAgent`**) đảm nhiệm khâu chuẩn hóa bằng chứng tài liệu giữa tầng truy xuất (`Agent 1`) và tầng tổng hợp (`Agent 3`) trên hạ tầng **Kaggle Dual Tesla T4**. Thành phần này kết hợp mô hình phân loại bố cục 2D **`02_agent2_reader` (`microsoft/layoutlmv3-base`)** chạy trên **GPU 1** với bộ phân tích PDF theo cột và trích bảng LaTeX Booktabs cục bộ để xuất ra danh sách **`SourceUnit`** chuẩn hóa kèm tọa độ, offset ký tự và dấu vết xuất xứ đa nguồn (`provenance`).
+> **Không gian làm việc độc lập cho Agent 2 (Chế độ `gpu_finetune`):** gồm **báo cáo nộp 2 mặt (`report/`)**, **bộ tài liệu học & sổ tay vấn đáp đầy đủ (`docs/`)**, **mã nguồn chạy thật (`src/`)**, **pipeline huấn luyện LayoutLMv3 (`training/`)** và **bộ kiểm thử tự động (`tests/`)**.
 
 ---
 
-## Kiến trúc `GPUFinetuneReaderAgent`
+## 1. Phân tách Hai Lớp Tài liệu: `report/` và `docs/`
 
-```mermaid
-flowchart LR
-    IN["Đầu vào: retrieved_docs (top 14) + pdf_path"] --> SU["Chuẩn hóa SourceUnit nền (page_no, offset, SHA-256)"]
-    SU --> REM["POST /api/reader/layout (GPU 1 - LayoutLMv3 11 nhãn, top 3 trang)"]
-    REM -->|"Có bảng/cấu trúc"| AUG["Gắn bảng vào SourceUnit (tối đa 4 bảng)"]
-    REM -->|"Timeout / 501 / Rỗng"| FB["Fallback cục bộ: pdf_booktabs + find_tables (top 6 trang)"]
-    FB --> AUG
-    AUG --> DEDUP["Khử trùng theo content_hash & gộp toàn bộ provenance"]
-    DEDUP --> OUT["Đầu ra: source_units + document_schema + extracted_tables"]
-```
+| Thư mục | Mục đích sử dụng | Nội dung chính |
+| :--- | :--- | :--- |
+| **[`report/`](./report/agent2_gpu_finetune_report_2pages.md)** | **Bản nộp báo cáo (đúng 2 mặt giấy A4)** | Tóm gọn tinh hoa kiến trúc `GPUFinetuneReaderAgent`, `LayoutLMv3`, Focal Loss, Dual T4 GPU 1, kết quả kiểm chứng & hướng phát triển. |
+| **[`docs/`](./docs/01_bai_toan_va_kien_truc_gpu_finetune.md)** | **Bộ tài liệu học sâu & bảo vệ đồ án** | Trình bày trọn vẹn bài toán, từng ngưỡng thuật toán hình học, cơ sở toán học, phân tích nguyên nhân thực nghiệm và **Sổ tay Vấn đáp 1-1** ([Chương 6](./docs/06_so_tay_van_dap_va_anh_xa_bao_cao.md)). |
 
 ---
 
-## Cấu trúc Dự án
+## 2. Mục lục Đọc & Ôn tập
+
+### A. Báo cáo Nộp 2 Mặt
+- [`report/agent2_gpu_finetune_report_2pages.md`](./report/agent2_gpu_finetune_report_2pages.md) — Bản báo cáo hoàn chỉnh đúng 2 mặt A4 (`Mặt 1`: Kiến trúc & LayoutLMv3; `Mặt 2`: Focal Loss, Dual T4 GPU 1 & Kiểm chứng).
+
+### B. Bộ Tài liệu Học & Bảo vệ Đầy đủ (`docs/`)
+1. [Chương 1 — Bài toán, Vai trò & Kiến trúc `GPUFinetuneReaderAgent`](./docs/01_bai_toan_va_kien_truc_gpu_finetune.md)
+2. [Chương 2 — Thuật toán Đọc PDF 2 Cột, Trích Bảng Booktabs & Đọc Hình](./docs/02_thuat_toan_pdf_va_booktabs.md)
+3. [Chương 3 — Thiết kế Mô hình `LayoutLMv3`, Dữ liệu 144 Trang & Focal Loss](./docs/03_huan_luyen_layoutlmv3_focal_loss.md)
+4. [Chương 4 — Kiến trúc Triển khai trên Cụm Kaggle Dual Tesla T4](./docs/04_trien_khai_kaggle_dual_t4.md)
+5. [Chương 5 — Thực nghiệm, Kiểm chứng (`19/19`), Chẩn đoán & Lộ trình Cải tiến](./docs/05_thuc_nghiem_kiem_chung_va_cai_tien.md)
+6. [Chương 6 — Sổ tay Vấn đáp & Ánh xạ 1-1 từ Báo cáo 2 Mặt](./docs/06_so_tay_van_dap_va_anh_xa_bao_cao.md)
+
+---
+
+## 3. Cấu trúc Mã nguồn, Dữ liệu & Kiểm thử
 
 ```text
 .
 ├── README.md
-├── docs/
-│   ├── 01_architecture.md                     # Vai trò GPUFinetuneReaderAgent, SourceUnit & khử trùng xuất xứ
-│   ├── 02_pdf_and_table_parsing.md            # Đọc PDF 2 cột, trích bảng LaTeX Booktabs & hỗ trợ đọc hình/công thức
-│   ├── 03_layoutlmv3_training_and_serving.md  # Huấn luyện LayoutLMv3 (Focal Loss) & triển khai Kaggle GPU 1
-│   └── 04_verification.md                     # Hướng dẫn chạy & kết quả bộ kiểm thử độc lập
+├── report/
+│   └── agent2_gpu_finetune_report_2pages.md   # Báo cáo nộp giới hạn 2 mặt A4
+├── docs/                                      # 6 chương tài liệu học sâu & sổ tay vấn đáp 1-1
 ├── src/
-│   ├── modes/gpu_finetune/reader.py           # GPUFinetuneReaderAgent (remote /api/reader/layout + fallback bảng)
-│   ├── agents/agent2_reader/                  # Lõi ReaderAgent, build_source_units_from_chunks & pdf_parser.py
-│   ├── core/                                  # SourceUnit, pdf_booktabs.py, tools.py, figure_reader.py, figure_geometry.py
+│   ├── modes/gpu_finetune/reader.py           # GPUFinetuneReaderAgent (remote GPU 1 + Booktabs fallback)
+│   ├── agents/agent2_reader/                  # Lõi ReaderAgent & bộ phân tích PDF theo cột
+│   ├── core/                                  # SourceUnit, pdf_booktabs, tools, figure_reader, figure_geometry
 │   ├── utils/                                 # Logger, LLM client & tiện ích runtime
 │   └── serving/agent2_manifest.json           # Đặc tả checkpoint 02_agent2_reader trên GPU 1
 ├── training/
-│   ├── layoutlmv3/                            # Pipeline huấn luyện microsoft/layoutlmv3-base (Focal Loss gamma=2.0)
-│   └── dataset/                               # Bộ sinh dữ liệu DocLayNet & tập layout_doclaynet_144.jsonl (144 trang)
-└── tests/                                     # Bộ kiểm thử độc lập chạy ngoại tuyến
+│   ├── layoutlmv3/                            # Pipeline huấn luyện microsoft/layoutlmv3-base (Focal Loss)
+│   └── dataset/                               # Bộ sinh dữ liệu & tập layout_doclaynet_144.jsonl
+└── tests/                                     # 5 module pytest chạy ngoại tuyến (19/19 PASSED)
 ```
 
 ---
 
-## Thông số Kỹ thuật Cốt lõi
-
-| Thành phần | Đặc tả thực tế | Tệp nguồn |
-| :--- | :--- | :--- |
-| **Mode Reader** | `GPUFinetuneReaderAgent`: lấy top `14` chunks, gọi `/api/reader/layout` (top `3` trang), fallback quét tối đa `6` trang & lấy tối đa `4` bảng | [`reader.py`](./src/modes/gpu_finetune/reader.py) |
-| **Lõi PDF & Xuất xứ** | Sắp xếp 2 cột (`width > 0.75 * page_width`, `x_mid ± 25`), lọc boilerplate, khử trùng theo `compute_content_hash` giữ full `provenance` | [`node.py`](./src/agents/agent2_reader/node.py), [`pdf_parser.py`](./src/agents/agent2_reader/tools/pdf_parser.py) |
-| **Trích bảng LaTeX** | Ưu tiên `pdf_booktabs` (bảng không kẻ dọc, gộp header đa tầng) trước `page.find_tables()` | [`pdf_booktabs.py`](./src/core/pdf_booktabs.py), [`tools.py`](./src/core/tools.py) |
-| **Mô hình LayoutLMv3** | `microsoft/layoutlmv3-base`, `11` nhãn DocLayNet, Focal Loss ($\gamma = 2.0$), `epochs=5`, `lr=3e-5`, `max_seq=512` | [`training/layoutlmv3/`](./training/layoutlmv3/) |
-| **Dữ liệu Huấn luyện** | `144` trang (`Train: 130`, `Val: 14`), `53,896` tokens, bbox chuẩn hóa `[0, 1000]` | [`layout_doclaynet_144.jsonl`](./training/dataset/layout_doclaynet_144.jsonl) |
-| **Triển khai GPU 1** | `02_agent2_reader` (`model.safetensors`: `503,730,436` bytes, `target_gpu: 1`, `/api/reader/layout`, `is_mandatory: false`) | [`agent2_manifest.json`](./src/serving/agent2_manifest.json) |
-
----
-
-## Tài liệu Chi tiết & Chạy Kiểm thử
-
-- [01 — Kiến trúc `GPUFinetuneReaderAgent` & Hợp đồng `SourceUnit`](./docs/01_architecture.md)
-- [02 — Phân tích Bố cục PDF 2 Cột & Trích xuất Bảng Booktabs](./docs/02_pdf_and_table_parsing.md)
-- [03 — Huấn luyện `LayoutLMv3` & Triển khai trên Kaggle Dual T4](./docs/03_layoutlmv3_training_and_serving.md)
-- [04 — Kiểm thử Độc lập](./docs/04_verification.md)
+## 4. Chạy Kiểm chứng Độc lập (`19/19 PASSED`)
 
 ```powershell
-$env:PYTHONPATH = "src"; .venv\Scripts\python.exe -m pytest tests -v
+$env:PYTHONPATH = "src"; C:\Users\Admin\.ng\.m\repositories\.Multi-Agent_RAG\.venv\Scripts\python.exe -m pytest tests -v
 ```
